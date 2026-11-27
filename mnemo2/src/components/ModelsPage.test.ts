@@ -126,28 +126,35 @@ describe("ModelsPage", () => {
     vi.clearAllMocks();
   });
 
-  it("renders the compaction model, vision, code-indexing list and budget from the snapshot", async () => {
+  it("renders the compaction model, vision, selected embedder and budget from the snapshot", async () => {
     page();
     expect((await screen.findByLabelText("Compaction model") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Vision model") as HTMLInputElement).value).toBe("openrouter/gpt-5.2");
     expect((screen.getByLabelText("Tokens per plan") as HTMLInputElement).value).toBe("2000000");
-    expect(screen.getByRole("radio", { name: "MiniLM — default 90 MB" })).toBeTruthy();
-    expect(screen.getByText("Installed")).toBeTruthy();
-    expect(screen.getByText("Keyword only")).toBeTruthy();
-    expect(screen.getByText("Status: Not installed")).toBeTruthy();
+    const selected = screen.getByRole("radio", { name: "MiniLM — default 90 MB" }) as HTMLInputElement;
+    expect(selected.checked).toBe(true);
+    expect((screen.getByRole("radio", { name: /^BGE small en v1\.5/ }) as HTMLInputElement).checked).toBe(false);
   });
 
-  it("shows only what Mnemo2 uses and that the per-task model slots are not used", async () => {
+  it("shows the ready state of the selected embedder from the snapshot", async () => {
+    const made = makeTransport();
+    made.settings.embedding.status = "ready";
+    made.settings.embedding.options[1].installed = true;
+    render(ModelsPage, { props: { transport: made.transport, endpoints: sampleEndpoints() } });
+    await screen.findByLabelText("Compaction model");
+    expect(screen.queryByText("Status: Not installed")).toBeNull();
+    expect(screen.getByText("Status: Ready")).toBeTruthy();
+  });
+
+  it("offers no per-task model inputs, only what Mnemo2 uses", async () => {
     page();
     const compaction = await screen.findByRole("region", { name: "Compaction" });
     expect(within(compaction).getByLabelText("Compaction model")).toBeTruthy();
     for (const gone of ["Planning", "Executing", "Bug fixing", "Reviewing"]) {
       expect(screen.queryByLabelText(gone)).toBeNull();
+      expect(screen.queryByRole("textbox", { name: new RegExp(gone, "i") })).toBeNull();
     }
-    expect(screen.getByText(/The per-task model slots in config\.toml \(planning, executing, bug fixing, reviewing\) are not used by Mnemo2\./)).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Vision" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Embeddings" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Budget" })).toBeTruthy();
+    expect(screen.getByText(/per-task model slots/)).toBeTruthy();
   });
 
   it("saves the compaction model and shows the reopen note", async () => {

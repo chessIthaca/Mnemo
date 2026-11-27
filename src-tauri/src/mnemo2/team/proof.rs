@@ -1340,6 +1340,24 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    /// A fresh scratch folder inside the build tree's `target/` — never
+    /// `%TEMP%`: this module's new fixtures stay inside the dev tree.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let target = std::env::current_exe()
+            .expect("the test binary's path")
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("the test binary runs from <target>/debug/deps")
+            .to_path_buf();
+        let dir = target
+            .join("mnemo2-proof-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
     /// A git repository whose base commit holds `broken` and whose tip fixes it
     /// and adds a regression test. Returns the base and tip commit ids.
     fn demo_repo(root: &Path) -> (String, String) {
@@ -1595,6 +1613,27 @@ mod tests {
         assert!(patch.contains("+let source = 3;"), "{patch}");
     }
 
+    /// Plan 35da667e step 4 (review A row 13): a mode-only change has no hunks
+    /// to split, so the source patch keeps it whole — and a mode-only change
+    /// to a test file still drops its whole section. (Binary sections are
+    /// dropped, not kept: see `source_patch_drops_test_files_and_binaries` —
+    /// a binary change cannot be reverse-applied hunk-wise.)
+    #[test]
+    fn a_mode_only_hunk_is_not_dropped() {
+        let diff = concat!(
+            "diff --git a/scripts/run.sh b/scripts/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/tests/run.sh b/tests/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+        );
+        let patch = source_hunks_patch(diff, &|_| None);
+        assert!(patch.contains("a/scripts/run.sh"), "{patch}");
+        assert!(patch.contains("new mode 100755"), "{patch}");
+        assert!(!patch.contains("b/tests/run.sh"), "{patch}");
+    }
+
     #[test]
     fn parse_missed_mutants() {
         let missed = concat!(
@@ -1735,6 +1774,54 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("src.txt")).expect("source"),
             "fixed\n"
+        );
+    }
+
+    /// Plan 35da667e step 4 (review A row 12): when the source patch cannot be
+    /// reversed at all — here `git apply` cannot even start — the proof reports
+    /// the failure and still puts the checkout back at its tip, so nothing of
+    /// the run is left behind. (The "patch does not fit" branch is the
+    /// scribbling test above; this is the spawn-error branch.)
+    #[tokio::test]
+    async fn reversing_a_patch_that_does_not_apply_leaves_the_checkout_untouched() {
+        let scratch = scratch_dir("reverse-apply-failure");
+        let root = scratch.join("repo");
+        std::fs::create_dir_all(&root).expect("repo dir");
+        let (base, tip) = demo_repo(&root);
+        APPLY_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some((
+                "apply".to_string(),
+                "mnemo-no-such-git-program".to_string(),
+                Vec::new(),
+            ))
+        });
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            cfg_for(red_script()),
+            "demo".to_string(),
+            None,
+        )
+        .await;
+        APPLY_SEAM.with(|cell| *cell.borrow_mut() = None);
+        match outcome.expect("the failure is reported as an outcome, not an Err") {
+            RedOutcome::Inconclusive { reason } => {
+                assert!(reason.contains("could not be reverse-applied"), "{reason}");
+                assert!(reason.contains("could not run git"), "{reason}");
+            }
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+        assert_eq!(git_in(&root, &["rev-parse", "HEAD"]), tip, "back at the tip");
+        assert_eq!(
+            git_in(&root, &["status", "--porcelain", "-uall"]),
+            "",
+            "the failed run left nothing in the checkout"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src.txt")).expect("source"),
+            "fixed\n",
+            "the working tree still holds the tip's fix"
         );
     }
 

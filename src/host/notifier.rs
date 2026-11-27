@@ -48,35 +48,84 @@ pub type SharedNotifier = Arc<dyn HostNotifier>;
 mod tests {
     use super::*;
 
+    /// The webview receives these events on a channel and the frontend reads
+    /// each payload by key: pin the exact JSON object per variant (channel
+    /// tag, event tag and payload key names). A round-trip alone is
+    /// tautological — a renamed channel or a dropped payload key would still
+    /// round-trip while the UI silently stops updating.
     #[test]
-    fn host_event_serde_roundtrip() {
-        let events = vec![
-            HostEvent::Reconcile(ReconcileEvent::Started),
-            HostEvent::Reconcile(ReconcileEvent::Progress { done: 1, total: 3 }),
-            HostEvent::Reconcile(ReconcileEvent::Done {
-                summary: "ok".to_string(),
-            }),
-            HostEvent::Reconcile(ReconcileEvent::Failed {
-                error: "boom".to_string(),
-            }),
-            HostEvent::IndexProgress(IndexProgressEvent::Started),
-            HostEvent::IndexProgress(IndexProgressEvent::Progress { done: 2, total: 5 }),
-            HostEvent::IndexProgress(IndexProgressEvent::Done {
-                summary: "ok".to_string(),
-            }),
-            HostEvent::IndexProgress(IndexProgressEvent::Failed {
-                error: "boom".to_string(),
-            }),
-            HostEvent::EmbedderStatus(crate::memory::embedder::EmbedderStatus::Ready),
+    fn host_events_carry_the_exact_wire_shape() {
+        use serde_json::json;
+
+        let cases = [
+            (
+                HostEvent::Reconcile(ReconcileEvent::Started),
+                json!({"channel": "reconcile", "event": {"type": "started"}}),
+            ),
+            (
+                HostEvent::Reconcile(ReconcileEvent::Progress { done: 1, total: 3 }),
+                json!({"channel": "reconcile", "event": {"type": "progress", "done": 1, "total": 3}}),
+            ),
+            (
+                HostEvent::Reconcile(ReconcileEvent::Done {
+                    summary: "ok".to_string(),
+                }),
+                json!({"channel": "reconcile", "event": {"type": "done", "summary": "ok"}}),
+            ),
+            (
+                HostEvent::Reconcile(ReconcileEvent::Failed {
+                    error: "boom".to_string(),
+                }),
+                json!({"channel": "reconcile", "event": {"type": "failed", "error": "boom"}}),
+            ),
+            (
+                HostEvent::IndexProgress(IndexProgressEvent::Started),
+                json!({"channel": "index_progress", "event": {"type": "started"}}),
+            ),
+            (
+                HostEvent::IndexProgress(IndexProgressEvent::Progress { done: 2, total: 5 }),
+                json!({"channel": "index_progress", "event": {"type": "progress", "done": 2, "total": 5}}),
+            ),
+            (
+                HostEvent::IndexProgress(IndexProgressEvent::Done {
+                    summary: "ok".to_string(),
+                }),
+                json!({"channel": "index_progress", "event": {"type": "done", "summary": "ok"}}),
+            ),
+            (
+                HostEvent::IndexProgress(IndexProgressEvent::Failed {
+                    error: "boom".to_string(),
+                }),
+                json!({"channel": "index_progress", "event": {"type": "failed", "error": "boom"}}),
+            ),
+            (
+                HostEvent::EmbedderStatus(crate::memory::embedder::EmbedderStatus::Ready),
+                json!({"channel": "embedder_status", "event": "ready"}),
+            ),
+            (
+                HostEvent::EmbedderStatus(crate::memory::embedder::EmbedderStatus::Downloading {
+                    model: "all-MiniLM-L6-v2".to_string(),
+                    progress: 0.5,
+                }),
+                json!({"channel": "embedder_status", "event": {"downloading": {"model": "all-MiniLM-L6-v2", "progress": 0.5}}}),
+            ),
+            (
+                HostEvent::EmbedderStatus(crate::memory::embedder::EmbedderStatus::Failed),
+                json!({"channel": "embedder_status", "event": "failed"}),
+            ),
         ];
-        for ev in events {
-            let json = serde_json::to_string(&ev).expect("serialize");
-            let back: HostEvent = serde_json::from_str(&json).expect("deserialize");
+
+        for (event, expected) in cases {
+            let wire = serde_json::to_value(&event).expect("serialize");
             assert_eq!(
-                serde_json::to_string(&back).expect("re-serialize"),
-                json,
-                "round-trip must be byte-stable"
+                wire, expected,
+                "the host/webview wire shape changed for {event:?}"
             );
+            // The pinned shape must also be the shape the host's own reader
+            // accepts (the GUI re-parses it before forwarding).
+            serde_json::from_value::<HostEvent>(expected.clone()).unwrap_or_else(|e| {
+                panic!("the pinned shape for {event:?} does not deserialize: {e}")
+            });
         }
     }
 }

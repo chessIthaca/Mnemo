@@ -148,3 +148,103 @@ pub fn startup_index_snapshot() -> Option<(usize, usize)> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The startup gate: nothing in the first second of a cold start, then
+    /// the shared throttle decides (first, every 50th, last), and the
+    /// post-switch startup skips only the 1s gate.
+    #[test]
+    fn startup_progress_is_throttled_and_the_last_tick_is_forwarded() {
+        let zero = Duration::ZERO;
+        let half = Duration::from_millis(500);
+        let one = Duration::from_secs(1);
+
+        // Cold start: a sub-second pass emits nothing, even its first and
+        // last ticks (an already-indexed project must not flash the dialog).
+        assert!(!startup_should_forward(zero, 1, 100, false));
+        assert!(!startup_should_forward(half, 50, 100, false));
+
+        // Once the gate opens, the shared throttle decides.
+        assert!(
+            startup_should_forward(one, 1, 100, false),
+            "the first tick after the gate opens is forwarded"
+        );
+        assert!(
+            !startup_should_forward(one, 2, 100, false),
+            "an ordinary tick is throttled"
+        );
+        assert!(
+            startup_should_forward(one, 50, 100, false),
+            "every PROGRESS_EVERY-th tick is forwarded"
+        );
+        assert!(!startup_should_forward(one, 51, 100, false));
+        assert!(
+            startup_should_forward(one, 100, 100, false),
+            "the last tick is always forwarded"
+        );
+        assert!(
+            startup_should_forward(one, 0, 0, false),
+            "a label-only tick (done == total == 0) is forwarded"
+        );
+
+        // Post-switch startup: the 1s gate is skipped, the throttle is not.
+        assert!(
+            startup_should_forward(zero, 1, 100, true),
+            "a post-switch launch shows its first tick immediately"
+        );
+        assert!(
+            !startup_should_forward(zero, 2, 100, true),
+            "the shared throttle still applies after a switch"
+        );
+        assert!(
+            startup_should_forward(zero, 100, 100, true),
+            "the terminal tick of a switched startup is forwarded"
+        );
+    }
+
+    /// The catch-up snapshot: a cold start publishes nothing until a tick
+    /// cleared the gate, the counters clamp a torn pair, and a finished pass
+    /// reports nothing. One test owns the process-wide statics so nothing
+    /// interleaves.
+    #[test]
+    fn startup_snapshot_is_hidden_until_visible_and_clamped() {
+        mark_startup_index_active(false);
+        assert_eq!(
+            startup_index_snapshot(),
+            None,
+            "a cold start publishes nothing before the 1s gate opens"
+        );
+        record_startup_index_progress(3, 10);
+        assert_eq!(
+            startup_index_snapshot(),
+            None,
+            "recording a tick alone must not publish the snapshot"
+        );
+        ensure_startup_index_visible();
+        assert_eq!(startup_index_snapshot(), Some((3, 10)));
+        // Two independent Relaxed atomics can pair a new `done` with the
+        // previous `total`; the snapshot clamps instead of over-reporting.
+        record_startup_index_progress(12, 10);
+        assert_eq!(
+            startup_index_snapshot(),
+            Some((10, 10)),
+            "done is clamped to total"
+        );
+        clear_startup_index();
+        assert_eq!(
+            startup_index_snapshot(),
+            None,
+            "a finished pass reports nothing rather than stale final counts"
+        );
+
+        // A post-switch startup is visible immediately.
+        mark_startup_index_active(true);
+        assert_eq!(startup_index_snapshot(), Some((0, 0)));
+        clear_startup_index();
+        assert_eq!(startup_index_snapshot(), None);
+    }
+}

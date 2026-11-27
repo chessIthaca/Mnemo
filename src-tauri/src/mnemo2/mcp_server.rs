@@ -1222,7 +1222,7 @@ impl Shared {
             if let Some(audit_id) = target.team.armed_audit_launch() {
                 return json!({
                     "decision": "deny",
-                    "reason": format!("Mnemo approved audit {audit_id}'s launch a moment ago and is handing that agent its checkout; start this agent again in a few seconds."),
+                    "reason": format!("Mnemo approved audit {audit_id}'s launch a moment ago and is handing that agent its checkout; start this agent again in up to 10 seconds."),
                 });
             }
             // Every Agent, Task or Workflow call, whatever its type: an
@@ -1245,8 +1245,15 @@ impl Shared {
                     // The audit's own launch: approved for the next few
                     // seconds, in which the WorktreeCreate claim hands it the
                     // checkout and spends its token. A launch that never gets
-                    // there leaves the token for a relaunch.
-                    target.team.arm_audit_launch(&audit_id);
+                    // there leaves the token for a relaunch. Only while the
+                    // audit still waits for its agent: a token read just
+                    // before the claim registered the agent approves nothing.
+                    if !target.team.arm_audit_launch_if_waiting(&audit_id).await {
+                        return json!({
+                            "decision": "deny",
+                            "reason": spent_audit_launch_refusal(&audit_id),
+                        });
+                    }
                     let tier = target
                         .team
                         .worker(&audit_id)
@@ -1898,6 +1905,15 @@ fn waiting_audit_refusal(audit_id: &str) -> String {
     format!(
         "Mnemo audit {audit_id} is waiting for its read-only agent, so no other agent may start with isolation \"worktree\" now. Launch the audit with its claude_agent block (subagent_type \"{}\"), or team_stop {audit_id} to cancel it; then start this agent again.",
         crate::mnemo2::team::AUDIT_SUBAGENT_TYPE
+    )
+}
+
+/// The gate's refusal for a launch carrying the token of audit `audit_id`
+/// that no longer waits for its agent: its prompt was used by the launch
+/// that got the checkout.
+fn spent_audit_launch_refusal(audit_id: &str) -> String {
+    format!(
+        "Audit {audit_id}'s launch prompt was already used: its read-only agent has its checkout, so this prompt cannot start another agent. team_status shows the audit."
     )
 }
 
@@ -5139,6 +5155,58 @@ mod tests {
         let audit = fixture.team().await.worker("gateaudit02").await.expect("audit");
         assert_eq!(audit.claude_agent_id.as_deref(), Some("audit02"), "registered at the claim");
         assert!(audit.launch_token.is_none(), "the claim spends the launch token");
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_second_launch_with_the_same_audit_prompt_is_refused_after_the_claim() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture.attach().await;
+        waiting_audit_agent(&fixture, "auditimpl04", "gateaudit04").await;
+        let token = team
+            .worker("gateaudit04")
+            .await
+            .expect("audit")
+            .launch_token
+            .expect("a live launch token");
+        let prompt = launch_prompt(&fixture, "gateaudit04").await;
+        let launch = json!({
+            "root": root,
+            "subagent_type": "mnemo:mnemo-audit",
+            "isolation": "worktree",
+            "prompt": prompt,
+        });
+        let gate = fixture.lead_post("/lead/gate-agent", launch.clone()).await;
+        assert_eq!(gate["auto_approve"], true, "{gate}");
+        let claim = fixture
+            .lead_post("/lead/worktree-claim", json!({ "root": root, "name": "agent-audit04" }))
+            .await;
+        assert_eq!(claim["worker_id"], "gateaudit04", "{claim}");
+
+        // A second gate call that read the token just before the claim
+        // spent it: the audit no longer waits, so nothing is approved.
+        team.set_launch_token_for_test("gateaudit04", &token).await;
+        let gate = fixture.lead_post("/lead/gate-agent", launch).await;
+        assert_eq!(gate["decision"], "deny", "{gate}");
+        assert!(gate.get("auto_approve").is_none(), "{gate}");
+        assert!(gate["reason"].as_str().is_some_and(|r| r.contains("already used")), "{gate}");
+        assert!(team.armed_audit_launch().is_none(), "no approval was armed");
+
+        // Had an approval been armed for it anyway, its claim gets an
+        // error, not an ordinary worktree.
+        team.arm_audit_launch("gateaudit04");
+        let claim = fixture
+            .lead_post("/lead/worktree-claim", json!({ "root": root, "name": "agent-again04" }))
+            .await;
+        assert!(claim.get("worktree").is_none(), "{claim}");
+        assert!(
+            claim["error"].as_str().is_some_and(|e| e.contains("no longer waits")),
+            "{claim}"
+        );
+        let audit = team.worker("gateaudit04").await.expect("audit");
+        assert_eq!(audit.claude_agent_id.as_deref(), Some("audit04"), "the first agent keeps it");
         fixture.shutdown().await;
     }
 

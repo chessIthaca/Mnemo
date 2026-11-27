@@ -1966,6 +1966,12 @@ impl TeamRuntime {
                 }
             }
             record.claude_agent_id = Some(agent_id.to_string());
+            if record.kind == "audit" {
+                // An audit's launch prompt is spent with its first claim, in
+                // this same mutation: no agent gate call can see the token
+                // live once the agent is registered (plan 5e5ca83b).
+                record.launch_token = None;
+            }
             record.claude_agent_transcript = transcript.clone();
             // A new agent has a new transcript: no run floor yet.
             record.claude_agent_run_floor = None;
@@ -2121,6 +2127,14 @@ impl TeamRuntime {
             .filter(|worker| waits_for_local_agent(worker))
             .map(|worker| worker.id.clone())
             .collect();
+        // A pending audit launch approval belongs to this launch; while the
+        // audit it names no longer waits, the launch gets neither an
+        // ordinary worktree nor another worker's checkout.
+        if let Some(audit_id) = self.armed_audit_launch() {
+            if !waiting.contains(&audit_id) {
+                return Err(super::audit::stale_audit_approval_claim(&audit_id));
+            }
+        }
         let worker_id = match waiting.as_slice() {
             [] => return Ok(None),
             [one] => one.clone(),
@@ -2149,14 +2163,10 @@ impl TeamRuntime {
         if audit && !self.take_audit_launch(&worker_id) {
             return Err(super::audit::unapproved_audit_claim(&worker_id));
         }
+        // Registering an audit's agent spends its launch prompt in the same
+        // records mutation (see `register_agent`).
         self.register_agent(&worker_id, agent_id, guess.as_deref())
             .await?;
-        if audit {
-            // The audit's launch prompt is spent with its first claim.
-            self.update_worker(&worker_id, |worker| worker.launch_token = None)
-                .await;
-            self.persist().await?;
-        }
         let worker = self.worker(&worker_id).await?;
         Ok(Some((worker.worktree, worker_id)))
     }

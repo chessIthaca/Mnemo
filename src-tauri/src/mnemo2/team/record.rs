@@ -683,6 +683,10 @@ pub(super) fn session_name(worker_id: &str) -> String {
 /// Mnemo cannot message, resume, compact or route-fix it. `None` for an
 /// ordinary worker.
 pub(super) fn agent_worker_refusal(worker: &WorkerRecord) -> Option<String> {
+    // A Claude Code audit that has ended says how it ended (plan 5e5ca83b).
+    if worker.claude_agent.is_some() && audit_finished(worker) {
+        return Some(audit_finished_error(worker));
+    }
     worker.claude_agent.as_ref().map(|_| {
         let id = &worker.id;
         match worker.status {
@@ -707,6 +711,10 @@ pub(super) fn agent_worker_refusal(worker: &WorkerRecord) -> Option<String> {
 /// drive, so the lead continues it through `team_message`. `None` for an
 /// ordinary worker.
 pub(super) fn agent_resume_refusal(worker: &WorkerRecord) -> Option<String> {
+    // A Claude Code audit that has ended says how it ended (plan 5e5ca83b).
+    if worker.claude_agent.is_some() && audit_finished(worker) {
+        return Some(audit_finished_error(worker));
+    }
     worker.claude_agent.as_ref().map(|_| {
         let id = &worker.id;
         match worker.status {
@@ -815,8 +823,29 @@ impl WorkerRecord {
     }
 }
 
-/// The refusal every finished-audit gate carries.
-pub(super) fn audit_finished_error(worker_id: &str) -> String {
+/// Whether an audit ended for good without a report the lead can use: it
+/// broke its read-only checkout, or its Claude Code agent failed before
+/// delivering one (that agent cannot be continued). Such an audit is never
+/// reused by its reviewer_id. A delivered audit is (an idempotent retry), and
+/// so is a failed Mnemo-model audit, whose start the retry runs again.
+pub(super) fn audit_ended_unusable(record: &WorkerRecord) -> bool {
+    record.kind == "audit"
+        && (record.audit_violation.is_some()
+            || (record.claude_agent.is_some()
+                && record.status == WorkerStatus::Failed
+                && !record.report_delivered))
+}
+
+/// The refusal every finished-audit gate carries: an audit that delivered
+/// its report says so; one that failed, or broke its read-only checkout,
+/// ended without a report the lead can use, so it says that instead.
+pub(super) fn audit_finished_error(record: &WorkerRecord) -> String {
+    let worker_id = &record.id;
+    if audit_ended_unusable(record) {
+        return format!(
+            "Audit {worker_id} ended without a usable report; dispatch a fresh audit with a new reviewer_id."
+        );
+    }
     format!(
         "audit worker '{worker_id}' already delivered its report; dispatch a new audit with team_audit_dispatch"
     )

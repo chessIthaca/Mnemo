@@ -5744,11 +5744,13 @@ async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
     // record that never left its start.
     let retried = team
         .audit_dispatch(&record.id, "auditworker1", Some("broken".into()), None, None)
-        .await;
+        .await
+        .expect_err("the retry re-runs the failed start");
     assert!(
-        retried.is_err(),
-        "the retry re-runs the failed start rather than reusing a stuck record"
+        retried.contains("could not spawn the worker session"),
+        "the retry re-runs the failed start rather than refusing or reusing a stuck record: {retried}"
     );
+    assert!(!retried.contains("ended without a usable report"), "{retried}");
     assert_eq!(
         team.worker("auditworker1").await.expect("the audit").status,
         WorkerStatus::Failed
@@ -24508,6 +24510,17 @@ async fn a_dirty_claude_audit_checkout_fails_the_audit() {
         .expect_err("a failed audit is not linked");
     assert!(refused.contains("can never be linked"), "{refused}");
 
+    // Its pool checkout goes back, the audit's writes discarded; the reason
+    // stays on the record.
+    let pool = finished.worktree.clone();
+    assert!(mnemo::app::worktrees::is_pool_checkout(&pool), "{}", pool.display());
+    fixture.team.release_idle_checkouts().await;
+    let released = fixture.team.worker("dirtyaudit01").await.expect("the audit record");
+    assert!(released.worktree.as_os_str().is_empty(), "{released:?}");
+    assert!(!pool.join("sneaky.txt").exists(), "the audit's writes are discarded");
+    assert!(released.audit_violation.is_some(), "the reason stays: {released:?}");
+    assert_eq!(released.report, finished.report);
+
     // A clean checkout at the audited tip finishes as usual.
     let target = audit_target_in(&fixture, "tgtfive0005").await;
     let answer = fixture
@@ -24590,6 +24603,148 @@ async fn claude_audit_in(fixture: &RoutingFixture, target_id: &str, audit_id: &s
     let audit = fixture.team.worker(audit_id).await.expect("the audit record");
     assert!(audit.claude_agent.is_some(), "{audit:?}");
     audit
+}
+
+#[tokio::test]
+async fn a_failed_audit_is_not_reused_by_its_reviewer_id() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let audit = claude_audit_in(&fixture, "reusetgt010", "reuseaudit10").await;
+    std::fs::write(audit.worktree.join("sneaky.txt"), "written by the audit").expect("write");
+    let failed = fixture
+        .team
+        .agent_done(&audit.id, "No findings.".into(), false)
+        .await
+        .expect("the run closes");
+    assert_eq!(failed.status, WorkerStatus::Failed, "{failed:?}");
+    let refusal =
+        "Audit reuseaudit10 ended without a usable report; dispatch a fresh audit with a new reviewer_id.";
+
+    // The same reviewer_id for the same target and tip: refused, not
+    // restarted or handed back.
+    let target = failed.audit_target.clone().expect("the target");
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target, "reviewer_id": audit.id }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(!answer.success, "{}", answer.output);
+    assert!(answer.output.contains(refusal), "{}", answer.output);
+    let after = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(after.status, WorkerStatus::Failed, "{after:?}");
+
+    // Resume, compact, message and model change say the same.
+    let error = fixture.team.resume(&audit.id).await.expect_err("resume refuses it");
+    assert_eq!(error, refusal);
+    let error = fixture.team.compact(&audit.id).await.expect_err("compact refuses it");
+    assert_eq!(error, refusal);
+    let error = fixture
+        .team
+        .message(&audit.id, "Look again.".into(), MessageSender::ExternalLead)
+        .await
+        .expect_err("team_message refuses it");
+    assert_eq!(error, refusal);
+    let error = fixture
+        .team
+        .change_model(&audit.id, Some("test/scripted-average".into()), None, ChangeSource::User)
+        .await
+        .expect_err("a model change refuses it");
+    assert_eq!(error, refusal);
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_claude_audit_with_a_clean_checkout_is_not_reused() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let audit = claude_audit_in(&fixture, "gaveuptgt12", "gaveupaud12").await;
+    let failed = fixture
+        .team
+        .agent_done(&audit.id, "The agent gave up.".into(), true)
+        .await
+        .expect("the failed run closes");
+    assert_eq!(failed.status, WorkerStatus::Failed, "{failed:?}");
+    assert!(failed.audit_violation.is_none(), "a clean checkout: {failed:?}");
+    assert!(!failed.report_delivered, "{failed:?}");
+
+    let target = failed.audit_target.clone().expect("the target");
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target, "reviewer_id": audit.id }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(!answer.success, "{}", answer.output);
+    assert!(
+        answer.output.contains(
+            "Audit gaveupaud12 ended without a usable report; dispatch a fresh audit with a new reviewer_id."
+        ),
+        "{}",
+        answer.output
+    );
+    let after = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(after.status, WorkerStatus::Failed, "{after:?}");
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_delivered_audit_retry_returns_the_existing_record() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let audit = claude_audit_in(&fixture, "retrytgt011", "retryaudit11").await;
+    let delivered = fixture
+        .team
+        .agent_done(&audit.id, "No findings.".into(), false)
+        .await
+        .expect("the clean run closes");
+    assert_eq!(delivered.status, WorkerStatus::Completed, "{delivered:?}");
+
+    // A timed-out dispatch retried with the same reviewer_id for the same
+    // target and tip: an idempotent reuse of the delivered audit.
+    let target = delivered.audit_target.clone().expect("the target");
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target, "reviewer_id": audit.id }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let receipt: Value =
+        serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
+            .expect("the receipt JSON");
+    assert_eq!(receipt.pointer("/result/reused"), Some(&json!(true)), "{receipt}");
+    let after = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(after.status, WorkerStatus::Completed);
+    assert_eq!(after.report.as_deref(), Some("No findings."));
+    fixture.team.shutdown().await;
 }
 
 #[tokio::test]

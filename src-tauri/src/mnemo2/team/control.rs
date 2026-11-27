@@ -214,7 +214,7 @@ impl TeamRuntime {
             );
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         if record.compacting {
             return Err(
@@ -1242,7 +1242,7 @@ impl TeamRuntime {
             return Err("a merged worker cannot be resumed".to_string());
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         if !record.worktree.is_dir() {
             return Err(format!(
@@ -1414,7 +1414,7 @@ impl TeamRuntime {
             return Err("a merged worker cannot change its model".to_string());
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         self.validate_model(&model, &reasoning_effort)?;
         // A remote session can only switch to a model its node's catalog knows
@@ -1571,7 +1571,7 @@ impl TeamRuntime {
             return Err(format!("worker '{worker_id}' is already compacting"));
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         if record.status == WorkerStatus::NeedsYou && self.live.lock().await.contains_key(worker_id)
         {

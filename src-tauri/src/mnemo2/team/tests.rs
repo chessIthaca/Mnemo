@@ -21445,6 +21445,100 @@ fn remote_node_id(team: &super::TeamRuntime) -> String {
         .node_id
 }
 
+/// How long [`remove_checkout_dir`] waits out a transient Windows hold on a
+/// checkout a test just prepared: a minute covers a lingering git child or a
+/// slow on-access scanner without hanging a loaded test run.
+const CHECKOUT_REMOVAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Retry `op` only while it fails with a transient Windows hold — `os error 32`
+/// (another process has a file open) or `os error 5` (access denied, which
+/// Windows also returns for files an on-access scanner is reading) — backing
+/// off until `budget` runs out. Every other error, and the last transient one
+/// once the budget is spent, is returned at once.
+fn retry_transient_removal<T>(
+    budget: std::time::Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const FIRST_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+    let deadline = std::time::Instant::now() + budget;
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        match op() {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION) | Some(ERROR_ACCESS_DENIED)
+                ) && deadline.saturating_duration_since(std::time::Instant::now()) >= backoff =>
+            {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// Remove a prepared node checkout, waiting out the transient Windows hold on
+/// it (a freshly prepared checkout can briefly be held open by a lingering git
+/// child or an on-access scanner) and failing with the last error afterwards.
+fn remove_checkout_dir(path: &std::path::Path) {
+    retry_transient_removal(CHECKOUT_REMOVAL_BUDGET, || std::fs::remove_dir_all(path))
+        .unwrap_or_else(|error| panic!("remove the prepared checkout: {error}"));
+}
+
+#[test]
+fn retry_transient_removal_waits_out_a_sharing_violation() {
+    let mut attempts = 0;
+    let answer = retry_transient_removal(std::time::Duration::from_secs(5), || {
+        attempts += 1;
+        match attempts {
+            1 => Err(std::io::Error::from_raw_os_error(32)),
+            2 => Err(std::io::Error::from_raw_os_error(5)),
+            _ => Ok(attempts),
+        }
+    });
+    assert_eq!(answer.expect("the third attempt succeeds"), 3);
+    assert_eq!(
+        attempts, 3,
+        "a sharing violation and an access denial are both retried"
+    );
+}
+
+#[test]
+fn retry_transient_removal_gives_up_with_the_last_transient_error() {
+    let mut attempts = 0;
+    let error = retry_transient_removal(std::time::Duration::from_millis(150), || {
+        attempts += 1;
+        let code = if attempts == 1 { 32 } else { 5 };
+        Err::<(), _>(std::io::Error::from_raw_os_error(code))
+    })
+    .expect_err("a hold that never lifts fails");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(5),
+        "the last transient error is the one reported"
+    );
+    assert!(
+        (2..=8).contains(&attempts),
+        "a spent budget stops the retries after a bounded count: {attempts}"
+    );
+}
+
+#[test]
+fn retry_transient_removal_fails_at_once_on_another_error() {
+    let mut attempts = 0;
+    let error = retry_transient_removal(std::time::Duration::from_secs(5), || {
+        attempts += 1;
+        Err::<(), _>(std::io::Error::from_raw_os_error(1))
+    })
+    .expect_err("an error that is not a transient hold fails");
+    assert_eq!(attempts, 1, "os error 1 is not retried");
+    assert_eq!(error.raw_os_error(), Some(1));
+}
+
 /// Put a plain file where the worker's node checkout would go, so the next
 /// `checkout.prepare` for its branch fails on the node; returns that path.
 async fn block_node_checkout(
@@ -21462,7 +21556,7 @@ async fn block_node_checkout(
         .prepare_checkout(&node_id, &branch, &remote_project_tip(team).await, false)
         .await
         .expect("a node checkout to break");
-    std::fs::remove_dir_all(&checkout.path).expect("remove the prepared checkout");
+    remove_checkout_dir(std::path::Path::new(&checkout.path));
     std::fs::write(&checkout.path, "not a checkout").expect("block the checkout path");
     team.remote.release_reservation(&node_id, &branch);
     let path = std::path::PathBuf::from(&checkout.path);

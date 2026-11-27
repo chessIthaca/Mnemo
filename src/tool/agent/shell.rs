@@ -1774,17 +1774,18 @@ pub(crate) fn test_sleep(duration: Duration) -> String {
     }
 }
 
-/// A shell loop that appends one line to `path` (relative to the run's cwd)
-/// every 200 ms, forever — the heartbeat a test watches to prove a job's
-/// process tree is dead.
+/// A shell loop that writes its own pid to `pid_path` and then appends one
+/// line to `path` (both relative to the run's cwd) every 200 ms, forever —
+/// the heartbeat a test watches to prove a job's process tree is dead, plus
+/// the shell pid [`assert_eventually_dead`] proves dead directly.
 #[cfg(test)]
-pub(crate) fn test_heartbeat(path: &str) -> String {
+pub(crate) fn test_heartbeat(path: &str, pid_path: &str) -> String {
     if cfg!(windows) {
         format!(
-            "while ($true) {{ Add-Content -Path {path} -Value x; Start-Sleep -Milliseconds 200 }}"
+            "Set-Content -Path {pid_path} -Value $PID; while ($true) {{ Add-Content -Path {path} -Value x; Start-Sleep -Milliseconds 200 }}"
         )
     } else {
-        format!("while true; do echo x >> {path}; sleep 0.2; done")
+        format!("echo $$ > {pid_path}; while true; do echo x >> {path}; sleep 0.2; done")
     }
 }
 
@@ -1813,6 +1814,68 @@ pub(crate) async fn wait_for_temp_dir_release(path: &std::path::Path) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+}
+
+/// Test-only probe: is the process with `pid` still running? Mirrors the app
+/// crate's `instance_marker::pid_alive` (this crate cannot import it):
+/// `OpenProcess` alone is not enough — an exited process keeps its kernel
+/// object alive while any process still holds a handle — so the pid counts as
+/// alive only while `GetExitCodeProcess` reports `STILL_ACTIVE`.
+#[cfg(all(test, windows))]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: fixed query flags, no handle inheritance; the handle is
+    // closed on every path below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: the handle comes from OpenProcess above; query access
+    // suffices for GetExitCodeProcess.
+    let mut exit_code: u32 = 0;
+    let probed = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: the handle is no longer used.
+    unsafe { CloseHandle(handle) };
+    probed != 0 && exit_code == STILL_ACTIVE as u32
+}
+
+/// Test-only Unix probe — no libc dependency, the same choice the app crate's
+/// `pid_alive` makes.
+#[cfg(all(test, not(windows)))]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .arg("-p")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Test-only: poll until the process `pid` is gone, bounded at 120 s (the
+/// repo's long guard — a loaded full-workspace run can take seconds to observe
+/// a death). The tree kill runs on the guard's drop right before the call
+/// returns, but a terminated process's exit code lands asynchronously, so the
+/// first probe can still see it alive. Shared with the job tests, which prove
+/// a dropped registry kills its job's shell.
+#[cfg(test)]
+pub(crate) async fn assert_eventually_dead(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if !pid_alive(pid) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} started by the command is still running after the call returned"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -2568,8 +2631,11 @@ mod tests {
 
     #[tokio::test]
     async fn parses_purpose_field() {
-        // `purpose` is required (backlog 79a2755d). It's not used during
-        // execution (it's for the UI), but it must parse without error.
+        // `purpose` is required (backlog 79a2755d) but never read in Rust: the
+        // UI reads it off the raw call to label the tool card. The success half
+        // is therefore a smoke check (nothing downstream can observe the
+        // value); the real parse contract is the type — a non-string `purpose`
+        // must be rejected by the deserializer, not silently dropped.
         let dir = tempdir().unwrap();
         let tool = tool_in(dir.path());
         let cmd = if cfg!(target_os = "windows") {
@@ -2581,6 +2647,13 @@ mod tests {
             .execute(json!({"command": cmd, "purpose": "running tests"}))
             .await;
         assert!(result.success, "output: {}", result.output);
+        let result = tool.execute(json!({"command": cmd, "purpose": 7})).await;
+        assert!(!result.success, "a non-string purpose must be rejected");
+        assert!(
+            result.output.contains("must be a string, not an integer"),
+            "the rejection must be the type error for `purpose`: {}",
+            result.output
+        );
     }
 
     #[tokio::test]
@@ -2749,6 +2822,12 @@ mod tests {
     /// that a live process uses as its working directory, so a caller removing
     /// the folder right after the call leaked it — the temp-folder leak this
     /// plan fixes. The call must reap its own shell before it returns.
+    ///
+    /// A deadline that fires before a loaded boot has written `shell.pid` is
+    /// INCONCLUSIVE, not a regression (the flake: "the shell wrote its pid
+    /// before the deadline fired: NotFound" under a parallel workspace run).
+    /// Retry with a doubled window — bounded at 4 attempts / 120 s total — and
+    /// assert the reap property only on a run whose shell wrote its pid.
     #[tokio::test]
     async fn timed_out_call_reaps_its_shell_before_returning() {
         let dir = tempdir().unwrap();
@@ -2757,19 +2836,42 @@ mod tests {
         // where a later boot can take several times the measured one (boot +
         // 2 s flaked under a full parallel workspace run).
         let boot = measured_shell_boot(dir.path()).await;
-        let tool = tool_in(dir.path()).with_timeout(boot * 3 + Duration::from_secs(6));
+        let mut window = boot * 3 + Duration::from_secs(6);
+        let budget = Instant::now() + Duration::from_secs(120);
         let cmd = if cfg!(target_os = "windows") {
             "Set-Content shell.pid $PID; Start-Sleep -Seconds 300"
         } else {
             "echo $$ > shell.pid; sleep 300"
         };
-        let result = tool
-            .execute(json!({"command": cmd, "purpose": "shell reap regression"}))
-            .await;
-        assert!(!result.success, "timed-out command must be a tool error");
-        let pid_text = std::fs::read_to_string(dir.path().join("shell.pid"))
-            .expect("the shell wrote its pid before the deadline fired");
-        let pid: u32 = pid_text.trim().parse().expect("the pid file holds a pid");
+        let mut reaped = None;
+        for attempt in 1..=4 {
+            let remaining = budget.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // A killed shell cannot write afterwards, but a partial file from
+            // an inconclusive attempt must not be read as this attempt's pid.
+            let _ = std::fs::remove_file(dir.path().join("shell.pid"));
+            let tool = tool_in(dir.path()).with_timeout(window.min(remaining));
+            let result = tool
+                .execute(json!({"command": cmd, "purpose": "shell reap regression"}))
+                .await;
+            assert!(
+                !result.success,
+                "timed-out command must be a tool error (attempt {attempt})"
+            );
+            let written = std::fs::read_to_string(dir.path().join("shell.pid"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if let Some(pid) = written {
+                reaped = Some(pid);
+                break;
+            }
+            window *= 2;
+        }
+        let pid = reaped.expect(
+            "the shell never wrote its pid before the deadline, even after four doubling windows",
+        );
         assert!(
             !pid_alive(pid),
             "the call returned before its shell ({pid}) was reaped"
@@ -3456,66 +3558,6 @@ mod tests {
             live_b.contains("beta-only") && !live_b.contains("alpha-only"),
             "sink b: {live_b:?}"
         );
-    }
-
-    /// Windows probe for the regression tests below: is the process with
-    /// `pid` still running? Mirrors the app crate's `instance_marker::
-    /// pid_alive` (this crate cannot import it): `OpenProcess` alone is not
-    /// enough — an exited process keeps its kernel object alive while any
-    /// process still holds a handle — so the pid counts as alive only
-    /// while `GetExitCodeProcess` reports `STILL_ACTIVE`.
-    #[cfg(windows)]
-    fn pid_alive(pid: u32) -> bool {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-
-        // SAFETY: fixed query flags, no handle inheritance; the handle is
-        // closed on every path below.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return false;
-        }
-        // SAFETY: the handle comes from OpenProcess above; query access
-        // suffices for GetExitCodeProcess.
-        let mut exit_code: u32 = 0;
-        let probed = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
-        // SAFETY: the handle is no longer used.
-        unsafe { CloseHandle(handle) };
-        probed != 0 && exit_code == STILL_ACTIVE as u32
-    }
-
-    /// Unix probe for the regression tests below — no libc dependency, the
-    /// same choice the app crate's `pid_alive` makes.
-    #[cfg(not(windows))]
-    fn pid_alive(pid: u32) -> bool {
-        std::process::Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-
-    /// Poll until the process `pid` is gone, bounded at ~10 s. The tree
-    /// kill runs on the guard's drop right before the call returns, but a
-    /// terminated process's exit code lands asynchronously, so the first
-    /// probe can still see it alive.
-    async fn assert_eventually_dead(pid: u32) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if !pid_alive(pid) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "process {pid} started by the command is still running after the call returned"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
     }
 
     /// Regression (plan bfe2b09f): a grandchild that inherits the stdout

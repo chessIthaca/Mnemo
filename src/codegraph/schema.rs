@@ -5,7 +5,9 @@
 //! SQLite schema for the CodeGraph store.
 //!
 //! Tables:
-//! - `cg_files` — one row per indexed source file (path, content hash, mtime)
+//! - `cg_files` — one row per indexed source file (path, content hash, mtime,
+//!   plus `indexed_at_ms`: the millis clock of the pass that recorded the
+//!   row — the racy-mtime guard, see [`apply_schema`])
 //! - `cg_symbols` — one row per defined symbol (functions, structs, …)
 //! - `cg_symbol_text` — one row per real symbol: its signature + doc
 //!   comment and the hash of the embedding chunk built from them (plan
@@ -36,9 +38,12 @@
 //!   rows cannot be re-derived in place.
 //!
 //! The DB is a derivable cache (gitignored, rebuilt from source on startup),
-//! so the schema is applied idempotently with `CREATE TABLE IF NOT EXISTS` and
-//! carries no migration machinery: a breaking schema change ships by deleting
-//! the file and letting the next index run rebuild it.
+//! so the schema is applied idempotently with `CREATE TABLE IF NOT EXISTS`
+//! and carries almost no migration machinery: a breaking schema change ships
+//! by deleting the file and letting the next index run rebuild it. The one
+//! exception is an additive column the indexer can backfill by re-reading
+//! files (today: `cg_files.indexed_at_ms`), which is added in place so an
+//! existing DB does not lose its incremental state over one cheap hash pass.
 
 use rusqlite::Connection;
 
@@ -76,10 +81,17 @@ pub fn apply_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS cg_files (
-            path         TEXT PRIMARY KEY,
-            content_hash TEXT NOT NULL,
-            mtime        INTEGER NOT NULL,
-            indexed_at   INTEGER NOT NULL
+            path          TEXT PRIMARY KEY,
+            content_hash  TEXT NOT NULL,
+            mtime         INTEGER NOT NULL,
+            indexed_at    INTEGER NOT NULL,
+            -- The millis clock of the index pass that recorded `mtime` —
+            -- the racy-mtime guard (plan f56d7f6a). A row may take the
+            -- mtime fast path only when its mtime is safely older than
+            -- this clock; NULL (rows from before the column existed) is
+            -- treated as racy, so the file is hashed once and the clock
+            -- is recorded by that pass.
+            indexed_at_ms INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS cg_symbols (
@@ -157,6 +169,36 @@ pub fn apply_schema(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    // Existing DBs predate `cg_files.indexed_at_ms` and CREATE TABLE IF NOT
+    // EXISTS never adds a column — add it in place (idempotent). Old rows
+    // get NULL, which the indexer treats as racy: it hashes the file once
+    // (no re-parse) and records the clock, so incremental state survives
+    // and EXTRACTOR_VERSION stays untouched (a bump would force a full
+    // re-extraction, which this column never needs).
+    migrate_add_column_if_missing(conn, "cg_files", "indexed_at_ms", "INTEGER")?;
+    Ok(())
+}
+
+/// Add `column` to `table` when it is missing (no-op on fresh DBs). `decl` is
+/// the SQLite column declaration for `ALTER TABLE … ADD COLUMN`; an existing
+/// DB's rows get the declaration's default (NULL when none is given).
+fn migrate_add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {decl};"
+    ))?;
     Ok(())
 }
 
@@ -213,5 +255,48 @@ mod tests {
         assert_eq!(stored.1, 2);
         assert_eq!(stored.2, vec![0x0, 0x0, 0x80, 0x3f, 0x0, 0x0, 0x0, 0x40]);
         assert_eq!(stored.3, "h1");
+    }
+
+    #[test]
+    fn an_old_db_gains_the_index_clock_column() {
+        // Plan f56d7f6a: a DB created before `indexed_at_ms` existed must
+        // not lose its incremental state or force a re-extraction — the
+        // column is added in place, its old rows read as NULL (the indexer
+        // treats that as racy: one hash pass, then the clock is recorded).
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cg_files (
+                 path         TEXT PRIMARY KEY,
+                 content_hash TEXT NOT NULL,
+                 mtime        INTEGER NOT NULL,
+                 indexed_at   INTEGER NOT NULL
+             );
+             INSERT INTO cg_files VALUES ('a.rs', 'h1', 100, 5);",
+        )
+        .unwrap();
+        apply_schema(&conn).unwrap();
+        apply_schema(&conn).unwrap(); // idempotent: the ALTER runs once
+        let clock: Option<i64> = conn
+            .query_row(
+                "SELECT indexed_at_ms FROM cg_files WHERE path = 'a.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(clock, None, "a pre-column row reads as racy (no clock)");
+        // The column is really there: a value round-trips.
+        conn.execute(
+            "UPDATE cg_files SET indexed_at_ms = 123 WHERE path = 'a.rs'",
+            [],
+        )
+        .unwrap();
+        let clock: Option<i64> = conn
+            .query_row(
+                "SELECT indexed_at_ms FROM cg_files WHERE path = 'a.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(clock, Some(123));
     }
 }

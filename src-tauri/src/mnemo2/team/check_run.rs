@@ -31,7 +31,7 @@ use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
 
-use crate::mnemo2::phase3;
+use crate::mnemo2::phase3::{self, ChangedPath};
 use crate::mnemo2::usage::ProjectUsage;
 
 use super::dispatch::BoxFuture;
@@ -41,7 +41,7 @@ use super::pump::save_workers;
 use super::record::{RemoteCheckout, WorkerCheck, WorkerRecord, WorkerStatus};
 use super::remote::{checks_hash, environmental_failure, RemoteWorkers};
 use super::review::CheckRecorder;
-use super::spawn::load_check_commands;
+use super::spawn::{glob_matches, load_check_commands, load_check_paths, CheckPaths};
 use super::{now_key, BoardSignal, TeamRuntime};
 
 #[cfg(test)]
@@ -325,34 +325,139 @@ struct CommandOutcome {
 /// The detail of a command skipped for a documentation-only change.
 const SKIPPED_DOCS_ONLY: &str = "skipped: documentation-only change (no code changed)";
 
-/// The report of a documentation-only change: every command passed, none run.
-fn skipped_report(commands: &[String]) -> RunReport {
-    RunReport {
-        outcomes: commands
-            .iter()
-            .map(|command| CommandOutcome {
-                command: command.clone(),
-                passed: true,
-                headline: SKIPPED_DOCS_ONLY.to_string(),
-                failing: String::new(),
-                changed_files: false,
-                skipped: true,
-            })
-            .collect(),
-        missing: Vec::new(),
+/// The detail of a command skipped because no changed file matches its `[paths]`.
+const SKIPPED_NO_PATH: &str = "skipped: no changed file matches its paths";
+
+/// A skipped command's outcome: recorded as passed, with `reason` as its detail.
+fn skipped_outcome(command: &str, reason: &str) -> CommandOutcome {
+    CommandOutcome {
+        command: command.to_string(),
+        passed: true,
+        headline: reason.to_string(),
+        failing: String::new(),
+        changed_files: false,
+        skipped: true,
     }
 }
 
-/// Whether the worker diff at `tip` changes Markdown files only, so the checks
-/// are skipped. The base is the merge-base of the lead HEAD and `tip`, the one
-/// the review lane uses. Any git error means "not docs-only": the checks run.
-async fn docs_only_worker_change(root: &Path, tip: &str) -> bool {
-    let Ok(base) = phase3::git_value(root, &["merge-base", "HEAD", tip]).await else {
-        return false;
+/// The report of a run that ran nothing: every command skipped for `reasons`.
+fn skipped_report(
+    commands: &[String],
+    reasons: &[Option<&'static str>],
+    notes: Vec<String>,
+) -> RunReport {
+    RunReport {
+        outcomes: commands
+            .iter()
+            .zip(reasons)
+            .map(|(command, reason)| skipped_outcome(command, reason.unwrap_or(SKIPPED_DOCS_ONLY)))
+            .collect(),
+        missing: Vec::new(),
+        notes,
+    }
+}
+
+/// The files a worker diff at `tip` changes, against the merge-base of the lead
+/// HEAD and `tip` (the base the review lane uses). `None` on any git error:
+/// then nothing is skipped.
+async fn worker_changes(root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
+    let base = phase3::git_value(root, &["merge-base", "HEAD", tip]).await.ok()?;
+    phase3::changed_paths(root, base.trim(), tip).await.ok()
+}
+
+/// Per command, why it is skipped for a worker whose diff is `changes`
+/// (`None`: it runs). A Markdown-only diff skips everything; otherwise a command
+/// with a `[paths]` entry is skipped when no changed path (a rename counts both
+/// sides) matches its globs. Everything runs when the diff is unknown or empty,
+/// when `.coding/checks.toml` changed, or when a non-Markdown path matches no
+/// command's globs at all.
+fn skip_reasons(
+    commands: &[String],
+    paths: &CheckPaths,
+    changes: Option<&[ChangedPath]>,
+) -> Vec<Option<&'static str>> {
+    let everything = vec![None; commands.len()];
+    let Some(changes) = changes.filter(|changes| !changes.is_empty()) else {
+        return everything;
     };
-    phase3::docs_only_change(root, base.trim(), tip)
-        .await
-        .unwrap_or(false)
+    if changes.iter().all(ChangedPath::is_markdown_only) {
+        return vec![Some(SKIPPED_DOCS_ONLY); commands.len()];
+    }
+    if paths.is_empty() {
+        return everything;
+    }
+    let sides = |change: &ChangedPath| {
+        std::iter::once(change.path.clone())
+            .chain(change.old_path.clone())
+            .collect::<Vec<_>>()
+    };
+    let touches_config = changes
+        .iter()
+        .any(|change| sides(change).iter().any(|path| path == ".coding/checks.toml"));
+    let unknown = changes.iter().any(|change| {
+        !change.is_markdown_only() && !sides(change).iter().any(|path| paths.any_matches(path))
+    });
+    if touches_config || unknown {
+        return everything;
+    }
+    commands
+        .iter()
+        .map(|command| {
+            let globs = paths.globs_for(command)?;
+            let matched = changes.iter().any(|change| {
+                sides(change)
+                    .iter()
+                    .any(|path| globs.iter().any(|glob| glob_matches(glob, path)))
+            });
+            (!matched).then_some(SKIPPED_NO_PATH)
+        })
+        .collect()
+}
+
+/// The notes a run's notice carries about its `[paths]` table.
+fn path_notes(paths: &CheckPaths) -> Vec<String> {
+    paths
+        .malformed
+        .iter()
+        .map(|reason| {
+            format!("The [paths] table of .coding/checks.toml is malformed ({reason}); it was ignored and every command ran.")
+        })
+        .collect()
+}
+
+/// The commands that still run, given `reasons`.
+fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec<String> {
+    commands
+        .iter()
+        .zip(reasons)
+        .filter(|(_, reason)| reason.is_none())
+        .map(|(command, _)| command.clone())
+        .collect()
+}
+
+/// The run's report with the skipped commands put back in their place, each
+/// recorded as passed with its reason.
+fn with_skipped(
+    commands: &[String],
+    reasons: &[Option<&'static str>],
+    mut report: RunReport,
+    notes: Vec<String>,
+) -> RunReport {
+    let mut ran = std::mem::take(&mut report.outcomes);
+    let mut outcomes = Vec::new();
+    for (command, reason) in commands.iter().zip(reasons) {
+        match reason {
+            Some(reason) => outcomes.push(skipped_outcome(command, reason)),
+            None => {
+                if let Some(index) = ran.iter().position(|outcome| &outcome.command == command) {
+                    outcomes.push(ran.remove(index));
+                }
+            }
+        }
+    }
+    report.outcomes = outcomes;
+    report.notes = notes;
+    report
 }
 
 impl CommandOutcome {
@@ -360,7 +465,7 @@ impl CommandOutcome {
     /// failing lines.
     fn detail(&self) -> String {
         if self.skipped {
-            return SKIPPED_DOCS_ONLY.to_string();
+            return self.headline.clone();
         }
         let mut detail = format!("run by Mnemo: {}", self.headline);
         if self.changed_files {
@@ -466,6 +571,8 @@ struct RunReport {
     outcomes: Vec<CommandOutcome>,
     /// Allow-listed commands the tool returned no entry for.
     missing: Vec<String>,
+    /// Lines the notice carries about how the run was planned.
+    notes: Vec<String>,
 }
 
 impl RunReport {
@@ -719,7 +826,11 @@ fn build_report_at(
         .filter(|command| !run.contains(command))
         .cloned()
         .collect();
-    Ok(RunReport { outcomes, missing })
+    Ok(RunReport {
+        outcomes,
+        missing,
+        notes: Vec::new(),
+    })
 }
 
 /// Watch a spawned run: when it panics or is cancelled, the lead still gets a
@@ -780,10 +891,21 @@ impl CheckCtx {
             text.push('\n');
         }
         text.push_str(&format!("{subject}: {passed} passed, {failed} failed.\n"));
+        for note in &report.notes {
+            text.push_str(note);
+            text.push('\n');
+        }
         if outcomes.iter().any(|outcome| outcome.skipped) {
-            text.push_str(
-                "The checks were SKIPPED, not run: the change is documentation-only (it changes Markdown files only), so each command is recorded as passed without running.\n",
-            );
+            if outcomes.iter().all(|outcome| outcome.headline == SKIPPED_DOCS_ONLY) {
+                text.push_str(
+                    "The checks were SKIPPED, not run: the change is documentation-only (it changes Markdown files only), so each command is recorded as passed without running.\n",
+                );
+            } else {
+                text.push_str("These commands were SKIPPED, not run (each is recorded as passed):\n");
+                for outcome in outcomes.iter().filter(|outcome| outcome.skipped) {
+                    text.push_str(&format!("- {}: {}\n", outcome.command, outcome.headline));
+                }
+            }
         }
         for outcome in outcomes {
             text.push_str(&outcome.notice_block());
@@ -818,15 +940,21 @@ impl CheckCtx {
         let header = format!("worker_id={worker_id}");
         let mut ticket = Some(ticket);
         let mut waited = Duration::ZERO;
-        let outcomes = if docs_only_worker_change(&self.workspace_root, &tip).await {
+        let paths = load_check_paths(&self.workspace_root);
+        let notes = path_notes(&paths);
+        let changes = worker_changes(&self.workspace_root, &tip).await;
+        let reasons = skip_reasons(&commands, &paths, changes.as_deref());
+        let outcomes = if reasons.iter().all(Option::is_some) {
             // Nothing runs, so the skip leaves the machine's line at once.
             drop(ticket.take());
-            Ok(skipped_report(&commands))
+            Ok(skipped_report(&commands, &reasons, notes))
         } else {
             if let Some(ticket) = ticket.as_mut() {
                 waited = ticket.wait(&self.config_dir).await;
             }
-            run_all(&worktree, &commands, &self.config_dir, false).await
+            run_all(&worktree, &commands_to_run(&commands, &reasons), &self.config_dir, false)
+                .await
+                .map(|report| with_skipped(&commands, &reasons, report, notes))
         };
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
@@ -910,13 +1038,18 @@ impl CheckCtx {
         }
         let header = format!("worker_id={worker_id}");
         let host = remote.node_name.clone();
-        let docs_only = self.remote_docs_only(worker_id, &tip).await;
-        let text = if docs_only {
-            self.record_remote(worker_id, &header, &host, &tip, &skipped_report(&commands))
-                .await
+        let paths = load_check_paths(&self.workspace_root);
+        let notes = path_notes(&paths);
+        let changes = self.remote_changes(worker_id, &tip).await;
+        let reasons = skip_reasons(&commands, &paths, changes.as_deref());
+        let text = if reasons.iter().all(Option::is_some) {
+            let report = skipped_report(&commands, &reasons, notes);
+            self.record_remote(worker_id, &header, &host, &tip, &report).await
         } else {
-            self.run_remote_checks(worker_id, &remote, &tip, &commands, &header, &host)
-                .await
+            self.run_remote_checks(
+                worker_id, &remote, &tip, (&commands, &reasons, notes), &header, &host,
+            )
+            .await
         };
         // The claim goes before the notice, so the lead's next call is not
         // refused for a run that already ended.
@@ -924,24 +1057,20 @@ impl CheckCtx {
         self.notice(format!("checks:{worker_id}:{}", now_key()), text);
     }
 
-    /// Whether a remote worker's tip changes Markdown files only. The hub reads
-    /// the diff from its shadow checkout; a shadow not on `tip` means "not
-    /// docs-only" and the node runs the checks.
-    async fn remote_docs_only(&self, worker_id: &str, tip: &str) -> bool {
+    /// The files a remote worker's tip changes. The hub reads the diff from its
+    /// shadow checkout; a shadow not on `tip` means "unknown" and the node runs
+    /// every command.
+    async fn remote_changes(&self, worker_id: &str, tip: &str) -> Option<Vec<ChangedPath>> {
         let record = {
             let records = self.records.lock().await;
             records.iter().find(|worker| worker.id == worker_id).cloned()
         };
-        let Some(record) = record else {
-            return false;
-        };
+        let record = record?;
         // The start of the run synced the shadow onto the node's tip; anything
         // else (a stale shadow) is not a diff the hub can read.
         match phase3::tip(&record.worktree).await {
-            Ok(shadow) if shadow == tip => {
-                docs_only_worker_change(&self.workspace_root, tip).await
-            }
-            _ => false,
+            Ok(shadow) if shadow == tip => worker_changes(&self.workspace_root, tip).await,
+            _ => None,
         }
     }
 
@@ -951,10 +1080,11 @@ impl CheckCtx {
         worker_id: &str,
         remote: &RemoteCheckout,
         tip: &str,
-        commands: &[String],
+        (all_commands, reasons, notes): (&[String], &[Option<&'static str>], Vec<String>),
         header: &str,
         host: &str,
     ) -> String {
+        let commands = &commands_to_run(all_commands, reasons);
         match self.remote.run_checks(remote, commands, tip).await {
             Err(error) => format!(
                 "{header}\nMnemo could not run the checks for {worker_id} on host {host}: {error}"
@@ -974,7 +1104,7 @@ impl CheckCtx {
                     // test does not.
                     self.remote.note_check(
                         &remote.node_id,
-                        &checks_hash(commands),
+                        &checks_hash(all_commands),
                         report.outcomes.iter().any(|outcome| outcome.passed),
                         environmental_reason(&answer.result, &report),
                     );
@@ -985,6 +1115,7 @@ impl CheckCtx {
                             short(&answer.tip_after)
                         )
                     } else {
+                        let report = with_skipped(all_commands, reasons, report, notes);
                         self.record_remote(worker_id, header, host, tip, &report).await
                     }
                 }
@@ -1548,11 +1679,13 @@ mod tests {
         let complete = RunReport {
             outcomes: report.outcomes.clone(),
             missing: Vec::new(),
+            notes: Vec::new(),
         };
         assert!(complete.all_passed());
         let empty = RunReport {
             outcomes: Vec::new(),
             missing: Vec::new(),
+            notes: Vec::new(),
         };
         assert!(!empty.all_passed(), "an empty list is never a pass");
     }

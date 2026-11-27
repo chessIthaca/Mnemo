@@ -229,3 +229,79 @@ describe("team sync worker hosts", () => {
     expect(workers[1].host).toBeNull();
   });
 });
+
+describe("a review fix re-runs the checks and records the new tip", () => {
+  /** A worker with one open finding and a passing check at `tip`. */
+  function reviewedWorker(tip: string): TeamWorkerRecord {
+    return {
+      ...workerRecord("w1", ["first message"]),
+      findings: [
+        {
+          id: "F-1",
+          severity: "low",
+          title: "weak assertion",
+          detail: "the test cannot fail",
+          file: "src/lib.rs",
+          line: 12,
+          status: "open",
+          fix_commit: null,
+          evidence: null,
+          justification: null,
+        },
+      ],
+      checks: [{ name: "workspace tests", status: "passed", detail: "ok", tip }],
+    };
+  }
+
+  beforeEach(() => {
+    harness.team = null;
+    app.set(fixtureState());
+  });
+
+  it("records the re-run check at the fixer's new tip from the refreshed snapshot", async () => {
+    const team = makeTeam();
+    const reviewed = reviewedWorker("tip-1");
+    team.setNext(snapshotOf([reviewed], { w1: 7 }));
+    harness.team = team.transport;
+    await actions.openProject("mnemo");
+
+    expect(get(app).workers[0].checks).toEqual([
+      { name: "workspace tests", status: "passed", detail: "ok", tip: "tip-1" },
+    ]);
+
+    // The fix commit makes the host re-run the checks at the new tip.
+    const fixed: TeamWorkerRecord = {
+      ...reviewed,
+      status: "in_review",
+      checks: [
+        { name: "workspace tests", status: "passed", detail: "ok", tip: "tip-1" },
+        {
+          name: "workspace tests",
+          status: "passed",
+          detail: "re-run at the fix tip",
+          tip: "tip-2",
+        },
+      ],
+      findings: [{ ...reviewed.findings[0], status: "fixed", fix_commit: "tip-2" }],
+    };
+    team.setNext(snapshotOf([fixed], { w1: 7 }));
+    vi.mocked(team.transport.reviewFix).mockResolvedValue(fixed);
+    const calls = team.snapshot.mock.calls.length;
+
+    await actions.fixFinding("w1", "F-1", "the test cannot fail", "expect(value).toBe(true)");
+
+    expect(team.transport.reviewFix).toHaveBeenCalledWith(
+      "w1",
+      "F-1",
+      "src/lib.rs",
+      "the test cannot fail",
+      "expect(value).toBe(true)",
+    );
+    // performTeam re-reads the team: the row now shows the fixer's tip and the
+    // check that was re-run at it, not the pre-fix record.
+    expect(team.snapshot).toHaveBeenCalledTimes(calls + 1);
+    const worker = get(app).workers[0];
+    expect(worker.checks?.map((check) => check.tip)).toEqual(["tip-1", "tip-2"]);
+    expect(worker.findings[0]).toMatchObject({ status: "fixed", fixCommit: "tip-2" });
+  });
+});

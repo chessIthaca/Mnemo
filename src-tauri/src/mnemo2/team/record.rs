@@ -823,13 +823,17 @@ impl WorkerRecord {
     }
 }
 
-/// Whether an audit ended without a report the lead can use: it broke its
-/// read-only checkout, or it failed before delivering one. Such an audit is
-/// never reused by its reviewer_id; a delivered one is (an idempotent retry).
+/// Whether an audit ended for good without a report the lead can use: it
+/// broke its read-only checkout, or its Claude Code agent failed before
+/// delivering one (that agent cannot be continued). Such an audit is never
+/// reused by its reviewer_id. A delivered audit is (an idempotent retry), and
+/// so is a failed Mnemo-model audit, whose start the retry runs again.
 pub(super) fn audit_ended_unusable(record: &WorkerRecord) -> bool {
     record.kind == "audit"
         && (record.audit_violation.is_some()
-            || (!record.report_delivered && record.status == WorkerStatus::Failed))
+            || (record.claude_agent.is_some()
+                && record.status == WorkerStatus::Failed
+                && !record.report_delivered))
 }
 
 /// The refusal every finished-audit gate carries: an audit that delivered

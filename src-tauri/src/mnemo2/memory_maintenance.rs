@@ -133,8 +133,7 @@ async fn prepare(state: &Mnemo2State) -> Result<(Arc<Engine>, MemoryApi), String
 /// The caller keeps the guard for the lifetime of the spawned task (and moves
 /// it in), so the flag is released when the run ends, panic included.
 fn claim(app: &AppHandle, op: MaintenanceOp) -> Result<mnemo::maintenance::BusyGuard, String> {
-    mnemo::maintenance::claim_busy().map_err(|busy| busy.to_string())?;
-    let guard = mnemo::maintenance::BusyGuard;
+    let guard = mnemo::maintenance::claim_busy().map_err(|busy| busy.to_string())?;
     emit(app, &MaintenanceEvent::Started { op });
     Ok(guard)
 }
@@ -481,6 +480,12 @@ mod tests {
     /// refused with the busy message, and the message the UI shows is the
     /// engine's own text (the commands' `claim` forwards it untouched).
     ///
+    /// The rule runs on a test-local flag, never the process-global one: other
+    /// code in this test binary (memory-watcher loops and brain tasks started by
+    /// other tests) claims the global flag concurrently, which used to make this
+    /// test flaky. A guard releases only the flag it claimed, so this test
+    /// neither disturbs nor depends on the shared claim.
+    ///
     /// The commands themselves take an `AppHandle`, which a headless test
     /// cannot build (this crate has no Tauri mock), so this pins the seam they
     /// call first: `claim` returns that message unchanged and the guard frees
@@ -489,10 +494,12 @@ mod tests {
     /// needs a Tauri app; recorded as residual risk in the step report.
     #[test]
     fn a_second_upkeep_start_is_refused_with_the_busy_message() {
-        let first = mnemo::maintenance::BusyGuard;
-        mnemo::maintenance::claim_busy().expect("the first start wins");
+        let flag: &'static mnemo::maintenance::BusyFlag =
+            Box::leak(Box::new(mnemo::maintenance::BusyFlag::new()));
 
-        let busy = mnemo::maintenance::claim_busy().expect_err("the second start is refused");
+        let first = flag.claim().expect("the first start wins");
+
+        let busy = flag.claim().expect_err("the second start is refused");
         assert_eq!(
             busy.to_string(),
             "a memory maintenance operation is already running",
@@ -502,8 +509,7 @@ mod tests {
         // Dropping the run's guard (what a finished or panicked task does)
         // frees the flag for the next start.
         drop(first);
-        let second = mnemo::maintenance::BusyGuard;
-        mnemo::maintenance::claim_busy().expect("the flag frees when the run ends");
+        let second = flag.claim().expect("the flag frees when the run ends");
         drop(second);
     }
 }

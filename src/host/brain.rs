@@ -16,7 +16,7 @@ use crate::host::index_progress::{
     clear_startup_index, ensure_startup_index_visible, mark_startup_index_active,
     record_startup_index_progress, startup_should_forward, IndexProgressEvent,
 };
-use crate::host::maintenance::{claim_busy, BusyGuard, ReconcileEvent};
+use crate::host::maintenance::{claim_busy, ReconcileEvent};
 use crate::host::notifier::{HostEvent, SharedNotifier};
 use crate::host::startup::{resolve_startup_provider, should_reembed_at_startup};
 use crate::memory::embedder::HashEmbedder;
@@ -633,7 +633,7 @@ pub(crate) fn wire_brain(
             // reconcile still runs, but silently (the events are dropped).
             let Some(notifier) = notifier else {
                 let guard = match claim_busy() {
-                    Ok(()) => Some(BusyGuard),
+                    Ok(guard) => Some(guard),
                     Err(e) => {
                         eprintln!(
                             "warning: derived-index reconcile skipped (maintenance busy): {}",
@@ -661,7 +661,7 @@ pub(crate) fn wire_brain(
             // maintenance op is already running — the manual op will index
             // the corpus anyway.
             let guard = match claim_busy() {
-                Ok(()) => Some(BusyGuard),
+                Ok(guard) => Some(guard),
                 Err(e) => {
                     eprintln!(
                         "warning: derived-index reconcile skipped (maintenance busy): {}",

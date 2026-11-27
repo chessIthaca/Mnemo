@@ -324,7 +324,7 @@ impl MemoryWatcher {
             // cannot grow without bound.
             let _guard = loop {
                 match crate::host::maintenance::claim_busy() {
-                    Ok(()) => break crate::host::maintenance::BusyGuard,
+                    Ok(guard) => break guard,
                     Err(_) => {
                         if !Self::drain_pending(&mut rx) {
                             return; // watcher dropped — nothing left to refresh

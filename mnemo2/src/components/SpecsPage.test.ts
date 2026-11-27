@@ -268,9 +268,61 @@ describe("SpecsPage artifact editor", () => {
       "Write the proposal.",
     );
   });
+
+  it("a refused artifact save keeps the editor and shows the error", async () => {
+    await page();
+    const picker = screen.getByRole("combobox", { name: "Schema to edit" }) as HTMLSelectElement;
+    await fireEvent.change(picker, { target: { value: "team" } });
+    const template = await templateFor("proposal");
+    await waitFor(() => expect(template.value).toBe("Project proposal template"));
+
+    await fireEvent.input(template, { target: { value: "Typed template" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save artifact" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("must keep its required headings");
+    const kept = screen.getByRole("textbox", { name: "Template for proposal" }) as HTMLTextAreaElement;
+    expect(kept.value).toBe("Typed template");
+    expect((screen.getByRole("button", { name: "Save artifact" }) as HTMLButtonElement).disabled).toBe(false);
+  });
 });
 
 describe("SpecsPage status and config", () => {
+  it("a reload keeps the unsaved context edit", async () => {
+    const first = makeTransport();
+    const { rerender } = render(SpecsPage, { props: { transport: first.transport } });
+    const context = (await screen.findByRole("textbox", { name: "Project context" })) as HTMLTextAreaElement;
+    await waitFor(() => expect(context.value).toBe("Project context"));
+    await fireEvent.input(context, { target: { value: "My unsaved context" } });
+
+    const second = makeTransport();
+    second.readConfig.mockResolvedValue({
+      schema: "spec-driven",
+      context: "Changed elsewhere",
+      rules: {},
+      warnings: [],
+    });
+    await rerender({ transport: second.transport });
+    await waitFor(() => expect(second.readConfig).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect((screen.getByRole("textbox", { name: "Project context" }) as HTMLTextAreaElement).value).toBe(
+      "My unsaved context",
+    );
+    expect((screen.getByRole("button", { name: "Save context and rules" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("opens with the saved project context and rules", async () => {
+    await page();
+    const context = screen.getByRole("textbox", { name: "Project context" }) as HTMLTextAreaElement;
+    await waitFor(() => expect(context.value).toBe("Project context"));
+    expect((await screen.findByRole("textbox", { name: "Rule 1 artifact id" }) as HTMLInputElement).value).toBe("tasks");
+    expect((screen.getByRole("textbox", { name: "Rules for tasks" }) as HTMLTextAreaElement).value).toBe(
+      "Keep the review section.",
+    );
+    expect((screen.getByRole("button", { name: "Save context and rules" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("reports capability health, pending spec changes and a validate run", async () => {
     const made = await page();
     const region = screen.getByRole("region", { name: "Specs status" });

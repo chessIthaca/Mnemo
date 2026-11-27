@@ -155,10 +155,12 @@
   }
 
   /** Adopt the config; a dirty draft keeps its unsaved edits. */
-  function acceptConfig(loaded: SpecsConfig): void {
+  function acceptConfig(loaded: SpecsConfig, force = false): void {
+    // Dirtiness is judged against the previous config, before it is replaced.
+    const keepEdits = !force && configDirty;
     config = loaded;
     configError = "";
-    if (!configDirty) {
+    if (!keepEdits) {
       contextDraft = loaded.context;
       ruleRows = rowsFromRules(loaded.rules);
       ruleRowsOriginal = rowsFromRules(loaded.rules);
@@ -302,7 +304,7 @@
     configBusy = true;
     try {
       const loaded = await transport.saveConfig(contextDraft, rulesFromRows(ruleRows));
-      acceptConfig(loaded);
+      acceptConfig(loaded, true);
       configSaved = true;
     } catch (failure) {
       configError = errorText(failure);
@@ -478,7 +480,8 @@
         </div>
         {#if artifactError}
           <p class="section-error" role="alert">{artifactError}</p>
-        {:else if artifactsView}
+        {/if}
+        {#if artifactsView}
           {#if artifactsView.artifacts.length === 0}
             <p class="micro">This schema has no artifacts.</p>
           {:else}

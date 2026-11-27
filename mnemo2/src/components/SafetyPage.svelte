@@ -75,17 +75,25 @@
 
   /** Adopt a snapshot; a dirty draft keeps its unsaved edits. */
   function accept(settings: SafetySettings): void {
+    // Dirtiness is judged before the snapshot is replaced.
+    const keepMode = modeDirty;
     snapshot = settings;
     loadError = "";
-    if (!modeDirty) modeDraft = settings.mode;
-    if (!rulesDirty) {
-      rulesDraft = settings.rules.map((rule) => ({ ...rule }));
-      rulesOriginal = settings.rules.map((rule) => ({ ...rule }));
-    }
-    if (!gitDirty) {
-      gitDraft = formatGitApproval(settings.git_approval);
-      gitOriginal = gitDraft;
-    }
+    if (!keepMode) modeDraft = settings.mode;
+    if (!rulesDirty) adoptRules(settings);
+    if (!gitDirty) adoptGit(settings);
+  }
+
+  /** Make the snapshot's rules both the draft and the saved original. */
+  function adoptRules(settings: SafetySettings): void {
+    rulesDraft = settings.rules.map((rule) => ({ ...rule }));
+    rulesOriginal = settings.rules.map((rule) => ({ ...rule }));
+  }
+
+  /** Make the snapshot's git list both the draft and the saved original. */
+  function adoptGit(settings: SafetySettings): void {
+    gitDraft = formatGitApproval(settings.git_approval);
+    gitOriginal = gitDraft;
   }
 
   /** The dirty check's key for the git field: "merge,push", or the raw text when invalid. */
@@ -128,7 +136,9 @@
     }
     rulesSaving = true;
     try {
-      accept(await transport.saveRules(checked));
+      const saved = await transport.saveRules(checked);
+      accept(saved);
+      adoptRules(saved);
       rulesSaved = true;
     } catch (failure) {
       rulesError = errorText(failure);
@@ -163,10 +173,9 @@
     }
     gitSaving = true;
     try {
-      accept(await transport.saveGitApproval(parsed.operations));
-      // `accept` leaves a dirty draft alone, so adopt the saved list here.
-      gitDraft = formatGitApproval(snapshot?.git_approval ?? parsed.operations);
-      gitOriginal = gitDraft;
+      const saved = await transport.saveGitApproval(parsed.operations);
+      accept(saved);
+      adoptGit(saved);
       gitSaved = true;
     } catch (failure) {
       gitError = errorText(failure);

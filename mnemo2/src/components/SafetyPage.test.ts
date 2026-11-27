@@ -99,6 +99,16 @@ describe("SafetyPage git approval list", () => {
     expect(made.saveGitApproval, "the invalid list never reaches the transport").not.toHaveBeenCalled();
   });
 
+  it("shows Saved and clears dirty after saving the git list", async () => {
+    await page();
+    await fireEvent.input(gitField(), { target: { value: "merge, push, rebase" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save git commands" }));
+
+    expect(await within(gitSection()).findByText(/Saved/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Save git commands" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(gitSection()).getByRole("button", { name: "Discard" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("discard restores the saved list", async () => {
     await page();
     await fireEvent.input(gitField(), { target: { value: "merge, push, rebase" } });
@@ -174,6 +184,43 @@ describe("SafetyPage auto-approve rules", () => {
       ]),
     );
     expect(made.stored().rules).toEqual([{ tool: "shell", pattern: "cargo test", kind: "command_class" }]);
+  });
+
+  it("shows Saved and clears dirty after saving rules", async () => {
+    await page();
+    const section = rulesSection();
+    await fireEvent.click(within(section).getByRole("button", { name: "Add rule" }));
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 tool" }), {
+      target: { value: "shell" },
+    });
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 pattern" }), {
+      target: { value: "cargo test" },
+    });
+    await fireEvent.click(within(section).getByRole("button", { name: "Save rules" }));
+
+    expect(await within(section).findByText(/Saved/)).toBeTruthy();
+    expect((within(section).getByRole("button", { name: "Save rules" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(section).getByRole("button", { name: "Discard" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("a reload keeps an unsaved rule edit", async () => {
+    const first = makeTransport({ rules: [{ tool: "shell", pattern: "cargo test", kind: "command_class" }] });
+    const { rerender } = render(SafetyPage, { props: { transport: first.transport } });
+    await screen.findByRole("region", { name: "Git commands that always ask" });
+    const section = rulesSection();
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 pattern" }), {
+      target: { value: "my unsaved pattern" },
+    });
+
+    const second = makeTransport({ rules: [{ tool: "shell", pattern: "changed elsewhere", kind: "command_class" }] });
+    await rerender({ transport: second.transport });
+    await waitFor(() => expect(second.get).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect((within(rulesSection()).getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe(
+      "my unsaved pattern",
+    );
+    expect((within(rulesSection()).getByRole("button", { name: "Save rules" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("a failed save keeps the edited rules so they can be retried", async () => {

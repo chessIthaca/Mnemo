@@ -66,8 +66,11 @@ const CARGO_REGRESSION_COMMAND: &str = "cargo test --workspace -- {name}";
 const CARGO_REGRESSION_RAN: &str = "{name} ... ";
 
 /// The `[regression_js]` command a vitest project gets without the table: run
-/// the one test file holding the plan's title, filtered to that title. The
-/// title is shell-quoted before it is filled in.
+/// the one test file holding the plan's title, filtered to that title. vitest's
+/// `-t` is a regular expression matched against the full test name, so the
+/// title is regex-escaped and anchored at the end, then shell-quoted, before
+/// it is filled in. A configured `[regression_js]` command gets the raw title
+/// instead (see [`regression_run`]).
 const JS_REGRESSION_COMMAND: &str = "npx vitest run {file} -t {name}";
 
 /// The file suffixes a vitest test file can carry when the proof looks for the
@@ -919,6 +922,11 @@ enum RegressionChoice {
 /// is passed relative to that folder). A title in two test files cannot be
 /// proven: the reason names both. Without a title the configured cargo command
 /// runs in the checkout root; with neither, the proof is inconclusive.
+///
+/// The built-in vitest command gets the title as a regex-escaped, end-anchored
+/// `-t` pattern; a configured `[regression_js]` command gets `{name}` as the
+/// raw title (shell-quoted, but neither escaped nor anchored), so the project
+/// writes its own filter.
 fn regression_run(
     cargo: Option<&RegressionCfg>,
     js: Option<&RegressionCfg>,
@@ -970,7 +978,7 @@ fn regression_run(
         None => RegressionRun {
             command: JS_REGRESSION_COMMAND
                 .replace("{file}", &relative)
-                .replace("{name}", &shell_quote(test)),
+                .replace("{name}", &shell_quote(&vitest_title_pattern(test))),
             cwd,
             ran: RanProof::VitestSummary,
         },
@@ -996,6 +1004,26 @@ fn shell_quote(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
+}
+
+/// The vitest `-t` pattern of a test title: every regular-expression
+/// metacharacter escaped, and the pattern anchored at the end. vitest matches
+/// `-t` as a regular expression against the full test name (`describe` text
+/// included), so a title holding `(`, `[`, `.` or `$` must not be read as a
+/// pattern, and the trailing `$` pins the match to the title's end.
+fn vitest_title_pattern(title: &str) -> String {
+    let mut pattern = String::with_capacity(title.len() + 1);
+    for character in title.chars() {
+        if matches!(
+            character,
+            '\\' | '(' | ')' | '[' | ']' | '{' | '}' | '.' | '+' | '?' | '*' | '|' | '^' | '$'
+        ) {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('$');
+    pattern
 }
 
 /// How many tests a vitest run executed: the `passed` and `failed` counts of
@@ -1998,7 +2026,7 @@ mod tests {
         assert_eq!(
             recorded[0],
             (
-                "npx vitest run src/thing.test.ts -t 'renders the list'".to_string(),
+                "npx vitest run src/thing.test.ts -t 'renders the list$'".to_string(),
                 root.join("mnemo2")
             ),
             "the title runs with vitest from the file's package, quoted"
@@ -2012,6 +2040,43 @@ mod tests {
             std::fs::read_to_string(root.join("mnemo2/src/source.ts")).expect("source"),
             "fixed\n"
         );
+    }
+
+    #[tokio::test]
+    async fn a_vitest_title_with_regex_characters_is_escaped_and_anchored() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let title = "calls foo() [x].";
+        let (base, tip) = vitest_repo(
+            &root,
+            &[("mnemo2/src/thing.test.ts", &vitest_file(title))],
+        );
+        let calls = install_vitest_seam();
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            None,
+            None,
+            title.to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        let recorded = calls.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        assert_eq!(recorded.len(), 2, "the tip run and the run without the fix");
+        assert_eq!(
+            recorded[0],
+            (
+                "npx vitest run src/thing.test.ts -t 'calls foo\\(\\) \\[x\\]\\.$'".to_string(),
+                root.join("mnemo2")
+            ),
+            "the title is an escaped, end-anchored regex before shell quoting"
+        );
+        match outcome.expect("proof") {
+            RedOutcome::Red { .. } => {}
+            other => panic!("expected Red, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ import { get } from "svelte/store";
 import { type TeamTransport, type WorkerDeletionProgress } from "../teamEngine";
 import {
   deletionDiscardsWork,
+  deletionLosesWork,
   deletionPreviewFromWire,
   findingToWire,
   projectUsageFrom,
@@ -178,16 +179,29 @@ export function cancelDeleteWorkers(): void {
  * Delete the confirmed workers; blocked ones are left in place. Results
  * stream in per worker; when some fail the sheet stays open with a retry
  * for exactly those workers, and closes only once nothing failed.
+ *
+ * With `keepUnmerged`, the workers whose deletion would lose work the lead
+ * branch lacks stay in the list: only the remaining deletable rows go. A
+ * retry round ignores the option and retries exactly the failed workers.
  */
-export async function confirmDeleteWorkers(): Promise<void> {
+export async function confirmDeleteWorkers(
+  options: { keepUnmerged?: boolean } = {},
+): Promise<void> {
   const transport = requireTeam();
   const request = get(app).workerDeletion;
   if (!transport || !request || request.phase !== "ready") return;
   // After a failed round, retry only the workers that failed.
   const retrying = request.rows.some((row) => row.error !== null && !row.deleted);
+  const deleting = request.rows.filter(
+    (row) => row.preview && row.preview.blocked === null && !row.deleted,
+  );
+  /** Deletable rows whose deletion would lose work no other worker landed. */
+  const kept = options.keepUnmerged && !retrying
+    ? deleting.filter((row) => row.preview !== null && deletionLosesWork(row.preview))
+    : [];
   const rows = retrying
     ? request.rows.filter((row) => row.error !== null && !row.deleted)
-    : request.rows.filter((row) => row.preview && row.preview.blocked === null);
+    : deleting.filter((row) => !kept.includes(row));
   if (rows.length === 0) return;
   const discardWork = rows.some((row) => row.preview && deletionDiscardsWork(row.preview));
   const flow = deletionFlow;
@@ -217,9 +231,10 @@ export async function confirmDeleteWorkers(): Promise<void> {
       });
       const failed = nextRows.filter((row) => row.error !== null && !row.deleted);
       if (failed.length === 0) {
+        const keptNote = kept.length > 0 ? `; kept ${kept.length} with unmerged work` : "";
         return withToast(
           { ...state, workerDeletion: null },
-          `Deleted ${rows.length} worker${rows.length === 1 ? "" : "s"} and ${rows.length === 1 ? "its" : "their"} history.`,
+          `Deleted ${rows.length} worker${rows.length === 1 ? "" : "s"} and ${rows.length === 1 ? "its" : "their"} history${keptNote}.`,
         );
       }
       // Keep the sheet open: the failed rows show their errors, with a

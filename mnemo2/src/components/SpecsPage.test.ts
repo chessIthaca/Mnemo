@@ -288,6 +288,30 @@ describe("SpecsPage artifact editor", () => {
 });
 
 describe("SpecsPage status and config", () => {
+  it("a reload keeps the unsaved context edit", async () => {
+    const first = makeTransport();
+    const { rerender } = render(SpecsPage, { props: { transport: first.transport } });
+    const context = (await screen.findByRole("textbox", { name: "Project context" })) as HTMLTextAreaElement;
+    await waitFor(() => expect(context.value).toBe("Project context"));
+    await fireEvent.input(context, { target: { value: "My unsaved context" } });
+
+    const second = makeTransport();
+    second.readConfig.mockResolvedValue({
+      schema: "spec-driven",
+      context: "Changed elsewhere",
+      rules: {},
+      warnings: [],
+    });
+    await rerender({ transport: second.transport });
+    await waitFor(() => expect(second.readConfig).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect((screen.getByRole("textbox", { name: "Project context" }) as HTMLTextAreaElement).value).toBe(
+      "My unsaved context",
+    );
+    expect((screen.getByRole("button", { name: "Save context and rules" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("opens with the saved project context and rules", async () => {
     await page();
     const context = screen.getByRole("textbox", { name: "Project context" }) as HTMLTextAreaElement;

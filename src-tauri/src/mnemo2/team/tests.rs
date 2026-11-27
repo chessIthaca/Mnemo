@@ -22793,6 +22793,125 @@ async fn reconcile_releases_a_merged_remote_workers_checkout() {
     );
 }
 
+/// A reconcile pass that read the records before a dispatch prepared its node
+/// checkout, and listed the node after the dispatch stored the record and
+/// dropped its reservation, must not take the fresh checkout for an orphan:
+/// the live worker keeps its branch, and a later bundle of it succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_remote_workers_branch_survives_reconcile_and_releases() {
+    let rig = Rig::start().await;
+    let team = rig.team().await;
+    let node_id = remote_node_id(&team);
+    let host = team.remote.host("node-a").expect("the paired host");
+
+    // The dispatch's record exists before its node checkout, as in a real
+    // dispatch: a live shadow worktree, no `remote` yet.
+    let id = "livebr01";
+    let branch = format!("wt/agent-{id}");
+    let root = team.workspace_root.clone();
+    let base = super::remote::git_value(&root, &["rev-parse", "HEAD"])
+        .await
+        .expect("base commit");
+    let shadow = root.join(".worktrees").join(format!("agent-{id}"));
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            shadow.to_str().expect("utf-8 path"),
+            "-b",
+            &branch,
+            &base,
+        ],
+    );
+    let mut record = worker(&root, id);
+    record.branch = branch.clone();
+    record.worktree = shadow;
+    record.base_commit = Some(base.clone());
+    record.status = WorkerStatus::Working;
+    team.records.lock().await.push(record.clone());
+
+    // Hold one reconcile pass just before it lists the node's checkouts.
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+    team.remote
+        .set_reconcile_gate(super::remote::ReconcileGate {
+            reached: reached_tx,
+            proceed: proceed_rx,
+            finished: finished_tx,
+        });
+    let pass = {
+        let team = team.clone();
+        tokio::spawn(async move { team.reconcile_hosts().await })
+    };
+    reached_rx.await.expect("a reconcile pass reaches the checkout list");
+
+    // The dispatch prepares the node checkout, stores the record, drops the
+    // reservation, and the worker commits on the node.
+    let choice = super::placement::NodeChoice {
+        node_id: node_id.clone(),
+        name: host.name.clone(),
+        os: host.os.clone(),
+        pinned: true,
+        ssh: None,
+    };
+    team.prepare_remote_checkout(&mut record, &choice, &base, false, None)
+        .await
+        .expect("prepare the node checkout");
+    assert!(!team.remote.is_reserved(&node_id, &branch));
+    let remote = record.remote.clone().expect("the record names its checkout");
+    let node_checkout = std::path::PathBuf::from(&remote.path);
+    std::fs::write(node_checkout.join("work.txt"), "remote work\n").expect("write");
+    for args in [
+        &["config", "user.name", "Mnemo2 Test"][..],
+        &["config", "user.email", "mnemo2@example.invalid"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "remote work"][..],
+    ] {
+        run_git(&node_checkout, args);
+    }
+    let tip = super::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+        .await
+        .expect("the node tip");
+
+    // The held pass lists the node and finishes.
+    proceed_tx.send(()).expect("the held pass waits");
+    let _ = finished_rx.await;
+    pass.await.expect("the reconcile pass");
+
+    let listed: mnemo::remote::repo::CheckoutListAnswer = serde_json::from_value(
+        rig.call_node(
+            &remote,
+            mnemo::remote::repo::CHECKOUT_LIST,
+            json!(mnemo::remote::repo::CheckoutList {
+                project: remote.project.clone(),
+            }),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("the node lists its checkouts"),
+    )
+    .expect("checkout.list is JSON");
+    let info = listed
+        .checkouts
+        .into_iter()
+        .find(|info| info.checkout == remote.checkout)
+        .expect("the worker's checkout is listed");
+    assert_eq!(
+        info.branch.as_deref(),
+        Some(branch.as_str()),
+        "the live worker's checkout keeps its branch: {info:?}"
+    );
+    assert_eq!(info.tip, tip, "the worker's commit stays on its branch");
+    let synced = team
+        .sync_remote(id)
+        .await
+        .expect("the hub bundles the live worker's branch from the node");
+    assert_eq!(synced.tip, tip);
+}
+
 /// A pair answer with the fields that change on every call removed.
 fn without_pairing_noise(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {

@@ -1218,6 +1218,10 @@ impl TeamRuntime {
                 })
                 .collect()
         };
+        // A test's gate signals through this sender, dropped when the pass
+        // ends, that the held pass is over.
+        #[cfg(test)]
+        let mut finished: Option<tokio::sync::oneshot::Sender<()>> = None;
         let previously_orphaned = self.remote.orphans();
         let mut orphans_now: HashSet<(String, mnemo::headless::SessionId)> = HashSet::new();
         for node_record in nodes
@@ -1244,22 +1248,13 @@ impl TeamRuntime {
                     }
                 }
             }
-            // A record that no longer works keeps its `remote` for history and
-            // display but has an empty `worktree` (a merge or a deletion clears
-            // it): only a live record references its checkout, so a finished
-            // remote worker's checkout is released for the next dispatch.
-            let referenced: HashSet<String> = {
-                let records = self.records.lock().await;
-                records
-                    .iter()
-                    .filter(|record| !record.worktree.as_os_str().is_empty())
-                    .filter_map(|record| {
-                        let remote = record.remote.as_ref()?;
-                        (remote.node_id == node_record.node_id).then(|| remote.checkout.clone())
-                    })
-                    .collect()
-            };
             let qualifying = self.remote.qualifying_checkout(&node_record.node_id);
+            #[cfg(test)]
+            if let Some(held) = self.remote.take_reconcile_gate() {
+                let _ = held.reached.send(());
+                let _ = held.proceed.await;
+                finished = Some(held.finished);
+            }
             let listed = node
                 .call(
                     mnemo::remote::repo::CHECKOUT_LIST,
@@ -1276,9 +1271,6 @@ impl TeamRuntime {
                 {
                     Ok(answer) => {
                         for info in answer.checkouts {
-                            if referenced.contains(&info.checkout) {
-                                continue;
-                            }
                             if qualifying.as_deref() == Some(info.checkout.as_str()) {
                                 continue;
                             }
@@ -1300,14 +1292,38 @@ impl TeamRuntime {
                             // A dispatch is still preparing this checkout; its
                             // record only names it once `prepare_checkout`
                             // returned.
+                            //
+                            // The reservation is checked first and the records
+                            // are read after it, both after the listing: a
+                            // dispatch reserves its branch before it prepares
+                            // the checkout and drops the reservation only once
+                            // the record names it, so a checkout listed on a
+                            // dispatch's branch is either still reserved here
+                            // or named by a record read below. Records read
+                            // before the listing could predate the dispatch.
                             if self.remote.is_reserved(&node_record.node_id, branch) {
                                 continue;
                             }
+                            if self
+                                .node_checkout_referenced(
+                                    &node_record.node_id,
+                                    &info.checkout,
+                                    branch,
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            // The release names the branch it was listed on, so
+                            // a pool that changed hands since (released by
+                            // someone else and prepared for another worker)
+                            // stays with its new worker.
                             let released = node
                                 .call(
                                     mnemo::remote::repo::CHECKOUT_RELEASE,
                                     serde_json::json!(mnemo::remote::repo::CheckoutRelease {
                                         checkout: info.checkout.clone(),
+                                        branch: Some(branch.to_string()),
                                     }),
                                     mnemo::remote::hub::CALL_TIMEOUT,
                                 )
@@ -1345,6 +1361,30 @@ impl TeamRuntime {
                 self.remote.qualify(&node_record.node_id);
             }
         }
+        #[cfg(test)]
+        drop(finished);
+    }
+
+    /// Whether a live record holds `checkout` (or `branch`) on `node_id`.
+    ///
+    /// A record that no longer works keeps its `remote` for history and
+    /// display but has an empty `worktree` (a merge or a deletion clears it):
+    /// only a live record references its checkout, so a finished remote
+    /// worker's checkout is released for the next dispatch. A live record's
+    /// own branch counts too, so a checkout re-prepared under a new name (a
+    /// resume on the node) is never taken for an orphan before the record
+    /// names it.
+    async fn node_checkout_referenced(&self, node_id: &str, checkout: &str, branch: &str) -> bool {
+        let records = self.records.lock().await;
+        records
+            .iter()
+            .filter(|record| !record.worktree.as_os_str().is_empty())
+            .any(|record| {
+                record.remote.as_ref().is_some_and(|remote| {
+                    remote.node_id == node_id
+                        && (remote.checkout == checkout || record.branch == branch)
+                })
+            })
     }
 
     /// Delete the `refs/mnemo/remote/<id>` refs of workers that no longer

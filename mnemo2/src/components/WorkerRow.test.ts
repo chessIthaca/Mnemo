@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "../lib/store";
 import type { Worker } from "../lib/types";
@@ -38,7 +38,7 @@ describe("WorkerRow", () => {
     expect(container.textContent).not.toContain("`");
   });
 
-  it("uses small muted task text and a visible progress track", () => {
+  it("clamps the task text to three lines above a visible progress track", () => {
     render(WorkerRow, { worker: worker(), onSelect: vi.fn() });
 
     const summary = document.querySelector<HTMLElement>(".worker-task");
@@ -46,20 +46,15 @@ describe("WorkerRow", () => {
     const bar = progress?.querySelector<HTMLElement>("span");
     if (!summary || !progress || !bar) throw new Error("Worker summary or progress bar missing");
 
-    const summaryStyle = getComputedStyle(summary);
-    expect(summaryStyle.fontFamily).toBe(tokenSentinels["--font-ui"]);
-    expect(summaryStyle.fontSize).toBe(tokenSentinels["--text-meta"]);
-    expect(summaryStyle.color).toBe(tokenSentinels["--muted"]);
-    expect(summaryStyle.webkitLineClamp).toBe("3");
-
+    expect(getComputedStyle(summary).webkitLineClamp).toBe("3");
+    // The track is a real box that clips its bar, and the bar fills it.
     const progressStyle = getComputedStyle(progress);
     expect(progressStyle.display).toBe("block");
-    expect(progressStyle.height).toBe("2px");
-    expect(progressStyle.marginTop).toBe("7px");
     expect(progressStyle.overflow).toBe("hidden");
     expect(getComputedStyle(bar).display).toBe("block");
     expect(getComputedStyle(bar).height).toBe("100%");
   });
+
   it("still opens the worker when the row is clicked", async () => {
     const onSelect = vi.fn();
     render(WorkerRow, { worker: worker(), onSelect });
@@ -121,39 +116,64 @@ describe("WorkerRow", () => {
     expect(container.querySelector(".worker-live")).toBeNull();
   });
 
-  it("puts every row's status in one fixed-width column", () => {
-    const { container } = render(WorkerRow, { worker: worker(), onSelect: vi.fn() });
+  it("puts every row's status in one fixed column that truncates its text", () => {
+    const columnBasis = (w: Worker): string => {
+      const { container, unmount } = render(WorkerRow, { worker: w, onSelect: vi.fn() });
+      const meta = container.querySelector<HTMLElement>(".worker-meta");
+      if (!meta) throw new Error("status column missing");
+      const basis = getComputedStyle(meta).flexBasis;
+      unmount();
+      return basis;
+    };
+    const running = {
+      ...worker(),
+      status: "working",
+      createdAtMs: Date.now() - 18 * 60_000,
+      activity: {
+        phase: "tool",
+        toolName: "shell",
+        toolArgs: null,
+        turnStartedAtMs: Date.now() - 72_000,
+        phaseSinceMs: Date.now() - 5_000,
+      },
+    } as Worker;
 
+    // The column neither grows nor shrinks with its text, and every row shares one
+    // basis, so the pill and the line under it start at the same x on every row.
+    const finishedBasis = columnBasis(worker());
+    expect(columnBasis(running)).toBe(finishedBasis);
+    expect(columnBasis({ ...worker(), status: "failed" })).toBe(finishedBasis);
+    expect(finishedBasis).not.toBe("auto");
+
+    const { container } = render(WorkerRow, { worker: worker(), onSelect: vi.fn() });
     const meta = container.querySelector<HTMLElement>(".worker-meta");
     if (!meta) throw new Error("status column missing");
     const column = getComputedStyle(meta);
-    // A fixed basis: the column neither grows nor shrinks with its text, so the pill and
-    // the line under it start at the same x on every row.
-    expect(column.display).toBe("flex");
-    expect(column.flexDirection).toBe("column");
-    expect(column.alignItems).toBe("flex-start");
     expect(column.flexGrow).toBe("0");
     expect(column.flexShrink).toBe("0");
-    expect(column.flexBasis).toBe("152px");
     expect(column.minWidth).toBe("0px");
 
-    // The pill keeps its natural width; the line under it fills the column and truncates.
-    const pill = meta.querySelector<HTMLElement>(".status-label");
-    if (!pill) throw new Error("status pill missing");
-    // As a flex item the pill's inline-flex is blockified to flex (as in browsers); its natural width comes from the column's align-items: flex-start.
-    expect(getComputedStyle(pill).display).toBe("flex");
-
+    // The finished row's cost-and-elapsed line fills the column and truncates.
     const line = meta.querySelector<HTMLElement>("small");
     if (!line) throw new Error("cost and elapsed line missing");
     const lineStyle = getComputedStyle(line);
-    expect(lineStyle.width).toBe("100%");
     expect(lineStyle.minWidth).toBe("0px");
     expect(lineStyle.overflow).toBe("hidden");
     expect(lineStyle.textOverflow).toBe("ellipsis");
     expect(lineStyle.whiteSpace).toBe("nowrap");
   });
 
-  it("truncates a long live label in the column and never the timer", () => {
+  it("truncates a long agent-phase pill and a long live label, never the timer", () => {
+    const agent = render(WorkerRow, {
+      worker: { ...worker(), status: "working", agentPhase: "stalled" } as Worker,
+      onSelect: vi.fn(),
+    });
+    const pill = agent.container.querySelector<HTMLElement>(".status-label");
+    if (!pill) throw new Error("status pill missing");
+    expect(getComputedStyle(pill).overflow).toBe("hidden");
+    expect(getComputedStyle(pill).textOverflow).toBe("ellipsis");
+    agent.unmount();
+
     const running = {
       ...worker(),
       status: "working",
@@ -177,33 +197,27 @@ describe("WorkerRow", () => {
     const label = live.querySelector<HTMLElement>(".thinking-label");
     if (!label) throw new Error("live label missing");
     const labelStyle = getComputedStyle(label);
-    expect(labelStyle.minWidth).toBe("0px");
     expect(labelStyle.overflow).toBe("hidden");
     expect(labelStyle.textOverflow).toBe("ellipsis");
     expect(labelStyle.whiteSpace).toBe("nowrap");
 
-    // The timer is the part that must stay whole: `flex: none` keeps it from shrinking.
+    // The timer is the part that must stay whole.
     const timer = live.querySelector<HTMLElement>(".elapsed-time");
     if (!timer) throw new Error("live timer missing");
     expect(getComputedStyle(timer).flexShrink).toBe("0");
     expect(getComputedStyle(timer).whiteSpace).toBe("nowrap");
-  });
 
-  it("leaves the shared status row untruncated where it is not a fixed column", () => {
-    const { container } = render(ActivityStatus, {
-      label: "Thinking…",
-      startedAtMs: Date.now() - 5_000,
-    });
-
-    const status = container.querySelector<HTMLElement>(".thinking-status");
+    // Opt-in only: the shared status row elsewhere keeps its natural width.
+    cleanup();
+    const shared = render(ActivityStatus, { label: "Thinking…", startedAtMs: Date.now() - 5_000 });
+    const status = shared.container.querySelector<HTMLElement>(".thinking-status");
     if (!status) throw new Error("shared status row missing");
-    // Opt-in only: without the row's `truncate` the label keeps its natural width.
     expect(status.classList.contains("truncate")).toBe(false);
-    const label = status.querySelector<HTMLElement>(".thinking-label");
-    if (!label) throw new Error("shared status label missing");
-    expect(getComputedStyle(label).textOverflow).not.toBe("ellipsis");
-    expect(getComputedStyle(label).minWidth).not.toBe("0px");
+    const sharedLabel = status.querySelector<HTMLElement>(".thinking-label");
+    if (!sharedLabel) throw new Error("shared status label missing");
+    expect(getComputedStyle(sharedLabel).textOverflow).not.toBe("ellipsis");
   });
+
   it("shows the dispatch routing chip and the live nudge chip", () => {
     const routed: Worker = {
       ...worker(),

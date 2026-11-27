@@ -2754,8 +2754,612 @@ mod tests {
         );
     }
 
+    /// The deferral delta: on a fully configured install (vision on) with every
+    /// group already revealed, the array is exactly what the old code shipped on
+    /// every request. Progressive disclosure must keep the default array
+    /// dramatically smaller than the everything-loaded one; if a future change
+    /// un-defers a family (or adds a big always-on tool), this test notices.
+    ///
+    /// Windows-only (user decision 2026-09-20): measured on the Windows browser
+    /// group, the ten offscreen tools plus the image group (11263 chars,
+    /// 2026-11-12); the floor is that rounded down to the next multiple of 500.
+    #[cfg(all(feature = "browser", windows))]
     #[test]
-    fn tools_array_stays_within_context_budget() {
+    fn deferral_saves_11k_chars_on_a_configured_install() {
+        use crate::tool::ToolFilter;
+        let dir = tempdir().unwrap();
+        let f2 = make_factory_with(dir.path(), Some(Arc::new(MockDescriber)));
+        let wf2 = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans2"))));
+        let r2 = f2.build_registry(
+            &crate::app::workflow::as_handle(wf2.clone()),
+            None,
+            None,
+            f2.plans_dir(),
+        );
+        let (n0, c0) = tools_array_chars(&r2, &ToolFilter::Executing);
+        r2.load_group("browser");
+        r2.load_group("image");
+        let (n1, c1) = tools_array_chars(&r2, &ToolFilter::Executing);
+        println!(
+            "all groups loaded: {n1} tools, {c1} chars (~{} tok)",
+            c1 / 4
+        );
+        println!("deferred default: {n0} tools, {c0} chars (~{} tok)", c0 / 4);
+        // The whole point of progressive disclosure: on a fully
+        // configured install the default array must be dramatically
+        // smaller than the everything-loaded one. If a future change
+        // un-defers a family (or adds a big always-on tool), this is the
+        // assertion that notices.
+        assert!(
+            c1 >= c0 + 11_000,
+            "deferral must save >11k chars on a fully configured install                  ({c1} loaded vs {c0} default) — did a group stop being deferred?"
+        );
+    }
+
+    /// Per-filter ceilings, in characters (~4 chars/token), set from the measured
+    /// sizes with modest headroom. History of the deliberate raises:
+    ///
+    /// 2026-09-08: Executing raised 23_000 → 23_500 and ExecutingResearch
+    /// 20_000 → 20_100 ON PURPOSE for the git tool's structured `restore`
+    /// subcommand (paths/source/target fields + enum entry, ~700 chars) —
+    /// the whole point of that change is that restore takes structured
+    /// fields instead of free-form args, so the schema text is the API
+    /// surface and can't be trimmed away.
+    /// 2026-09-19: ExecutingResearch raised 20_100 → 20_300 for the git
+    /// tool's `branch list` read-only args (allowlist) — `branch list` is a
+    /// read query that now accepts listing flags like -vv/-a/-r, so the
+    /// `args` schema description grew to name it. Schema text is the API
+    /// surface; the description is trimmed to the essentials.
+    /// 2026-12-04: three ceilings raised ON PURPOSE for the
+    /// finish↔update_plan deadlock fix: Executing 23_500 → 23_600 and
+    /// ExecutingResearch 20_300 → 20_400 (finish gained an optional
+    /// `regression_test` property, ~37 chars), and Reviewing 18_500 →
+    /// 20_700 (update_plan is now visible in Reviewing — its full schema
+    /// joins the Reviewing array; since 2026-12-23 the workflow method
+    /// accepts title/goal/context/steps there too, matching Executing
+    /// minus complete_step).
+    ///
+    /// Per-entry history, oldest first within each filter:
+    ///
+    /// 15_000 → 15_300 (2026-09-08): the first full `cargo test
+    /// --workspace` matrix measures Planning at 15_241 chars. The
+    /// workspace run unifies features with src-tauri (browser on),
+    /// which registers `load_tools` in every filter — the deferral
+    /// loader only exists when a deferred group (the browser
+    /// family) does — adding +431 chars over the standalone
+    /// `cargo test -p mnemo --lib` measurement (14_810, no
+    /// load_tools — under the old ceiling, so this filter was
+    /// never over until the workspace matrix ran). Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 15_300 → 16_000 (2026-09-10): memory_amend (plan be16ea36) —
+    /// the sanctioned knowledge-amendment tool — joins the Planning
+    /// set (registered whenever the knowledge backing is wired, the
+    /// default); measures Planning at 15_751 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 16_000 → 16_700 (2027-01-10): measurement pass measures
+    /// Planning at 16_377 chars — +626 of schema growth since the
+    /// 15_751 baseline (2026-09-10), from the plan resumability-gate
+    /// commit 077d375 (create_plan's schema documents the gate;
+    /// create_plan rides Planning). The growth crosses the
+    /// workspace-scale ceiling while the standalone scale still
+    /// passes (~15_946 < 16_000), which is why plain `cargo test`
+    /// stayed green while `cargo test --workspace` failed. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 16_700 → 18_200 (2027-01-15): measures Planning at 17_871
+    /// chars (workspace-unified; standalone 17_387) — +1_494 over the
+    /// 16_377 workspace baseline recorded at the 2027-01-10 pass. The
+    /// growth is this change's memory_update schema (the
+    /// find/replace_with targeted-repair mode) + memory_amend's
+    /// heading-strip documentation (backlog 488248ce) plus schema
+    /// drift from plans landed since that pass. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 18_200 → 18_700 (2027-02-05): the search tool's description
+    /// gains the ESCAPE-HATCH note (backlog 38040f12 — literal:true
+    /// advertised as the remedy for metacharacter/backslash-dense
+    /// patterns, plus the malformed-rejection reformulation rule,
+    /// ~+247); measures Planning at 18_275 chars (workspace-unified;
+    /// standalone 17_938). Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 18_700 holds (2027-02-05, round 2): the search/search_read
+    /// ESCAPE-HATCH parity (~+330, same cause as the Executing raise)
+    /// rides Planning too — measures 18_605, 95 under; no raise
+    /// needed.
+    /// 18_700 → 18_900 (2027-02-05): git_read gains op="status"
+    /// (backlog 1aa7e456 — the description documents the new op and
+    /// the enum grows, ~+122); measures Planning at 18_727 chars.
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 18_900 → 19_500 (2027-02-05): the empty-call sweep (backlog
+    /// d9ad618e) — five of the six fumbled tools ride Planning
+    /// (graph_search/graph_context/graph_path/git_read/memory_write;
+    /// shell is Executing-side only), each description gaining the
+    /// no-zero-argument rule + example + recovery rule (~+900 chars
+    /// of description text). Workspace-unified measures Planning at
+    /// 19_241 chars on the final tree (standalone 18_757 + ~484
+    /// load_tools delta under browser-on unification — the
+    /// standalone run alone stays green; the workspace matrix is
+    /// what CI checks). Baseline note: the prior 18_727 figure's
+    /// comment stack was re-chained after the fact (the
+    /// git_read-status measurement stacked above the escape-hatch
+    /// figures though 37540e0 landed before 6f363f8), so 19_241 −
+    /// 18_727 = +514 understates the sweep — the pinned 19_241
+    /// printout is the authoritative reference for future raises.
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 19_500 → 20_100 (2027-01-25): token-optimizer lever 3
+    /// (backlog e4a50d22) adds the always-advertised expand_result
+    /// schema (~+418, rides every filter); measures Planning at 19_659
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 20_100 → 21_800 (2027-01-11): the probe-evidence gate (backlog
+    /// 5b232b8d) — create_plan's description gains the
+    /// findings-not-assumptions doctrine, its `context` property the
+    /// evidence rule + marker vocabulary, update_plan's `context` the
+    /// append-scoping note (~+1_300 together, all schema text that
+    /// rides Planning); measures Planning at 21_402 chars
+    /// (workspace-unified) on the final tree. The remaining ~+440 of
+    /// the delta over the 19_659 figure pinned at the 2027-01-25 pass
+    /// is schema drift from plans landed since. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 21_800 → 17_800 (2026-11-08): the tool descriptions were reviewed and
+    /// shortened (internal ids, stale tool names, repeated syntax,
+    /// implementation detail); measures Planning at 17_568 chars. Ceiling =
+    /// measured + headroom, lowered on purpose so the saving holds.
+    /// 17_800 → 18_900 (2026-11-19): the job tools (plan 5b85ab61
+    /// step 2) — job_wait/job_tail/job_kill are Agent + AutoRun, so
+    /// they ride the Planning set; measures Planning at 18_379 chars
+    /// after their descriptions were trimmed. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 23_600 → 24_200 (2026-12-08): measured with the `browser`
+    /// feature enabled — Executing carries the browser tool family
+    /// (offscreen_browser_* + browser_*, incl. the file:// navigation
+    /// descriptions); the 2026-12-04 raise predates the unified
+    /// Browser-tab tool set, so the feature-gated array sat ~350 chars
+    /// over. Deliberate raise, not drift (see doc comment above).
+    /// 24_200 → 24_500 (2026-12-22): first `cargo test --workspace`
+    /// run (features unify with src-tauri — the production feature
+    /// set, which always selects `browser`) measures Executing at
+    /// 24_420 chars; the 2026-12-08 budget no longer fits under
+    /// unification. No schemas changed in plan ffe59699 — the growth
+    /// predates it. Ceiling = measured + headroom, deliberate raise.
+    /// 24_500 → 24_800 (2026-12-24): workspace feature unification
+    /// measures Executing at 24_507 chars; raise to headroom.
+    /// 24_800 → 25_000 (2027-01-07): the bug_fixing detailed-steps
+    /// persistence (plan 4405d82d / backlog 77ff8f45) documents the
+    /// crash-resumption contract in the create_plan description +
+    /// steps schema; measures Executing at 24_957 chars. The schema
+    /// text is the API surface the agent reads to know steps are
+    /// never discarded. Ceiling = measured + headroom, deliberate
+    /// raise (the headroom is thin — 43 chars — on purpose: the
+    /// measurement is exact and recorded here as the baseline).
+    /// 25_000 → 25_450 (2026-09-08): first full `cargo test
+    /// --workspace` matrix since the 2027-01-07 raise measures
+    /// Executing at 25_388 chars — the workspace run unifies
+    /// features with src-tauri (browser on), which registers
+    /// `load_tools` in every filter (the deferral loader only
+    /// exists when a deferred group — the browser family — does),
+    /// +431 chars over the standalone measurement (24_957 — the
+    /// exact figure the 2027-01-07 raise recorded, so that baseline
+    /// was taken without unification; no schema growth since).
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 25_450 → 28_000 (2026-09-10): memory_amend (plan be16ea36)
+    /// joins the set (+510) and file_edit's schema grows for the
+    /// batch (`edits`) + append modes (+~1,800 — the two new
+    /// properties and the six-mode description); measures Executing
+    /// at 27_696 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 28_000 → 28_800 (2027-01-10): measurement pass measures
+    /// Executing at 28_453 chars — +757 of schema growth since the
+    /// 27_696 baseline (2026-09-10), from the plan resumability-gate
+    /// commit 077d375 (create_plan + update_plan schema docs; both
+    /// ride Executing). Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 28_800 → 29_500 (2027-01-11): the checkable detailed
+    /// sub-steps (plan 9441d776 — complete_step gains the
+    /// detailed_step_index property + its description sentence, and
+    /// step_index's description notes the exactly-one rule) grow
+    /// the schema ~+584; measures Executing at 29_037 chars
+    /// (workspace-unified). Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 29_500 → 31_150 (2027-01-15): measures Executing at 30_813
+    /// chars (workspace-unified; standalone 30_329) — +1_776 over the
+    /// 29_037 workspace baseline recorded at the 2027-01-10 pass. Same
+    /// cause as Planning above (backlog 488248ce's memory_update/amend
+    /// schema growth, plus drift since that pass). Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 31_150 → 32_100 (2027-01-24): strict-schema normalization
+    /// (plan 21118961) rewrites the STRICT_TOOLS schemas to
+    /// strict-legal form on strict-capable endpoints — optional
+    /// properties widen to nullable type-arrays, every object
+    /// gains additionalProperties/required keys; measures Executing
+    /// at 31_471 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 32_100 → 32_300 (2027-01-24): backlog 9118714a (plan
+    /// 50f36b1e) — the null-stringify defense round: optional
+    /// string/enum params widen to ["string","null"] across the
+    /// victim tools (~+100) and file_edit's new_string description
+    /// gains the literal-'null' trap note (~+150); measures
+    /// Executing at 32_118 chars. Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 32_300 → 32_500 (2027-01-24): backlog 37f8631a (plan
+    /// 5f6e593d) — update_plan's schema description and append
+    /// param description gain the Reviewing append-window wording
+    /// (~+194); measures Executing at 32_312 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 32_500 → 33_200 (2027-02-05): the offscreen browser timeout
+    /// descriptions (plan ec425270 — offscreen_browser_navigate +
+    /// offscreen_browser_eval document the ~60s/30s abort +
+    /// automatic-restart behavior, ~+484); measures Executing at
+    /// 32_796 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 33_200 → 33_900 (2027-02-05): the search/search_read
+    /// ESCAPE-HATCH parity (backlog 38040f12 review round 1 —
+    /// search_read gains the note + RECOMMENDED wording, search
+    /// gains the inline literal example, ~+330); measures Executing
+    /// at 33_385 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 33_900 → 34_600 (2027-02-05): the empty-call sweep (backlog
+    /// d9ad618e) — all six fumbled tools ride Executing (shell +
+    /// the graph trio + git_read + memory_write), each description
+    /// gaining the no-zero-argument rule + example + recovery rule
+    /// (~+1_050 chars of description text); workspace-unified
+    /// measures Executing at 34_169 chars on the final tree
+    /// (standalone 33_685 + ~484 load_tools delta; the pre-sweep
+    /// baselines in this stack were re-chained — see the Planning
+    /// note — so delta-vs-baseline arithmetic understates the
+    /// sweep; the pinned printouts are authoritative). Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 34_600 → 36_300 (2026-09-23): the multi_edit tool (backlog
+    /// 2e27f896 — atomic multi-file edits sharing file_edit's op
+    /// engine) joins the Agent set, and file_edit's batch field became
+    /// the polymorphic `ops` array (compact line ops + anchor objects,
+    /// one field carrying both forms) — the pair measures Executing at
+    /// 35_999 chars. multi_edit's schema keeps only a pointer to
+    /// file_edit's grammar (both ride the same tools array); the rest
+    /// is API surface. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 36_300 → 37_300 (2027-01-11): same cause as the Planning raise
+    /// above (expand_result, ~+418); measures Executing at 36_963
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 37_300 → 37_900 (2026-09-27): file_edit and multi_edit gain the
+    /// `artifact_check` escape-hatch property (backlog 08d2125d) — the
+    /// property must stay DECLARED because strict providers validate
+    /// args against the schema, so the terse ~+280 chars cannot move to
+    /// the rejection message alone; measures Executing at 37_600 chars.
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 37_900 → 39_600 (2027-01-11): the probe-evidence gate (backlog
+    /// 5b232b8d) — the same create_plan description + `context` property
+    /// and update_plan `context` growth that raised Planning above
+    /// (~+1_300) rides Executing, on top of drift since the 37_600
+    /// figure pinned at the 2026-09-27 pass; measures Executing at
+    /// 39_150 chars (workspace-unified, 26 tools on the final tree).
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 39_600 → 31_700 (2026-11-08): the tool descriptions were reviewed and
+    /// shortened (internal ids, stale tool names, repeated syntax,
+    /// implementation detail); measures Executing at 31_562 chars. Ceiling =
+    /// measured + headroom, lowered on purpose so the saving holds.
+    /// 31_700 → 33_400 (2026-11-19): the job tools (plan 5b85ab61 step 2)
+    /// ride the shell surface — Executing carries all four schemas;
+    /// measures Executing at 32_906 chars. Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 33_400 → 34_000 (2026-11-21): `job_start` became `job` (plan
+    /// 5b498359 step 1) — it starts AND waits in one call, so its
+    /// description is the plan's verbatim text and the schema gains
+    /// `wait_s` and `pattern` (~+370), on top of schema drift since the
+    /// 32_906 figure pinned at the 2026-11-19 pass; measures Executing at
+    /// 33_739 chars. Ceiling = measured + headroom, deliberate raise.
+    /// PlanFrozen joins the budget guard with this change (2027-01-10):
+    /// it is the production surface for every implementation/bug_fixing
+    /// plan — the largest array the app sends (Executing ∪ finish) —
+    /// so it needs its own ceiling, not coverage-by-transitivity.
+    /// Measured at 29_565 chars (25 tools) on the 2027-01-10 pass.
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 29_900 → 30_600 (2027-01-11): the checkable detailed
+    /// sub-steps (plan 9441d776 — complete_step's
+    /// detailed_step_index property + description growth, ~+584)
+    /// ride PlanFrozen with the rest of Executing; measures
+    /// PlanFrozen at 30_149 chars (workspace-unified). Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 30_600 → 32_400 (2027-01-15): measures PlanFrozen at 32_043
+    /// chars (workspace-unified; standalone 31_559) — the same
+    /// 2027-01-15 pass and cause as Executing above (PlanFrozen =
+    /// Executing ∪ finish). Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 32_400 → 33_400 (2027-01-24): strict-schema normalization
+    /// (plan 21118961) — same cause and figure as the Executing
+    /// raise above (PlanFrozen = Executing ∪ finish, and finish is
+    /// a STRICT_TOOLS member); measures PlanFrozen at 32_757
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 33_400 → 33_600 (2027-01-24): backlog 9118714a (plan
+    /// 50f36b1e) — same cause as the Executing raise above
+    /// (nullable victim schemas + file_edit's new_string trap
+    /// note); measures PlanFrozen at 33_404 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 33_600 → 33_800 (2027-01-24): backlog 37f8631a (plan
+    /// 5f6e593d) — same cause as the Executing raise above
+    /// (update_plan's append-window wording, ~+194; PlanFrozen =
+    /// Executing ∪ finish); measures PlanFrozen at 33_598 chars —
+    /// 2 under the old ceiling, raised for real headroom.
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 33_800 → 34_500 (2027-02-05): same cause as the Executing
+    /// raise above (the offscreen browser timeout descriptions,
+    /// plan ec425270, ~+484; PlanFrozen = Executing ∪ finish);
+    /// measures PlanFrozen at 34_082 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 34_500 → 35_200 (2027-02-05): same cause as the Executing
+    /// raise above (the search/search_read ESCAPE-HATCH parity,
+    /// backlog 38040f12, ~+330; PlanFrozen = Executing ∪ finish);
+    /// measures PlanFrozen at 34_671 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 35_200 → 35_900 (2027-02-05): same cause as the Executing
+    /// raise (backlog d9ad618e, the six-description empty-call
+    /// sweep); workspace-unified measures PlanFrozen at 35_455
+    /// chars (standalone 34_971 + ~484 load_tools delta). Ceiling
+    /// = measured + headroom, deliberate raise.
+    /// 35_900 → 37_600 (2026-09-23): same cause as the Executing raise
+    /// above (multi_edit joins the Agent set + file_edit's polymorphic
+    /// `ops` field; PlanFrozen = Executing ∪ finish); measures
+    /// PlanFrozen at 37_285 chars. Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 37_600 → 38_900 (2027-01-11): same cause as the Planning raise
+    /// above (expand_result, ~+418; PlanFrozen = Executing ∪ finish);
+    /// measures PlanFrozen at 38_249 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 38_900 → 40_900 (2027-01-11): the probe-evidence gate (backlog
+    /// 5b232b8d) — PlanFrozen advertises create_plan + update_plan, so
+    /// the same schema growth that raised Planning and Executing
+    /// (~+1_300) rides this filter too, on top of drift since the last
+    /// pass; measures PlanFrozen at 40_436 chars (workspace-unified,
+    /// 27 tools on the final tree). Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 40_900 → 32_600 (2026-11-08): the tool descriptions were reviewed and
+    /// shortened (internal ids, stale tool names, repeated syntax,
+    /// implementation detail); measures PlanFrozen at 32_455 chars. Ceiling =
+    /// measured + headroom, lowered on purpose so the saving holds.
+    /// 32_600 → 34_700 (2026-11-19): the job tools (plan 5b85ab61 step 2)
+    /// — same cause and figure class as the Executing raise above
+    /// (PlanFrozen = Executing ∪ finish); measures PlanFrozen at 33_799
+    /// chars after their descriptions were trimmed. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 34_700 → 35_500 (2026-11-23): plan 5520c914 — the regression_test
+    /// descriptions in plan_update (+292), update_plan (+196) and
+    /// finish (+284) now ask for the bare test name (PlanFrozen =
+    /// Executing ∪ finish, so all three ride here); measures PlanFrozen
+    /// at 34_712 chars. Ceiling = measured + headroom, deliberate raise.
+    /// 20_400 → 21_100 (2026-12-08): same browser-feature measurement
+    /// as Executing above — research filters carry the browser tools.
+    /// 21_100 → 21_600 (2027-01-07): same change (plan 4405d82d /
+    /// backlog 77ff8f45) — create_plan rides the research filters
+    /// too; measures ExecutingResearch at 21_543 chars. Same
+    /// deliberate raise as Executing above (57 chars of headroom,
+    /// measured baseline recorded); ceiling = measured + headroom.
+    /// 21_600 → 22_050 (2026-09-08): same workspace-unification
+    /// measurement pass as Executing above (load_tools, +431);
+    /// measures ExecutingResearch at 21_974 chars (standalone:
+    /// 21_543 — the 2027-01-07 figure, no schema growth since).
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 22_050 → 22_800 (2026-09-10): memory_amend (plan be16ea36)
+    /// joins the set (+510 — the research filters exclude the
+    /// file-mutation trio, so no file_edit schema growth rides
+    /// here); measures ExecutingResearch at 22_484 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 22_800 → 23_600 (2027-01-10): measurement pass measures
+    /// ExecutingResearch at 23_242 chars — +758 of schema growth
+    /// since the 22_484 baseline (2026-09-10), from the plan
+    /// resumability-gate commit 077d375 (create_plan's schema docs;
+    /// create_plan rides the research filters). Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 23_600 → 24_300 (2027-01-11): the checkable detailed
+    /// sub-steps (plan 9441d776 — complete_step's
+    /// detailed_step_index property + description growth, ~+584)
+    /// ride the research filters with create_plan; measures
+    /// ExecutingResearch at 23_826 chars (workspace-unified).
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 24_300 → 25_950 (2027-01-15): measures ExecutingResearch at
+    /// 25_605 chars (workspace-unified; standalone 25_121) — the same
+    /// 2027-01-15 pass and cause as Planning above (it carries
+    /// memory_update + memory_amend too). Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 25_950 → 26_800 (2027-01-24): the shell tool's description
+    /// gains the calling-trap notes (backlog 79a2755d — the
+    /// empty-argument trap and the PowerShell 5.1 && / ||
+    /// auto-translate advisory, ~+350); measures ExecutingResearch
+    /// at 26_243 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 26_800 → 27_300 (2027-02-05): same cause as the Executing
+    /// raise above (the offscreen browser timeout descriptions,
+    /// plan ec425270, ~+484 — the browser family rides the research
+    /// filters — plus ~+194 of update_plan append-window wording
+    /// that landed after this filter's 2027-01-24 baseline);
+    /// measures ExecutingResearch at 26_921 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 27_300 → 28_000 (2027-02-05): same cause as the Executing
+    /// raise above (the search/search_read ESCAPE-HATCH parity,
+    /// backlog 38040f12, ~+330); measures ExecutingResearch at
+    /// 27_510 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 28_000 → 28_600 (2027-02-05): same cause as the Executing
+    /// raise (backlog d9ad618e, the six-description empty-call
+    /// sweep); workspace-unified measures ExecutingResearch at
+    /// 28_294 chars (standalone 27_810 + ~484 load_tools delta).
+    /// Ceiling = measured + headroom, deliberate raise.
+    /// 28_600 → 29_100 (2027-01-11): same cause as the Planning raise
+    /// above (expand_result, ~+418); measures ExecutingResearch at
+    /// 28_652 chars. Ceiling = measured + headroom, deliberate raise.
+    /// 29_100 → 30_900 (2027-01-11): the probe-evidence gate (backlog
+    /// 5b232b8d) — create_plan rides the research filters too, so the
+    /// same schema growth that raised Planning and Executing (~+1_300)
+    /// rides here, on top of drift since the last pass; measures
+    /// ExecutingResearch at 30_481 chars (workspace-unified, 22 tools
+    /// on the final tree). Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 30_900 → 23_300 (2026-11-08): the tool descriptions were reviewed and
+    /// shortened (internal ids, stale tool names, repeated syntax,
+    /// implementation detail); measures ExecutingResearch at 23_079 chars. Ceiling =
+    /// measured + headroom, lowered on purpose so the saving holds.
+    /// 23_300 → 25_400 (2026-11-19): the job tools (plan 5b85ab61 step 2)
+    /// ride the shell surface into the research set too; measures
+    /// ExecutingResearch at 24_423 chars. Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 25_400 → 26_000 (2026-11-23): plan 5520c914 — the same
+    /// regression_test description growth as the PlanFrozen raise above
+    /// (plan_update +292, update_plan +196; the research filters carry
+    /// both, finish does not ride them), on top of drift since the
+    /// 2026-11-19 baseline; workspace-unified measures ExecutingResearch
+    /// at 25_452 chars. Ceiling = measured + headroom, deliberate raise.
+    /// 20_700 → 21_300 (2026-12-08): Reviewing likewise carries the
+    /// browser tool family (the reviewer drives the visible Browser
+    /// tab), so the feature-gated array was ~410 over. Deliberate
+    /// raise, not drift.
+    /// 21_300 → 21_500 (2026-12-22): first `cargo test --workspace`
+    /// run (features unify with src-tauri — the production feature
+    /// set) measures Reviewing at 21_336 chars. Same unification
+    /// effect as Executing above; no schemas changed in plan ffe59699.
+    /// Deliberate raise to measured + headroom.
+    /// 21_500 → 21_950 (2026-09-08): the same workspace-unification
+    /// measurement pass measures Reviewing at 21_856 chars
+    /// (standalone: 21_425 — the +431 is load_tools, as above).
+    /// Growth since the last recorded workspace baseline (21_336,
+    /// 2026-12-22 — itself a unified measurement that already
+    /// included load_tools) is +520 of schema growth: the
+    /// 2026-12-23 update_plan Reviewing-surface expansion plus the
+    /// 2027-01-07 create_plan/steps-persistence changes riding
+    /// update_plan into Reviewing. Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 21_950 → 24_500 (2026-09-10): memory_amend (plan be16ea36)
+    /// joins the set (+510) and file_edit's schema grows for the
+    /// batch (`edits`) + append modes (+~1,800 — Reviewing carries
+    /// file_edit, unlike the research filters); measures Reviewing
+    /// at 24_164 chars. Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 24_500 → 25_200 (2027-01-10): measurement pass measures
+    /// Reviewing at 24_779 chars — +615 of schema growth since the
+    /// 24_164 baseline (2026-09-10), from the plan resumability-gate
+    /// commit 077d375 (update_plan's schema docs; update_plan rides
+    /// Reviewing while create_plan does not — matching the smaller
+    /// delta). Ceiling = measured + headroom, deliberate raise.
+    /// 25_200 → 26_600 (2027-01-15): measures Reviewing at 26_279
+    /// chars (workspace-unified; standalone 25_795) — the same
+    /// 2027-01-15 pass and cause as Planning (memory_update/amend ride
+    /// Reviewing too). Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 26_600 → 27_300 (2027-01-24): strict-schema normalization
+    /// (plan 21118961) — Reviewing carries several STRICT_TOOLS
+    /// members (file_edit, update_plan, memory_update/amend);
+    /// measures Reviewing at 26_735 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 27_300 → 27_500 (2027-01-24): backlog 9118714a (plan
+    /// 50f36b1e) — same cause as the Executing raise above
+    /// (nullable victim schemas + file_edit's new_string trap
+    /// note); measures Reviewing at 27_382 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 27_500 → 27_800 (2027-01-24): backlog 37f8631a (plan
+    /// 5f6e593d) — same cause as the Executing raise above
+    /// (update_plan's append-window wording rides Reviewing,
+    /// ~+194); measures Reviewing at 27_576 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 27_800 → 28_400 (2027-02-05): same cause as the Executing
+    /// raise above (the offscreen browser timeout descriptions,
+    /// plan ec425270, ~+484 — the browser family rides Reviewing);
+    /// measures Reviewing at 28_060 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 28_400 → 29_200 (2027-02-05): same cause as the Executing
+    /// raise above (the search/search_read ESCAPE-HATCH parity,
+    /// backlog 38040f12, ~+330); measures Reviewing at 28_649
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 29_200 → 29_800 (2027-02-05): same cause as the Executing
+    /// raise (backlog d9ad618e, the six-description empty-call
+    /// sweep); workspace-unified measures Reviewing at 29_433
+    /// chars (standalone 28_949 + ~484 load_tools delta). Ceiling
+    /// = measured + headroom, deliberate raise.
+    /// 29_800 → 31_600 (2026-09-23): same cause as the Executing raise
+    /// above (multi_edit joins the set + file_edit's polymorphic `ops`
+    /// field) — the Reviewer's read-only agent still carries the Agent
+    /// file tools' SCHEMAS (it cannot call the mutation tools, but the
+    /// advertised array is shared); measures Reviewing at 31_263
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 31_600 → 32_700 (2027-01-11): same cause as the Planning raise
+    /// above (expand_result, ~+418); measures Reviewing at 32_227
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 32_700 → 33_100 (2026-09-27): same cause as the Executing raise
+    /// above (the `artifact_check` property rides file_edit + multi_edit
+    /// schemas, shared with the Reviewer's advertised array); measures
+    /// Reviewing at 32_864 chars. Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 33_100 → 33_900 (2027-01-11): the probe-evidence gate (backlog
+    /// 5b232b8d) — Reviewing advertises update_plan, whose `context`
+    /// property gained the append-scoping note (~+150), on top of drift
+    /// since the 32_864 figure pinned at the 2026-09-27 pass; measures
+    /// Reviewing at 33_434 chars (workspace-unified, 25 tools on the
+    /// final tree). Ceiling = measured + headroom, deliberate raise.
+    /// 33_900 → 25_700 (2026-11-08): the tool descriptions were reviewed and
+    /// shortened (internal ids, stale tool names, repeated syntax,
+    /// implementation detail); measures Reviewing at 25_579 chars. Ceiling =
+    /// measured + headroom, lowered on purpose so the saving holds.
+    /// 25_700 → 27_400 (2026-11-19): the job tools (plan 5b85ab61 step 2)
+    /// share the advertised array (Reviewing carries every Agent tool's
+    /// schema); measures Reviewing at 26_923 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 27_400 → 28_000 (2026-11-21): same cause as the Executing raise
+    /// above (`job` replaces `job_start`, ~+370 of description and
+    /// schema), on top of drift since the 26_923 figure pinned at the
+    /// 2026-11-19 pass; workspace-unified measures Reviewing at 27_756
+    /// chars. Ceiling = measured + headroom, deliberate raise.
+    /// 28_000 → 28_800 (2026-11-23): plan 5520c914 — the same
+    /// regression_test description growth as the PlanFrozen raise above
+    /// (plan_update +292, update_plan +196; Reviewing carries both);
+    /// workspace-unified measures Reviewing at 28_236 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 15_000 → 15_300 (2026-09-08): same workspace-unification
+    /// measurement pass as Executing above (load_tools, +431);
+    /// measures Complete at 15_241 chars (standalone: 14_810 —
+    /// the same tool set as Planning, which shared this 15_000
+    /// ceiling). Ceiling = measured + headroom, deliberate raise.
+    /// 15_300 → 16_000 (2026-09-10): memory_amend (plan be16ea36)
+    /// joins the set — same tool set as Planning, same +510 growth
+    /// (measures 15_751). Ceiling = measured + headroom, deliberate
+    /// raise.
+    /// 16_000 → 16_700 (2027-01-10): measurement pass measures
+    /// Complete at 16_377 chars — the same tool set as Planning, the
+    /// same +626 growth from the plan resumability-gate commit
+    /// 077d375 (create_plan's schema docs; create_plan rides
+    /// Complete). Ceiling = measured + headroom, deliberate raise.
+    /// 16_700 → 18_200 (2027-01-15): measures Complete at 17_871
+    /// chars — the same tool set, figures and cause as Planning
+    /// (create_plan rides Complete). Ceiling = measured + headroom,
+    /// deliberate raise.
+    /// 18_200 → 18_700 (2027-02-05): same cause as the Planning raise
+    /// above (the search ESCAPE-HATCH note, backlog 38040f12, ~+247);
+    /// measures Complete at 18_275 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 18_700 holds (2027-02-05, round 2): same +330 parity growth as
+    /// Planning — measures Complete at 18_605, 95 under; no raise
+    /// needed.
+    /// 18_700 → 18_900 (2027-02-05): same cause as the Planning raise
+    /// above (git_read op="status", backlog 1aa7e456, ~+122);
+    /// measures Complete at 18_727 chars. Ceiling = measured +
+    /// headroom, deliberate raise.
+    /// 18_900 → 19_500 (2027-02-05): same cause as the Planning
+    /// raise (backlog d9ad618e — Complete carries the same read-only
+    /// set); workspace-unified measures Complete at 19_241 chars
+    /// (standalone 18_757 + ~484 load_tools delta). Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 19_500 → 20_100 (2027-01-11): same cause as the Planning raise
+    /// above (expand_result, ~+418; Complete carries the same read-only
+    /// set as Planning); measures Complete at 19_659 chars. Ceiling =
+    /// measured + headroom, deliberate raise.
+    /// 20_100 → 21_800 (2027-01-11): same cause as the Planning raise
+    /// above (backlog 5b232b8d — create_plan's description + `context`
+    /// property and update_plan's `context`, ~+1_300); the same tool
+    /// set as Planning, so it measures Complete at 21_402 chars, plus
+    /// the same drift since the 19_659 figure pinned at the 2027-02-05
+    /// pass. Ceiling = measured + headroom, deliberate raise.
+    /// 21_800 → 17_800 (2026-11-08): the tool descriptions were reviewed and
+    /// shortened (internal ids, stale tool names, repeated syntax,
+    /// implementation detail); measures Complete at 17_568 chars. Ceiling =
+    /// measured + headroom, lowered on purpose so the saving holds.
+    /// 17_800 → 18_900 (2026-11-19): same cause as the Planning raise
+    /// (plan 5b85ab61 step 2 — Complete carries the same read-only job
+    /// readers). Ceiling = measured + headroom, deliberate raise.
+    #[test]
+    fn every_tool_filter_stays_under_its_ceiling() {
         use crate::tool::ToolFilter;
         let dir = tempdir().unwrap();
         let factory = make_factory(dir.path());
@@ -2771,615 +3375,13 @@ mod tests {
         // themselves.
         assert!(!factory.vision_slot().is_configured());
 
-        // Apples-to-apples with the pre-disclosure behaviour only exists with
-        // the browser feature on (the browser group carries ~900 tokens of
-        // deferred schema); light builds skip this block.
-        //
-        // Windows-only (user decision 2026-09-20): the deferral delta is
-        // measured on the Windows browser group — the ten offscreen
-        // tools plus the image group on a vision-configured install
-        // (11263 chars, 2026-11-12). The on-screen WebView2 tools are
-        // gone, so no platform-conditional schema weight remains; the
-        // floor below is that measurement rounded down to the next
-        // multiple of 500.
-        #[cfg(all(feature = "browser", windows))]
-        {
-            // a fully
-            // configured install (vision on) with every group already
-            // revealed is exactly what the old code shipped on every request.
-            let f2 = make_factory_with(dir.path(), Some(Arc::new(MockDescriber)));
-            let wf2 = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans2"))));
-            let r2 = f2.build_registry(
-                &crate::app::workflow::as_handle(wf2.clone()),
-                None,
-                None,
-                f2.plans_dir(),
-            );
-            let (n0, c0) = tools_array_chars(&r2, &ToolFilter::Executing);
-            r2.load_group("browser");
-            r2.load_group("image");
-            let (n1, c1) = tools_array_chars(&r2, &ToolFilter::Executing);
-            println!(
-                "all groups loaded: {n1} tools, {c1} chars (~{} tok)",
-                c1 / 4
-            );
-            println!("deferred default: {n0} tools, {c0} chars (~{} tok)", c0 / 4);
-            // The whole point of progressive disclosure: on a fully
-            // configured install the default array must be dramatically
-            // smaller than the everything-loaded one. If a future change
-            // un-defers a family (or adds a big always-on tool), this is the
-            // assertion that notices.
-            assert!(
-                c1 >= c0 + 11_000,
-                "deferral must save >11k chars on a fully configured install                  ({c1} loaded vs {c0} default) — did a group stop being deferred?"
-            );
-        }
-
-        // Ceilings in characters (~4 chars/token). Set from the measured
-        // sizes with modest headroom.
-        //
-        // 2026-09-08: Executing raised 23_000 → 23_500 and ExecutingResearch
-        // 20_000 → 20_100 ON PURPOSE for the git tool's structured `restore`
-        // subcommand (paths/source/target fields + enum entry, ~700 chars) —
-        // the whole point of that change is that restore takes structured
-        // fields instead of free-form args, so the schema text is the API
-        // surface and can't be trimmed away.
-        // 2026-09-19: ExecutingResearch raised 20_100 → 20_300 for the git
-        // tool's `branch list` read-only args (allowlist) — `branch list` is a
-        // read query that now accepts listing flags like -vv/-a/-r, so the
-        // `args` schema description grew to name it. Schema text is the API
-        // surface; the description is trimmed to the essentials.
-        // 2026-12-04: three ceilings raised ON PURPOSE for the
-        // finish↔update_plan deadlock fix: Executing 23_500 → 23_600 and
-        // ExecutingResearch 20_300 → 20_400 (finish gained an optional
-        // `regression_test` property, ~37 chars), and Reviewing 18_500 →
-        // 20_700 (update_plan is now visible in Reviewing — its full schema
-        // joins the Reviewing array; since 2026-12-23 the workflow method
-        // accepts title/goal/context/steps there too, matching Executing
-        // minus complete_step).
+        let mut over = Vec::new();
         for (filter, ceiling) in [
-            // 15_000 → 15_300 (2026-09-08): the first full `cargo test
-            // --workspace` matrix measures Planning at 15_241 chars. The
-            // workspace run unifies features with src-tauri (browser on),
-            // which registers `load_tools` in every filter — the deferral
-            // loader only exists when a deferred group (the browser
-            // family) does — adding +431 chars over the standalone
-            // `cargo test -p mnemo --lib` measurement (14_810, no
-            // load_tools — under the old ceiling, so this filter was
-            // never over until the workspace matrix ran). Ceiling =
-            // measured + headroom, deliberate raise.
-            // 15_300 → 16_000 (2026-09-10): memory_amend (plan be16ea36) —
-            // the sanctioned knowledge-amendment tool — joins the Planning
-            // set (registered whenever the knowledge backing is wired, the
-            // default); measures Planning at 15_751 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 16_000 → 16_700 (2027-01-10): measurement pass measures
-            // Planning at 16_377 chars — +626 of schema growth since the
-            // 15_751 baseline (2026-09-10), from the plan resumability-gate
-            // commit 077d375 (create_plan's schema documents the gate;
-            // create_plan rides Planning). The growth crosses the
-            // workspace-scale ceiling while the standalone scale still
-            // passes (~15_946 < 16_000), which is why plain `cargo test`
-            // stayed green while `cargo test --workspace` failed. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 16_700 → 18_200 (2027-01-15): measures Planning at 17_871
-            // chars (workspace-unified; standalone 17_387) — +1_494 over the
-            // 16_377 workspace baseline recorded at the 2027-01-10 pass. The
-            // growth is this change's memory_update schema (the
-            // find/replace_with targeted-repair mode) + memory_amend's
-            // heading-strip documentation (backlog 488248ce) plus schema
-            // drift from plans landed since that pass. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 18_200 → 18_700 (2027-02-05): the search tool's description
-            // gains the ESCAPE-HATCH note (backlog 38040f12 — literal:true
-            // advertised as the remedy for metacharacter/backslash-dense
-            // patterns, plus the malformed-rejection reformulation rule,
-            // ~+247); measures Planning at 18_275 chars (workspace-unified;
-            // standalone 17_938). Ceiling = measured + headroom, deliberate
-            // raise.
-            // 18_700 holds (2027-02-05, round 2): the search/search_read
-            // ESCAPE-HATCH parity (~+330, same cause as the Executing raise)
-            // rides Planning too — measures 18_605, 95 under; no raise
-            // needed.
-            // 18_700 → 18_900 (2027-02-05): git_read gains op="status"
-            // (backlog 1aa7e456 — the description documents the new op and
-            // the enum grows, ~+122); measures Planning at 18_727 chars.
-            // Ceiling = measured + headroom, deliberate raise.
-            // 18_900 → 19_500 (2027-02-05): the empty-call sweep (backlog
-            // d9ad618e) — five of the six fumbled tools ride Planning
-            // (graph_search/graph_context/graph_path/git_read/memory_write;
-            // shell is Executing-side only), each description gaining the
-            // no-zero-argument rule + example + recovery rule (~+900 chars
-            // of description text). Workspace-unified measures Planning at
-            // 19_241 chars on the final tree (standalone 18_757 + ~484
-            // load_tools delta under browser-on unification — the
-            // standalone run alone stays green; the workspace matrix is
-            // what CI checks). Baseline note: the prior 18_727 figure's
-            // comment stack was re-chained after the fact (the
-            // git_read-status measurement stacked above the escape-hatch
-            // figures though 37540e0 landed before 6f363f8), so 19_241 −
-            // 18_727 = +514 understates the sweep — the pinned 19_241
-            // printout is the authoritative reference for future raises.
-            // Ceiling = measured + headroom, deliberate raise.
-            // 19_500 → 20_100 (2027-01-25): token-optimizer lever 3
-            // (backlog e4a50d22) adds the always-advertised expand_result
-            // schema (~+418, rides every filter); measures Planning at 19_659
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 20_100 → 21_800 (2027-01-11): the probe-evidence gate (backlog
-            // 5b232b8d) — create_plan's description gains the
-            // findings-not-assumptions doctrine, its `context` property the
-            // evidence rule + marker vocabulary, update_plan's `context` the
-            // append-scoping note (~+1_300 together, all schema text that
-            // rides Planning); measures Planning at 21_402 chars
-            // (workspace-unified) on the final tree. The remaining ~+440 of
-            // the delta over the 19_659 figure pinned at the 2027-01-25 pass
-            // is schema drift from plans landed since. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 21_800 → 17_800 (2026-11-08): the tool descriptions were reviewed and
-            // shortened (internal ids, stale tool names, repeated syntax,
-            // implementation detail); measures Planning at 17_568 chars. Ceiling =
-            // measured + headroom, lowered on purpose so the saving holds.
-            // 17_800 → 18_900 (2026-11-19): the job tools (plan 5b85ab61
-            // step 2) — job_wait/job_tail/job_kill are Agent + AutoRun, so
-            // they ride the Planning set; measures Planning at 18_379 chars
-            // after their descriptions were trimmed. Ceiling = measured +
-            // headroom, deliberate raise.
             (ToolFilter::Planning, 18_900),
-            // 23_600 → 24_200 (2026-12-08): measured with the `browser`
-            // feature enabled — Executing carries the browser tool family
-            // (offscreen_browser_* + browser_*, incl. the file:// navigation
-            // descriptions); the 2026-12-04 raise predates the unified
-            // Browser-tab tool set, so the feature-gated array sat ~350 chars
-            // over. Deliberate raise, not drift (see doc comment above).
-            // 24_200 → 24_500 (2026-12-22): first `cargo test --workspace`
-            // run (features unify with src-tauri — the production feature
-            // set, which always selects `browser`) measures Executing at
-            // 24_420 chars; the 2026-12-08 budget no longer fits under
-            // unification. No schemas changed in plan ffe59699 — the growth
-            // predates it. Ceiling = measured + headroom, deliberate raise.
-            // 24_500 → 24_800 (2026-12-24): workspace feature unification
-            // measures Executing at 24_507 chars; raise to headroom.
-            // 24_800 → 25_000 (2027-01-07): the bug_fixing detailed-steps
-            // persistence (plan 4405d82d / backlog 77ff8f45) documents the
-            // crash-resumption contract in the create_plan description +
-            // steps schema; measures Executing at 24_957 chars. The schema
-            // text is the API surface the agent reads to know steps are
-            // never discarded. Ceiling = measured + headroom, deliberate
-            // raise (the headroom is thin — 43 chars — on purpose: the
-            // measurement is exact and recorded here as the baseline).
-            // 25_000 → 25_450 (2026-09-08): first full `cargo test
-            // --workspace` matrix since the 2027-01-07 raise measures
-            // Executing at 25_388 chars — the workspace run unifies
-            // features with src-tauri (browser on), which registers
-            // `load_tools` in every filter (the deferral loader only
-            // exists when a deferred group — the browser family — does),
-            // +431 chars over the standalone measurement (24_957 — the
-            // exact figure the 2027-01-07 raise recorded, so that baseline
-            // was taken without unification; no schema growth since).
-            // Ceiling = measured + headroom, deliberate raise.
-            // 25_450 → 28_000 (2026-09-10): memory_amend (plan be16ea36)
-            // joins the set (+510) and file_edit's schema grows for the
-            // batch (`edits`) + append modes (+~1,800 — the two new
-            // properties and the six-mode description); measures Executing
-            // at 27_696 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 28_000 → 28_800 (2027-01-10): measurement pass measures
-            // Executing at 28_453 chars — +757 of schema growth since the
-            // 27_696 baseline (2026-09-10), from the plan resumability-gate
-            // commit 077d375 (create_plan + update_plan schema docs; both
-            // ride Executing). Ceiling = measured + headroom, deliberate
-            // raise.
-            // 28_800 → 29_500 (2027-01-11): the checkable detailed
-            // sub-steps (plan 9441d776 — complete_step gains the
-            // detailed_step_index property + its description sentence, and
-            // step_index's description notes the exactly-one rule) grow
-            // the schema ~+584; measures Executing at 29_037 chars
-            // (workspace-unified). Ceiling = measured + headroom,
-            // deliberate raise.
-            // 29_500 → 31_150 (2027-01-15): measures Executing at 30_813
-            // chars (workspace-unified; standalone 30_329) — +1_776 over the
-            // 29_037 workspace baseline recorded at the 2027-01-10 pass. Same
-            // cause as Planning above (backlog 488248ce's memory_update/amend
-            // schema growth, plus drift since that pass). Ceiling = measured +
-            // headroom, deliberate raise.
-            // 31_150 → 32_100 (2027-01-24): strict-schema normalization
-            // (plan 21118961) rewrites the STRICT_TOOLS schemas to
-            // strict-legal form on strict-capable endpoints — optional
-            // properties widen to nullable type-arrays, every object
-            // gains additionalProperties/required keys; measures Executing
-            // at 31_471 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 32_100 → 32_300 (2027-01-24): backlog 9118714a (plan
-            // 50f36b1e) — the null-stringify defense round: optional
-            // string/enum params widen to ["string","null"] across the
-            // victim tools (~+100) and file_edit's new_string description
-            // gains the literal-'null' trap note (~+150); measures
-            // Executing at 32_118 chars. Ceiling = measured + headroom,
-            // deliberate raise.
-            // 32_300 → 32_500 (2027-01-24): backlog 37f8631a (plan
-            // 5f6e593d) — update_plan's schema description and append
-            // param description gain the Reviewing append-window wording
-            // (~+194); measures Executing at 32_312 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 32_500 → 33_200 (2027-02-05): the offscreen browser timeout
-            // descriptions (plan ec425270 — offscreen_browser_navigate +
-            // offscreen_browser_eval document the ~60s/30s abort +
-            // automatic-restart behavior, ~+484); measures Executing at
-            // 32_796 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 33_200 → 33_900 (2027-02-05): the search/search_read
-            // ESCAPE-HATCH parity (backlog 38040f12 review round 1 —
-            // search_read gains the note + RECOMMENDED wording, search
-            // gains the inline literal example, ~+330); measures Executing
-            // at 33_385 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 33_900 → 34_600 (2027-02-05): the empty-call sweep (backlog
-            // d9ad618e) — all six fumbled tools ride Executing (shell +
-            // the graph trio + git_read + memory_write), each description
-            // gaining the no-zero-argument rule + example + recovery rule
-            // (~+1_050 chars of description text); workspace-unified
-            // measures Executing at 34_169 chars on the final tree
-            // (standalone 33_685 + ~484 load_tools delta; the pre-sweep
-            // baselines in this stack were re-chained — see the Planning
-            // note — so delta-vs-baseline arithmetic understates the
-            // sweep; the pinned printouts are authoritative). Ceiling =
-            // measured + headroom, deliberate raise.
-            // 34_600 → 36_300 (2026-09-23): the multi_edit tool (backlog
-            // 2e27f896 — atomic multi-file edits sharing file_edit's op
-            // engine) joins the Agent set, and file_edit's batch field became
-            // the polymorphic `ops` array (compact line ops + anchor objects,
-            // one field carrying both forms) — the pair measures Executing at
-            // 35_999 chars. multi_edit's schema keeps only a pointer to
-            // file_edit's grammar (both ride the same tools array); the rest
-            // is API surface. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 36_300 → 37_300 (2027-01-11): same cause as the Planning raise
-            // above (expand_result, ~+418); measures Executing at 36_963
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 37_300 → 37_900 (2026-09-27): file_edit and multi_edit gain the
-            // `artifact_check` escape-hatch property (backlog 08d2125d) — the
-            // property must stay DECLARED because strict providers validate
-            // args against the schema, so the terse ~+280 chars cannot move to
-            // the rejection message alone; measures Executing at 37_600 chars.
-            // Ceiling = measured + headroom, deliberate raise.
-            // 37_900 → 39_600 (2027-01-11): the probe-evidence gate (backlog
-            // 5b232b8d) — the same create_plan description + `context` property
-            // and update_plan `context` growth that raised Planning above
-            // (~+1_300) rides Executing, on top of drift since the 37_600
-            // figure pinned at the 2026-09-27 pass; measures Executing at
-            // 39_150 chars (workspace-unified, 26 tools on the final tree).
-            // Ceiling = measured + headroom, deliberate raise.
-            // 39_600 → 31_700 (2026-11-08): the tool descriptions were reviewed and
-            // shortened (internal ids, stale tool names, repeated syntax,
-            // implementation detail); measures Executing at 31_562 chars. Ceiling =
-            // measured + headroom, lowered on purpose so the saving holds.
-            // 31_700 → 33_400 (2026-11-19): the job tools (plan 5b85ab61 step 2)
-            // ride the shell surface — Executing carries all four schemas;
-            // measures Executing at 32_906 chars. Ceiling = measured + headroom,
-            // deliberate raise.
-            // 33_400 → 34_000 (2026-11-21): `job_start` became `job` (plan
-            // 5b498359 step 1) — it starts AND waits in one call, so its
-            // description is the plan's verbatim text and the schema gains
-            // `wait_s` and `pattern` (~+370), on top of schema drift since the
-            // 32_906 figure pinned at the 2026-11-19 pass; measures Executing at
-            // 33_739 chars. Ceiling = measured + headroom, deliberate raise.
             (ToolFilter::Executing, 34_000),
-            // PlanFrozen joins the budget guard with this change (2027-01-10):
-            // it is the production surface for every implementation/bug_fixing
-            // plan — the largest array the app sends (Executing ∪ finish) —
-            // so it needs its own ceiling, not coverage-by-transitivity.
-            // Measured at 29_565 chars (25 tools) on the 2027-01-10 pass.
-            // Ceiling = measured + headroom, deliberate raise.
-            // 29_900 → 30_600 (2027-01-11): the checkable detailed
-            // sub-steps (plan 9441d776 — complete_step's
-            // detailed_step_index property + description growth, ~+584)
-            // ride PlanFrozen with the rest of Executing; measures
-            // PlanFrozen at 30_149 chars (workspace-unified). Ceiling =
-            // measured + headroom, deliberate raise.
-            // 30_600 → 32_400 (2027-01-15): measures PlanFrozen at 32_043
-            // chars (workspace-unified; standalone 31_559) — the same
-            // 2027-01-15 pass and cause as Executing above (PlanFrozen =
-            // Executing ∪ finish). Ceiling = measured + headroom, deliberate
-            // raise.
-            // 32_400 → 33_400 (2027-01-24): strict-schema normalization
-            // (plan 21118961) — same cause and figure as the Executing
-            // raise above (PlanFrozen = Executing ∪ finish, and finish is
-            // a STRICT_TOOLS member); measures PlanFrozen at 32_757
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 33_400 → 33_600 (2027-01-24): backlog 9118714a (plan
-            // 50f36b1e) — same cause as the Executing raise above
-            // (nullable victim schemas + file_edit's new_string trap
-            // note); measures PlanFrozen at 33_404 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 33_600 → 33_800 (2027-01-24): backlog 37f8631a (plan
-            // 5f6e593d) — same cause as the Executing raise above
-            // (update_plan's append-window wording, ~+194; PlanFrozen =
-            // Executing ∪ finish); measures PlanFrozen at 33_598 chars —
-            // 2 under the old ceiling, raised for real headroom.
-            // Ceiling = measured + headroom, deliberate raise.
-            // 33_800 → 34_500 (2027-02-05): same cause as the Executing
-            // raise above (the offscreen browser timeout descriptions,
-            // plan ec425270, ~+484; PlanFrozen = Executing ∪ finish);
-            // measures PlanFrozen at 34_082 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 34_500 → 35_200 (2027-02-05): same cause as the Executing
-            // raise above (the search/search_read ESCAPE-HATCH parity,
-            // backlog 38040f12, ~+330; PlanFrozen = Executing ∪ finish);
-            // measures PlanFrozen at 34_671 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 35_200 → 35_900 (2027-02-05): same cause as the Executing
-            // raise (backlog d9ad618e, the six-description empty-call
-            // sweep); workspace-unified measures PlanFrozen at 35_455
-            // chars (standalone 34_971 + ~484 load_tools delta). Ceiling
-            // = measured + headroom, deliberate raise.
-            // 35_900 → 37_600 (2026-09-23): same cause as the Executing raise
-            // above (multi_edit joins the Agent set + file_edit's polymorphic
-            // `ops` field; PlanFrozen = Executing ∪ finish); measures
-            // PlanFrozen at 37_285 chars. Ceiling = measured + headroom,
-            // deliberate raise.
-            // 37_600 → 38_900 (2027-01-11): same cause as the Planning raise
-            // above (expand_result, ~+418; PlanFrozen = Executing ∪ finish);
-            // measures PlanFrozen at 38_249 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 38_900 → 40_900 (2027-01-11): the probe-evidence gate (backlog
-            // 5b232b8d) — PlanFrozen advertises create_plan + update_plan, so
-            // the same schema growth that raised Planning and Executing
-            // (~+1_300) rides this filter too, on top of drift since the last
-            // pass; measures PlanFrozen at 40_436 chars (workspace-unified,
-            // 27 tools on the final tree). Ceiling = measured + headroom,
-            // deliberate raise.
-            // 40_900 → 32_600 (2026-11-08): the tool descriptions were reviewed and
-            // shortened (internal ids, stale tool names, repeated syntax,
-            // implementation detail); measures PlanFrozen at 32_455 chars. Ceiling =
-            // measured + headroom, lowered on purpose so the saving holds.
-            // 32_600 → 34_700 (2026-11-19): the job tools (plan 5b85ab61 step 2)
-            // — same cause and figure class as the Executing raise above
-            // (PlanFrozen = Executing ∪ finish); measures PlanFrozen at 33_799
-            // chars after their descriptions were trimmed. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 34_700 → 35_500 (2026-11-23): plan 5520c914 — the regression_test
-            // descriptions in plan_update (+292), update_plan (+196) and
-            // finish (+284) now ask for the bare test name (PlanFrozen =
-            // Executing ∪ finish, so all three ride here); measures PlanFrozen
-            // at 34_712 chars. Ceiling = measured + headroom, deliberate raise.
             (ToolFilter::PlanFrozen, 35_500),
-            // 20_400 → 21_100 (2026-12-08): same browser-feature measurement
-            // as Executing above — research filters carry the browser tools.
-            // 21_100 → 21_600 (2027-01-07): same change (plan 4405d82d /
-            // backlog 77ff8f45) — create_plan rides the research filters
-            // too; measures ExecutingResearch at 21_543 chars. Same
-            // deliberate raise as Executing above (57 chars of headroom,
-            // measured baseline recorded); ceiling = measured + headroom.
-            // 21_600 → 22_050 (2026-09-08): same workspace-unification
-            // measurement pass as Executing above (load_tools, +431);
-            // measures ExecutingResearch at 21_974 chars (standalone:
-            // 21_543 — the 2027-01-07 figure, no schema growth since).
-            // Ceiling = measured + headroom, deliberate raise.
-            // 22_050 → 22_800 (2026-09-10): memory_amend (plan be16ea36)
-            // joins the set (+510 — the research filters exclude the
-            // file-mutation trio, so no file_edit schema growth rides
-            // here); measures ExecutingResearch at 22_484 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 22_800 → 23_600 (2027-01-10): measurement pass measures
-            // ExecutingResearch at 23_242 chars — +758 of schema growth
-            // since the 22_484 baseline (2026-09-10), from the plan
-            // resumability-gate commit 077d375 (create_plan's schema docs;
-            // create_plan rides the research filters). Ceiling = measured +
-            // headroom, deliberate raise.
-            // 23_600 → 24_300 (2027-01-11): the checkable detailed
-            // sub-steps (plan 9441d776 — complete_step's
-            // detailed_step_index property + description growth, ~+584)
-            // ride the research filters with create_plan; measures
-            // ExecutingResearch at 23_826 chars (workspace-unified).
-            // Ceiling = measured + headroom, deliberate raise.
-            // 24_300 → 25_950 (2027-01-15): measures ExecutingResearch at
-            // 25_605 chars (workspace-unified; standalone 25_121) — the same
-            // 2027-01-15 pass and cause as Planning above (it carries
-            // memory_update + memory_amend too). Ceiling = measured +
-            // headroom, deliberate raise.
-            // 25_950 → 26_800 (2027-01-24): the shell tool's description
-            // gains the calling-trap notes (backlog 79a2755d — the
-            // empty-argument trap and the PowerShell 5.1 && / ||
-            // auto-translate advisory, ~+350); measures ExecutingResearch
-            // at 26_243 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 26_800 → 27_300 (2027-02-05): same cause as the Executing
-            // raise above (the offscreen browser timeout descriptions,
-            // plan ec425270, ~+484 — the browser family rides the research
-            // filters — plus ~+194 of update_plan append-window wording
-            // that landed after this filter's 2027-01-24 baseline);
-            // measures ExecutingResearch at 26_921 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 27_300 → 28_000 (2027-02-05): same cause as the Executing
-            // raise above (the search/search_read ESCAPE-HATCH parity,
-            // backlog 38040f12, ~+330); measures ExecutingResearch at
-            // 27_510 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 28_000 → 28_600 (2027-02-05): same cause as the Executing
-            // raise (backlog d9ad618e, the six-description empty-call
-            // sweep); workspace-unified measures ExecutingResearch at
-            // 28_294 chars (standalone 27_810 + ~484 load_tools delta).
-            // Ceiling = measured + headroom, deliberate raise.
-            // 28_600 → 29_100 (2027-01-11): same cause as the Planning raise
-            // above (expand_result, ~+418); measures ExecutingResearch at
-            // 28_652 chars. Ceiling = measured + headroom, deliberate raise.
-            // 29_100 → 30_900 (2027-01-11): the probe-evidence gate (backlog
-            // 5b232b8d) — create_plan rides the research filters too, so the
-            // same schema growth that raised Planning and Executing (~+1_300)
-            // rides here, on top of drift since the last pass; measures
-            // ExecutingResearch at 30_481 chars (workspace-unified, 22 tools
-            // on the final tree). Ceiling = measured + headroom, deliberate
-            // raise.
-            // 30_900 → 23_300 (2026-11-08): the tool descriptions were reviewed and
-            // shortened (internal ids, stale tool names, repeated syntax,
-            // implementation detail); measures ExecutingResearch at 23_079 chars. Ceiling =
-            // measured + headroom, lowered on purpose so the saving holds.
-            // 23_300 → 25_400 (2026-11-19): the job tools (plan 5b85ab61 step 2)
-            // ride the shell surface into the research set too; measures
-            // ExecutingResearch at 24_423 chars. Ceiling = measured + headroom,
-            // deliberate raise.
-            // 25_400 → 26_000 (2026-11-23): plan 5520c914 — the same
-            // regression_test description growth as the PlanFrozen raise above
-            // (plan_update +292, update_plan +196; the research filters carry
-            // both, finish does not ride them), on top of drift since the
-            // 2026-11-19 baseline; workspace-unified measures ExecutingResearch
-            // at 25_452 chars. Ceiling = measured + headroom, deliberate raise.
             (ToolFilter::ExecutingResearch, 26_000),
-            // 20_700 → 21_300 (2026-12-08): Reviewing likewise carries the
-            // browser tool family (the reviewer drives the visible Browser
-            // tab), so the feature-gated array was ~410 over. Deliberate
-            // raise, not drift.
-            // 21_300 → 21_500 (2026-12-22): first `cargo test --workspace`
-            // run (features unify with src-tauri — the production feature
-            // set) measures Reviewing at 21_336 chars. Same unification
-            // effect as Executing above; no schemas changed in plan ffe59699.
-            // Deliberate raise to measured + headroom.
-            // 21_500 → 21_950 (2026-09-08): the same workspace-unification
-            // measurement pass measures Reviewing at 21_856 chars
-            // (standalone: 21_425 — the +431 is load_tools, as above).
-            // Growth since the last recorded workspace baseline (21_336,
-            // 2026-12-22 — itself a unified measurement that already
-            // included load_tools) is +520 of schema growth: the
-            // 2026-12-23 update_plan Reviewing-surface expansion plus the
-            // 2027-01-07 create_plan/steps-persistence changes riding
-            // update_plan into Reviewing. Ceiling = measured + headroom,
-            // deliberate raise.
-            // 21_950 → 24_500 (2026-09-10): memory_amend (plan be16ea36)
-            // joins the set (+510) and file_edit's schema grows for the
-            // batch (`edits`) + append modes (+~1,800 — Reviewing carries
-            // file_edit, unlike the research filters); measures Reviewing
-            // at 24_164 chars. Ceiling = measured + headroom, deliberate
-            // raise.
-            // 24_500 → 25_200 (2027-01-10): measurement pass measures
-            // Reviewing at 24_779 chars — +615 of schema growth since the
-            // 24_164 baseline (2026-09-10), from the plan resumability-gate
-            // commit 077d375 (update_plan's schema docs; update_plan rides
-            // Reviewing while create_plan does not — matching the smaller
-            // delta). Ceiling = measured + headroom, deliberate raise.
-            // 25_200 → 26_600 (2027-01-15): measures Reviewing at 26_279
-            // chars (workspace-unified; standalone 25_795) — the same
-            // 2027-01-15 pass and cause as Planning (memory_update/amend ride
-            // Reviewing too). Ceiling = measured + headroom, deliberate
-            // raise.
-            // 26_600 → 27_300 (2027-01-24): strict-schema normalization
-            // (plan 21118961) — Reviewing carries several STRICT_TOOLS
-            // members (file_edit, update_plan, memory_update/amend);
-            // measures Reviewing at 26_735 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 27_300 → 27_500 (2027-01-24): backlog 9118714a (plan
-            // 50f36b1e) — same cause as the Executing raise above
-            // (nullable victim schemas + file_edit's new_string trap
-            // note); measures Reviewing at 27_382 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 27_500 → 27_800 (2027-01-24): backlog 37f8631a (plan
-            // 5f6e593d) — same cause as the Executing raise above
-            // (update_plan's append-window wording rides Reviewing,
-            // ~+194); measures Reviewing at 27_576 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 27_800 → 28_400 (2027-02-05): same cause as the Executing
-            // raise above (the offscreen browser timeout descriptions,
-            // plan ec425270, ~+484 — the browser family rides Reviewing);
-            // measures Reviewing at 28_060 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 28_400 → 29_200 (2027-02-05): same cause as the Executing
-            // raise above (the search/search_read ESCAPE-HATCH parity,
-            // backlog 38040f12, ~+330); measures Reviewing at 28_649
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 29_200 → 29_800 (2027-02-05): same cause as the Executing
-            // raise (backlog d9ad618e, the six-description empty-call
-            // sweep); workspace-unified measures Reviewing at 29_433
-            // chars (standalone 28_949 + ~484 load_tools delta). Ceiling
-            // = measured + headroom, deliberate raise.
-            // 29_800 → 31_600 (2026-09-23): same cause as the Executing raise
-            // above (multi_edit joins the set + file_edit's polymorphic `ops`
-            // field) — the Reviewer's read-only agent still carries the Agent
-            // file tools' SCHEMAS (it cannot call the mutation tools, but the
-            // advertised array is shared); measures Reviewing at 31_263
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 31_600 → 32_700 (2027-01-11): same cause as the Planning raise
-            // above (expand_result, ~+418); measures Reviewing at 32_227
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 32_700 → 33_100 (2026-09-27): same cause as the Executing raise
-            // above (the `artifact_check` property rides file_edit + multi_edit
-            // schemas, shared with the Reviewer's advertised array); measures
-            // Reviewing at 32_864 chars. Ceiling = measured + headroom,
-            // deliberate raise.
-            // 33_100 → 33_900 (2027-01-11): the probe-evidence gate (backlog
-            // 5b232b8d) — Reviewing advertises update_plan, whose `context`
-            // property gained the append-scoping note (~+150), on top of drift
-            // since the 32_864 figure pinned at the 2026-09-27 pass; measures
-            // Reviewing at 33_434 chars (workspace-unified, 25 tools on the
-            // final tree). Ceiling = measured + headroom, deliberate raise.
-            // 33_900 → 25_700 (2026-11-08): the tool descriptions were reviewed and
-            // shortened (internal ids, stale tool names, repeated syntax,
-            // implementation detail); measures Reviewing at 25_579 chars. Ceiling =
-            // measured + headroom, lowered on purpose so the saving holds.
-            // 25_700 → 27_400 (2026-11-19): the job tools (plan 5b85ab61 step 2)
-            // share the advertised array (Reviewing carries every Agent tool's
-            // schema); measures Reviewing at 26_923 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 27_400 → 28_000 (2026-11-21): same cause as the Executing raise
-            // above (`job` replaces `job_start`, ~+370 of description and
-            // schema), on top of drift since the 26_923 figure pinned at the
-            // 2026-11-19 pass; workspace-unified measures Reviewing at 27_756
-            // chars. Ceiling = measured + headroom, deliberate raise.
-            // 28_000 → 28_800 (2026-11-23): plan 5520c914 — the same
-            // regression_test description growth as the PlanFrozen raise above
-            // (plan_update +292, update_plan +196; Reviewing carries both);
-            // workspace-unified measures Reviewing at 28_236 chars. Ceiling =
-            // measured + headroom, deliberate raise.
             (ToolFilter::Reviewing, 28_800),
-            // 15_000 → 15_300 (2026-09-08): same workspace-unification
-            // measurement pass as Executing above (load_tools, +431);
-            // measures Complete at 15_241 chars (standalone: 14_810 —
-            // the same tool set as Planning, which shared this 15_000
-            // ceiling). Ceiling = measured + headroom, deliberate raise.
-            // 15_300 → 16_000 (2026-09-10): memory_amend (plan be16ea36)
-            // joins the set — same tool set as Planning, same +510 growth
-            // (measures 15_751). Ceiling = measured + headroom, deliberate
-            // raise.
-            // 16_000 → 16_700 (2027-01-10): measurement pass measures
-            // Complete at 16_377 chars — the same tool set as Planning, the
-            // same +626 growth from the plan resumability-gate commit
-            // 077d375 (create_plan's schema docs; create_plan rides
-            // Complete). Ceiling = measured + headroom, deliberate raise.
-            // 16_700 → 18_200 (2027-01-15): measures Complete at 17_871
-            // chars — the same tool set, figures and cause as Planning
-            // (create_plan rides Complete). Ceiling = measured + headroom,
-            // deliberate raise.
-            // 18_200 → 18_700 (2027-02-05): same cause as the Planning raise
-            // above (the search ESCAPE-HATCH note, backlog 38040f12, ~+247);
-            // measures Complete at 18_275 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 18_700 holds (2027-02-05, round 2): same +330 parity growth as
-            // Planning — measures Complete at 18_605, 95 under; no raise
-            // needed.
-            // 18_700 → 18_900 (2027-02-05): same cause as the Planning raise
-            // above (git_read op="status", backlog 1aa7e456, ~+122);
-            // measures Complete at 18_727 chars. Ceiling = measured +
-            // headroom, deliberate raise.
-            // 18_900 → 19_500 (2027-02-05): same cause as the Planning
-            // raise (backlog d9ad618e — Complete carries the same read-only
-            // set); workspace-unified measures Complete at 19_241 chars
-            // (standalone 18_757 + ~484 load_tools delta). Ceiling =
-            // measured + headroom, deliberate raise.
-            // 19_500 → 20_100 (2027-01-11): same cause as the Planning raise
-            // above (expand_result, ~+418; Complete carries the same read-only
-            // set as Planning); measures Complete at 19_659 chars. Ceiling =
-            // measured + headroom, deliberate raise.
-            // 20_100 → 21_800 (2027-01-11): same cause as the Planning raise
-            // above (backlog 5b232b8d — create_plan's description + `context`
-            // property and update_plan's `context`, ~+1_300); the same tool
-            // set as Planning, so it measures Complete at 21_402 chars, plus
-            // the same drift since the 19_659 figure pinned at the 2027-02-05
-            // pass. Ceiling = measured + headroom, deliberate raise.
-            // 21_800 → 17_800 (2026-11-08): the tool descriptions were reviewed and
-            // shortened (internal ids, stale tool names, repeated syntax,
-            // implementation detail); measures Complete at 17_568 chars. Ceiling =
-            // measured + headroom, lowered on purpose so the saving holds.
-            // 17_800 → 18_900 (2026-11-19): same cause as the Planning raise
-            // (plan 5b85ab61 step 2 — Complete carries the same read-only job
-            // readers). Ceiling = measured + headroom, deliberate raise.
             (ToolFilter::Complete, 18_900),
         ] {
             let (n, chars) = tools_array_chars(&registry, &filter);
@@ -3387,13 +3389,17 @@ mod tests {
                 "{filter:?}: {n} tools, {chars} chars (~{} tokens)",
                 chars / 4
             );
-            assert!(
-                chars <= ceiling,
-                "{filter:?} tools array is {chars} chars (~{} tokens), over the {ceiling} budget \
-                 — add the tool behind a gate, trim a description, or raise this ceiling on purpose",
-                chars / 4
-            );
+            if chars > ceiling {
+                over.push(format!(
+                    "{filter:?} tools array is {chars} chars (~{} tokens), over the {ceiling} budget",
+                    chars / 4
+                ));
+            }
         }
+        assert!(
+            over.is_empty(),
+            "over budget: {over:#?} - add the tool behind a gate, trim a description, or raise the ceiling on purpose"
+        );
     }
 
     #[cfg(feature = "browser")]
@@ -3904,6 +3910,46 @@ mod tests {
             expected.len(),
             "registered tool count should match the expected set exactly"
         );
+    }
+
+    /// Companion to the browser-gated engine test
+    /// `headless_engine_never_advertises_on_screen_browser_tools`, but compiled in
+    /// every build: no registered tool may be an on-screen `browser_*` tool, and
+    /// everything the registry files under the deferred `browser` group is an
+    /// `offscreen_browser_*` tool. (Without the `browser` feature the group is
+    /// empty and the first check still guards the whole registry.)
+    #[test]
+    fn every_browser_tool_name_starts_with_offscreen_browser() {
+        let dir = tempdir().unwrap();
+        let factory = make_factory(dir.path());
+        let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
+        let registry = factory.build_registry(
+            &crate::app::workflow::as_handle(workflow.clone()),
+            None,
+            None,
+            factory.plans_dir(),
+        );
+        let names: Vec<String> = registry.iter().map(|t| t.name().to_string()).collect();
+        let on_screen: Vec<&String> = names
+            .iter()
+            .filter(|n| {
+                n.starts_with("browser_")
+                    || (n.contains("_browser_") && !n.starts_with("offscreen_browser_"))
+            })
+            .collect();
+        assert!(
+            on_screen.is_empty(),
+            "no on-screen browser tool may be registered, got: {on_screen:?}"
+        );
+        for tool in registry.iter() {
+            if tool.deferred_group() == Some("browser") {
+                assert!(
+                    tool.name().starts_with("offscreen_browser_"),
+                    "browser-group tool '{}' must be named offscreen_browser_*",
+                    tool.name()
+                );
+            }
+        }
     }
 
     /// A minimal canned resolver (2c.2's list_models gating test): the

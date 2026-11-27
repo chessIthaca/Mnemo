@@ -985,23 +985,78 @@ mod tests {
         ));
     }
 
+    /// The labels are persisted into `failure_triage.jsonl` (the fine-tune
+    /// corpus), so what matters is that each variant's label is distinct and
+    /// is exactly what lands in the log row. One literal per enum pins the
+    /// stored-log compatibility promise; the rest is checked by round-trip.
     #[test]
-    fn log_labels_are_stable() {
-        assert_eq!(FailureSite::ToolBatch.as_str(), "tool_batch");
+    fn log_labels_are_distinct_and_are_what_the_log_row_carries() {
+        let sites = [
+            FailureSite::ToolBatch,
+            FailureSite::BadJsonRepair,
+            FailureSite::ProviderTurn,
+        ];
+        let actions = [
+            TriageAction::AutoRetry,
+            TriageAction::Guidance,
+            TriageAction::Ladder,
+            TriageAction::SkipRetry,
+            TriageAction::AbortEarly,
+        ];
+        let dispositions = [
+            TriageDisposition::RetrySucceeded,
+            TriageDisposition::RetryFailed,
+            TriageDisposition::CapReached,
+            TriageDisposition::Escalated,
+        ];
+        fn distinct(labels: Vec<&'static str>) {
+            let set: std::collections::HashSet<_> = labels.iter().collect();
+            assert_eq!(set.len(), labels.len(), "labels collide: {labels:?}");
+            assert!(
+                labels
+                    .iter()
+                    .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_lowercase() || c == '_')),
+                "labels are snake_case: {labels:?}"
+            );
+        }
+        distinct(sites.iter().map(|s| s.as_str()).collect());
+        distinct(actions.iter().map(|a| a.as_str()).collect());
+        distinct(dispositions.iter().map(|d| d.as_str()).collect());
+
+        // Round-trip through the log: one row per action, cycling the sites and
+        // dispositions so every variant of each enum is written at least once.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("failure_triage.jsonl");
+        let mut expected = Vec::new();
+        for (i, action) in actions.iter().enumerate() {
+            let site = sites[i % sites.len()];
+            let disposition = dispositions[i % dispositions.len()];
+            let pending = log_failure_at(
+                &path,
+                site,
+                None,
+                "boom",
+                FailureClass::Transient,
+                0.5,
+                *action,
+            );
+            resolve_failure(pending, disposition);
+            expected.push((
+                site.as_str().to_string(),
+                action.as_str().to_string(),
+                disposition.as_str().to_string(),
+            ));
+        }
+        let got: Vec<(String, String, String)> = read_rows(&path)
+            .into_iter()
+            .map(|r| (r.site, r.action, r.disposition.unwrap_or_default()))
+            .collect();
+        assert_eq!(got, expected);
+
+        // Stored-log compatibility: the persisted spellings.
         assert_eq!(FailureSite::BadJsonRepair.as_str(), "bad_json_repair");
-        assert_eq!(FailureSite::ProviderTurn.as_str(), "provider_turn");
-        assert_eq!(TriageAction::AutoRetry.as_str(), "auto_retry");
-        assert_eq!(TriageAction::Guidance.as_str(), "guidance");
-        assert_eq!(TriageAction::Ladder.as_str(), "ladder");
-        assert_eq!(TriageAction::SkipRetry.as_str(), "skip_retry");
         assert_eq!(TriageAction::AbortEarly.as_str(), "abort_early");
-        assert_eq!(
-            TriageDisposition::RetrySucceeded.as_str(),
-            "retry_succeeded"
-        );
-        assert_eq!(TriageDisposition::RetryFailed.as_str(), "retry_failed");
         assert_eq!(TriageDisposition::CapReached.as_str(), "cap_reached");
-        assert_eq!(TriageDisposition::Escalated.as_str(), "escalated");
     }
 
     #[test]

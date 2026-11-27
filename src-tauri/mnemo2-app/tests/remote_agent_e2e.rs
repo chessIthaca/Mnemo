@@ -64,14 +64,37 @@ const NODE_NAME: &str = "remote-agent-e2e-node";
 /// The hub endpoint's sentinel API key: it must never reach the node.
 const SENTINEL: &str = "sk-SENTINEL-e2e";
 
-/// The overall budget of one e2e test.
-const TEST_BUDGET: Duration = Duration::from_secs(360);
+/// The longest a wait on real node work (the host qualification, a check run)
+/// may go without any visible progress on the node before it fails, in seconds.
+/// The qualification starts only on one of the hub's host reconcile passes,
+/// which run every 60 s (`HOST_RECONCILE` in `team.rs`), so a node may sit idle
+/// for a whole pass before it clones; three passes leave room for one failed
+/// attempt and a slow pass on a machine running several workspace builds.
+const NODE_IDLE_SECS: u64 = 180;
+
+/// The ceiling of one wait on real node work even while the node keeps showing
+/// progress, in seconds: a phase that churns forever still fails. The slowest
+/// observed qualification under a loaded workspace check ran past 120 s; this
+/// is five times that.
+const NODE_PHASE_SECS: u64 = 600;
+
+/// How long the hub's reconcile pass may take to release a merged worker's node
+/// checkout, in seconds: five of its 60 s passes. Nothing on the node changes
+/// until a pass runs, so this wait has no progress signal to follow.
+const RECONCILE_SECS: u64 = 300;
+
+/// The overall budget of one e2e test: a backstop for a hang in a step with no
+/// guard of its own, sized above the node connect (60 s), the two node-work
+/// waits at their ceiling, the release wait and two minutes for the quick
+/// in-process steps, so a guarded wait always fails first with its own message.
+const TEST_BUDGET: Duration =
+    Duration::from_secs(60 + 2 * NODE_PHASE_SECS + RECONCILE_SECS + 120);
 
 /// Run `body` under the overall budget of one e2e test.
 async fn within<F: Future>(body: F) -> F::Output {
     tokio::time::timeout(TEST_BUDGET, body)
         .await
-        .expect("the e2e test exceeded its 360 s budget")
+        .unwrap_or_else(|_| panic!("the e2e test exceeded its {TEST_BUDGET:?} budget"))
 }
 
 // ── the hub's scripted model ───────────────────────────────────────────────
@@ -386,6 +409,14 @@ impl NodeProcess {
             .join("\n")
     }
 
+    /// How many lines the node printed so far: a progress signal.
+    fn log_lines(&self) -> usize {
+        self.logs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
     /// Whether anything on the node ran the fake `claude`.
     fn claude_ran(&self) -> bool {
         self.claude_marker.exists()
@@ -515,20 +546,61 @@ fn files_under(dir: &Path) -> Vec<String> {
 
 // ── polling ────────────────────────────────────────────────────────────────
 
-/// Poll `probe` until it answers `Some`, panicking once `timeout` has passed.
-async fn wait_for<T, F, Fut>(what: &str, timeout: Duration, mut probe: F) -> T
+/// Every file under each of `dirs` with its size: a fingerprint that changes
+/// while the node clones, checks out, logs or writes its engine's files.
+fn tree_state(dirs: &[&Path]) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    let mut todo: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+    while let Some(next) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                found.push((path.to_string_lossy().into_owned(), size));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Poll `probe` until it answers `Some`, for a wait that covers real work on
+/// the node. It fails once `NODE_IDLE_SECS` pass with no change in `progress`
+/// (the node stalled), or once `NODE_PHASE_SECS` pass overall (it never ends).
+async fn wait_for_node<T, S, P, F, Fut>(what: &str, mut progress: P, mut probe: F) -> T
 where
+    S: PartialEq,
+    P: FnMut() -> S,
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
 {
+    let idle = Duration::from_secs(NODE_IDLE_SECS);
+    let cap = Duration::from_secs(NODE_PHASE_SECS);
     let start = std::time::Instant::now();
+    let mut seen = progress();
+    let mut moved = std::time::Instant::now();
     loop {
         if let Some(value) = probe().await {
             return value;
         }
+        let now = progress();
+        if now != seen {
+            seen = now;
+            moved = std::time::Instant::now();
+        }
         assert!(
-            start.elapsed() <= timeout,
-            "timed out after {timeout:?} waiting for {what}"
+            moved.elapsed() <= idle,
+            "the node showed no progress for {idle:?} ({:?} in all) waiting for {what}",
+            start.elapsed()
+        );
+        assert!(
+            start.elapsed() <= cap,
+            "timed out after {cap:?} waiting for {what}, though the node kept progressing"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -789,10 +861,12 @@ impl Rig {
             "the node should connect; its output:\n{}",
             node.logs()
         );
+        // The qualification clones the project onto the node and runs its
+        // checks there: follow the node's files and log, not a fixed clock.
         let team = self.team.clone();
-        let host = wait_for(
+        let host = wait_for_node(
             "the node to pass the project's checks",
-            Duration::from_secs(120),
+            || (node.log_lines(), tree_state(&[&node_workspace, &node_config])),
             move || {
                 let team = team.clone();
                 async move {
@@ -1230,9 +1304,12 @@ async fn check_and_merge(rig: &Rig, host: &str) -> WorkerRecord {
         .handle_lead_host_tool("team_run_checks", json!({"worker_id": WORKER_ID}))
         .await;
     assert!(answer.success, "team_run_checks failed: {}", answer.output);
-    wait_for(
+    // The check run happens in the node checkout: follow the node's files.
+    let node_workspace = rig.base.join("node-workspace");
+    let node_config = rig.base.join("node-config");
+    wait_for_node(
         "git --version to pass at the worker tip on the node",
-        Duration::from_secs(120),
+        || tree_state(&[&node_workspace, &node_config]),
         || async move {
             let status = rig.status(WORKER_ID, true).await;
             let checks = status["checks"].as_array()?;
@@ -1292,7 +1369,7 @@ async fn assert_released(rig: &Rig, identity: &NodeIdentity, worker: &WorkerReco
         .remote
         .clone()
         .expect("the remote record survives the merge");
-    let released = wait_until(Duration::from_secs(120), || {
+    let released = wait_until(Duration::from_secs(RECONCILE_SECS), || {
         let server = rig.server.clone();
         let node_id = identity.node_id.clone();
         let project = remote.project.clone();

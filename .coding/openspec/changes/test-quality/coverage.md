@@ -184,3 +184,152 @@ Frontend: 173 non-test source files in `mnemo2/src` (320 files minus 147 `*.test
 `mnemo2/src/main.ts`, `mnemo2/src/preview/main.ts` (vite entry points) and `mnemo2/src/vite-env.d.ts`
 (type declarations). `mnemo2/package.json` also shows up in vitest's summary and was dropped as
 non-source.
+
+---
+
+# After the fixes (plan 35da667e, step 19)
+
+Second measurement, on the merged result of the test-quality fixes: same commands, same toolchain and
+the same JSON→CSV conversion as the baseline above.
+
+- **Commit measured:** `5e1e5aa4` ("team: merge bugValidate01"), the tip of `wt/mnemo` when this step
+  was dispatched, in `.worktrees/pool-1`, 2026-11-27. Toolchain unchanged: Windows 11,
+  rustc/cargo 1.99.1, cargo-llvm-cov 0.9.2, Node 24.15.0, vitest 5.1.1 / @vitest/coverage-v8 5.1.1.
+- **Rust:** `cargo llvm-cov --workspace --ignore-run-fail --json --summary-only --output-path target/cov/rust.json`
+  (27m19s; 5,642 test cases: 5,621 passed, 1 failed, 20 ignored — see "One test failed under
+  instrumentation" below). The report the CSV comes from is described under "How the Rust report was
+  produced".
+- **Frontend:** from `mnemo2/`,
+  `npx vitest run --coverage --coverage.provider=v8 --coverage.reporter=json-summary --coverage.reportsDirectory=../target/cov/ts`
+  (38s; 145 files, 1,727 tests, 0 failed).
+- **Outputs:** `coverage-rust-after.csv` (303 rows) and `coverage-ts-after.csv` (170 rows). Both have
+  exactly the baseline's file set — same row count and same paths — so before and after compare
+  row-for-row. Logs and JSON reports stay in the gitignored `target/cov/`.
+
+## Per package
+
+| Package | Files | Before lines | Before covered | Before line % | After lines | After covered | After line % | Δ line | Before region % | After region % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| mnemo (root crate, `src/`) | 210 | 150,052 | 139,293 | 92.83% | 152,907 | 143,082 | 93.57% | +0.74 | 93.25% | 93.95% |
+| mnemo-app (`src-tauri/src`) | 79 | 54,733 | 46,213 | 84.43% | 55,365 | 46,969 | 84.84% | +0.41 | 85.24% | 85.63% |
+| mnemo2-app (`src-tauri/mnemo2-app/src`) | 14 | 4,077 | 3,585 | 87.93% | 4,082 | 3,713 | 90.96% | +3.03 | 88.32% | 91.39% |
+| **Rust total** | 303 | 208,862 | 189,091 | 90.53% | 212,354 | 193,764 | 91.25% | +0.71 | 91.04% | 91.72% |
+| mnemo2 frontend (`mnemo2/src`, lines) | 170 | 12,317 | 10,836 | 87.97% | 12,321 | 11,149 | 90.49% | +2.52 | — | — |
+| mnemo2 frontend (`mnemo2/src`, statements) | 170 | 20,433 | 17,311 | 84.72% | 20,439 | 17,886 | 87.51% | +2.79 | — | — |
+| **Rust + frontend, lines** | 473 | 221,179 | 199,927 | 90.39% | 224,675 | 204,913 | 91.20% | +0.81 | — | — |
+
+## Per area
+
+Rust (line coverage; regions in the CSVs):
+
+| Area | Files | Before lines | Before line % | After lines | After line % | Δ line |
+| --- | --- | --- | --- | --- | --- | --- |
+| `src/tool` | 45 | 32,411 | 95.0% | 33,022 | 95.5% | +0.5 |
+| `src/agent` | 23 | 20,239 | 94.5% | 19,971 | 94.4% | -0.1 |
+| `src/app` | 19 | 18,207 | 96.0% | 18,362 | 96.0% | +0.1 |
+| `src/provider` | 18 | 11,208 | 90.0% | 11,984 | 92.7% | +2.7 |
+| `src/memory` | 23 | 12,987 | 93.0% | 13,035 | 93.3% | +0.2 |
+| `src/config` | 8 | 7,075 | 94.6% | 7,212 | 96.1% | +1.5 |
+| `src/runtime` | 5 | 8,461 | 95.4% | 8,507 | 95.4% | -0.0 |
+| `src/codegraph` | 7 | 7,049 | 94.0% | 7,218 | 94.8% | +0.7 |
+| `src/host` | 16 | 7,686 | 84.3% | 7,909 | 85.7% | +1.4 |
+| `src/remote` | 11 | 9,505 | 90.2% | 9,603 | 90.3% | +0.1 |
+| `src/headless` | 11 | 6,068 | 86.5% | 6,269 | 88.8% | +2.3 |
+| `src/project` | 4 | 1,738 | 91.1% | 1,842 | 91.9% | +0.8 |
+| other `src` | 20 | 7,418 | 86.9% | 7,973 | 90.1% | +3.2 |
+| `src-tauri/src/mnemo2` subfolders (`team`, `runtime`) | 28 | 21,103 | 88.0% | 21,387 | 88.3% | +0.4 |
+| `src-tauri/src/mnemo2` root files | 48 | 32,777 | 82.6% | 33,039 | 82.8% | +0.3 |
+| other `src-tauri/src` | 3 | 853 | 69.2% | 939 | 75.7% | +6.6 |
+| `src-tauri/mnemo2-app` | 14 | 4,077 | 87.9% | 4,082 | 91.0% | +3.0 |
+| **total** | 303 | 208,862 | 90.5% | 212,354 | 91.2% | +0.7 |
+
+Frontend (line coverage; statements in the CSV):
+
+| Area | Files | Before lines | Before line % | After lines | After line % | Δ line |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mnemo2/src/lib` | 89 | 4,953 | 90.1% | 4,953 | 91.2% | +1.2 |
+| `mnemo2/src/components` | 80 | 7,338 | 86.5% | 7,342 | 90.0% | +3.4 |
+| other (`App.svelte`) | 1 | 26 | 100.0% | 26 | 100.0% | 0.0 |
+| **total** | 170 | 12,317 | 88.0% | 12,321 | 90.5% | +2.5 |
+
+## proposal.md targets
+
+| Target | Before | After | Met |
+| --- | --- | --- | --- |
+| Rust workspace lines ≥ 91.5% | 90.53% | 91.25% | **no** — 0.25pp short, +0.71pp over baseline |
+| Frontend lines ≥ 90% | 87.97% | 90.49% | yes |
+| `src/mcp/http.rs` ≥ 80% | 21.24% | 94.88% | yes |
+| `src/headless/codegraph_api.rs` ≥ 75% | 28.33% | 89.20% | yes |
+| `src/provider/vision.rs` ≥ 80% | 48.82% | 91.65% | yes |
+| `src/provider/openai/stream.rs` ≥ 75% | 52.04% | 59.73% | **no** — +7.7pp; the four `pump_*` tests pass |
+| `src-tauri/src/mnemo2/memory_maintenance.rs` ≥ 55% | 27.13% | 28.92% | **no** — +1.8pp |
+| `mnemo2/src/components/SpecsPage.svelte` ≥ 70% | 51.61% | 83.33% | yes |
+| `mnemo2/src/lib/runtime.ts` = 100% | 20.00% | 100.00% | yes |
+
+Seven of the nine targets are met. The Rust workspace number is the aggregate: the two large
+shortfalls above (`stream.rs`, `memory_maintenance.rs`) and the two packages that gained least
+(`src/agent` -0.1, `src/runtime` ±0.0) are what hold it under 91.5%. For reference, `ipc.rs` (A4, not a
+proposal target) went 21.00% → 22.64% where the review expected ~25%.
+
+## Test counts
+
+- **Rust:** the baseline proposal counted ~5,550 executed tests. A static count of
+  `#[test]`/`#[tokio::test]` functions is 5,412 at `0bb3eaaa` and 5,508 at `5e1e5aa4` (+96, +1.8%).
+  The instrumented run above executed 5,642 test cases (5,621 passed, 1 failed, 20 ignored); the one
+  failure passes alone and in a full rerun, so no test is failing at the tip.
+- **Frontend:** 138 files / 1,625 tests at the baseline → 145 files / 1,727 tests now (+7 files,
+  +102 tests), all passing.
+
+Static test functions per review area (disjoint sets; before → after):
+
+| Area | Before | After | Δ |
+| --- | --- | --- | --- |
+| A `src-tauri/src/mnemo2` | 1,133 | 1,148 | +15 |
+| B `src/tool` + `src/codegraph` | 1,090 | 1,108 | +18 |
+| C `src/agent` + `src/runtime` + `src/headless` + `tests/` | 947 | 955 | +8 |
+| D `src/app` + `src/provider` + `src/config` + `src/project` | 1,247 | 1,263 | +16 |
+| E memory/host/remote/mcp + `mnemo2-app` + desktop crate | 788 | 828 | +40 |
+| rest (root `src/*.rs`, `browser`, `openspec`, `src-tauri/tests`) | 207 | 206 | -1 |
+| **total** | 5,412 | 5,508 | +96 |
+
+## One test failed under instrumentation
+
+`mnemo2::memory_maintenance::tests::a_second_upkeep_start_is_refused_with_the_busy_message` — package
+`mnemo-app`, lib target, `src-tauri/src/mnemo2/memory_maintenance.rs`. It failed once in the full
+instrumented run (that target: 1,238 passed, 1 failed) with
+`the first start wins: MaintenanceBusy { message: "a memory maintenance operation is already running" }`
+— the test's own first start saw the busy flag a concurrent test in the same binary had set.
+
+- **Rerun alone:** `cargo llvm-cov --no-report -p mnemo-app --features mnemo2 --lib --
+  mnemo2::memory_maintenance::tests::a_second_upkeep_start_is_refused_with_the_busy_message` →
+  `test result: ok. 1 passed; 0 failed; 1238 filtered out` in 0.00 s.
+- **Full lib rerun:** `cargo llvm-cov --no-report -p mnemo-app --features mnemo2 --lib` →
+  `test result: ok. 1239 passed; 0 failed; 0 ignored` in 680.70 s.
+
+So it is a load/parallel-state race in the test module, not a coverage artifact and not a product
+failure; it is answered here, not fixed (this step changes no code). No other test failed under
+instrumentation; the frontend run had 0 failures.
+
+## How the Rust report was produced
+
+The first full run exited 0 (`--ignore-run-fail`), but its one failed target's profile data is
+dropped by cargo-llvm-cov 0.9.2: the report written from that run read `mnemo-app` at 11.53% (every
+`mnemo2/*` file ~0%), which is wrong. Following the HOW record "get a full cargo-llvm-cov report when
+any test fails", the failed target was re-run with `--no-report` (the full lib rerun above, whose
+profraw survives a failed run) and the report regenerated from all profraws:
+
+`cargo llvm-cov report --workspace --json --summary-only --output-path target/cov/rust-final.json`
+
+`coverage-rust-after.csv` is that regenerated report; its 303 rows and their coverage are internally
+consistent (no file dropped more than 10pp against the baseline, and every package reads plausibly).
+The frontend report needed no recovery.
+
+## Comparability notes
+
+- The file sets are identical (303 Rust, 170 frontend), so every row compares to the same baseline row.
+- Coverage mappings include inline `#[cfg(test)]` code, exactly as in the baseline. The fix steps added
+  inline tests, so 73 of the 303 Rust files changed their line total (net +3,492 lines against +4,673
+  covered lines); the percentage denominators moved with the tests, which slightly damps the gain.
+- A few product fixes landed between `0bb3eaaa` and `5e1e5aa4` (`f08698c7` mnemo2 CLI quoting,
+  `a0dabbb2` float rendering, `5b6d4acb` reconcile checkout), so the after numbers are today's product
+  code, not the baseline's exact source.

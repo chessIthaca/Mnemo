@@ -70,6 +70,57 @@ pub(super) struct ExternalLead {
     /// no lead at app start); cleared when one attaches. The agent hand-back
     /// waits for the grace period from here (plan ee73bd2f decision 1).
     lead_away_since_ms: Option<u64>,
+    /// Current notices dropped over [`EXTERNAL_QUEUE_CAP`] that the lead has
+    /// not been told about yet ([`take_dropped_notice`]).
+    dropped: usize,
+}
+
+/// Keep the queue (`queue` true: the undelivered list, else the attached
+/// queue) within [`EXTERNAL_QUEUE_CAP`]: stale tagged notices go first (with
+/// `records` at hand), then the oldest, which are counted and logged so the
+/// lead is told ([`take_dropped_notice`]).
+fn trim_to_cap(state: &mut ExternalLead, undelivered: bool, records: Option<&[WorkerRecord]>) {
+    let list = if undelivered {
+        &mut state.undelivered
+    } else {
+        &mut state.queue
+    };
+    if list.len() <= EXTERNAL_QUEUE_CAP {
+        return;
+    }
+    if let Some(records) = records {
+        list.retain(|notice| notice_is_current(notice, records));
+    }
+    let mut dropped = 0usize;
+    while list.len() > EXTERNAL_QUEUE_CAP {
+        list.pop_front();
+        dropped += 1;
+    }
+    if dropped > 0 {
+        eprintln!(
+            "team: the external lead's notice list is full; dropped {dropped} older notice(s)"
+        );
+        state.dropped = state.dropped.saturating_add(dropped);
+    }
+}
+
+/// Whether a notice still describes its worker: untagged notices always do.
+fn notice_is_current(notice: &str, records: &[WorkerRecord]) -> bool {
+    match TurnTag::parse(notice) {
+        Some(tag) => records
+            .iter()
+            .any(|worker| worker.id == tag.worker_id && tag.still_current(worker)),
+        None => true,
+    }
+}
+
+/// The one notice that tells the lead how many older notices were dropped,
+/// resetting the count.
+fn take_dropped_notice(state: &mut ExternalLead) -> Option<String> {
+    let dropped = std::mem::take(&mut state.dropped);
+    (dropped > 0).then(|| {
+        format!("{TEAM_NOTICE_PREFIX}\n{dropped} older Mnemo notices were dropped; call team_status.")
+    })
 }
 
 impl ExternalLead {
@@ -183,8 +234,23 @@ impl TeamRuntime {
     /// claim clears the name instead, so no session can reach through a hook
     /// for a lead it never staked.
     pub fn attach_external_lead_as(&self, session: Option<&str>) -> bool {
+        self.attach_external_lead_locked(session, false)
+    }
+
+    /// The attach. With `only_idle_staked` it happens only when the lead is
+    /// idle-released and `session` staked it, checked under the same lock as
+    /// the attach, so a release or another claim cannot land in between.
+    fn attach_external_lead_locked(&self, session: Option<&str>, only_idle_staked: bool) -> bool {
         let named = session.map(str::trim).filter(|session| !session.is_empty());
         let mut state = self.external_state();
+        if only_idle_staked
+            && !(named.is_some()
+                && state.since_ms.is_none()
+                && state.idle_since_ms.is_some()
+                && state.session_id.as_deref() == named)
+        {
+            return false;
+        }
         state.last_activity_ms = unix_ms();
         if let Some(named) = named {
             state.session_id = Some(named.to_string());
@@ -200,6 +266,9 @@ impl TeamRuntime {
         // A lead is here again: the hand-back clock stops.
         state.lead_away_since_ms = None;
         state.queue = std::mem::take(&mut state.undelivered);
+        if let Some(dropped) = take_dropped_notice(&mut state) {
+            state.queue.push_front(dropped);
+        }
         state.memory_search_since_plan_create = false;
         state.bug_search_since_plan_create = false;
         drop(state);
@@ -220,17 +289,24 @@ impl TeamRuntime {
     /// again — which also clears the idle mark and keeps the claim staked,
     /// so it can come back the same way the next time it idles out.
     pub fn reattach_idle_external_lead(&self, session: Option<&str>) -> bool {
+        self.attach_external_lead_locked(session, true)
+    }
+
+    /// Count a subagent's tool call of the staking session as the lead's
+    /// presence: the lead sits in a foreground Agent call and is not idle.
+    /// Only while the lead is attached and `session` names the session that
+    /// staked it; it drains, attaches and re-attaches nothing. Returns
+    /// whether it counted.
+    pub fn note_external_presence(&self, session: Option<&str>) -> bool {
         let Some(session) = session.map(str::trim).filter(|session| !session.is_empty()) else {
             return false;
         };
-        let staked = {
-            let state = self.external_state();
-            state.idle_since_ms.is_some() && state.session_id.as_deref() == Some(session)
-        };
-        if !staked {
+        let mut state = self.external_state();
+        if state.since_ms.is_none() || state.session_id.as_deref() != Some(session) {
             return false;
         }
-        self.attach_external_lead_as(Some(session))
+        state.last_activity_ms = unix_ms();
+        true
     }
 
     /// Remember a helper process that made a tool call while this external
@@ -274,8 +350,10 @@ impl TeamRuntime {
         let was_attached = {
             let mut state = self.external_state();
             let was_attached = state.since_ms.take().is_some();
-            if was_attached {
-                // The hand-back clock starts (plan ee73bd2f decision 1).
+            // A real leave starts the hand-back clock (plan ee73bd2f decision
+            // 1). An idle-released lead still counts as present until its
+            // hold ends ([`TeamRuntime::end_idle_hold`]).
+            if was_attached && idle_at.is_none() {
                 state.lead_away_since_ms = Some(unix_ms());
             }
             state.idle_since_ms = idle_at.filter(|_| was_attached);
@@ -283,9 +361,8 @@ impl TeamRuntime {
             // They are newer than anything already held back.
             let unread = std::mem::take(&mut state.queue);
             state.undelivered.extend(unread);
-            while state.undelivered.len() > EXTERNAL_QUEUE_CAP {
-                state.undelivered.pop_front();
-            }
+            let records = self.records.try_lock().ok();
+            trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
             state.memory_search_since_plan_create = false;
             state.bug_search_since_plan_create = false;
             was_attached
@@ -314,22 +391,59 @@ impl TeamRuntime {
     /// has not read, and every notice produced until it attaches again, are
     /// held for it ([`TeamRuntime::push_external_notice`]) instead of going
     /// to the in-app lead, and its next attach (its waiter, a tool call, or
-    /// its own hook) hands them over in order. Otherwise as
-    /// [`TeamRuntime::leave_external_lead`]. Returns `true` when an external
-    /// lead was attached.
+    /// its own hook) hands them over in order. Until the hold ends it counts
+    /// as present: no hand-back clock starts and no agent worker goes back
+    /// ([`TeamRuntime::end_idle_hold`] ends it). Returns `true` when an
+    /// external lead was attached.
     pub async fn idle_release_external_lead(&self, at_ms: u64) -> bool {
         self.leave_external_lead_at(Some(at_ms)).await
     }
 
     async fn leave_external_lead_at(&self, idle_at: Option<u64>) -> bool {
         let was_attached = self.detach_external_lead_at(idle_at);
-        if was_attached {
-            self.ensure_agent_watch().await;
-            if let Err(error) = self.hand_back_agent_workers().await {
-                eprintln!("team: could not hand back agent workers after the lead left: {error}");
-            }
+        if was_attached && idle_at.is_none() {
+            self.run_hand_back_after_leave().await;
         }
         was_attached
+    }
+
+    async fn run_hand_back_after_leave(&self) {
+        self.ensure_agent_watch().await;
+        if let Err(error) = self.hand_back_agent_workers().await {
+            eprintln!("team: could not hand back agent workers after the lead left: {error}");
+        }
+    }
+
+    /// Whether an idle hold has lasted the hand-back grace
+    /// (`[routing] agent_hand_back_minutes`) as of `now_ms`: the lead has
+    /// not come back, so the sweep turns the hold into a real release.
+    pub fn idle_hold_expired(&self, now_ms: u64) -> bool {
+        let idle_since = self.external_state().idle_since_ms;
+        idle_since.is_some_and(|since| now_ms.saturating_sub(since) >= self.hand_back_grace_ms())
+    }
+
+    /// End an idle hold: the idle lead has really left (its hold expired, or
+    /// its session closed). Its claim is forgotten, the hand-back clock
+    /// counts from its idle release, and the hand-back check runs. The held
+    /// notices stay on the undelivered list; the caller gives them to the
+    /// in-app lead (`LeadRuntime::hand_held_notices_to_in_app_lead`).
+    /// Returns `true` when a lead was idle.
+    pub async fn end_idle_hold(&self) -> bool {
+        let was_idle = {
+            let mut state = self.external_state();
+            let idle_since = state.idle_since_ms.take();
+            state.session_id = None;
+            // The lead has been away since its idle release: at the hold's
+            // ceiling the hand-back grace has already passed.
+            if let Some(since) = idle_since.filter(|_| state.since_ms.is_none()) {
+                state.lead_away_since_ms = Some(since);
+            }
+            idle_since.is_some()
+        };
+        if was_idle {
+            self.run_hand_back_after_leave().await;
+        }
+        was_idle
     }
 
     /// The hand-back grace period in milliseconds, from `[routing]
@@ -656,30 +770,52 @@ impl TeamRuntime {
     /// attach hands them over in order; a real detach forgets the idle lead
     /// and gives them to the in-app lead (`LeadRuntime::release_external_lead`).
     pub fn push_external_notice(&self, text: String) -> bool {
+        self.push_external_notice_inner(text, true)
+    }
+
+    fn push_external_notice_inner(&self, text: String, hold_for_idle: bool) -> bool {
         {
             let mut state = self.external_state();
             if state.since_ms.is_none() {
-                if state.idle_since_ms.is_none() {
+                if !hold_for_idle || state.idle_since_ms.is_none() {
                     return false;
                 }
                 state.undelivered.push_back(text);
-                while state.undelivered.len() > EXTERNAL_QUEUE_CAP {
-                    state.undelivered.pop_front();
-                }
+                let records = self.records.try_lock().ok();
+                trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
                 return true;
             }
-            if state.queue.len() >= EXTERNAL_QUEUE_CAP {
-                state.queue.pop_front();
-            }
             state.queue.push_back(text);
+            let records = self.records.try_lock().ok();
+            trim_to_cap(&mut state, false, records.as_deref().map(Vec::as_slice));
         }
         self.external_wake.notify_waiters();
         true
     }
 
     /// Take every queued notice, oldest first.
+    /// [`TeamRuntime::push_external_notice`] for a request that needs a lead
+    /// now: an idle-released lead counts as absent, so this returns `false`
+    /// and the caller gives it to the in-app lead (the user's "Plan this").
+    pub fn push_attached_external_notice(&self, text: String) -> bool {
+        self.push_external_notice_inner(text, false)
+    }
+
+    /// A notice saying how many older ones were dropped over the cap leads.
     pub fn drain_external_notices(&self) -> Vec<String> {
-        self.external_state().queue.drain(..).collect()
+        let mut state = self.external_state();
+        let mut taken: Vec<String> = take_dropped_notice(&mut state).into_iter().collect();
+        taken.extend(state.queue.drain(..));
+        taken
+    }
+
+    /// Drop the queued notices whose worker has moved on (a stale tagged
+    /// notice), so they neither count against a hook's budget nor as held.
+    pub(crate) async fn prune_stale_external_notices(&self) {
+        let records = self.records.lock().await;
+        self.external_state()
+            .queue
+            .retain(|notice| notice_is_current(notice, &records));
     }
 
     /// Take queued notices, oldest first, while their text (with a `- `
@@ -690,7 +826,7 @@ impl TeamRuntime {
     pub fn drain_external_notices_within(&self, max_chars: usize) -> (Vec<String>, usize) {
         let mut state = self.external_state();
         let mut used = 0usize;
-        let mut taken = Vec::new();
+        let mut taken: Vec<String> = take_dropped_notice(&mut state).into_iter().collect();
         while let Some(front) = state.queue.front() {
             let cost = front.chars().count() + 3;
             if used + cost > max_chars {
@@ -711,14 +847,7 @@ impl TeamRuntime {
         let records = self.records.lock().await;
         notices
             .into_iter()
-            .filter(
-                |notice| match crate::mnemo2::notice_tag::TurnTag::parse(notice) {
-                    Some(tag) => records
-                        .iter()
-                        .any(|worker| worker.id == tag.worker_id && tag.still_current(worker)),
-                    None => true,
-                },
-            )
+            .filter(|notice| notice_is_current(notice, &records))
             .collect()
     }
 
@@ -741,9 +870,8 @@ impl TeamRuntime {
             for notice in notices.into_iter().rev() {
                 target.push_front(notice);
             }
-            while target.len() > EXTERNAL_QUEUE_CAP {
-                target.pop_front();
-            }
+            let records = self.records.try_lock().ok();
+            trim_to_cap(&mut state, !attached, records.as_deref().map(Vec::as_slice));
         }
         self.external_wake.notify_waiters();
     }
@@ -757,8 +885,12 @@ impl TeamRuntime {
 
     /// Take the notices an external lead never read and the in-app lead has
     /// not yet received, oldest first.
+    /// A notice saying how many older ones were dropped over the cap leads.
     pub fn take_undelivered_notices(&self) -> Vec<String> {
-        self.external_state().undelivered.drain(..).collect()
+        let mut state = self.external_state();
+        let mut taken: Vec<String> = take_dropped_notice(&mut state).into_iter().collect();
+        taken.extend(state.undelivered.drain(..));
+        taken
     }
 
     /// Put notices the in-app lead could not take back on the undelivered
@@ -768,9 +900,8 @@ impl TeamRuntime {
         for notice in notices.into_iter().rev() {
             state.undelivered.push_front(notice);
         }
-        while state.undelivered.len() > EXTERNAL_QUEUE_CAP {
-            state.undelivered.pop_front();
-        }
+        let records = self.records.try_lock().ok();
+        trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
     }
 
     /// Finish a Claude Code agent worker (`team_agent_done`): record its

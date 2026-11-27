@@ -148,7 +148,7 @@ describe("TopBar external lead badge", () => {
       externalLead: { attached: false, root: "C:/Mnemo", sinceMs: null, idleSinceMs: 2_000 },
     }));
     const shown = await screen.findByText("Lead: Claude Code (idle)");
-    expect(shown.closest("[title]")?.getAttribute("title")).toContain("worker notices go to the built-in lead");
+    expect(shown.closest("[title]")?.getAttribute("title")).toContain("Worker notices wait for its next call");
     expect(screen.queryByText("Lead: Claude Code (external)")).toBeNull();
 
     app.update((state) => ({

@@ -15,7 +15,9 @@ export interface ExternalOpenRequest {
 
 /**
  * An external lead attached to or detached from the project at `root`.
- * `idle` marks a detach for silence: it gets no notices but has not left.
+ * `idle` marks a release for silence: it has not left, and worker notices wait
+ * for its next call (after the hand-back grace, 30 minutes by default, they go
+ * to the built-in lead).
  */
 export interface ExternalLeadEvent {
   attached: boolean;

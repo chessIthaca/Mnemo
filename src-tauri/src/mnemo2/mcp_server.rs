@@ -32,9 +32,12 @@
 //! helper and releases the lead when no remembered helper remains; a detach
 //! without a valid id keeps the older helpers' behaviour and releases at once.
 //! Every release forgets all helper ids. An external lead that makes no call
-//! for 10 minutes is detached regardless of remembered helpers; whatever it
-//! never read goes to the in-app lead (see
-//! [`LeadRuntime::release_external_lead`]).
+//! for 10 minutes (and has no waiter) is released for silence regardless of
+//! remembered helpers: worker notices wait for its next call, waiter or
+//! hook, which hands them over in order. If it has not come back within
+//! `[routing] agent_hand_back_minutes` (30 by default) the release becomes
+//! real: what it never read goes to the in-app lead (see
+//! [`LeadRuntime::release_external_lead`]) and the agent hand-back runs.
 //!
 //! The protocol logic lives behind [`LeadHost`] so it runs without a Tauri
 //! app; [`AppLeadHost`] is the thin glue to the real window and state.
@@ -621,6 +624,15 @@ fn tools_revision(tools: &[Value]) -> String {
     hash.to_string()
 }
 
+/// The characters a SessionStart hook adds beside the summary and the
+/// notices (the waiter command and its sentence), kept out of the notices'
+/// budget.
+const SESSION_START_HOOK_TEXT: usize = 600;
+
+/// The least notice budget a SessionStart hook keeps, however long the
+/// summary is.
+const MIN_HOOK_NOTICE_CHARS: usize = 1000;
+
 /// `/lead/wait` reports this when the root names no open project.
 const WAIT_NO_PROJECT: &str = "no_project";
 
@@ -995,12 +1007,30 @@ impl Shared {
             );
         };
         let team = &target.team;
-        let peek = body.get("mode").and_then(Value::as_str) == Some("peek");
+        let mode = body.get("mode").and_then(Value::as_str);
+        let peek = mode == Some("peek");
         let session = body
             .get("session")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|session| !session.is_empty());
+        // A subagent's tool call in the lead's own session (a foreground
+        // Agent call): presence only. It keeps the attached lead from idling
+        // out and drains, attaches and re-attaches nothing.
+        if mode == Some("presence") {
+            let counted = team.note_external_presence(session);
+            return Response::json(
+                200,
+                &json!({
+                    "attached": counted,
+                    "notices": [],
+                    "active_workers": 0,
+                    "waiter_alive": false,
+                    "summary": "",
+                    "held": 0,
+                }),
+            );
+        }
         let attached = if team.external_lead_attached() {
             team.touch_external_lead();
             true
@@ -1042,6 +1072,18 @@ impl Shared {
         let (notices, held) = if peek {
             (team.current_notices(team.peek_external_notices()).await, 0)
         } else if let Some(max_chars) = max_chars {
+            // The summary, the knowledge map and the waiter line share the
+            // hook's limit with the notices (at least 1000 characters stay
+            // for them).
+            let max_chars = if session_start {
+                max_chars
+                    .saturating_sub(summary.chars().count() + SESSION_START_HOOK_TEXT)
+                    .max(MIN_HOOK_NOTICE_CHARS)
+            } else {
+                max_chars
+            };
+            // Stale notices neither take budget nor count as held.
+            team.prune_stale_external_notices().await;
             let (taken, held) = team.drain_external_notices_within(max_chars);
             (team.current_notices(taken).await, held)
         } else {
@@ -1222,7 +1264,7 @@ impl Shared {
                 return json!({ "released": false });
             }
         }
-        let was_idle = target.team.clear_external_lead_idle();
+        let was_idle = target.team.end_idle_hold().await;
         let released = target.lead.release_external_lead().await;
         if released || was_idle {
             self.host.lead_changed(false, Some(&target.root));
@@ -1263,6 +1305,14 @@ impl Shared {
             && lead.idle_release_external_lead(now_ms).await
         {
             self.host.lead_idle(lead.workspace_root());
+            return true;
+        }
+        // The idle lead did not come back within the hand-back grace: the
+        // hold becomes a real release. Its held notices go to the in-app
+        // lead once and the agent hand-back runs.
+        if team.idle_hold_expired(now_ms) && team.end_idle_hold().await {
+            lead.hand_held_notices_to_in_app_lead(&team).await;
+            self.host.lead_changed(false, Some(lead.workspace_root()));
             return true;
         }
         false
@@ -5415,6 +5465,212 @@ mod tests {
             !in_app_lead_saw(&fixture, &["while-released"]).await,
             "the in-app lead must not act on the external lead's notices"
         );
+        fixture.shutdown().await;
+    }
+
+    /// Stake a named lead with a waiter, hold one notice for it and release
+    /// it for silence at `now + 11 min`. Returns that release time.
+    async fn idle_lead_holding(fixture: &Fixture, notice: &str) -> u64 {
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture
+            .lead_post("/lead/wait", json!({ "root": root, "session": "sess-A", "timeout_s": 1 }))
+            .await;
+        let released = run_file::now_ms() + 11 * 60 * 1000;
+        assert!(fixture.server.sweep_idle(released).await, "the lead idles out");
+        assert!(team.push_external_notice(notice.to_string()), "held for the idle lead");
+        released
+    }
+
+    /// The held notices come back through the lead's own hook drain, once.
+    #[tokio::test]
+    async fn held_notices_reach_the_lead_through_its_own_hook() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        idle_lead_holding(&fixture, "held-for-hook").await;
+        let other = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "session": "sess-B" }))
+            .await;
+        assert_eq!(other["notices"], json!([]), "another session gets nothing: {other}");
+        let own = fixture
+            .lead_post(
+                "/lead/notices",
+                json!({ "root": root, "mode": "drain", "session": "sess-A", "max_chars": 8000 }),
+            )
+            .await;
+        assert_eq!(own["attached"], true, "{own}");
+        assert_eq!(own["notices"], json!(["held-for-hook"]));
+        let again = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "session": "sess-A" }))
+            .await;
+        assert_eq!(again["notices"], json!([]), "exactly once");
+        fixture.shutdown().await;
+    }
+
+    /// The held notices come back on the next Mnemo tool call, once.
+    #[tokio::test]
+    async fn held_notices_reach_the_lead_through_a_tool_call() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        idle_lead_holding(&fixture, "held-for-tool").await;
+        let reply = fixture.call("team_status", json!({})).await;
+        assert!(team.external_lead_attached());
+        let text = reply.to_string();
+        assert!(text.contains("Since your last call:"), "{text}");
+        assert_eq!(text.matches("held-for-tool").count(), 1, "{text}");
+        let reply = fixture.call("team_status", json!({})).await;
+        assert!(!reply.to_string().contains("held-for-tool"), "exactly once");
+        fixture.shutdown().await;
+    }
+
+    /// A lead that does not come back within the hand-back grace (30 min)
+    /// is really released: its held notices go to the in-app lead once.
+    #[tokio::test]
+    async fn an_idle_hold_ends_at_the_grace_and_the_in_app_lead_gets_the_notices() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        let released = idle_lead_holding(&fixture, "held-past-the-grace").await;
+        assert!(
+            !fixture.server.sweep_idle(released + 29 * 60 * 1000).await,
+            "still held inside the grace"
+        );
+        assert!(team.external_lead_idle_since_ms().is_some());
+        assert!(fixture.server.sweep_idle(released + 30 * 60 * 1000).await, "the hold ends");
+        assert_eq!(team.external_lead_idle_since_ms(), None);
+        assert!(
+            in_app_lead_saw(&fixture, &["held-past-the-grace"]).await,
+            "the in-app lead gets the held notice"
+        );
+        assert!(team.take_undelivered_notices().is_empty());
+        assert_eq!(fixture.host.changes(), vec![true, false, false], "the UI drops the idle lead");
+        assert!(!fixture.server.sweep_idle(released + 31 * 60 * 1000).await, "once");
+        // The claim is gone: the session's hook brings nothing back.
+        let hook = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "session": "sess-A" }))
+            .await;
+        assert_eq!(hook["attached"], false, "{hook}");
+        assert!(!team.push_external_notice("later".into()), "nobody is held for now");
+        fixture.shutdown().await;
+    }
+
+    /// A subagent's tool call in the staking session keeps the attached lead
+    /// from idling out; one from any other session, or none, does nothing,
+    /// and presence never re-attaches an idle lead.
+    #[tokio::test]
+    async fn a_subagent_presence_ping_counts_only_for_the_staking_session() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture
+            .lead_post("/lead/wait", json!({ "root": root, "session": "sess-A", "timeout_s": 1 }))
+            .await;
+        assert!(team.push_external_notice("not for presence".into()));
+        let idle = 10 * 60 * 1000;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Silent since before `mark`: idle at `mark + idle - 1` unless
+        // something counts as presence after it.
+        let mark = run_file::now_ms();
+        let later = mark + idle - 1;
+        for body in [
+            json!({ "root": root, "mode": "presence", "session": "sess-B" }),
+            json!({ "root": root, "mode": "presence" }),
+        ] {
+            let reply = fixture.lead_post("/lead/notices", body).await;
+            assert_eq!(reply["attached"], false, "{reply}");
+        }
+        assert!(team.external_idle_expired(later, idle), "another session is no presence");
+        let reply = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "presence", "session": "sess-A" }))
+            .await;
+        assert_eq!(reply["attached"], true, "{reply}");
+        assert_eq!(reply["notices"], json!([]), "presence drains nothing");
+        assert!(
+            !team.external_idle_expired(later, idle),
+            "the staking session's subagent counts as presence"
+        );
+        assert_eq!(team.peek_external_notices(), vec!["not for presence"]);
+        // Released, the presence ping does not bring it back.
+        assert!(fixture.server.sweep_idle(run_file::now_ms() + 2 * idle).await);
+        let reply = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "presence", "session": "sess-A" }))
+            .await;
+        assert_eq!(reply["attached"], false, "{reply}");
+        assert!(!team.external_lead_attached());
+        fixture.shutdown().await;
+    }
+
+    /// Over the cap, stale notices go first; any current one dropped is
+    /// counted and the lead is told once, first.
+    #[tokio::test]
+    async fn a_full_notice_list_drops_stale_first_and_tells_the_lead() {
+        use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
+
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        fixture.attach().await;
+        // A tagged notice for a worker that does not exist is stale.
+        let stale = format!("{TEAM_NOTICE_PREFIX} worker_id=gone0001 turn=1.1 state=finished\nstale");
+        assert!(team.push_external_notice(stale));
+        for index in 0..256 {
+            assert!(team.push_external_notice(format!("n{index}")));
+        }
+        let drained = team.drain_external_notices();
+        assert_eq!(drained.len(), 256, "only the stale one went");
+        assert_eq!(drained[0], "n0");
+        for index in 0..258 {
+            assert!(team.push_external_notice(format!("m{index}")));
+        }
+        let drained = team.drain_external_notices();
+        assert_eq!(
+            drained[0],
+            format!("{TEAM_NOTICE_PREFIX}\n2 older Mnemo notices were dropped; call team_status.")
+        );
+        assert_eq!(drained[1], "m2");
+        assert_eq!(drained.len(), 257);
+        assert!(
+            !team.drain_external_notices().iter().any(|n| n.contains("dropped")),
+            "told once"
+        );
+        fixture.shutdown().await;
+    }
+
+    /// Stale notices take no budget and are not counted as held; a
+    /// SessionStart budget leaves room for the summary.
+    #[tokio::test]
+    async fn a_hook_budget_ignores_stale_notices_and_makes_room_for_the_summary() {
+        use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
+
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture.attach().await;
+        let stale = format!(
+            "{TEAM_NOTICE_PREFIX} worker_id=gone0001 turn=1.1 state=finished\n{}",
+            "s".repeat(7_900)
+        );
+        assert!(team.push_external_notice(stale));
+        assert!(team.push_external_notice("fresh".into()));
+        let hook = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "max_chars": 8000 }))
+            .await;
+        assert_eq!(hook["notices"], json!(["fresh"]));
+        assert_eq!(hook["held"], 0, "a stale notice is not held");
+
+        let long = "l".repeat(7_500);
+        assert!(team.push_external_notice(long.clone()));
+        let start = fixture
+            .lead_post(
+                "/lead/notices",
+                json!({ "root": root, "mode": "drain", "session_start": true, "max_chars": 8000 }),
+            )
+            .await;
+        assert_eq!(start["notices"], json!([]), "the summary and waiter text take room");
+        assert_eq!(start["held"], 1);
+        let hook = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "max_chars": 8000 }))
+            .await;
+        assert_eq!(hook["notices"], json!([long]), "a PostToolUse drain has the full budget");
         fixture.shutdown().await;
     }
 

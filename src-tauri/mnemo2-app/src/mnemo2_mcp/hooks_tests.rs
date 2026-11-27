@@ -340,14 +340,32 @@ fn a_subagents_tool_calls_leave_the_leads_notices_alone() {
     let subagent = hook_stdin(&sandbox.deep, json!({ "agent_id": "agent-7f3a", "agent_type": "Explore" }));
     assert!(notices(&env, NoticesMode::Drain, &subagent).is_none());
     assert!(notices(&env, NoticesMode::StopCheck, &subagent).is_none());
-    assert!(server.requests().is_empty(), "a subagent hook must not even ask the server");
+    // Only the PostToolUse one says the lead's session is still there:
+    // presence, never a drain, a re-attach or a stop check.
+    let sent = server.requests_to("/lead/notices");
+    assert_eq!(sent.len(), 1, "one presence ping and nothing else");
+    assert_eq!(
+        sent[0].json(),
+        json!({ "root": sandbox.project_str(), "mode": "presence", "session": "s-1" })
+    );
 
     // The same hook for the lead itself (no agent_id, or an empty one) drains.
     for extra in [json!({}), json!({ "agent_id": "" }), json!({ "agent_id": "  " }), json!({ "agent_id": null })] {
         let output = notices(&env, NoticesMode::Drain, &hook_stdin(&sandbox.deep, extra.clone()));
         assert!(output.is_some(), "{extra}");
     }
-    assert_eq!(server.requests_to("/lead/notices").len(), 4);
+    assert_eq!(server.requests_to("/lead/notices").len(), 5);
+}
+
+/// A subagent hook that names no session cannot prove it is the lead's: it
+/// sends nothing at all.
+#[test]
+fn a_subagent_hook_without_a_session_sends_no_presence() {
+    let sandbox = Sandbox::new();
+    let server = server_with(&sandbox, "/lead/notices", notices_reply(true, &["n"], 2, false, ""));
+    let stdin = json!({ "cwd": sandbox.deep.to_string_lossy(), "agent_id": "agent-1" }).to_string();
+    assert!(notices(&sandbox.env(), NoticesMode::Drain, &stdin).is_none());
+    assert!(server.requests().is_empty());
 }
 
 #[test]

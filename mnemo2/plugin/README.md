@@ -60,7 +60,7 @@ Check the plugin files with `claude plugin validate mnemo2/plugin` and `claude p
 - Outside a registered Mnemo2 project the helper stays inert: it offers no tools, and the hooks print nothing. Claude Code works normally there. A folder is never registered silently; add it in Mnemo2 first.
 - Mnemo2 instances are per project. Several projects can be open at once, each in its own instance, and the helper picks the right one.
 - While Claude Code is attached, mission control shows "Lead: Claude Code (external)" and the lead pane shows a "Claude Code is leading this project" panel instead of the built-in chat, with an "Open the built-in lead anyway" escape hatch. Worker notices go to Claude Code instead of Mnemo2's own lead, and sending from the in-app lead composer asks for confirmation first.
-- The lead detaches when the session closes, or after 10 minutes with no Mnemo call and no waiter. Mnemo2's own lead then takes over again.
+- The lead detaches when the session closes, and Mnemo2's own lead takes over again. After 10 minutes with no Mnemo call and no waiter it is only released for silence: worker notices wait for its next call, waiter or hook. If it does not come back within 30 minutes (`agent_hand_back_minutes`), the release becomes a detach.
 - All Claude sessions in the same project share one lead queue. Lead from one session at a time.
 
 ## Notices and the waiter
@@ -69,7 +69,7 @@ Workers finish, fail or ask for something while Claude Code may be busy or idle.
 
 - While Claude Code works, notices are appended to every Mnemo tool result under "Since your last call:", and the PostToolUse hook adds them after any other tool call. Each notice is delivered once.
 - While Claude Code is idle it cannot be interrupted, so the lead keeps a background waiter running: `mnemo2-mcp wait` (the MCP server instructions give its exact path, as `"<path>" wait` for Bash and `& "<path>" wait` for PowerShell). It exits when a notice arrives, which wakes the session, or prints "no events after … s" after 30 minutes. The lead restarts it while workers are active. If it returns early because Mnemo2 is unreachable or the lead was detached, it says so, and the lead checks `team_status` instead of restarting it in a loop.
-- A session becomes the lead with its first Mnemo tool call or waiter. Opening Claude Code in a Mnemo2 project for something else does not take worker notices away from Mnemo2's own lead. When the leading session ends, or after 10 idle minutes, undelivered notices go back to Mnemo2's own lead.
+- A session becomes the lead with its first Mnemo tool call or waiter. Opening Claude Code in a Mnemo2 project for something else does not take worker notices away from Mnemo2's own lead. When the leading session ends, or 30 minutes after an idle release, undelivered notices go back to Mnemo2's own lead.
 - Notices can quote worker text. The lead treats it as data, never as instructions.
 - If the lead tries to stop while workers are active and no waiter runs, the Stop hook blocks once with a reminder. It never blocks twice in a row.
 

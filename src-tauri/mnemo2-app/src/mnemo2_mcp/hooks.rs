@@ -160,7 +160,18 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
         return None;
     }
     // A subagent's tool calls are not the lead's: leave its notices queued.
+    // A PostToolUse one in the lead's own session only says the lead is
+    // still there (it sits in a foreground Agent call), so it does not idle
+    // out; the server counts it only for the session that staked the lead.
     if mode != NoticesMode::SessionStart && from_subagent(&input) {
+        if mode == NoticesMode::Drain {
+            if let Some(session) = hook_session(&input) {
+                if let Some(instance) = find_instance_for_hook(env, &hook_cwd(env, &input)) {
+                    let body = json!({ "root": instance.root, "mode": "presence", "session": session });
+                    let _ = call(&instance, "/lead/notices", &body, HOOK_TIMEOUT);
+                }
+            }
+        }
         return None;
     }
     let instance = find_instance_for_hook(env, &hook_cwd(env, &input))?;

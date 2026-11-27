@@ -1131,14 +1131,23 @@ impl LeadRuntime {
         // agent workers go back to Mnemo right away, so their notices travel
         // with the held ones.
         let was_attached = team.leave_external_lead().await;
+        self.hand_held_notices_to_in_app_lead(&team).await;
+        was_attached
+    }
+
+    /// Give the in-app lead the notices held on the team's undelivered list
+    /// (one message). If it cannot take them they stay there (logged).
+    /// Detaches nothing: the idle hold's end calls this alone, so a lead that
+    /// re-attached meanwhile (and took the held notices) is left alone.
+    pub(crate) async fn hand_held_notices_to_in_app_lead(&self, team: &Arc<TeamRuntime>) {
         let held = team.current_notices(team.take_undelivered_notices()).await;
         if held.is_empty() {
-            return was_attached;
+            return;
         }
         let session_id = self.live.lock().await.as_ref().map(|live| live.session.id());
         let delivered = match session_id {
             Some(session_id) => {
-                send_to_in_app_lead(&self.engine, session_id, &team, held.join("\n\n")).await
+                send_to_in_app_lead(&self.engine, session_id, team, held.join("\n\n")).await
             }
             None => false,
         };
@@ -1149,7 +1158,6 @@ impl LeadRuntime {
             );
             team.restore_undelivered_notices(held);
         }
-        was_attached
     }
 
     /// Release an external lead that has been silent too long, marking it

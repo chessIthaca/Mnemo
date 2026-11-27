@@ -110,6 +110,10 @@ pub trait HubServices: Send + Sync + 'static {
     /// The hub's shared memory store, or `None` while it is unavailable.
     fn memory(&self) -> Option<Arc<dyn MemoryStoreTrait>>;
     /// The catalog the node mirrors for its model routing.
+    ///
+    /// The hub calls this under its catalog-send ordering lock (never under
+    /// the live-link map lock), so a slow read delays only other catalog
+    /// sends, not node calls.
     fn catalog(&self) -> ModelCatalog;
 }
 
@@ -233,6 +237,10 @@ struct HubState {
     llm: Arc<LlmHandler>,
     memory: Arc<MemoryHandler>,
     live: StdMutex<HashMap<String, LiveNode>>,
+    /// Orders catalog sends: `push_catalog` and `attach` hold it across their
+    /// catalog read and the sends (or the insert) it feeds, so a catalog read
+    /// earlier is never sent after one read later. Always taken before `live`.
+    catalog_send: StdMutex<()>,
     /// The per-connection tasks, so a shutdown aborts the ones parked on a
     /// link instead of leaving them to notice the socket went away.
     connections: StdMutex<Vec<JoinHandle<()>>>,
@@ -276,6 +284,7 @@ impl HubServer {
             llm: LlmHandler::new(adapter.clone()),
             memory: MemoryHandler::new(adapter),
             live: StdMutex::new(HashMap::new()),
+            catalog_send: StdMutex::new(()),
             connections: StdMutex::new(Vec::new()),
             followers: StdMutex::new(Vec::new()),
             changed,
@@ -343,15 +352,27 @@ impl HubServer {
     /// Push the current model catalog to every attached node. The hub also
     /// pushes it automatically whenever a link attaches.
     pub fn push_catalog(&self) {
+        // Hold the catalog-send lock across the read and the sends, as
+        // `attach` does: catalog reads and their sends then happen in one
+        // order, so a slower push can never deliver an older catalog after a
+        // newer push or attach did. The live map is only snapshotted, so a
+        // slow catalog read never blocks node calls.
+        let _ordered = self
+            .state
+            .catalog_send
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let payload = json!({ "catalog": self.state.services.catalog() });
-        for node in self
+        let links: Vec<Link> = self
             .state
             .live
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .values()
-        {
-            node.link.notify(CATALOG_CHANGED, payload.clone());
+            .map(|node| node.link.clone())
+            .collect();
+        for link in links {
+            link.notify(CATALOG_CHANGED, payload.clone());
         }
     }
 
@@ -961,10 +982,19 @@ async fn serve_connection(state: Arc<HubState>, stream: TcpStream) -> Result<(),
 /// closing the link) while the hub is shutting down.
 fn attach(state: &Arc<HubState>, node_id: &str, link: Link) -> Option<u64> {
     state.llm.sweep();
-    let payload = json!({ "catalog": state.services.catalog() });
     let adapter = Arc::new(ServicesAdapter(state.services.clone()));
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let previous = {
+        // Hold the catalog-send lock across the catalog read and the insert,
+        // as `push_catalog` does: a push either runs before this (and this
+        // read already sees its catalog) or after the insert (and reaches
+        // this link), never in between. The read runs before `live` is
+        // taken, so a slow catalog read never blocks node calls.
+        let _ordered = state
+            .catalog_send
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let payload = json!({ "catalog": state.services.catalog() });
         let mut live = state
             .live
             .lock()
@@ -1252,6 +1282,309 @@ mod tests {
             "the node must be asked to start at 6"
         );
         drop(rx);
+        server.shutdown().await;
+    }
+
+    /// Services whose catalog changes, and is pushed, right after the first
+    /// read once armed: the interleaving of a config change landing while a
+    /// node attaches.
+    struct RacingServices {
+        catalog: StdMutex<ModelCatalog>,
+        next: ModelCatalog,
+        armed: std::sync::atomic::AtomicBool,
+        server: std::sync::OnceLock<std::sync::Weak<HubServer>>,
+        pusher: StdMutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    #[async_trait]
+    impl HubServices for RacingServices {
+        fn model_client(&self, _model: &ModelRef) -> Option<Arc<dyn LlmClient>> {
+            None
+        }
+
+        fn memory(&self) -> Option<Arc<dyn MemoryStoreTrait>> {
+            None
+        }
+
+        fn catalog(&self) -> ModelCatalog {
+            let current = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            if self.armed.swap(false, Ordering::SeqCst) {
+                *self
+                    .catalog
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = self.next.clone();
+                let server = self
+                    .server
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("the hub is running");
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let pusher = std::thread::spawn(move || {
+                    server.push_catalog();
+                    let _ = done_tx.send(());
+                });
+                // A push nothing holds back finishes within this bound, before
+                // this read's caller goes on (the old, unordered attach). A
+                // push ordered behind this attach blocks on `catalog_send`
+                // until the attach has inserted the link, so nothing can
+                // signal it and the bound runs out; it cannot be shorter
+                // without giving an unordered push less room to finish.
+                let _ = done_rx.recv_timeout(Duration::from_secs(1));
+                *self
+                    .pusher
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(pusher);
+            }
+            current
+        }
+    }
+
+    /// A node-side handler that publishes the revisions of every catalog note,
+    /// in arrival order.
+    struct CatalogRecorder(
+        watch::Sender<Vec<String>>,
+        /// Also told each revision, for a blocking waiter.
+        Option<StdMutex<std::sync::mpsc::Sender<String>>>,
+    );
+
+    #[async_trait]
+    impl LinkHandler for CatalogRecorder {
+        async fn request(
+            &self,
+            method: &str,
+            _params: Value,
+            _out: StreamTx,
+        ) -> Result<Value, RemoteError> {
+            match method {
+                SESSION_LIST => Ok(json!({ "sessions": [], "last_seq": 0 })),
+                other => Err(RemoteError::unknown_method(other)),
+            }
+        }
+
+        fn note(&self, method: &str, params: Value) {
+            if method == CATALOG_CHANGED {
+                let revision = params
+                    .pointer("/catalog/revision")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(delivered) = self.1.as_ref() {
+                    let _ = delivered
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .send(revision.clone());
+                }
+                self.0.send_modify(|seen| seen.push(revision));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_during_attach_reaches_the_node() {
+        let root = scratch("push-during-attach");
+        let current = ModelCatalog::from_config(&Config::default(), "current".into());
+        let next = ModelCatalog::from_config(&Config::default(), "next".into());
+        let services = Arc::new(RacingServices {
+            catalog: StdMutex::new(current),
+            next: next.clone(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            server: std::sync::OnceLock::new(),
+            pusher: StdMutex::new(None),
+        });
+        let server = Arc::new(
+            HubServer::start(
+                HubOptions {
+                    bind: "127.0.0.1:0".parse().expect("loopback"),
+                    state_dir: root.join("hub"),
+                },
+                services.clone(),
+            )
+            .expect("hub start"),
+        );
+        let _ = services.server.set(Arc::downgrade(&server));
+        let code = server.pairing().issue_code("racing node");
+        let identity = pair_tcp(&server.local_addr().to_string(), &code.code, "racing node")
+            .await
+            .expect("pair");
+        // The attach's catalog read is the next one: the config changes and
+        // the hub pushes right after it.
+        services.armed.store(true, Ordering::SeqCst);
+        let (seen_tx, mut seen) = watch::channel(Vec::new());
+        let _link = dial(&identity, Arc::new(CatalogRecorder(seen_tx, None)))
+            .await
+            .expect("the node dials");
+        let reached = tokio::time::timeout(
+            Duration::from_secs(10),
+            seen.wait_for(|seen| seen.last() == Some(&next.revision)),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        assert!(
+            reached,
+            "a catalog pushed during the attach must reach the node; it holds {:?}",
+            *seen.borrow()
+        );
+        let pusher = services
+            .pusher
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(pusher) = pusher {
+            pusher.join().expect("the push thread joins");
+        }
+        let server = Arc::try_unwrap(server).ok().expect("the only hub handle");
+        server.shutdown().await;
+    }
+
+    /// Services whose next two catalog reads, once armed, race: the first
+    /// returns `first` but is slow (it waits, up to a bound, until the node
+    /// has received `second`), the second returns `second` at once.
+    struct SlowFirstReadServices {
+        base: ModelCatalog,
+        first: ModelCatalog,
+        second: ModelCatalog,
+        armed: std::sync::atomic::AtomicU32,
+        /// Signalled when the slow first read starts.
+        first_started: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+        /// Every revision the node received, in order.
+        delivered: StdMutex<std::sync::mpsc::Receiver<String>>,
+    }
+
+    #[async_trait]
+    impl HubServices for SlowFirstReadServices {
+        fn model_client(&self, _model: &ModelRef) -> Option<Arc<dyn LlmClient>> {
+            None
+        }
+
+        fn memory(&self) -> Option<Arc<dyn MemoryStoreTrait>> {
+            None
+        }
+
+        fn catalog(&self) -> ModelCatalog {
+            let step = self
+                .armed
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+            match step {
+                // The first of the two armed reads: slow.
+                Ok(2) => {
+                    if let Some(started) = self
+                        .first_started
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .take()
+                    {
+                        let _ = started.send(());
+                    }
+                    // An unordered second push reads and sends while this
+                    // read still runs, so the node gets `second` first; an
+                    // ordered one waits for this push to finish, so the node
+                    // cannot get it and the bound runs out.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    let delivered = self
+                        .delivered
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+                        match delivered.recv_timeout(left) {
+                            Ok(revision) if revision == self.second.revision => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    self.first.clone()
+                }
+                Ok(1) => self.second.clone(),
+                _ => self.base.clone(),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_pushes_deliver_catalogs_in_read_order() {
+        let root = scratch("racing-pushes");
+        let base = ModelCatalog::from_config(&Config::default(), "base".into());
+        let first = ModelCatalog::from_config(&Config::default(), "first".into());
+        let second = ModelCatalog::from_config(&Config::default(), "second".into());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        let services = Arc::new(SlowFirstReadServices {
+            base: base.clone(),
+            first: first.clone(),
+            second: second.clone(),
+            armed: std::sync::atomic::AtomicU32::new(0),
+            first_started: StdMutex::new(Some(started_tx)),
+            delivered: StdMutex::new(delivered_rx),
+        });
+        let server = Arc::new(
+            HubServer::start(
+                HubOptions {
+                    bind: "127.0.0.1:0".parse().expect("loopback"),
+                    state_dir: root.join("hub"),
+                },
+                services.clone(),
+            )
+            .expect("hub start"),
+        );
+        let code = server.pairing().issue_code("pushed node");
+        let identity = pair_tcp(&server.local_addr().to_string(), &code.code, "pushed node")
+            .await
+            .expect("pair");
+        let (seen_tx, mut seen) = watch::channel(Vec::new());
+        let _link = dial(
+            &identity,
+            Arc::new(CatalogRecorder(seen_tx, Some(StdMutex::new(delivered_tx)))),
+        )
+        .await
+        .expect("the node dials");
+        assert!(
+            server
+                .wait_connected(&identity.node_id, Duration::from_secs(10))
+                .await,
+            "the node should attach"
+        );
+        tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|seen| !seen.is_empty()))
+            .await
+            .expect("the attach catalog arrives")
+            .expect("the recorder is alive");
+        // Two pushes: the first reads `first` slowly, the second starts while
+        // that read runs and reads `second`.
+        services.armed.store(2, Ordering::SeqCst);
+        let first_push = {
+            let server = server.clone();
+            std::thread::spawn(move || server.push_catalog())
+        };
+        tokio::task::spawn_blocking(move || {
+            started_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the first push starts reading")
+        })
+        .await
+        .expect("the wait joins");
+        let second_push = {
+            let server = server.clone();
+            std::thread::spawn(move || server.push_catalog())
+        };
+        tokio::task::spawn_blocking(move || {
+            first_push.join().expect("the first push joins");
+            second_push.join().expect("the second push joins");
+        })
+        .await
+        .expect("the pushes join");
+        let settled = tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|seen| seen.len() >= 3))
+            .await
+            .is_ok_and(|waited| waited.is_ok());
+        let seen_now = seen.borrow().clone();
+        assert!(settled, "both pushes should reach the node; it saw {seen_now:?}");
+        assert_eq!(
+            seen_now,
+            vec![base.revision, first.revision, second.revision],
+            "the node must receive the catalogs in the order the hub read them"
+        );
+        let server = Arc::try_unwrap(server).ok().expect("the only hub handle");
         server.shutdown().await;
     }
 

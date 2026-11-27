@@ -203,6 +203,58 @@ pub(super) fn last_handback_message_of(path: &Path) -> Option<String> {
     last_handback_message(&read_tail(path, len)?)
 }
 
+/// What Claude Code's answer to a background command start begins with.
+const BACKGROUND_STARTED: &str = "running in background with ID: ";
+
+/// The id of the background command this record started: the `tool_result`
+/// of a `Bash` or `PowerShell` call with `run_in_background` says the command
+/// runs in the background with an id. `None` for any other record.
+pub(super) fn background_start_id(record: &Value) -> Option<String> {
+    let blocks = record.get("message")?.get("content")?.as_array()?;
+    blocks.iter().find_map(|block| {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            return None;
+        }
+        let text = result_text(block.get("content"));
+        let found = text.find(BACKGROUND_STARTED)? + BACKGROUND_STARTED.len();
+        let id: String = text[found..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        (!id.is_empty()).then_some(id)
+    })
+}
+
+/// The ids of the background commands this record says ended: a task
+/// notification (`<task-id>id</task-id>`) that Claude Code writes into the
+/// agent's transcript when one finishes. Empty for any other record.
+pub(super) fn background_ended_ids(record: &Value) -> Vec<String> {
+    let text = match record.get("message").and_then(|m| m.get("content")) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return Vec::new(),
+    };
+    let mut ids = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(open) = rest.find("<task-id>") {
+        rest = &rest[open + "<task-id>".len()..];
+        let Some(close) = rest.find("</task-id>") else {
+            break;
+        };
+        let id = rest[..close].trim();
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            ids.push(id.to_string());
+        }
+        rest = &rest[close..];
+    }
+    ids
+}
+
 /// Read the tail of a transcript file as text, dropping a cut first line.
 fn read_tail(path: &Path, len: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -313,6 +365,23 @@ not json at all
         );
         assert_eq!(last_handback_message(&jsonl).as_deref(), Some("Final report."));
         assert_eq!(last_handback_message(&handback("h3", "  ")), None);
+    }
+
+    #[test]
+    fn a_background_command_is_tracked_by_its_id() {
+        let started = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b8hmax7lr. Output is being written to: C:\\tasks\\b8hmax7lr.output."}]}}"#;
+        let record: Value = serde_json::from_str(started).expect("a record");
+        assert_eq!(background_start_id(&record).as_deref(), Some("b8hmax7lr"));
+        assert!(background_ended_ids(&record).is_empty());
+        let notice = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n<task-notification>\n<task-id>b8hmax7lr</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+        let record: Value = serde_json::from_str(notice).expect("a record");
+        assert_eq!(background_ended_ids(&record), vec!["b8hmax7lr".to_string()]);
+        assert_eq!(background_start_id(&record), None);
+        // An ordinary tool result and a plain user turn start and end nothing.
+        let plain = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}"#;
+        let record: Value = serde_json::from_str(plain).expect("a record");
+        assert_eq!(background_start_id(&record), None);
+        assert!(background_ended_ids(&record).is_empty());
     }
 
     #[test]

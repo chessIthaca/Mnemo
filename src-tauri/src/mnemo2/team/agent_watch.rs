@@ -14,8 +14,10 @@
 //! its message is the run's report. The `finished` flag of the
 //! `agent-<id>.meta.json` beside it is also set while the agent only waits on
 //! its own background work, so it ends a run without a hand-back only after
-//! the stall window of silence. A watcher task turns silence and the end into
-//! one notice each.
+//! the stall window of silence — and only when no background command it
+//! started is still pending: a task notification in the transcript ends one,
+//! and one pending past [`BACKGROUND_CAP_MS`] no longer holds the fallback
+//! back. A watcher task turns silence and the end into one notice each.
 //!
 //! The transcript is read incrementally: each worker keeps the byte offset
 //! after its last complete line, so a long transcript is never parsed twice.
@@ -57,6 +59,11 @@ use super::{BoardSignal, TeamRuntime};
 /// How long a transcript may stay unchanged before the agent counts as
 /// stalled. Fixed: there is no setting.
 pub(super) const STALL_MS: u128 = 10 * 60 * 1000;
+
+/// How long a background command an agent started may stay unreported before
+/// it stops holding the silence fallback back: a lost task notification must
+/// not keep a worker working forever. Fixed: there is no setting.
+pub(super) const BACKGROUND_CAP_MS: u128 = 2 * 60 * 60 * 1000;
 
 /// How often the watcher looks.
 const WATCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -139,6 +146,11 @@ pub(super) struct Observed {
     /// The byte offset just past the last line that handed the agent's report
     /// back (a `SubagentHandback` call): the run it lies in has ended.
     handback_at: Option<u64>,
+    /// Background commands the agent started and that have not reported back
+    /// yet: each id with the byte offset just past the record that started it.
+    /// Claude Code flags a waiting agent finished, so these hold the silence
+    /// fallback back, for up to [`BACKGROUND_CAP_MS`].
+    pending_background: Vec<(String, u64)>,
 }
 
 /// An agent run Mnemo finished itself, as the completed record shows it:
@@ -518,6 +530,14 @@ fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
     if agent_log::handback_message(&value).is_some() {
         observed.handback_at = Some(end);
     }
+    // A background command the agent started of its own: its task
+    // notification, when it comes, is what lets the silence fallback apply.
+    if let Some(id) = agent_log::background_start_id(&value) {
+        observed.pending_background.push((id, end));
+    }
+    for id in agent_log::background_ended_ids(&value) {
+        observed.pending_background.retain(|(pending, _)| *pending != id);
+    }
     let Some(message) = value.get("message") else {
         return;
     };
@@ -629,6 +649,15 @@ impl Observed {
         self.skipping = false;
         self.fingerprint = None;
         self.handback_at = None;
+        self.pending_background.clear();
+    }
+
+    /// Whether a background command the current run started has not reported
+    /// back yet: the agent is waiting on its own work, not finished.
+    fn waiting_on_background(&self) -> bool {
+        self.pending_background
+            .iter()
+            .any(|(_, at)| self.run_floor.is_none_or(|floor| *at > floor))
     }
 
     /// Whether the agent handed its report back in the current run: after
@@ -790,8 +819,14 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
     // work, so the flag alone ends a run only once the transcript grew in
     // this run and then stayed silent for the stall window.
     let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
-    let finished = observed.handed_back() || (meta_done && grown && silent);
-    let stalled = running && !finished && silent;
+    // An agent that waits on a background command it started writes nothing
+    // while it waits, and Claude Code flags it finished all the same: those
+    // commands hold the silence fallback and the stall notice back, up to
+    // [`BACKGROUND_CAP_MS`], which a lost notification cannot outlast.
+    let waiting =
+        observed.waiting_on_background() && now.saturating_sub(last) < BACKGROUND_CAP_MS;
+    let finished = observed.handed_back() || (meta_done && grown && silent && !waiting);
+    let stalled = running && !finished && silent && !waiting;
     Some(Looked {
         view: AgentView {
             id: agent_id,

@@ -2204,10 +2204,72 @@ mod tests {
     #[test]
     fn prepare_edit_identical_strings_error() {
         // The in-splice guard still rejects direct prepare_edit calls (the
-        // approval-preview path bypasses execute's early no-op check).
+        // approval-preview path bypasses execute's early no-op check). The
+        // reason must be the identical-strings one, not just ANY rejection.
         let args = lit_args("a.txt", "same", "same", false);
-        let result = prepare_edit(&args, "same content");
-        assert!(result.is_err());
+        let err = match prepare_edit(&args, "same content") {
+            Ok(_) => panic!("identical strings must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("identical"), "msg: {err}");
+    }
+
+    /// Review B (test-quality) §2 row 3: the six rejection paths of
+    /// `prepare_edit` each serve a DIFFERENT recovery reason to the agent, so
+    /// this table pairs every rejection with the phrase its message must carry.
+    /// An `is_err()`-only check cannot tell one guard from another — a wrong
+    /// reason is a product defect the test would not catch.
+    #[test]
+    fn edit_rejections_carry_their_recovery_reason() {
+        // (case, args, content, phrase the agent's error must contain)
+        let cases: Vec<(&str, FileEditArgs, &str, &str)> = vec![
+            (
+                "line-range start past the last line",
+                line_args("a.txt", 5, 6, "X"),
+                "a\nb\nc\n",
+                "past the end of the file",
+            ),
+            (
+                "line-range on an empty file",
+                line_args("a.txt", 1, 1, "X"),
+                "",
+                "file is empty",
+            ),
+            (
+                "line-range replacement equals the replaced lines",
+                line_args("a.txt", 2, 2, "b"),
+                "a\nb\nc\n",
+                "produced no change",
+            ),
+            (
+                "regex pattern matches nothing",
+                re_args("a.txt", r"zzz+", "x", false, None),
+                "no match here",
+                "regex old_string matched nothing",
+            ),
+            (
+                "fuzzy literal misses",
+                fuzzy_args("a.txt", "zzz", "x", false),
+                "no match here\n",
+                "not found in file (fuzzy_whitespace)",
+            ),
+            (
+                "fuzzy literal only differs in whitespace",
+                fuzzy_args("a.txt", "a  b", "a b", false),
+                "a  b\n",
+                "identical after whitespace normalization",
+            ),
+        ];
+        for (case, args, content, phrase) in cases {
+            let err = match prepare_edit(&args, content) {
+                Ok(_) => panic!("{case}: the edit must be rejected"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(phrase),
+                "{case}: the error must carry {phrase:?}: {err}"
+            );
+        }
     }
 
     /// Backlog 838b6f4e D: a single-mode literal edit whose old_string
@@ -2251,13 +2313,6 @@ mod tests {
         assert_eq!(prepared.new_content, "(a)\n");
     }
 
-    #[test]
-    fn prepare_edit_old_not_found_error() {
-        let args = lit_args("a.txt", "missing", "present", false);
-        let result = prepare_edit(&args, "no match here");
-        assert!(result.is_err());
-    }
-
     /// Backlog 714196da: drift-class edit failures must steer the agent to a
     /// fresh read — the error text carries the re-read instruction (the
     /// EditStaleRead steering marker), so a blind retry from memory is never
@@ -2271,11 +2326,19 @@ mod tests {
         let args = lit_args("a.txt", "zzz\nqqq", "x\ny", false);
         let err = prepare_edit(&args, "a\r\nb\nc\n").unwrap_err().to_string();
         assert!(err.contains(EDIT_STALE_READ_MARK), "literal miss: {err}");
+        assert!(
+            err.contains("old_string not found in file"),
+            "literal miss must name the miss, not just the drift nudge: {err}"
+        );
         // Fuzzy miss.
         let mut args = lit_args("a.txt", "zzz\nqqq", "x\ny", false);
         args.fuzzy_whitespace = true;
         let err = prepare_edit(&args, "a\r\nb\nc\n").unwrap_err().to_string();
         assert!(err.contains(EDIT_STALE_READ_MARK), "fuzzy miss: {err}");
+        assert!(
+            err.contains("old_string not found in file"),
+            "fuzzy miss text: {err}"
+        );
         // Regex miss.
         let mut args = lit_args("a.txt", "zzz", "x", false);
         args.use_regex = true;
@@ -2460,12 +2523,6 @@ mod tests {
     }
 
     #[test]
-    fn regex_no_match_errors() {
-        let args = re_args("a.txt", r"zzz+", "x", false, None);
-        assert!(prepare_edit(&args, "no match here").is_err());
-    }
-
-    #[test]
     fn regex_invalid_pattern_errors() {
         let args = re_args("a.txt", r"(unclosed", "x", false, None);
         let err = prepare_edit(&args, "anything").unwrap_err();
@@ -2519,16 +2576,35 @@ mod tests {
 
     #[tokio::test]
     async fn path_traversal_rejected() {
-        let dir = tempdir().unwrap();
-        let tool = make_tool(dir.path());
+        // The escape target EXISTS beside the sandbox root, so the refusal
+        // comes from the containment check (PathOutsideRoot) — not from an
+        // incidental "parent directory does not exist" error. The reason the
+        // agent reads and the untouched outside file are both asserted.
+        let base = tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = base.path().join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        let tool = make_tool(&root);
         let result = tool
             .execute(json!({
-                "path": "../etc/passwd",
-                "old_string": "a",
-                "new_string": "b",
+                "path": "../outside.txt",
+                "old_string": "secret",
+                "new_string": "pwned",
             }))
             .await;
-        assert!(!result.success);
+        assert!(
+            !result.success,
+            "the edit escaped the root: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("path outside project root"),
+            "the refusal must name the sandbox reason: {}",
+            result.output
+        );
+        // Nothing outside the root was touched.
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
     }
 
     // ---- line-range mode (lines: [start, end]) ----
@@ -2602,21 +2678,6 @@ mod tests {
     }
 
     #[test]
-    fn prepare_edit_lines_start_past_end_of_file_errors() {
-        // start_line beyond the last line is an error (nothing to replace).
-        let args = line_args("a.txt", 5, 6, "X");
-        let result = prepare_edit(&args, "a\nb\nc\n");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn prepare_edit_lines_empty_file_errors() {
-        let args = line_args("a.txt", 1, 1, "X");
-        let result = prepare_edit(&args, "");
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn prepare_edit_lines_three_element_array_errors() {
         // A 3-element `lines` array is likewise rejected — exactly two.
         let mut args = line_args("a.txt", 1, 1, "X");
@@ -2665,14 +2726,6 @@ mod tests {
             "diff should show added line: {}",
             prepared.diff
         );
-    }
-
-    #[test]
-    fn prepare_edit_lines_no_change_errors() {
-        // If new_string equals the replaced lines, it's a no-op → error.
-        let args = line_args("a.txt", 2, 2, "b");
-        let result = prepare_edit(&args, "a\nb\nc\n");
-        assert!(result.is_err());
     }
 
     #[test]
@@ -2785,21 +2838,6 @@ mod tests {
         let args = fuzzy_args("a.txt", "foo", "bar", true);
         let prepared = prepare_edit(&args, "foo  foo  foo\n").unwrap();
         assert_eq!(prepared.new_content, "bar  bar  bar\n");
-    }
-
-    #[test]
-    fn fuzzy_no_match_errors() {
-        let args = fuzzy_args("a.txt", "zzz", "x", false);
-        let result = prepare_edit(&args, "no match here\n");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn fuzzy_identical_normalized_errors() {
-        // old and new normalize to the same thing → identical-strings guard.
-        let args = fuzzy_args("a.txt", "a  b", "a b", false);
-        let result = prepare_edit(&args, "a  b\n");
-        assert!(result.is_err());
     }
 
     #[test]

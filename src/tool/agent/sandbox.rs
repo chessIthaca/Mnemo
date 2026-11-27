@@ -866,8 +866,12 @@ mod tests {
         } else {
             PathBuf::from("/etc/passwd")
         };
-        let result = sandbox.validate(&outside);
-        assert!(result.is_err());
+        // The same containment guard as `rejects_path_traversal` — match the
+        // VARIANT, so a reclassified refusal cannot pass as this one.
+        match sandbox.validate(&outside) {
+            Err(Error::PathOutsideRoot(_)) => {}
+            other => panic!("expected PathOutsideRoot, got {other:?}"),
+        }
     }
 
     #[test]
@@ -886,9 +890,16 @@ mod tests {
     fn rejects_nonexistent_parent() {
         let dir = tempdir().unwrap();
         let sandbox = Sandbox::new(dir.path()).unwrap();
-        // Parent doesn't exist.
-        let result = sandbox.validate(Path::new("no/such/dir/file.txt"));
-        assert!(result.is_err());
+        // Parent doesn't exist: the refusal is InvalidInput naming the missing
+        // parent — not the containment guard (there is nothing to canonicalize
+        // yet), which is why this and `rejects_absolute_path_outside_root`
+        // must pin DIFFERENT variants.
+        match sandbox.validate(Path::new("no/such/dir/file.txt")) {
+            Err(Error::InvalidInput(msg)) => {
+                assert!(msg.contains("parent directory does not exist"), "msg: {msg}")
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
     }
 
     // ---- protected write targets (Quality M5) ----
@@ -1198,6 +1209,60 @@ mod tests {
         let result = sandbox.validate_for_write(Path::new(".coding/safety.toml"));
         assert!(result.is_err());
         assert!(format!("{}", result.unwrap_err()).contains("protected"));
+    }
+
+    /// Review B (test-quality) §3 row 1: `validate_for_write` is the WRITE half
+    /// of the `.git` control-plane guard — only `validate` was proven, so a
+    /// ladder regression that let a file tool write into `.git` stayed green.
+    #[test]
+    fn sandbox_validate_for_write_rejects_the_git_dir() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]").unwrap();
+        let sandbox = Sandbox::new(dir.path()).unwrap();
+        let err = match sandbox.validate_for_write(Path::new(".git/config")) {
+            Ok(path) => panic!(
+                "validate_for_write must refuse .git/config, got {}",
+                path.display()
+            ),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        assert!(format!("{err}").contains("protected"), "msg: {err}");
+        // The refusal must not touch the file.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+            "[core]"
+        );
+    }
+
+    /// Review B (test-quality) §3 row 2: `normalize_path` is what makes the
+    /// lexical traversal check correct — a regression there silently widens
+    /// the sandbox, so the collapse AND its public consumer are pinned.
+    #[test]
+    fn sandbox_normalize_path_collapses_dot_and_dotdot() {
+        // `.` is dropped; `..` pops the previous NAME.
+        assert_eq!(normalize_path(Path::new("a/./b")), PathBuf::from("a/b"));
+        assert_eq!(
+            normalize_path(Path::new("a/b/../c")),
+            PathBuf::from("a/c")
+        );
+        assert_eq!(
+            normalize_path(Path::new("a/./b/../../c")),
+            PathBuf::from("c")
+        );
+        // The public consumer: a path that is only inside the root AFTER the
+        // collapse, and the escape that the same collapse exposes.
+        let dir = tempdir().unwrap();
+        let sandbox = Sandbox::new(dir.path()).unwrap();
+        let inside = sandbox
+            .validate_for_creation(Path::new("sub/../safe.txt"))
+            .unwrap();
+        assert_eq!(inside, sandbox.root().join("safe.txt"));
+        match sandbox.validate_for_creation(Path::new("../escape.txt")) {
+            Err(Error::PathOutsideRoot(_)) => {}
+            other => panic!("expected PathOutsideRoot, got {other:?}"),
+        }
     }
 
     #[test]

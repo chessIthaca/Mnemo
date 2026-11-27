@@ -1511,11 +1511,13 @@ three
 
     #[tokio::test]
     async fn path_traversal_rejected() {
-        let dir = tempdir().unwrap();
-        let outside = dir.path().parent().unwrap().join("outside_batch.txt");
+        let base = tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = base.path().join("outside_batch.txt");
         std::fs::write(&outside, "secret").unwrap();
-        std::fs::write(dir.path().join("a.txt"), "ok").unwrap();
-        let tool = make_tool(dir.path());
+        std::fs::write(root.join("a.txt"), "ok").unwrap();
+        let tool = make_tool(&root);
         let result = tool
             .execute(json!({
                 "files": [
@@ -1527,7 +1529,13 @@ three
         // The call succeeds (per-file error isolation); the bad path is inline.
         assert!(result.success, "{}", result.output);
         assert!(result.output.contains("ok"));
-        assert!(result.output.contains("path validation failed"));
+        assert!(
+            result.output.contains("path outside project root"),
+            "the inline error must name the sandbox reason: {}",
+            result.output
+        );
+        // The outside file's content was never read.
+        assert!(!result.output.contains("secret"), "{}", result.output);
     }
 
     #[tokio::test]

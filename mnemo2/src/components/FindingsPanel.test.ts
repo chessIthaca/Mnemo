@@ -119,6 +119,32 @@ describe("FindingsPanel close forms", () => {
   });
 });
 
+describe("FindingsPanel other actions", () => {
+  it("Route to worker hands that one finding to a fixer", async () => {
+    const spawn = vi.spyOn(actions, "spawnFixer").mockResolvedValue(undefined);
+    panel(workerWith([finding({ id: "f1", title: "First" }), finding({ id: "f2", title: "Second" })]));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Spawn fixer: Second" }));
+
+    await waitFor(() => expect(spawn).toHaveBeenCalledWith("ana", "f2"));
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("Cancel closes an open form without sending anything", async () => {
+    const wontfix = vi.spyOn(actions, "wontfixFinding").mockResolvedValue(undefined);
+    panel(workerWith([finding({ id: "f1" })]));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Wontfix" }));
+    await fireEvent.input(screen.getByRole("textbox", { name: "Written justification" }), {
+      target: { value: "never mind" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(screen.queryByRole("textbox", { name: "Written justification" })).toBeNull();
+    expect(wontfix).not.toHaveBeenCalled();
+  });
+});
+
 describe("FindingsPanel worker state", () => {
   it("the fixer note replaces the actions for the tracked finding only", () => {
     panel(

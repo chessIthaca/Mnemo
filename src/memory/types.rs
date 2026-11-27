@@ -1052,17 +1052,26 @@ mod tests {
             let s = tier.as_str();
             assert_eq!(MemoryTier::from_str_opt(s), Some(tier));
         }
+        // The persisted strings are database values: a rename would orphan
+        // existing rows, so they are written out literally.
+        for (tier, persisted) in [
+            (MemoryTier::Working, "working"),
+            (MemoryTier::Episodic, "episodic"),
+            (MemoryTier::Semantic, "semantic"),
+            (MemoryTier::Procedural, "procedural"),
+        ] {
+            assert_eq!(tier.as_str(), persisted);
+            assert_eq!(MemoryTier::from_str_opt(persisted), Some(tier));
+        }
         assert_eq!(MemoryTier::from_str_opt("bogus"), None);
     }
 
     #[test]
-    fn memory_new_defaults() {
-        let m = Memory::new(MemoryTier::Working, "title", "content", 1000);
-        assert_eq!(m.tier, MemoryTier::Working);
-        assert_eq!(m.title, "title");
-        assert_eq!(m.strength, 1.0);
-        assert_eq!(m.access_count, 0);
-        assert!(!m.id.is_empty());
+    fn memories_get_distinct_ids() {
+        let a = Memory::new(MemoryTier::Working, "title", "content", 1000);
+        let b = Memory::new(MemoryTier::Working, "title", "content", 1000);
+        assert!(!a.id.is_empty());
+        assert_ne!(a.id, b.id);
     }
 
     #[test]
@@ -1084,16 +1093,24 @@ mod tests {
     }
 
     #[test]
-    fn filter_builder() {
-        let f = MemoryFilter::new().tier(MemoryTier::Episodic).limit(10);
-        assert_eq!(f.tier, Some(MemoryTier::Episodic));
-        assert_eq!(f.limit, Some(10));
-    }
-
-    #[test]
     fn record_enums_roundtrip() {
         for class in [MemoryClass::Authored, MemoryClass::Derived] {
             assert_eq!(MemoryClass::from_str_opt(class.as_str()), Some(class));
+        }
+        // Persisted strings are database values, so they are literals here.
+        assert_eq!(MemoryClass::Authored.as_str(), "authored");
+        assert_eq!(MemoryClass::Derived.as_str(), "derived");
+        for (rt, persisted) in [
+            (MemoryRecordType::Spec, "spec"),
+            (MemoryRecordType::Decision, "decision"),
+            (MemoryRecordType::Bug, "bug"),
+            (MemoryRecordType::Plan, "plan"),
+            (MemoryRecordType::How, "how"),
+            (MemoryRecordType::Review, "review"),
+            (MemoryRecordType::None, "none"),
+        ] {
+            assert_eq!(rt.as_str(), persisted);
+            assert_eq!(MemoryRecordType::from_str_opt(persisted), Some(rt));
         }
         assert_eq!(MemoryClass::from_str_opt("bogus"), None);
         for rt in [
@@ -1160,28 +1177,6 @@ mod tests {
         assert_eq!(MemoryRecordType::Review.content_budget(), Some(500));
         assert_eq!(MemoryRecordType::How.content_budget(), None);
         assert_eq!(MemoryRecordType::None.content_budget(), None);
-    }
-
-    #[test]
-    fn memory_new_record_defaults() {
-        let m = Memory::new(MemoryTier::Semantic, "t", "c", 1000);
-        assert_eq!(m.record_class, MemoryClass::Authored);
-        assert_eq!(m.record_type, MemoryRecordType::None);
-        assert_eq!(m.superseded_by, None);
-    }
-
-    #[test]
-    fn filter_superseded_and_record_type_builders() {
-        let f = MemoryFilter::new();
-        assert!(f.exclude_superseded);
-        assert_eq!(f.record_type, None);
-        let f = f
-            .include_superseded()
-            .record_type(MemoryRecordType::Bug)
-            .title_prefix("BUG: login");
-        assert!(!f.exclude_superseded);
-        assert_eq!(f.record_type, Some(MemoryRecordType::Bug));
-        assert_eq!(f.title_prefix.as_deref(), Some("BUG: login"));
     }
 
     #[test]

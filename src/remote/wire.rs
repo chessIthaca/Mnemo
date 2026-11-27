@@ -333,6 +333,11 @@ mod tests {
     fn frame_rejects_bad_shape() {
         assert!(Frame::parse("1 abc").is_err());
         assert!(Frame::parse("0 aaaa {}" ).is_err());
+        // Sequence 0 is reserved: rejected even with a well-formed 64-hex MAC,
+        // so the rejection is the seq rule and not the MAC-shape rule.
+        let valid_mac = "a".repeat(64);
+        assert!(Frame::parse(&format!("0 {valid_mac} {{}}")).is_err());
+        assert!(Frame::parse(&format!("1 {valid_mac} {{}}")).is_ok());
         assert!(Frame::parse("1 AAAA {}").is_err());
         assert!(Frame::parse("1 aaaa ").is_err());
     }
@@ -357,20 +362,70 @@ mod tests {
     }
 
     #[test]
-    fn envelope_round_trips_through_json() {
-        let cases = vec![
-            Envelope::req(1, "session.send", serde_json::json!({"text": "hi"})),
-            Envelope::res_ok(2, serde_json::json!("ok")),
-            Envelope::res_err(3, RemoteError::bad_params("nope")),
-            Envelope::item(4, 2, serde_json::json!({ "d": true })),
-            Envelope::end(4, Some(RemoteError::cancelled())),
-            Envelope::end(4, None),
-            Envelope::cancel(5),
-            Envelope::note("progress", serde_json::json!({ "pct": 40 })),
+    fn every_envelope_variant_has_its_golden_wire_json() {
+        // Exact wire JSON written out literally: serialising must produce it
+        // and parsing it must give the envelope back, so a renamed tag or
+        // field breaks the peer-visible format here.
+        let cases: Vec<(Envelope, serde_json::Value)> = vec![
+            (
+                Envelope::req(1, "session.send", serde_json::json!({"text": "hi"})),
+                serde_json::json!({"t":"req","id":1,"m":"session.send","p":{"text":"hi"}}),
+            ),
+            (
+                Envelope::res_ok(2, serde_json::json!("ok")),
+                serde_json::json!({"t":"res","id":2,"ok":"ok"}),
+            ),
+            (
+                Envelope::res_err(3, RemoteError::bad_params("nope")),
+                serde_json::json!({"t":"res","id":3,"err":{"code":"bad_params","message":"nope"}}),
+            ),
+            (
+                Envelope::item(4, 2, serde_json::json!({ "d": true })),
+                serde_json::json!({"t":"item","id":4,"n":2,"d":{"d":true}}),
+            ),
+            (
+                Envelope::end(4, Some(RemoteError::cancelled())),
+                serde_json::json!({"t":"end","id":4,"err":{"code":"cancelled","message":"the call was cancelled"}}),
+            ),
+            (
+                Envelope::end(4, None),
+                serde_json::json!({"t":"end","id":4,"err":null}),
+            ),
+            (
+                Envelope::cancel(5),
+                serde_json::json!({"t":"cancel","id":5}),
+            ),
+            (
+                Envelope::note("progress", serde_json::json!({ "pct": 40 })),
+                serde_json::json!({"t":"note","m":"progress","p":{"pct":40}}),
+            ),
         ];
-        for envelope in cases {
+        for (envelope, golden) in cases {
             let text = serde_json::to_string(&envelope).expect("serializes");
-            assert_eq!(parse_envelope(&text), Ok(envelope));
+            let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+            assert_eq!(value, golden, "encoding of {envelope:?}");
+            assert_eq!(parse_envelope(&golden.to_string()), Ok(envelope));
+        }
+    }
+
+    #[test]
+    fn an_unknown_envelope_tag_is_rejected() {
+        let error = parse_envelope(r#"{"t":"bogus","id":1}"#).expect_err("unknown tag");
+        assert!(error.starts_with("malformed envelope"), "{error}");
+        assert!(parse_envelope(r#"{"id":1}"#).is_err(), "missing tag");
+    }
+
+    #[test]
+    fn an_envelope_missing_a_required_field_is_rejected() {
+        for text in [
+            r#"{"t":"req","m":"x"}"#,
+            r#"{"t":"req","id":1}"#,
+            r#"{"t":"item","id":1,"d":1}"#,
+            r#"{"t":"item","id":1,"n":1}"#,
+            r#"{"t":"cancel"}"#,
+            r#"{"t":"note"}"#,
+        ] {
+            assert!(parse_envelope(text).is_err(), "{text} must be rejected");
         }
     }
 

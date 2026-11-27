@@ -266,7 +266,7 @@ Frontend (line coverage; statements in the CSV):
 | `mnemo2/src/components/SpecsPage.svelte` ≥ 70% | 51.61% | 83.33% | yes |
 | `mnemo2/src/lib/runtime.ts` = 100% | 20.00% | 100.00% | yes |
 
-Seven of the nine targets are met. The Rust workspace number is the aggregate: the two large
+Six of the nine targets are met. The Rust workspace number is the aggregate: the two large
 shortfalls above (`stream.rs`, `memory_maintenance.rs`) and the two packages that gained least
 (`src/agent` -0.1, `src/runtime` ±0.0) are what hold it under 91.5%. For reference, `ipc.rs` (A4, not a
 proposal target) went 21.00% → 22.64% where the review expected ~25%.

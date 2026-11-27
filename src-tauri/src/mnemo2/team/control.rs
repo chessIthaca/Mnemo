@@ -511,6 +511,8 @@ impl TeamRuntime {
     }
 
     pub(super) async fn stop_inner(&self, worker_id: &str) -> Result<WorkerRecord, String> {
+        // A stopped audit no longer waits for its agent.
+        self.disarm_audit_launch(worker_id);
         let record = self.worker(worker_id).await?;
         if record.status == WorkerStatus::Cancelled {
             return Err("a cleaned worker has no checkout to stop".to_string());
@@ -839,6 +841,28 @@ impl TeamRuntime {
         Some((rung.claude_agent.clone()?, rung.claude_agent_effort.clone()))
     }
 
+    /// The read-only Claude Code agent `tier` hands an audit to on the lead's
+    /// `team_resume` (plan c0387e12): `Some` only while Claude Code is the
+    /// attached external lead, for a Mnemo audit on this computer that has
+    /// not reported, on a tier that carries `claude_agent`.
+    fn audit_handoff_target(
+        &self,
+        record: &WorkerRecord,
+        tier: &str,
+    ) -> Option<(String, Option<String>)> {
+        if record.kind != "audit"
+            || record.claude_agent.is_some()
+            || record.remote.is_some()
+            || audit_finished(record)
+            || !self.external_lead_attached()
+        {
+            return None;
+        }
+        let ladder = self.tier_ladder();
+        let rung = ladder.get(tier)?;
+        Some((rung.claude_agent.clone()?, rung.claude_agent_effort.clone()))
+    }
+
     /// Hand a Mnemo worker's step to the external lead's Claude Code agent
     /// as it moves onto `tier` (plan e52e0be1 decision 5): stop its session
     /// through the stop path, keep its record, branch, worktree, commits,
@@ -862,7 +886,16 @@ impl TeamRuntime {
             return Err(CLOSING_RESUME_ERROR.to_string());
         }
         let record = self.worker(worker_id).await?;
-        let Some((agent, effort)) = self.agent_handoff_target(&record, tier) else {
+        let target = if record.kind == "audit" {
+            // Only the lead's own resume moves an audit onto an agent tier;
+            // escalation leaves audits alone, as before.
+            (source == ChangeSource::Lead)
+                .then(|| self.audit_handoff_target(&record, tier))
+                .flatten()
+        } else {
+            self.agent_handoff_target(&record, tier)
+        };
+        let Some((agent, effort)) = target else {
             return Ok(None);
         };
         let ssh = self.handoff_ssh(&record)?;
@@ -912,7 +945,12 @@ impl TeamRuntime {
         })
         .await;
         self.persist().await?;
-        self.append_reroute_row(&row, source, None);
+        // A fresh launch prompt: no earlier approval carries over.
+        self.disarm_audit_launch(worker_id);
+        // Audit switches are not training labels.
+        if record.kind != "audit" {
+            self.append_reroute_row(&row, source, None);
+        }
         let worker = self.worker(worker_id).await?;
         if remote {
             let mut block = claude_session_block(&worker)
@@ -929,10 +967,14 @@ impl TeamRuntime {
         }
         let mut block = claude_agent_block(&worker)
             .ok_or_else(|| format!("worker '{worker_id}' has no Claude Code agent"))?;
-        block["prompt"] = json!(with_launch_token(
-            agent_continue_prompt(&worker, &previous),
-            worker.launch_token.as_deref(),
-        ));
+        // An audit starts its read-only audit afresh: the block's own audit
+        // prompt, with nothing to continue.
+        if worker.kind != "audit" {
+            block["prompt"] = json!(with_launch_token(
+                agent_continue_prompt(&worker, &previous),
+                worker.launch_token.as_deref(),
+            ));
+        }
         Ok(Some(TierResume {
             worker,
             claude_agent: Some(block),

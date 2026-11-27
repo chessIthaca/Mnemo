@@ -32,6 +32,42 @@ pub const EXTERNAL_LEAD_MEMORY_REMINDER: &str = "Record durable SPEC:/DECISION:/
 /// The most notices an unread external queue keeps; the oldest are dropped.
 const EXTERNAL_QUEUE_CAP: usize = 256;
 
+/// The notice body for a Claude Code audit whose agent ended: the
+/// adjudication request a Mnemo audit's finish sends, with the agent's
+/// report, or on failure that it cannot be linked and how to replace it.
+fn audit_agent_done_detail(worker: &WorkerRecord, failed: bool) -> String {
+    let target = worker.audit_target.as_deref().unwrap_or("(unknown)");
+    let tip = worker.audit_tip.as_deref().unwrap_or("(unknown)");
+    let report = worker.report.as_deref().unwrap_or(NO_FINAL_MESSAGE);
+    if failed {
+        return format!(
+            "{} ({}) failed its read-only audit of worker {target} at tip {tip}; it cannot be linked as independent_reviewer_id.\n\nIts report: {}\nDispatch a fresh audit with team_audit_dispatch and a new reviewer_id; team_stop {} clears this one.",
+            worker.name,
+            worker.id,
+            agent_watch::clip_report(report),
+            worker.id
+        );
+    }
+    format!(
+        "{} ({}) finished its read-only audit of worker {target} at tip {tip}. Adjudicate the audit: record team_review on {target} with independent_reviewer_id='{}' and a written audit_adjudication. Never merge the audit worker itself.\nIts Claude Code agent ended; its last message is the report:\n{}",
+        worker.name,
+        worker.id,
+        worker.id,
+        agent_watch::clip_report(report)
+    )
+}
+
+/// The report of a Claude Code audit failed for changing its checkout: the
+/// reason first, then what the agent said.
+fn failed_audit_report(violation: &str, report: &str) -> String {
+    let violation = format!("Audit failed: {violation}.");
+    if report.trim().is_empty() {
+        violation
+    } else {
+        format!("{violation}\n\nThe agent's report (not used):\n{report}")
+    }
+}
+
 /// The state of an external lead (Claude Code leading over MCP) on one team.
 #[derive(Debug, Default)]
 pub(super) struct ExternalLead {
@@ -604,6 +640,12 @@ impl TeamRuntime {
     /// and register it as `team_agent_started` would. Returns whether one
     /// was registered. The caller holds the merge lock.
     async fn register_launched_agent(&self, worker: &WorkerRecord) -> bool {
+        // An audit's agent registers only through the gated WorktreeCreate
+        // claim (plan c0387e12): a transcript that names its branch proves
+        // nothing about which agent type ran.
+        if worker.kind == "audit" {
+            return false;
+        }
         // Newer than the dispatch, or than the last reroute onto the agent
         // tier when the worker moved there later.
         let since_ms = agent_watch::agent_since_ms(worker);
@@ -941,7 +983,7 @@ impl TeamRuntime {
         }
         if self.agent_watch.auto_finished(&record) {
             let worker = self
-                .close_agent_run_locked(&record, report, failed, true, snapshot_override)
+                .close_agent_run_locked(&record, report, failed, true, None, snapshot_override)
                 .await?;
             if failed {
                 self.agent_watch.clear_auto_finished(worker_id);
@@ -963,8 +1005,15 @@ impl TeamRuntime {
                 "{worker_id} is {status}: team_agent_done needs a Working, Fixing or Interrupted agent worker"
             ));
         }
+        // A read-only audit agent that changed its checkout fails instead of
+        // finishing (plan c0387e12).
+        let violation = self.audit_checkout_violation(&record).await;
+        let (report, failed) = match violation.as_deref() {
+            Some(violation) => (failed_audit_report(violation, &report), true),
+            None => (report, failed),
+        };
         let worker = self
-            .close_agent_run_locked(&record, report, failed, false, snapshot_override)
+            .close_agent_run_locked(&record, report, failed, false, violation, snapshot_override)
             .await?;
         self.push_agent_done_notice(&worker, failed, false);
         Ok(worker)
@@ -1001,8 +1050,15 @@ impl TeamRuntime {
         if !same_run {
             return Ok(false);
         }
+        // A read-only audit agent that changed its checkout fails instead of
+        // finishing (plan c0387e12).
+        let violation = self.audit_checkout_violation(&record).await;
+        let (report, failed) = match violation.as_deref() {
+            Some(violation) => (failed_audit_report(violation, &report), true),
+            None => (report, false),
+        };
         let worker = self
-            .close_agent_run_locked(&record, report, false, false, None)
+            .close_agent_run_locked(&record, report, failed, false, violation, None)
             .await?;
         // Marked before the merge lock is released, so a team_agent_done
         // waiting on it finds the run finished.
@@ -1017,7 +1073,7 @@ impl TeamRuntime {
                 );
             }
         }
-        self.push_agent_done_notice(&worker, false, true);
+        self.push_agent_done_notice(&worker, failed, true);
         Ok(true)
     }
 
@@ -1027,15 +1083,21 @@ impl TeamRuntime {
     /// `after_auto` the run was already closed by Mnemo: only a non-empty
     /// `report` replaces the stored one and `failed` marks it Failed. A
     /// failed save restores what this changed and returns the error.
+    ///
+    /// An audit's run records `violation` (a failed unchanged-checkout check)
+    /// for good; an audit that completes has delivered its report. After a
+    /// recorded violation a later report never replaces the failure's.
     async fn close_agent_run_locked(
         &self,
         previous: &WorkerRecord,
         report: String,
         failed: bool,
         after_auto: bool,
+        violation: Option<String>,
         snapshot_override: Option<WorkerRecord>,
     ) -> Result<WorkerRecord, String> {
         let worker_id = previous.id.as_str();
+        self.disarm_audit_launch(worker_id);
         // Serialize the whole mutation/write/rollback section. Other savers
         // take this guard before cloning records, so none can observe or
         // persist the transient Completed state.
@@ -1044,8 +1106,9 @@ impl TeamRuntime {
             if after_auto {
                 if failed {
                     worker.status = WorkerStatus::Failed;
+                    worker.report_delivered = false;
                 }
-                if !report.trim().is_empty() {
+                if !report.trim().is_empty() && worker.audit_violation.is_none() {
                     worker.report = Some(report);
                 }
                 return;
@@ -1055,6 +1118,12 @@ impl TeamRuntime {
             } else {
                 WorkerStatus::Completed
             };
+            if worker.kind == "audit" {
+                worker.report_delivered = !failed;
+                if violation.is_some() {
+                    worker.audit_violation = violation;
+                }
+            }
             worker.turns = worker.turns.saturating_add(1);
             worker.pending = None;
             worker.compacting = false;
@@ -1084,6 +1153,8 @@ impl TeamRuntime {
                 worker.compacting = previous.compacting;
                 worker.report = previous.report.clone();
                 worker.fixer_finding_id = previous.fixer_finding_id.clone();
+                worker.report_delivered = previous.report_delivered;
+                worker.audit_violation = previous.audit_violation.clone();
             }
             return Err(error);
         }
@@ -1107,7 +1178,10 @@ impl TeamRuntime {
             (Some(plan), Some(step)) => format!(" on plan {plan} step {}", step + 1),
             _ => String::new(),
         };
-        let detail = if failed {
+        let audit = worker.kind == "audit";
+        let detail = if audit {
+            audit_agent_done_detail(worker, failed)
+        } else if failed {
             // A failed agent worker is never reviewed: name the failure,
             // quote the agent's report, and offer the ways forward.
             let report = worker
@@ -1144,10 +1218,12 @@ impl TeamRuntime {
             let mut text = String::new();
             let _ = writeln!(text, "{TEAM_NOTICE_PREFIX} worker_id={}{}", worker.id, tag);
             let _ = writeln!(text, "{detail}");
-            let _ = write!(
-                text,
+            let advice = if audit {
+                "Use team_status with this exact worker_id. Never infer lifecycle from Git, files, timestamps, or team.json."
+            } else {
                 "Use team_status with this exact worker_id. Fix findings through your own agent (SendMessage to it); team_stop clears the worker. Never infer lifecycle from Git, files, timestamps, or team.json."
-            );
+            };
+            let _ = write!(text, "{advice}");
             text
         };
         if !self.push_external_notice(text.clone()) {

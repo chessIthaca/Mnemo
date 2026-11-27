@@ -306,7 +306,7 @@ behaviour on real Mnemo1 prompts is unmeasured.
 | Route only the first prompt | **Adapt** | Route once per worker at **dispatch**, on the step spec + brief, not on a chat message. |
 | Never auto-switch; nudge once | **Adopt** | A switch drops the cache and summarizes on smaller windows. The lead or the user decides. |
 | Strikes: 3 failed or identical tool calls → suggest tier up | **Adopt** | It is cheap and deterministic, from the worker's tool events in team.rs's pump. |
-| Drift: a later prompt reads harder | **Adapt** | Classify the lead's `team_message` text, not user chat. A read-back worker's first reply and Mnemo2's own fix briefs and plan notices are not read (§4.6). |
+| Drift: a later prompt reads harder | **Adapt** | Classify the worker's step plus the lead's `team_message` text, not user chat, and nudge only above both the worker's tier and the step's dispatch tier. A read-back worker's first reply and Mnemo2's own fix briefs and plan notices are not read (§4.6). |
 | Manual `/model` wins and is logged | **Adopt** | An explicit lead tier at dispatch that disagrees with Laya, a `team_resume` onto another tier, and a user's mission-control `change_model` are all overrides, all logged. This delivers the deferred "manual changes feed Laya" request. |
 | Under-3-words skip | **Reject** | Specs are long; there is no short first prompt. Replaced by "classify only when the step text is at least 20 words". |
 | Skill text capped at 2000 chars | **Adapt** | Cap the classified text at 2000 chars, built **step header first**: step text, then brief, never the plan boilerplate. |
@@ -463,9 +463,16 @@ worker**, and are never automatic:
     nudge: X looks stuck (3 failing tool calls in a row); consider team_resume
     with tier difficult.`
   - Reason text: "going in circles" for the identical-call case.
-- **Drift.** When the lead sends `team_message` text of at least 20 words,
-  classify it in the background (not awaited, best-effort). If it clears on a
-  tier above the current one, send the notice "this got harder: <reason>".
+- **Drift.** When the lead or the user sends `team_message` text of at least 20
+  words, classify it in the background (not awaited, best-effort) together
+  with the worker's step text (the plan board's step, capped at 2000 chars
+  like the dispatch text). If it clears on a tier above **both** the worker's
+  current tier and the tier Laya gave that step at dispatch (the routing
+  record's `laya_tier`; when it is missing, the step alone is classified once
+  in the same task for that tier), send the notice "this got harder (step plus
+  message reads as <label> <conf>, above the step's <tier>)". A message that
+  narrows a step reads like an implementation spec on its own, so comparing
+  the step is what keeps it from nudging upward.
   Two kinds of message are never classified, so they cannot spend the
   worker's one nudge:
   - Text Mnemo2 wrote itself (sender `mnemo`): a `team_route_fix` brief or a
@@ -1135,9 +1142,11 @@ runtime.rs.
    - a reroute calls `strikes.reset()`.
 4. Drift: in `team_message`, when mode is not `off`, the text has at least
    `min_words` words and `message_can_show_drift` allows it, spawn a detached
-   task. It classifies the text (same question, same 3 s timeout, same
-   permit) and, if it clears on a tier above the worker's, sends the nudge
-   with reason `drift`. It never blocks or fails the message.
+   task. It classifies the worker's step plus the message (same question, same
+   3 s timeout, same permit; a record without a `laya_tier` first classifies
+   the step alone once) and, if it clears on a tier above both the worker's
+   and the step's dispatch tier, sends the nudge with reason `drift` and that
+   comparison in its detail. It never blocks or fails the message.
 5. Review: in `review(…)`, after storing, when the new findings contain a
    `high` and `review_rounds >= 2`, send the nudge with reason `review`.
 6. On a terminal status with `routing.nudged.is_some()` and the tier

@@ -32,7 +32,8 @@ use super::{
     unix_ms,
 };
 use super::nudge::{
-    NUDGE_STRIKE_LIMIT, claim_nudge, deliver_nudge, message_can_show_drift, nudge_ignored_row,
+    NUDGE_STRIKE_LIMIT, claim_nudge, deliver_nudge, drift_text, message_can_show_drift,
+    nudge_ignored_row,
 };
 use super::pump::{pump_worker, snapshot_model};
 use super::spawn::load_check_commands;
@@ -44,7 +45,7 @@ use super::record::{
 };
 use super::routing::{
     NUDGE_LADDER, final_tier, logs_label, logs_routing, next_tier_above, outcome_row,
-    reroute_destination,
+    reroute_destination, tier_is_above,
 };
 
 /// The refusal of a resume while Mnemo2 shuts the team down.
@@ -329,10 +330,13 @@ impl TeamRuntime {
     }
 
     /// The drift nudge (design §4.6): a delivered lead or user message that
-    /// [`message_can_show_drift`] lets through and that Laya reads a tier above
-    /// the worker's own nudges the lead — in the
-    /// background, so it never blocks or fails the message. Off in routing
-    /// mode `off` (no classifier calls) and when nudges are disabled.
+    /// [`message_can_show_drift`] lets through and that Laya reads, together
+    /// with the worker's step, a tier above both the worker's own and the tier
+    /// Laya gave that step at dispatch nudges the lead — in the background, so
+    /// it never blocks or fails the message. Comparing the step too is what
+    /// keeps a message that only narrows the step from reading as new work.
+    /// Off in routing mode `off` (no classifier calls) and when nudges are
+    /// disabled.
     async fn spawn_drift_check(&self, worker_id: &str, text: &str) {
         let settings = self
             .routing
@@ -356,7 +360,7 @@ impl TeamRuntime {
         // record, already nudged, or on the top enabled tier never spends
         // a classifier call on drift. The enabled set is built from this
         // worker's own model, so a nudge never suggests the model it runs.
-        let (enabled, worth_asking) = {
+        let (enabled, worth_asking, plan_id, plan_step, laya_tier) = {
             let records = self.records.lock().await;
             let Some(worker) = records.iter().find(|worker| worker.id == worker_id) else {
                 return;
@@ -369,9 +373,27 @@ impl TeamRuntime {
                 enabled,
                 routing.nudged.is_none()
                     && next_tier_above(enabled, &final_tier(worker)).is_some(),
+                worker.plan_id.clone(),
+                worker.plan_step,
+                routing.laya_tier.clone(),
             )
         };
         if !worth_asking {
+            return;
+        }
+        // The step text is classified with the message: a message that only
+        // narrows the step must not read as new work. A record whose plan step
+        // is gone falls back to the message alone; the dispatch tier still
+        // gates it, and without either there is nothing to compare.
+        let step_text = plan_id.as_deref().zip(plan_step).and_then(|(plan_id, step)| {
+            self.board().and_then(|board| {
+                board
+                    .get(plan_id)
+                    .ok()
+                    .and_then(|plan| plan.steps.get(step).map(|board_step| board_step.text.clone()))
+            })
+        });
+        if step_text.is_none() && laya_tier.is_none() {
             return;
         }
         let records = self.records.clone();
@@ -380,26 +402,44 @@ impl TeamRuntime {
         let permit = self.routing_permit.clone();
         let route_knn = self.route_knn.clone();
         let worker_id = worker_id.to_string();
-        let text: String = text.chars().take(TEXT_MAX_CHARS).collect();
+        let message: String = text.chars().take(TEXT_MAX_CHARS).collect();
+        let text = step_text
+            .as_deref()
+            .map_or_else(|| message.clone(), |step| drift_text(step, &message));
         let mode = settings.mode;
         tokio::spawn(async move {
             // The same 3 s timeout and one-at-a-time permit as dispatch,
             // without holding the merge lock: a message never waits on
-            // Laya.
+            // Laya. A record without a dispatch label classifies the step
+            // alone first, once, under the same budget.
             let classified = async {
                 let _permit = permit.acquire().await;
-                classify_dispatch(
+                let step_tier = match laya_tier {
+                    Some(tier) => tier,
+                    None => classify_dispatch(
+                        classifier.as_ref(),
+                        route_knn.as_deref(),
+                        step_text.as_deref()?,
+                        enabled,
+                        &settings,
+                    )
+                    .await?
+                    .tier?
+                    .to_string(),
+                };
+                let decision = classify_dispatch(
                     classifier.as_ref(),
                     route_knn.as_deref(),
                     &text,
                     enabled,
                     &settings,
                 )
-                .await
+                .await?;
+                Some((step_tier, decision))
             };
-            let decision =
+            let (step_tier, decision) =
                 match tokio::time::timeout(std::time::Duration::from_secs(3), classified).await {
-                    Ok(Some(decision)) => decision,
+                    Ok(Some(classified)) => classified,
                     _ => return,
                 };
             if !decision.cleared {
@@ -408,14 +448,20 @@ impl TeamRuntime {
             let Some(to_tier) = decision.tier else {
                 return;
             };
+            // Above the worker's tier AND above the tier the step was given at
+            // dispatch: reading no harder than the step a message narrows adds
+            // no work. The worker's own tier is re-checked by `claim_nudge`.
+            if !tier_is_above(&step_tier, to_tier) {
+                return;
+            }
             let Some(claim) =
                 claim_nudge(&records, &worker_id, enabled, mode, Some(to_tier)).await
             else {
                 return;
             };
             let detail = format!(
-                "this got harder (Laya reads the message as {}, {:.2})",
-                decision.label, decision.confidence
+                "this got harder (step plus message reads as {}, {:.2}, above the step's {})",
+                decision.label, decision.confidence, step_tier
             );
             deliver_nudge(
                 &signals,

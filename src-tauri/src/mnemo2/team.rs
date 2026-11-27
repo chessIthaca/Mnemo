@@ -121,6 +121,68 @@ const HOST_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 /// How often the host monitor reconciles sessions, pools and refs with a node.
 const HOST_RECONCILE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// When the host monitor retries a reconcile pass that left a connected
+/// node's checkouts unreconciled.
+///
+/// The first retry comes one poll later; each further incomplete pass doubles
+/// the delay up to the reconcile interval, so a node that keeps failing (an
+/// older node without `checkout.list` fails fast every time) is neither hit
+/// nor logged every poll. A complete pass or a node that (re)connects starts
+/// from one poll again.
+struct ReconcileBackoff {
+    /// The shortest delay (one poll).
+    floor: std::time::Duration,
+    /// The longest delay (the reconcile interval).
+    cap: std::time::Duration,
+    /// The delay after the next incomplete pass.
+    delay: std::time::Duration,
+    /// When the pending retry is due; `None` while the last pass completed.
+    retry_at: Option<std::time::Instant>,
+}
+
+impl ReconcileBackoff {
+    fn new(floor: std::time::Duration, cap: std::time::Duration) -> Self {
+        Self {
+            floor,
+            cap,
+            delay: floor,
+            retry_at: None,
+        }
+    }
+
+    /// Whether a retry waits.
+    fn pending(&self) -> bool {
+        self.retry_at.is_some()
+    }
+
+    /// Whether the waiting retry is due at `now`.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    /// Whether the next pass logs its failures: only while a failure still
+    /// grows the delay, so a node stuck at the cap stays quiet.
+    fn loud(&self) -> bool {
+        self.delay < self.cap
+    }
+
+    /// Start from the shortest delay again (a node connected).
+    fn reset(&mut self) {
+        self.delay = self.floor;
+    }
+
+    /// Note a pass that ended at `ended`.
+    fn after_pass(&mut self, complete: bool, ended: std::time::Instant) {
+        if complete {
+            self.delay = self.floor;
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(ended + self.delay);
+            self.delay = (self.delay * 2).min(self.cap);
+        }
+    }
+}
+
 /// A plan-board signal for the host: the UI refreshes on `Changed`, the lead
 /// is told about a `Notice`.
 #[derive(Clone, Debug)]
@@ -818,16 +880,24 @@ impl TeamRuntime {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(hosts.clone());
         self.remote.attach(hosts.clone());
         let team = Arc::downgrade(self);
+        // A test shortens both intervals to watch the retry backoff.
+        #[cfg(test)]
+        let (host_poll, host_reconcile) = self
+            .remote
+            .host_timing()
+            .unwrap_or((HOST_POLL, HOST_RECONCILE));
+        #[cfg(not(test))]
+        let (host_poll, host_reconcile) = (HOST_POLL, HOST_RECONCILE);
         tokio::spawn(async move {
             // The app attaches its directory before the hub's listener exists
             // (the first pairing starts it), so wait for a server rather than
             // giving up.
             let mut links: Option<tokio::sync::watch::Receiver<u64>> = None;
             let mut last_reconcile = std::time::Instant::now();
-            // The last pass left a connected node's checkouts unreconciled (a
-            // listing or a release failed or timed out): retry on the next
-            // poll tick instead of waiting HOST_RECONCILE.
-            let mut incomplete = false;
+            // When a pass that left a connected node's checkouts unreconciled
+            // (a listing or a release failed or timed out) is retried: soon,
+            // not only after HOST_RECONCILE, but backing off while it fails.
+            let mut backoff = ReconcileBackoff::new(host_poll, host_reconcile);
             // The nodes connected at the previous tick, so a node that
             // (re)connects has its checkouts reconciled at once.
             let mut connected: HashSet<String> = HashSet::new();
@@ -839,7 +909,7 @@ impl TeamRuntime {
                 }
                 if links.is_none() {
                     let Some(server) = hosts.server() else {
-                        tokio::time::sleep(HOST_POLL).await;
+                        tokio::time::sleep(host_poll).await;
                         continue;
                     };
                     links = Some(server.link_changes());
@@ -847,8 +917,10 @@ impl TeamRuntime {
                     let Some(runtime) = team.upgrade() else {
                         return;
                     };
-                    incomplete = !runtime.reconcile_hosts().await;
+                    let loud = backoff.loud();
+                    let complete = runtime.reconcile_pass(true, loud).await;
                     last_reconcile = std::time::Instant::now();
+                    backoff.after_pass(complete, last_reconcile);
                     continue;
                 }
                 let Some(link) = links.as_mut() else {
@@ -860,7 +932,7 @@ impl TeamRuntime {
                             return;
                         }
                     }
-                    _ = tokio::time::sleep(HOST_POLL) => {}
+                    _ = tokio::time::sleep(host_poll) => {}
                 }
                 let Some(runtime) = team.upgrade() else {
                     return;
@@ -875,11 +947,26 @@ impl TeamRuntime {
                     .unwrap_or_default();
                 let newcomer = now_connected.iter().any(|node| !connected.contains(node));
                 connected = now_connected;
-                if last_reconcile.elapsed() >= HOST_RECONCILE {
-                    incomplete = !runtime.reconcile_hosts().await;
-                    last_reconcile = std::time::Instant::now();
-                } else if incomplete || newcomer {
-                    incomplete = !runtime.reconcile_host_checkouts().await;
+                // A node that (re)connects is reconciled at once, from the
+                // shortest delay again.
+                if newcomer {
+                    backoff.reset();
+                }
+                let now = std::time::Instant::now();
+                let retry_due = backoff.due(now);
+                // While a retry waits, the full pass waits with it, so a
+                // failing node is not hit in between; the full pass then
+                // counts as that retry.
+                let full_due = now.duration_since(last_reconcile) >= host_reconcile
+                    && (!backoff.pending() || retry_due);
+                if full_due || retry_due || newcomer {
+                    let loud = backoff.loud();
+                    let complete = runtime.reconcile_pass(full_due, loud).await;
+                    let ended = std::time::Instant::now();
+                    if full_due {
+                        last_reconcile = ended;
+                    }
+                    backoff.after_pass(complete, ended);
                 }
             }
         });
@@ -1255,23 +1342,26 @@ impl TeamRuntime {
     /// Answers whether every connected node's checkouts were reconciled: false
     /// when the node list could not be read or a checkout listing or release
     /// failed (a timeout under load included), so the monitor retries soon.
-    async fn reconcile_hosts(&self) -> bool {
-        self.reconcile_pass(true).await
-    }
-
-    /// The checkout half of [`Self::reconcile_hosts`] (plus starting due
-    /// qualifications), for the monitor's quick retry of an incomplete pass
-    /// and for a node that just connected.
     ///
-    /// It leaves sessions alone: an untracked session is closed only when two
-    /// full passes, HOST_RECONCILE apart, saw it, so a dispatch still spawning
-    /// one is never cut off by a retry a few seconds later.
-    async fn reconcile_host_checkouts(&self) -> bool {
-        self.reconcile_pass(false).await
+    /// The monitor runs [`Self::reconcile_pass`] itself (it chooses the scope
+    /// and the logging); tests run a full, logged pass through this.
+    #[cfg(test)]
+    async fn reconcile_hosts(&self) -> bool {
+        self.reconcile_pass(true, true).await
     }
 
-    /// One reconcile pass; `sessions` adds the session and ref clean-up.
-    async fn reconcile_pass(&self, sessions: bool) -> bool {
+    /// One reconcile pass. Answers as [`Self::reconcile_hosts`] does.
+    ///
+    /// Without `sessions` it is the checkout half alone (plus starting due
+    /// qualifications): the monitor's retry of an incomplete pass and its
+    /// pass for a node that just connected. It leaves sessions and refs
+    /// alone: an untracked session is closed only when two full passes,
+    /// HOST_RECONCILE apart, saw it, so a dispatch still spawning one is never
+    /// cut off by a retry a few seconds later.
+    ///
+    /// `loud` logs the checkout failures; the monitor keeps a node that keeps
+    /// failing quiet once its retry delay stops growing.
+    async fn reconcile_pass(&self, sessions: bool, loud: bool) -> bool {
         let Some(server) = self.remote.server() else {
             return false;
         };
@@ -1279,7 +1369,9 @@ impl TeamRuntime {
         let (nodes, mut complete) = match server.nodes().list() {
             Ok(nodes) => (nodes, true),
             Err(error) => {
-                eprintln!("team: could not read the paired hosts: {error}");
+                if loud {
+                    eprintln!("team: could not read the paired hosts: {error}");
+                }
                 (Vec::new(), false)
             }
         };
@@ -1427,27 +1519,33 @@ impl TeamRuntime {
                                 .await;
                             if let Err(error) = released {
                                 complete = false;
-                                eprintln!(
-                                    "team: could not release checkout {} on host '{}': {error}",
-                                    info.checkout, node_record.name
-                                );
+                                if loud {
+                                    eprintln!(
+                                        "team: could not release checkout {} on host '{}': {error}",
+                                        info.checkout, node_record.name
+                                    );
+                                }
                             }
                         }
                     }
                     Err(error) => {
                         complete = false;
-                        eprintln!(
-                            "team: bad checkout list from host '{}': {error}",
-                            node_record.name
-                        );
+                        if loud {
+                            eprintln!(
+                                "team: bad checkout list from host '{}': {error}",
+                                node_record.name
+                            );
+                        }
                     }
                 },
                 Err(error) => {
                     complete = false;
-                    eprintln!(
-                        "team: could not list checkouts on host '{}': {error}",
-                        node_record.name
-                    );
+                    if loud {
+                        eprintln!(
+                            "team: could not list checkouts on host '{}': {error}",
+                            node_record.name
+                        );
+                    }
                 }
             }
         }

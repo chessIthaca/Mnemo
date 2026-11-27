@@ -386,3 +386,147 @@ impl MemoryApi {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::embedder::{Embedder, EmbedderStatus, HashEmbedder};
+    use crate::memory::types::{Memory, MemoryTier};
+    use std::sync::Arc;
+
+    /// A scratch directory inside the dev tree's `target/` — never %TEMP%:
+    /// fixtures a test leaves behind must stay in the checkout.
+    fn dev_tree_scratch(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the scratch dir");
+        dir
+    }
+
+    /// The API over a fresh in-memory store with the deterministic hash
+    /// embedder (no network, no model download).
+    fn api_over_memory_store() -> (MemoryApi, Arc<MemoryStore>) {
+        let embedder: Arc<dyn Embedder> = Arc::new(HashEmbedder::new());
+        let store = Arc::new(MemoryStore::open_in_memory(embedder).expect("open in-memory store"));
+        let api = MemoryApi::from_parts(
+            Some(store.clone()),
+            Arc::new(std::sync::RwLock::new(EmbedderStatus::default())),
+            None,
+        );
+        (api, store)
+    }
+
+    /// `resolve_link` and `backlinks` are the Graph tab's two lookups: a
+    /// `[[plan/<id>]]` link must resolve to its plan row through the
+    /// deterministic UUIDv5 id, and that row's backlinks must list the row
+    /// that links to it — both read through `MemoryApi`, not the indexer
+    /// directly (plan 518f76dc review C §3 row 2).
+    #[tokio::test]
+    async fn headless_memory_api_resolves_links_and_backlinks() {
+        let (api, store) = api_over_memory_store();
+        let plan_id = "35da667e";
+        let target = format!("plan/{plan_id}");
+
+        // B: the plan row a link targets, at the indexer's derived id.
+        let plan_uuid = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("plan:{plan_id}").as_bytes(),
+        )
+        .to_string();
+        let mut plan = Memory::new(
+            MemoryTier::Episodic,
+            "PLAN: the linked plan",
+            "the plan body",
+            1_700_000_000,
+        );
+        plan.id = plan_uuid.clone();
+        let plan_row = store.write(plan).await.expect("write the plan row");
+        assert_eq!(plan_row, plan_uuid, "the store keeps the caller's id");
+
+        // A: an authored row whose data.links names B.
+        let mut linker = Memory::new(
+            MemoryTier::Semantic,
+            "DECISION: points at the plan",
+            "see the plan",
+            1_700_000_001,
+        );
+        linker.data = serde_json::json!({ "links": [{ "target": target }] });
+        let linker_row = store.write(linker).await.expect("write the linking row");
+
+        let resolved = api
+            .resolve_link(&target)
+            .await
+            .expect("resolve_link is infallible for a well-formed target")
+            .expect("a plan link resolves");
+        assert_eq!(resolved.kind, "plan");
+        assert_eq!(resolved.target, target);
+        assert_eq!(
+            resolved.rel_path.as_deref(),
+            Some(".coding/plans/35da667e.md")
+        );
+        assert_eq!(resolved.memory_id.as_deref(), Some(plan_uuid.as_str()));
+        assert_eq!(resolved.title.as_deref(), Some("PLAN: the linked plan"));
+
+        let backlinks = api.backlinks(&target).await.expect("backlinks");
+        assert_eq!(backlinks.len(), 1, "exactly the one row that links here");
+        assert_eq!(backlinks[0].id, linker_row);
+        assert_eq!(backlinks[0].title, "DECISION: points at the plan");
+
+        let miss = api.backlinks("plan/not-linked").await.expect("backlinks");
+        assert!(miss.is_empty(), "an unlinked target has no backlinks");
+    }
+
+    /// A store failure must surface as `Err` from the debug surfaces that
+    /// promise an error — never as an empty page, which would read as "there
+    /// is no memory" and hide a corrupt store (plan 518f76dc review C §3 row
+    /// 3). Only the genuinely-unwired (`None`) store degrades to empty.
+    #[tokio::test]
+    async fn headless_memory_api_surfaces_a_store_error() {
+        let dir = dev_tree_scratch("memory-api-store-error");
+        let db = dir.join("memory.db");
+        let embedder: Arc<dyn Embedder> = Arc::new(HashEmbedder::new());
+        let store = Arc::new(MemoryStore::open(&db, embedder).expect("open the store"));
+        let api = MemoryApi::from_parts(
+            Some(store),
+            Arc::new(std::sync::RwLock::new(EmbedderStatus::default())),
+            None,
+        );
+
+        // Healthy store: both surfaces answer Ok.
+        assert!(api.list(None, None).await.is_ok());
+        assert!(api.backlinks("plan/anything").await.is_ok());
+
+        // A real store failure: drop the backing table from a second
+        // connection, the way a corrupt or half-migrated DB fails. Every
+        // read on the store now errors with "no such table".
+        {
+            let conn = rusqlite::Connection::open(&db).expect("second connection");
+            conn.execute_batch("DROP TABLE memories")
+                .expect("drop the backing table");
+        }
+
+        let list_error = api
+            .list(None, None)
+            .await
+            .expect_err("a broken store must surface as an error, not an empty list");
+        let backlink_error = api
+            .backlinks("plan/anything")
+            .await
+            .expect_err("a broken store must surface as an error, not an empty backlinks page");
+        for message in [list_error.to_string(), backlink_error.to_string()] {
+            assert!(
+                message.contains("memories"),
+                "the store error names the missing table: {message}"
+            );
+        }
+    }
+}

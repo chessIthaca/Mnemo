@@ -3782,4 +3782,430 @@ mod tests {
         let chunks = s.chunks.expect("chunks counted");
         assert!(chunks >= 1, "at least one SSE byte-chunk was read");
     }
+
+    // ── complete() over a loopback stub server ─────────────────────────────
+    //
+    // The wire contract (POST headers, status mapping, mid-stream error event,
+    // malformed data-line recovery) is exercised end to end against a one-shot
+    // 127.0.0.1 stub — never a real provider host (review D, section 3).
+
+    /// One request as the stub server saw it (method, path, lowercased
+    /// headers, parsed JSON body).
+    #[derive(Clone)]
+    struct RecordedAnthropicRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: serde_json::Value,
+    }
+
+    impl RecordedAnthropicRequest {
+        /// The value of a header, matched case-insensitively.
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// A one-shot HTTP/1.1 server: serves one canned response and records the
+    /// request, so `complete()`'s POST contract can be asserted end to end.
+    struct AnthropicStubServer {
+        addr: std::net::SocketAddr,
+        request: Arc<std::sync::Mutex<Option<RecordedAnthropicRequest>>>,
+    }
+
+    impl AnthropicStubServer {
+        /// Bind on loopback and serve `body` with `status` to the first
+        /// connection, then close.
+        async fn start(status: u16, content_type: &'static str, body: String) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind anthropic stub server");
+            let addr = listener.local_addr().expect("anthropic stub server addr");
+            let recorded = Arc::new(std::sync::Mutex::new(None));
+            let slot = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let (mut socket, _peer) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.expect("read head");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .expect("request head terminator");
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.lines();
+                let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+                let method = request_line.next().unwrap_or_default().to_string();
+                let path = request_line.next().unwrap_or_default().to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    .collect();
+                let content_length: usize = headers
+                    .iter()
+                    .find(|(key, _)| key == "content-length")
+                    .and_then(|(_, value)| value.parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_length {
+                    let n = socket.read(&mut chunk).await.expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body_bytes = &buf[head_end..(head_end + content_length).min(buf.len())];
+                let request_json =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                *slot.lock().expect("recorded request lock") =
+                    Some(RecordedAnthropicRequest {
+                        method,
+                        path,
+                        headers,
+                        body: request_json,
+                    });
+
+                let reason = if (200..300).contains(&status) {
+                    "OK"
+                } else {
+                    "Error"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len(),
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(body.as_bytes()).await.expect("write body");
+                socket.shutdown().await.expect("shutdown");
+            });
+            Self {
+                addr,
+                request: recorded,
+            }
+        }
+
+        /// The request the server received (the response has been served
+        /// before the client call returns).
+        fn request(&self) -> RecordedAnthropicRequest {
+            self.request
+                .lock()
+                .expect("recorded request lock")
+                .clone()
+                .expect("server recorded a request")
+        }
+    }
+
+    /// An Anthropic client pointed at `addr` with a distinctive API key.
+    fn anthropic_client_at(addr: std::net::SocketAddr, api_key: &str) -> AnthropicClient {
+        AnthropicClient::new(AnthropicClientConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: api_key.into(),
+            model: "claude-test".into(),
+            provider: "anthropic".into(),
+            max_context: None,
+            max_output_tokens: None,
+            multimodal: false,
+            workspace_id: None,
+            reasoning_effort: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn complete_returns_the_assistant_text_and_sends_the_anthropic_headers() {
+        use futures::StreamExt;
+
+        let body = sse(&[
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":12,"output_tokens":1}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The answer"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ]);
+        let server = AnthropicStubServer::start(200, "text/event-stream", body).await;
+        let client = anthropic_client_at(server.addr, "sk-ant-secret");
+
+        let events: Vec<LlmEvent> = client
+            .complete(&[Message::user_text("hi")], &[], None)
+            .await
+            .expect("complete must succeed")
+            .collect()
+            .await;
+
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "The answer");
+        let finish_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    LlmEvent::Finish {
+                        reason: FinishReason::Stop
+                    }
+                )
+            })
+            .expect("the stream must carry the provider's stop reason");
+        assert!(
+            finish_index
+                > events
+                    .iter()
+                    .rposition(|event| matches!(event, LlmEvent::TextDelta { .. }))
+                    .expect("the text delta precedes the finish"),
+            "the stop reason must arrive after the text: {events:?}"
+        );
+
+        let request = server.request();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/messages");
+        assert_eq!(
+            request.header("x-api-key"),
+            Some("sk-ant-secret"),
+            "the Anthropic wire authenticates with x-api-key"
+        );
+        assert_eq!(
+            request.header("anthropic-version"),
+            Some(AnthropicClient::ANTHROPIC_VERSION),
+            "the required anthropic-version header must be sent"
+        );
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(request.body["model"], "claude-test");
+        assert_eq!(request.body["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn complete_401_names_the_status_and_never_echoes_the_api_key() {
+        // A proxy or gateway can echo the request headers into its 401 body.
+        // The error must name the status + the auth hint, and never repeat the
+        // x-api-key value.
+        let server = AnthropicStubServer::start(
+            401,
+            "application/json",
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key sk-ant-secret"}}"#
+                .to_string(),
+        )
+        .await;
+        let client = anthropic_client_at(server.addr, "sk-ant-secret");
+
+        let err = match client
+            .complete(&[Message::user_text("hi")], &[], None)
+            .await
+        {
+            Ok(_) => panic!("a 401 must be an error"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("HTTP 401"),
+            "the error must name the status: {message}"
+        );
+        assert!(
+            message.contains("check the API key"),
+            "the 401 must carry the auth hint: {message}"
+        );
+        assert!(
+            !message.contains("sk-ant-secret"),
+            "the API key must never appear in an error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_429_names_the_status_and_the_rate_limit_body() {
+        // The provider does not parse `Retry-After` (the retry/backoff policy
+        // lives in the agent dispatch layer, which classifies the error by its
+        // HTTP 429 status). What `complete()` owns is the status mapping: the
+        // 429 must surface with its status and the (truncated) body so that
+        // layer can act on it.
+        let server = AnthropicStubServer::start(
+            429,
+            "application/json",
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#
+                .to_string(),
+        )
+        .await;
+        let client = anthropic_client_at(server.addr, "sk-ant-secret");
+
+        let err = match client
+            .complete(&[Message::user_text("hi")], &[], None)
+            .await
+        {
+            Ok(_) => panic!("a 429 must be an error"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("HTTP 429"),
+            "the agent retry layer classifies the error by its status: {message}"
+        );
+        assert!(
+            message.contains("rate_limit_error"),
+            "the 429 body must be surfaced (non-auth statuses are diagnostic): {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_error_event_mid_stream_emits_a_terminal_error() {
+        use futures::StreamExt;
+
+        let body = sse(&[
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#,
+            ),
+            (
+                "error",
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            ),
+        ]);
+        let server = AnthropicStubServer::start(200, "text/event-stream", body).await;
+        let client = anthropic_client_at(server.addr, "sk-ant-secret");
+
+        let events: Vec<LlmEvent> = client
+            .complete(&[Message::user_text("hi")], &[], None)
+            .await
+            .expect("complete must open the stream")
+            .collect()
+            .await;
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::TextDelta { text } if text == "partial")),
+            "the text before the error must arrive: {events:?}"
+        );
+        let error = events
+            .iter()
+            .find_map(|event| match event {
+                LlmEvent::Error { error } => Some(error.as_str()),
+                _ => None,
+            })
+            .expect("the provider error event must surface");
+        assert_eq!(
+            error, "Overloaded",
+            "the error must carry the provider's message"
+        );
+        let error_index = events
+            .iter()
+            .position(|event| matches!(event, LlmEvent::Error { .. }))
+            .expect("error event present");
+        assert!(
+            !events[error_index + 1..]
+                .iter()
+                .any(|event| matches!(event, LlmEvent::TextDelta { .. })),
+            "no text may follow the terminal error: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_sse_data_line_reports_an_error_and_the_stream_continues() {
+        use futures::StreamExt;
+
+        // One raw malformed frame between two valid text deltas: the parse
+        // failure must surface as an Error event, and the loop must keep
+        // consuming the rest of the stream (the second delta + the finish).
+        let mut body = sse(&[
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}}"#,
+            ),
+        ]);
+        body.push_str("data: {not valid json}\n");
+        body.push_str(&sse(&[
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ]));
+        let server = AnthropicStubServer::start(200, "text/event-stream", body).await;
+        let client = anthropic_client_at(server.addr, "sk-ant-secret");
+
+        let events: Vec<LlmEvent> = client
+            .complete(&[Message::user_text("hi")], &[], None)
+            .await
+            .expect("complete must open the stream")
+            .collect()
+            .await;
+
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["first", "second"],
+            "both deltas must survive the malformed frame, in order: {events:?}"
+        );
+        let error = events
+            .iter()
+            .find_map(|event| match event {
+                LlmEvent::Error { error } => Some(error.as_str()),
+                _ => None,
+            })
+            .expect("the malformed frame must surface as an error event");
+        assert!(
+            error.contains("failed to parse Anthropic SSE chunk"),
+            "the parse error must name the parser: {error}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(
+                    event,
+                    LlmEvent::Finish {
+                        reason: FinishReason::Stop
+                    }
+                )),
+            "the stream must still finish after the skipped frame: {events:?}"
+        );
+    }
 }

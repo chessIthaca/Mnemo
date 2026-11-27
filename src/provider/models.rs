@@ -511,6 +511,8 @@ fn parse_models_with_vision(body: &serde_json::Value) -> Option<Vec<ModelWithVis
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     // The /models discovery tests moved from openai.rs when the family was
@@ -937,5 +939,254 @@ mod tests {
             "id": "gpt-4o",
             "architecture": { "input_modalities": ["text", "image"] }
         })));
+    }
+
+    // ── the /models fetchers over a loopback stub server ───────────────────
+    //
+    // The four tests below exercise the real HTTP GET (wire shape per kind,
+    // auth headers, status mapping, JSON parse) against a one-shot 127.0.0.1
+    // stub — never a real provider host (review D, section 3).
+
+    /// One request as the stub server saw it (method, path, lowercased
+    /// headers).
+    #[derive(Clone)]
+    struct RecordedModelsRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl RecordedModelsRequest {
+        /// The value of a header, matched case-insensitively.
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// A one-shot HTTP/1.1 server: serves one canned response and records the
+    /// request, so the `/models` GET contract can be asserted end to end.
+    struct ModelsStubServer {
+        addr: std::net::SocketAddr,
+        request: Arc<std::sync::Mutex<Option<RecordedModelsRequest>>>,
+    }
+
+    impl ModelsStubServer {
+        /// Bind on loopback and serve `body` with `status` to the first
+        /// connection, then close.
+        async fn start(status: u16, content_type: &'static str, body: &'static str) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind models stub server");
+            let addr = listener.local_addr().expect("models stub server addr");
+            let recorded = Arc::new(std::sync::Mutex::new(None));
+            let slot = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let (mut socket, _peer) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.expect("read head");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .expect("request head terminator");
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.lines();
+                let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+                let method = request_line.next().unwrap_or_default().to_string();
+                let path = request_line.next().unwrap_or_default().to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    .collect();
+                *slot.lock().expect("recorded request lock") = Some(RecordedModelsRequest {
+                    method,
+                    path,
+                    headers,
+                });
+
+                let reason = if (200..300).contains(&status) {
+                    "OK"
+                } else {
+                    "Error"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len(),
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(body.as_bytes()).await.expect("write body");
+                socket.shutdown().await.expect("shutdown");
+            });
+            Self {
+                addr,
+                request: recorded,
+            }
+        }
+
+        /// The request the server received (the response has been served
+        /// before the client call returns).
+        fn request(&self) -> RecordedModelsRequest {
+            self.request
+                .lock()
+                .expect("recorded request lock")
+                .clone()
+                .expect("server recorded a request")
+        }
+
+        /// The loopback base URL (the fetchers append `/models`).
+        fn base_url(&self) -> String {
+            format!("http://{}/v1", self.addr)
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_models_by_kind_uses_each_endpoints_wire_shape() {
+        // OpenAI-compatible kind: Bearer auth, OpenAI `data[].id` shape.
+        let openai = ModelsStubServer::start(
+            200,
+            "application/json",
+            r#"{"data":[{"id":"gpt-4o","architecture":{"input_modalities":["text","image"]}}]}"#,
+        )
+        .await;
+        let models = fetch_by_kind("openai", &openai.base_url(), "sk-openai")
+            .await
+            .expect("openai fetch must succeed");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-4o");
+        assert!(models[0].vision_capable);
+        let request = openai.request();
+        assert_eq!(request.path, "/v1/models");
+        assert_eq!(request.header("authorization"), Some("Bearer sk-openai"));
+        assert_eq!(
+            request.header("x-api-key"),
+            None,
+            "the OpenAI wire must not send the Anthropic x-api-key header"
+        );
+
+        // Anthropic kind: x-api-key + version headers, Anthropic caps/effort
+        // shape.
+        let anthropic = ModelsStubServer::start(
+            200,
+            "application/json",
+            r#"{"data":[{"id":"claude-test","max_input_tokens":200000,"max_tokens":8192,"capabilities":{"image_input":{"supported":true},"effort":{"max":{"supported":true},"high":{"supported":true},"low":{"supported":true}}}}]}"#,
+        )
+        .await;
+        let models = fetch_by_kind("anthropic", &anthropic.base_url(), "sk-ant")
+            .await
+            .expect("anthropic fetch must succeed");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "claude-test");
+        assert!(models[0].vision_capable);
+        assert_eq!(models[0].context_length, Some(200_000));
+        assert_eq!(models[0].max_output_tokens, Some(8_192));
+        assert_eq!(
+            models[0].effort_levels.as_deref(),
+            Some(&["max".to_string(), "high".to_string(), "low".to_string()][..]),
+            "discovered effort levels must come highest-first"
+        );
+        let request = anthropic.request();
+        assert_eq!(request.path, "/v1/models");
+        assert_eq!(request.header("x-api-key"), Some("sk-ant"));
+        assert_eq!(
+            request.header("authorization"),
+            None,
+            "the Anthropic wire must not send a Bearer header"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_models_anthropic_sends_x_api_key_and_version() {
+        let server = ModelsStubServer::start(
+            200,
+            "application/json",
+            r#"{"data":[{"id":"claude-test"}]}"#,
+        )
+        .await;
+        let models = fetch_models_anthropic(&server.base_url(), "sk-ant-secret")
+            .await
+            .expect("fetch must succeed");
+        assert_eq!(
+            models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude-test"]
+        );
+
+        let request = server.request();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/models");
+        assert_eq!(request.header("x-api-key"), Some("sk-ant-secret"));
+        assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(request.header("accept"), Some("application/json"));
+    }
+
+    #[tokio::test]
+    async fn fetch_models_non_200_is_an_error_naming_the_status() {
+        // The OpenAI-compatible path.
+        let openai = ModelsStubServer::start(500, "text/plain", "boom: upstream down").await;
+        let err = fetch_models_with_vision(&openai.base_url(), "sk-secret")
+            .await
+            .expect_err("a 500 must be an error");
+        let message = err.to_string();
+        assert!(
+            message.contains("HTTP 500"),
+            "the error must name the status: {message}"
+        );
+        assert!(
+            message.contains("upstream down"),
+            "a non-auth failure keeps its body for diagnosis: {message}"
+        );
+        assert!(
+            !message.contains("sk-secret"),
+            "the API key must never appear in an error: {message}"
+        );
+
+        // The Anthropic path must map the status the same way.
+        let anthropic = ModelsStubServer::start(503, "text/plain", "overloaded").await;
+        let err = fetch_models_anthropic(&anthropic.base_url(), "sk-ant-secret")
+            .await
+            .expect_err("a 503 must be an error");
+        let message = err.to_string();
+        assert!(
+            message.contains("HTTP 503"),
+            "the error must name the status: {message}"
+        );
+        assert!(
+            !message.contains("sk-ant-secret"),
+            "the API key must never appear in an error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_models_malformed_body_is_a_readable_error() {
+        // A body that is not JSON at all.
+        let not_json = ModelsStubServer::start(200, "application/json", "not json").await;
+        let err = fetch_models_with_vision(&not_json.base_url(), "sk-secret")
+            .await
+            .expect_err("a non-JSON body must be an error");
+        assert!(
+            err.to_string()
+                .contains("failed to parse /models response as JSON"),
+            "the error must name the parse step: {err}"
+        );
+
+        // Valid JSON without a model list.
+        let missing = ModelsStubServer::start(200, "application/json", r#"{"unexpected":true}"#).await;
+        let err = fetch_models_anthropic(&missing.base_url(), "sk-ant-secret")
+            .await
+            .expect_err("a response without a model list must be an error");
+        assert!(
+            err.to_string().contains("could not find a model list"),
+            "the error must name the missing model list: {err}"
+        );
     }
 }

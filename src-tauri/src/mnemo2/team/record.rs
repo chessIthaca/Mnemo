@@ -441,6 +441,13 @@ pub struct WorkerRecord {
     /// The agent's transcript file (`agent-<id>.jsonl`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_transcript: Option<String>,
+    /// The transcript's length in bytes when the worker's current agent run
+    /// started (a continuation or a fix round): a `SubagentHandback` at or
+    /// before this offset belongs to an earlier run and does not finish this
+    /// one. Persisted, so a Mnemo restart keeps the run's floor instead of
+    /// counting the whole transcript (plan 3a8c46ab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent_run_floor: Option<u64>,
     /// What Mnemo took away when it handed this agent worker back to its own
     /// models (plan ee73bd2f decision 3): set by the hand-back, cleared once
     /// a Mnemo session starts on the worker or it runs as an agent again.

@@ -2550,6 +2550,14 @@ mod tests {
         let mut wf = Workflow::new(dir.path());
         wf.create_plan("T", "G", "C", vec!["a".into()]).unwrap();
         wf.enter_subagent_state();
+        // The payload below is attributable: we ARE in the Subagent state and
+        // the allow-list IS empty, so the panic comes from the invariant under
+        // test — not from a fixture that merely happens to panic first.
+        assert_eq!(wf.state(), WorkflowState::Subagent);
+        assert!(
+            wf.tool_allowlist().is_none(),
+            "the fixture must reach the filter with no allow-list"
+        );
         wf.allowed_tools();
     }
 

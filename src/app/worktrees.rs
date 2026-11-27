@@ -1339,21 +1339,18 @@ mod tests {
         dir
     }
 
-    fn exited_process_id() -> u32 {
-        #[cfg(windows)]
-        let mut child = std::process::Command::new("cmd")
-            .args(["/c", "exit", "0"])
-            .spawn()
-            .expect("spawn short-lived child");
-        #[cfg(not(windows))]
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .expect("spawn short-lived child");
-        let pid = child.id();
-        child.wait().expect("reap short-lived child");
-        pid
-    }
+    /// A claim owner id that [`claim_owner_alive`] must classify as dead **by
+    /// construction**, never by racing a fresh process. The previous helper
+    /// returned the pid of a just-reaped `cmd /c exit 0`; under load Windows
+    /// recycled that id for a new process before the probe ran, so the
+    /// "stale" claim looked live and provisioning took pool 2 instead
+    /// (`a_stale_claim_is_taken_over_and_removed` failed in a loaded check on
+    /// 2026-11-27). `i32::MAX` cannot belong to a running process on any
+    /// supported platform: Windows pids are always multiples of four, and the
+    /// Linux/macOS pid space is far below `i32::MAX`, so `ps -p` matches
+    /// nothing. The tests below assert the probe's own verdict, so a platform
+    /// that disagreed would fail loudly instead of flaking.
+    const NEVER_LIVE_OWNER_PID: u32 = i32::MAX as u32;
 
     fn create_directory_link(link: &Path, target: &Path) -> Result<(), String> {
         #[cfg(windows)]
@@ -1998,7 +1995,11 @@ mod tests {
             .await
             .expect("release pool-1");
         let claim = pool.with_file_name("pool-1.claim");
-        std::fs::write(&claim, exited_process_id().to_string()).expect("stale claim");
+        std::fs::write(&claim, NEVER_LIVE_OWNER_PID.to_string()).expect("stale claim");
+        assert!(
+            !claim_owner_alive(&claim).expect("probe the stale claim's owner"),
+            "the claim owner must be dead by construction, not by a liveness race"
+        );
         let file = std::fs::File::options().write(true).open(&claim).expect("claim file");
         file.set_modified(
             std::time::SystemTime::now()
@@ -2034,6 +2035,10 @@ mod tests {
             .expect("release pool-1");
         let claim = pool.with_file_name("pool-1.claim");
         std::fs::write(&claim, format!("{}\n", std::process::id())).expect("live claim");
+        assert!(
+            claim_owner_alive(&claim).expect("probe the live claim's owner"),
+            "this test process owns the claim and is alive by definition"
+        );
         let file = std::fs::File::options().write(true).open(&claim).expect("claim file");
         file.set_modified(
             std::time::SystemTime::now()

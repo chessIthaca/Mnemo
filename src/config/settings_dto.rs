@@ -871,6 +871,17 @@ pub fn validate_and_apply_settings_patch(
 mod tests {
     use super::*;
 
+    /// A config with one configured endpoint, so the cross-reference checks
+    /// actually run (`has_endpoints` gates them).
+    fn config_with_endpoint(name: &str) -> Config {
+        let mut config = Config::default();
+        config.endpoints = vec![crate::config::Endpoint {
+            name: name.to_string(),
+            ..Default::default()
+        }];
+        config
+    }
+
     #[test]
     fn ui_fields_are_absent_from_the_engine_patch() {
         // G9 (§5.9.9, job 4 D3; row 33 leg 2): the [ui] fields are
@@ -1517,5 +1528,173 @@ mod tests {
         let routing = dto.routing.expect("routing present");
         assert!(routing.first_prompt_min_confidence.is_none());
         assert!(matches!(routing.threshold, Some(t) if (t - 0.75).abs() < 1e-9));
+    }
+
+    #[test]
+    fn settings_patch_rejects_out_of_range_scalars() {
+        // A typo is an error, never a silent clamp, and the message names the
+        // field and the value that was rejected so the form can point at it.
+        let current = Config::default();
+        let cases = [
+            (serde_json::json!({"summarize_at_fill_rate": 0.99}), "summarize_at_fill_rate"),
+            (serde_json::json!({"trace_memory_budget_mb": 0}), "trace_memory_budget_mb"),
+            (serde_json::json!({"trace_request_body_cap_kb": 4}), "trace_request_body_cap_kb"),
+            (serde_json::json!({"memory": {"per_query_cap": 0}}), "memory.per_query_cap"),
+            (serde_json::json!({"memory": {"decay_half_life_days": 0.0}}), "memory.decay_half_life_days"),
+            (serde_json::json!({"memory": {"plan_budget": 10}}), "memory.plan_budget"),
+            (serde_json::json!({"machine": {"heavy_commands": 0}}), "machine.heavy_commands"),
+            (serde_json::json!({"routing": {"threshold": 1.5}}), "routing threshold"),
+        ];
+        for (payload, field) in cases {
+            let patch: SettingsSaveDto =
+                serde_json::from_value(payload.clone()).expect("patch parses");
+            let error = validate_and_apply_settings_patch(&current, &patch)
+                .expect_err(&format!("{payload} must be rejected"));
+            assert!(error.contains(field), "the error must name {field:?}: {error}");
+            assert!(error.contains("got"), "the error must carry the rejected value: {error}");
+        }
+    }
+
+    #[test]
+    fn settings_patch_rejects_unknown_endpoint_and_model_references() {
+        let current = config_with_endpoint("openai");
+        let rejected = [
+            (
+                serde_json::json!({"default_provider": "ghost"}),
+                "default_provider 'ghost' does not match any configured endpoint",
+            ),
+            (
+                serde_json::json!({"vision_model": {"endpoint": "ghost", "model": "gpt-4o"}}),
+                "vision_model.endpoint 'ghost' does not match any configured endpoint",
+            ),
+            (
+                serde_json::json!({"embedding_model": {"endpoint": "ghost", "model": "nomic"}}),
+                "embedding_model.endpoint 'ghost' does not match any configured endpoint",
+            ),
+            (
+                serde_json::json!({"models": {"planning": {"endpoint": "ghost", "model": "o3"}}}),
+                "models override endpoint 'ghost' does not match any configured endpoint",
+            ),
+            (
+                serde_json::json!({"models": {"skill": {"review": {"endpoint": "ghost", "model": "o3"}}}}),
+                "models override endpoint 'ghost' does not match any configured endpoint",
+            ),
+        ];
+        for (payload, expected) in rejected {
+            let patch: SettingsSaveDto =
+                serde_json::from_value(payload.clone()).expect("patch parses");
+            let error = validate_and_apply_settings_patch(&current, &patch)
+                .expect_err(&format!("{payload} must be rejected"));
+            assert_eq!(error, expected);
+        }
+
+        // The configured endpoint is accepted, so the check is a lookup, not a
+        // blanket rejection.
+        let patch: SettingsSaveDto = serde_json::from_value(serde_json::json!({
+            "default_provider": "openai",
+            "vision_model": {"endpoint": "openai", "model": "gpt-4o"},
+            "embedding_model": {"endpoint": "openai", "model": "nomic-embed-text"},
+            "models": {"planning": {"endpoint": "openai", "model": "o3"}},
+        }))
+        .expect("patch parses");
+        let next = validate_and_apply_settings_patch(&current, &patch).expect("known endpoint");
+        assert_eq!(next.general.general.default_provider.as_deref(), Some("openai"));
+        assert_eq!(
+            next.general.general.vision_model.as_ref().map(|m| m.endpoint.as_str()),
+            Some("openai")
+        );
+        assert_eq!(
+            next.general.general.embedding_model.as_ref().map(|m| m.model.as_str()),
+            Some("nomic-embed-text")
+        );
+        assert_eq!(next.general.models.planning.as_ref().map(|m| m.model.as_str()), Some("o3"));
+    }
+
+    #[test]
+    fn settings_patch_clear_flags_beat_present_top_level_values() {
+        // "If both are sent, clear wins": a clear flag drops the stored value
+        // instead of validating or keeping the stale payload beside it, so a
+        // form that posts its now-empty editor value still clears.
+        let mut current = config_with_endpoint("openai");
+        current.general.general.default_provider = Some("openai".to_string());
+        current.general.general.default_model = Some("gpt-4o".to_string());
+        current.general.general.vision_model = Some(crate::config::general::VisionModel {
+            endpoint: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+        });
+        current.general.general.embedding_model = Some(crate::config::general::EmbeddingModel {
+            endpoint: "openai".to_string(),
+            model: "nomic-embed-text".to_string(),
+        });
+        let patch: SettingsSaveDto = serde_json::from_value(serde_json::json!({
+            "default_provider": "ghost",
+            "clear_default_provider": true,
+            "default_model": "",
+            "clear_default_model": true,
+            // Empty endpoint + model beside the clear flag: rejected nowhere.
+            "vision_model": {"endpoint": "", "model": ""},
+            "clear_vision_model": true,
+            "embedding_model": {"endpoint": "ghost", "model": "nomic"},
+            "clear_embedding_model": true,
+        }))
+        .expect("patch parses");
+        let next =
+            validate_and_apply_settings_patch(&current, &patch).expect("clear wins over the value");
+        assert_eq!(next.general.general.default_provider, None);
+        assert_eq!(next.general.general.default_model, None);
+        assert_eq!(next.general.general.vision_model, None);
+        assert_eq!(next.general.general.embedding_model, None);
+    }
+
+    #[test]
+    fn settings_patch_errors_name_the_offending_field() {
+        // Every rejection names the field (and, where there is one, the
+        // offending value): a bare "invalid settings" leaves the user guessing.
+        let current = config_with_endpoint("openai");
+        let cases = [
+            (
+                serde_json::json!({"summarize_at_fill_rate": 0.01}),
+                "summarize_at_fill_rate must be between 0.05 and 0.95 (got 0.01)",
+            ),
+            (
+                serde_json::json!({"memory": {"bug_budget": 10}}),
+                "memory.bug_budget must be between 50 and 5000 (got 10)",
+            ),
+            (
+                serde_json::json!({"memory": {"derived_per_class_cap": 101}}),
+                "memory.derived_per_class_cap must be between 1 and 100 (got 101)",
+            ),
+            (
+                serde_json::json!({"routing": {"first_prompt_min_confidence": 2.0}}),
+                "first-prompt gate must be between 0.0 and 1.0 (got 2)",
+            ),
+            (
+                serde_json::json!({"models": {"executing": {"endpoint": "", "model": "o3"}}}),
+                "models override endpoint must not be empty",
+            ),
+            (
+                serde_json::json!({"models": {"executing": {"endpoint": "openai", "model": " "}}}),
+                "models override model must not be empty",
+            ),
+            (
+                serde_json::json!({"vision_model": {"endpoint": "openai", "model": ""}}),
+                "vision_model.model must not be empty",
+            ),
+            (
+                serde_json::json!({"pricing": [{"model": "gpt", "input_per_1m": -1.0, "output_per_1m": 0.0, "cached_per_1m": 0.0}]}),
+                "pricing for 'gpt' must have non-negative rates",
+            ),
+            (
+                serde_json::json!({"safety": "yolo"}),
+                "unknown safety mode 'yolo'",
+            ),
+        ];
+        for (payload, expected) in cases {
+            let patch: SettingsSaveDto =
+                serde_json::from_value(payload.clone()).expect("patch parses");
+            let error = validate_and_apply_settings_patch(&current, &patch)
+                .expect_err(&format!("{payload} must be rejected"));
+            assert!(error.contains(expected), "expected {expected:?}, got {error:?}");
+        }
     }
 }

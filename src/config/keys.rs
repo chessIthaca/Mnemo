@@ -553,16 +553,101 @@ api_key = "sk-xyz"
         // would couple the test to the OS account layout.
     }
 
+    /// Read a file's DACL state as `(protected, explicit_ace_count)` —
+    /// `protected` means no inherited ACE can re-grant access
+    /// (`SE_DACL_PROTECTED`). The restrictor's contract is "one explicit ACE,
+    /// no inheritance", so a restrictor that silently did nothing fails on
+    /// this state instead of on an `unwrap`.
+    #[cfg(windows)]
+    fn user_only_dacl_state(path: &Path) -> (bool, u32) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        };
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the returned
+        // descriptor is owned by us and freed with LocalFree below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "GetNamedSecurityInfoW failed: {status}");
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is the live descriptor the call above returned.
+        let ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
+        assert_ne!(ok, 0, "GetSecurityDescriptorControl failed");
+        let aces = if dacl.is_null() {
+            0
+        } else {
+            // SAFETY: a non-null DACL from GetNamedSecurityInfoW is a valid ACL.
+            unsafe { u32::from((*dacl).AceCount) }
+        };
+        // SAFETY: `sd` came from GetNamedSecurityInfoW and is ours to free.
+        unsafe { LocalFree(sd) };
+        (control & SE_DACL_PROTECTED != 0, aces)
+    }
+
     #[test]
     fn restrict_permissions_is_idempotent() {
-        // Calling restrict_permissions twice (e.g. across repeated saves)
-        // must not error — the DACL/mode is simply re-applied.
+        // Calling restrict_permissions twice (e.g. across repeated saves) must
+        // not error — and it must actually restrict: the permission state is
+        // asserted after the first call, and the second call must leave that
+        // state unchanged. A restrictor that silently does nothing fails the
+        // first assertion.
         use tempfile::tempdir;
         let dir = tempdir().unwrap();
         let path = dir.path().join("keys.toml");
         fs::write(&path, "[x]\napi_key = \"k\"\n").unwrap();
+
         restrict_permissions(&path).unwrap();
+
+        #[cfg(unix)]
+        let restricted = {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "keys.toml should be 0600, got {mode:o}");
+            mode
+        };
+        #[cfg(windows)]
+        let restricted = {
+            let (protected, aces) = user_only_dacl_state(&path);
+            assert!(protected, "the DACL must be protected from inherited re-grants");
+            assert_eq!(aces, 1, "exactly the current user's ACE, got {aces}");
+            (protected, aces)
+        };
+
         restrict_permissions(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, restricted, "a second call must not change the mode");
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            user_only_dacl_state(&path),
+            restricted,
+            "a second call must not change the DACL"
+        );
     }
 
     /// A file created in a restricted folder after the fact (by another

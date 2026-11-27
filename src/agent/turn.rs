@@ -6421,13 +6421,7 @@ mod turn_helper_tests {
     /// `probe-endpoint/cheap-model` when `cheap` is set, an empty ladder
     /// otherwise.
     fn lane_loop(cheap: bool) -> AgentLoop {
-        let mut config = Config::default();
-        config.endpoints = vec![Endpoint {
-            name: "probe-endpoint".to_string(),
-            base_url: "http://127.0.0.1:1/v1/".to_string(),
-            ..Endpoint::default()
-        }];
-        if cheap {
+        let ladder = if cheap {
             let mut ladder = TierLadder::default();
             ladder
                 .tiers
@@ -6435,8 +6429,19 @@ mod turn_helper_tests {
                 .find(|tier| tier.id == "trivial")
                 .expect("the default ladder has a trivial rung")
                 .models = vec!["probe-endpoint/cheap-model".to_string()];
-            config.tiers = ladder;
-        }
+            ladder
+        } else {
+            TierLadder::default()
+        };
+        let config = Config {
+            endpoints: vec![Endpoint {
+                name: "probe-endpoint".to_string(),
+                base_url: "http://127.0.0.1:1/v1/".to_string(),
+                ..Endpoint::default()
+            }],
+            tiers: ladder,
+            ..Config::default()
+        };
         let resolver = ConfigModelResolver::new(
             Arc::new(RwLock::new(config)),
             Arc::new(crate::provider::trace::LlmRequestLog::new()),

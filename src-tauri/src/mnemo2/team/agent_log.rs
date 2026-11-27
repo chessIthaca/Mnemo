@@ -164,6 +164,45 @@ pub(super) fn last_assistant_text_of(path: &Path) -> Option<String> {
     last_assistant_text(&read_tail(path, len)?)
 }
 
+/// The report one transcript record hands back: the `input.message` of the
+/// last `SubagentHandback` tool call in an assistant record, trimmed. `None`
+/// for any other record, or a hand-back whose message is empty.
+pub(super) fn handback_message(record: &Value) -> Option<String> {
+    let message = record.get("message")?;
+    let assistant = message.get("role").and_then(Value::as_str) == Some("assistant")
+        || record.get("type").and_then(Value::as_str) == Some("assistant");
+    if !assistant {
+        return None;
+    }
+    message
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|block| {
+            block.get("type").and_then(Value::as_str) == Some("tool_use")
+                && block.get("name").and_then(Value::as_str) == Some("SubagentHandback")
+        })
+        .filter_map(|block| block.get("input")?.get("message")?.as_str())
+        .map(|text| text.trim().to_string())
+        .rfind(|text| !text.is_empty())
+}
+
+/// The message of the last `SubagentHandback` call in Claude Code JSONL: the
+/// report the agent handed back to its caller. `None` when it never did.
+pub(super) fn last_handback_message(jsonl: &str) -> Option<String> {
+    jsonl
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim_end_matches('\r')).ok())
+        .find_map(|record| handback_message(&record))
+}
+
+/// [`last_handback_message`] of a transcript file, read from its tail.
+pub(super) fn last_handback_message_of(path: &Path) -> Option<String> {
+    let len = std::fs::metadata(path).ok()?.len();
+    last_handback_message(&read_tail(path, len)?)
+}
+
 /// Read the tail of a transcript file as text, dropping a cut first line.
 fn read_tail(path: &Path, len: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -253,6 +292,27 @@ not json at all
         let only_tools = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#;
         assert_eq!(last_assistant_text(only_tools), None);
         assert_eq!(last_assistant_text(""), None);
+    }
+
+    #[test]
+    fn the_last_handback_message_is_the_report() {
+        let handback = |id: &str, text: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"{id}","name":"SubagentHandback","input":{{"message":"{text}"}}}}],"stop_reason":"tool_use"}}}}"#
+            )
+        };
+        assert_eq!(last_handback_message(FIXTURE), None);
+        // A tool definition naming the tool is no hand-back.
+        let shape = r#"{"type":"api-request-shape","shape":{"tools":[{"name":"SubagentHandback"}]}}"#;
+        assert_eq!(last_handback_message(shape), None);
+        let jsonl = format!(
+            "{FIXTURE}{}\n{}\r\n{}\n",
+            handback("h1", "First report."),
+            handback("h2", "  Final report.  "),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"h2","content":"ok"}]}}"#
+        );
+        assert_eq!(last_handback_message(&jsonl).as_deref(), Some("Final report."));
+        assert_eq!(last_handback_message(&handback("h3", "  ")), None);
     }
 
     #[test]

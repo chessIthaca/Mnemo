@@ -1860,6 +1860,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         claude_agent_effort: None,
         claude_agent_id: None,
         claude_agent_transcript: None,
+        claude_agent_run_floor: None,
         handed_back: None,
         launch_token: None,
         claude_session: None,
@@ -17963,6 +17964,50 @@ const FINISHED_TRANSCRIPT: &str = concat!(
     "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Committed abc1234; the tests pass.\"}]}}\n",
 );
 
+/// The agent's hand-back of [`FINISHED_TRANSCRIPT`]'s answer, and the tool
+/// result Claude Code writes after it.
+const FINISHED_HANDBACK: &str = concat!(
+    "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_h1\",\"name\":\"SubagentHandback\",\"input\":{\"message\":\"Committed abc1234; the tests pass.\"}}],\"stop_reason\":\"tool_use\"}}\n",
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"tool_use_id\":\"toolu_h1\",\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"Report delivered to your caller.\"}]}]}}\n",
+);
+
+/// One `SubagentHandback` call handing back `text`, as Claude Code writes it.
+fn handback_line(id: &str, text: &str) -> String {
+    serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": id,
+                "name": "SubagentHandback",
+                "input": {"message": text},
+            }],
+            "stop_reason": "tool_use",
+        },
+    })
+    .to_string()
+        + "\n"
+}
+
+/// Append raw JSONL to an agent transcript.
+fn append_agent_jsonl(path: &std::path::Path, jsonl: &str) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).expect("open");
+    file.write_all(jsonl.as_bytes()).expect("append");
+}
+
+/// Date a transcript's last write `secs` seconds back.
+fn age_transcript(path: &std::path::Path, secs: u64) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(old)
+        .expect("set mtime");
+}
+
 /// A registered agent worker whose agent's transcript says it ended, after
 /// one watcher pass.
 async fn auto_finished_agent(
@@ -17973,6 +18018,7 @@ async fn auto_finished_agent(
     assert!(start_agent(&fixture.team, worker_id, serde_json::json!({})).await.success);
     // Only the notices of the finish count.
     fixture.team.drain_external_notices();
+    append_agent_jsonl(&transcript, FINISHED_HANDBACK);
     std::fs::write(
         transcript.with_extension("meta.json"),
         "{\"agentType\":\"general-purpose\",\"finished\":true}",
@@ -18021,6 +18067,8 @@ async fn an_agent_without_a_final_message_finishes_with_the_fallback_report() {
     );
     assert!(start_agent(team, "agentWatch12", serde_json::json!({})).await.success);
     std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    // Without a hand-back, only after the stall window of silence.
+    age_transcript(&transcript, 11 * 60);
     team.agent_watch_tick().await;
     let worker = team.worker("agentWatch12").await.expect("worker");
     assert_eq!(worker.status, WorkerStatus::Completed);
@@ -18101,6 +18149,151 @@ async fn a_lead_team_agent_done_before_the_watcher_leaves_nothing_to_finish() {
     assert_eq!(worker.turns, 1);
     assert_eq!(worker.report.as_deref(), Some("the lead's report"));
     assert_eq!(finished_notices(team, "agentWatch15").len(), 1);
+    team.shutdown().await;
+}
+
+// --- An agent worker finishes on its hand-back (plan f8088ffd, step 3) ------
+
+/// The fragment an agent writes before it waits on its own background work.
+const WAITING_TEXT: &str = "I'll wait for the completion notification.";
+
+/// A transcript whose agent is waiting on its own background work: Claude
+/// Code flags it finished, but it has handed nothing back.
+fn waiting_transcript() -> String {
+    format!(
+        "{FINISHED_TRANSCRIPT}{}\n",
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": WAITING_TEXT}],
+                "stop_reason": "end_turn",
+            },
+        })
+    )
+}
+
+#[tokio::test]
+async fn a_handback_finishes_the_worker_with_its_message() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentHandback01").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, &waiting_transcript());
+    assert!(start_agent(team, "agentHandback01", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    // The hand-back alone finishes it: no meta flag is written.
+    append_agent_jsonl(&transcript, &handback_line("toolu_h1", "Handed back: abc1234, tests green."));
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 1);
+    assert_eq!(worker.report.as_deref(), Some("Handed back: abc1234, tests green."));
+    let sent = finished_notices(team, "agentHandback01");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("Handed back: abc1234, tests green."), "{}", sent[0]);
+    assert!(!sent[0].contains(WAITING_TEXT), "{}", sent[0]);
+    // The lead may still replace the report; no second notice goes out.
+    let done = team
+        .agent_done("agentHandback01", "The lead's report.".into(), false)
+        .await
+        .expect("team_agent_done after the hand-back");
+    assert_eq!(done.turns, 1);
+    assert_eq!(done.report.as_deref(), Some("The lead's report."));
+    assert!(finished_notices(team, "agentHandback01").is_empty(), "no second notice");
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_finished_flag_without_a_handback_does_not_finish_early() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentHandback02").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, &waiting_transcript());
+    assert!(start_agent(team, "agentHandback02", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    team.agent_watch_tick().await;
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback02").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Working, "the flag alone finishes nothing");
+    assert_eq!(worker.turns, 0);
+    assert!(finished_notices(team, "agentHandback02").is_empty());
+    let agent = status_agent(team, "agentHandback02").await;
+    assert_eq!(agent["finished"], false, "{agent}");
+    assert_eq!(agent["stalled"], false, "{agent}");
+    // Its background work done, the agent hands back: now it finishes.
+    append_agent_jsonl(&transcript, &handback_line("toolu_h1", "The real report."));
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback02").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.report.as_deref(), Some("The real report."));
+    assert_eq!(finished_notices(team, "agentHandback02").len(), 1);
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_that_never_hands_back_finishes_after_the_stall_window() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentHandback03").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, &waiting_transcript());
+    assert!(start_agent(team, "agentHandback03", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    let mut notices = team.subscribe_board();
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    age_transcript(&transcript, 9 * 60);
+    team.agent_watch_tick().await;
+    assert_eq!(
+        team.worker("agentHandback03").await.expect("worker").status,
+        WorkerStatus::Working,
+        "inside the stall window it is not finished"
+    );
+    // Silent past the stall window: finished with its last message, today's
+    // rule, and no stall notice.
+    age_transcript(&transcript, 11 * 60);
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback03").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 1);
+    assert_eq!(worker.report.as_deref(), Some(WAITING_TEXT));
+    assert_eq!(finished_notices(team, "agentHandback03").len(), 1);
+    assert!(count_notices(&mut notices, "has written nothing").is_empty());
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_old_runs_handback_does_not_finish_a_resumed_run() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentHandback04").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, FINISHED_TRANSCRIPT);
+    assert!(start_agent(team, "agentHandback04", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback04").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 1);
+    assert_eq!(finished_notices(team, "agentHandback04").len(), 1);
+    // The lead resumes the agent: the first run's hand-back is still in the
+    // transcript, and the meta flag still says finished.
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    continue_agent(team, "agentHandback04").await;
+    team.agent_watch_tick().await;
+    append_agent_line(&transcript, "Running the tests again.");
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback04").await.expect("worker");
+    assert!(
+        matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing),
+        "{:?}",
+        worker.status
+    );
+    assert_eq!(worker.turns, 1);
+    assert!(finished_notices(team, "agentHandback04").is_empty());
+    // The new run's own hand-back finishes it, with its message.
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Second run: tests pass."));
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentHandback04").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 2);
+    assert_eq!(worker.report.as_deref(), Some("Second run: tests pass."));
+    assert_eq!(finished_notices(team, "agentHandback04").len(), 1);
     team.shutdown().await;
 }
 
@@ -18266,6 +18459,7 @@ async fn a_second_finish_notifies_again() {
     assert!(start_agent(team, "agentWatch10", serde_json::json!({})).await.success);
     team.drain_external_notices();
     let meta = transcript.with_extension("meta.json");
+    append_agent_jsonl(&transcript, FINISHED_HANDBACK);
     std::fs::write(&meta, "{\"finished\":true}").expect("meta");
     team.agent_watch_tick().await;
     let first = finished_notices(team, "agentWatch10");
@@ -18279,6 +18473,7 @@ async fn a_second_finish_notifies_again() {
     std::fs::write(&meta, "{\"finished\":false}").expect("meta");
     append_agent_line(&transcript, "Second run done.");
     team.agent_watch_tick().await;
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Second run done."));
     std::fs::write(&meta, "{\"finished\":true}").expect("meta");
     team.agent_watch_tick().await;
     let second = finished_notices(team, "agentWatch10");
@@ -18327,6 +18522,7 @@ async fn a_short_continuation_between_ticks_is_still_finished() {
     // The whole continuation runs between two passes: the transcript grows
     // and the agent ends again, so no pass ever sees it unfinished.
     append_agent_line(&transcript, "Tests pass again.");
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Tests pass again."));
     team.agent_watch_tick().await;
     let worker = team.worker("agentWatch16").await.expect("worker");
     assert_eq!(worker.status, WorkerStatus::Completed);
@@ -18356,6 +18552,7 @@ async fn a_tick_during_a_continuation_start_does_not_finish_the_new_run() {
     assert!(finished_notices(team, "agentWatch17").is_empty());
     // The new run ends: now it finishes, with its own report.
     append_agent_line(&transcript, "The new run is done.");
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "The new run is done."));
     team.agent_watch_tick().await;
     let worker = team.worker("agentWatch17").await.expect("worker");
     assert_eq!(worker.status, WorkerStatus::Completed);
@@ -18390,6 +18587,7 @@ async fn an_auto_finish_closes_a_fix_round() {
     assert_eq!(fixing.fixer_finding_id.as_deref(), Some("fixMe03"));
     // The agent fixes it and ends.
     append_agent_line(&transcript, "Fixed fixMe03 at def5678.");
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Fixed fixMe03 at def5678."));
     team.agent_watch_tick().await;
     let closed = team.worker("agentFix03").await.expect("worker");
     assert_eq!(closed.status, WorkerStatus::Completed);
@@ -18500,6 +18698,7 @@ async fn a_running_agent_worker_survives_a_restart_and_is_finished_by_mnemo() {
     assert!(team.agent_watch.running_for_test(), "the agent watch runs");
     assert!(team.take_undelivered_notices().is_empty(), "nothing was handed back");
     // The agent ends: Mnemo finishes the worker.
+    append_agent_jsonl(&fixture.transcript, FINISHED_HANDBACK);
     std::fs::write(fixture.transcript.with_extension("meta.json"), "{\"finished\":true}")
         .expect("meta");
     team.agent_watch_tick().await;
@@ -23719,4 +23918,191 @@ async fn a_dirty_claude_audit_fails_when_mnemo_finishes_it() {
     assert!(report.starts_with("Audit failed:"), "{report}");
     assert_eq!(after.status, WorkerStatus::Failed);
     fixture.team.shutdown().await;
+}
+
+/// A team with one pool worker whose single commit writes `files`, and a
+/// `.coding/checks.toml` whose only command is a program that does not exist: a
+/// run of it fails, a skip never runs it.
+async fn docs_skip_fixture(
+    id: &str,
+    files: &[(&str, &str)],
+) -> (tempfile::TempDir, tempfile::TempDir, Arc<TeamRuntime>, String) {
+    let root = tempfile::tempdir().expect("workspace");
+    let state = tempfile::tempdir().expect("state");
+    init_git(root.path());
+    std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+    std::fs::write(
+        root.path().join(".coding/checks.toml"),
+        "commands = [\"mnemo-no-such-tool --version\"]\n",
+    )
+    .expect("checks.toml");
+    let team = Arc::new(open_test_team(root.path(), state.path(), Vec::new()).await);
+    let worker = provision_pool_worker(&team, id).await;
+    if !files.is_empty() {
+        for (rel, contents) in files {
+            let path = worker.worktree.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("change parent");
+            }
+            std::fs::write(&path, contents).expect("worker change");
+            run_git(&worker.worktree, &["add", rel]);
+        }
+        run_git(&worker.worktree, &["commit", "-m", "worker change"]);
+    }
+    team.update_worker(&worker.id, |current| {
+        current.status = WorkerStatus::Completed;
+    })
+    .await;
+    (root, state, team, worker.id)
+}
+
+/// Start the worker's check run and return its notice, recorded checks and tip.
+async fn run_worker_checks_for_test(
+    team: &TeamRuntime,
+    worker_id: &str,
+) -> (String, Vec<WorkerCheck>, String) {
+    let mut notices = team.signals.subscribe();
+    team.run_checks_tool(Some(worker_id))
+        .await
+        .expect("start the check run");
+    let notice = next_notice(&mut notices, &format!("worker_id={worker_id}")).await;
+    let record = team.worker(worker_id).await.expect("worker");
+    let tip = phase3::tip(&record.worktree).await.expect("worker tip");
+    (notice, record.checks, tip)
+}
+
+/// A worker whose diff changes Markdown files only records every command as
+/// passed without running it: the command here would fail if it ran.
+#[tokio::test]
+async fn a_docs_only_worker_records_skipped_checks_without_running_them() {
+    let (_root, _state, team, id) = docs_skip_fixture(
+        "docsSkip01",
+        &[("README.md", "changed\n"), ("docs/NOTES.MD", "new\n")],
+    )
+    .await;
+    let (notice, checks, tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].name, "mnemo-no-such-tool --version");
+    assert_eq!(checks[0].status, "passed", "{checks:?}");
+    assert_eq!(
+        checks[0].detail.as_deref(),
+        Some("skipped: documentation-only change (no code changed)")
+    );
+    assert_eq!(checks[0].tip, tip, "recorded at the worker tip");
+    assert!(notice.contains("SKIPPED"), "{notice}");
+    assert!(notice.contains("documentation-only"), "{notice}");
+    assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+    team.shutdown().await;
+}
+
+/// One code file among Markdown changes runs every command.
+#[tokio::test]
+async fn a_worker_with_one_code_file_runs_every_check() {
+    let (_root, _state, team, id) = docs_skip_fixture(
+        "docsSkip02",
+        &[("README.md", "changed\n"), ("src/lib.rs", "fn a() {}\n")],
+    )
+    .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
+    assert!(
+        !checks[0].detail.as_deref().unwrap_or("").contains("skipped"),
+        "{checks:?}"
+    );
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A worker with no change since the diff base is not documentation-only.
+#[tokio::test]
+async fn an_empty_diff_runs_the_checks() {
+    let (_root, _state, team, id) = docs_skip_fixture("docsSkip03", &[]).await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A Mnemo restart keeps the run's floor: the previous run's hand-back does
+/// not finish the run the lead continued before the restart (plan 3a8c46ab).
+#[tokio::test]
+async fn a_restart_keeps_the_run_floor_so_an_old_handback_does_not_finish() {
+    let (fixture, projects, transcript) = agent_watch_fixture("agentFloor01").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, FINISHED_TRANSCRIPT);
+    assert!(start_agent(team, "agentFloor01", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentFloor01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 1);
+    assert_eq!(finished_notices(team, "agentFloor01").len(), 1);
+    // The lead continues the agent: the current run starts at the
+    // transcript's length now, and the record keeps that floor.
+    continue_agent(team, "agentFloor01").await;
+    let floor = std::fs::metadata(&transcript).expect("transcript").len();
+    let worker = team.worker("agentFloor01").await.expect("worker");
+    assert_eq!(
+        worker.claude_agent_run_floor,
+        Some(floor),
+        "the run's floor is on the record"
+    );
+    // A Mnemo restart: the team comes back from its saved team.json.
+    let state_dir = team.state_dir().to_path_buf();
+    let root = team.workspace_root.clone();
+    team.shutdown().await;
+    let saved = std::fs::read_to_string(state_dir.join("team.json")).expect("team.json");
+    assert!(saved.contains("\"claude_agent_run_floor\""), "{saved}");
+    let persisted = TeamPersistence::new(&state_dir)
+        .load()
+        .expect("load the ledger")
+        .expect("a saved ledger");
+    let record = persisted
+        .workers
+        .into_iter()
+        .find(|worker| worker.id == "agentFloor01")
+        .expect("the saved worker");
+    assert_eq!(
+        record.claude_agent_run_floor,
+        Some(floor),
+        "the floor survives the save"
+    );
+    let state = tempfile::tempdir().expect("state");
+    let config = tempfile::tempdir().expect("config");
+    let _projects_root = ThreadProjectsRoot::set(projects.path());
+    let reopened = open_test_team_with_config(&root, state.path(), vec![record], config.path()).await;
+    assert!(reopened.attach_external_lead());
+    // The previous run's hand-back is still in the transcript and the meta
+    // flag still says finished: the current run is not finished by either.
+    reopened.agent_watch_tick().await;
+    let worker = reopened.worker("agentFloor01").await.expect("worker");
+    assert!(
+        matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing),
+        "{:?}",
+        worker.status
+    );
+    assert_eq!(worker.turns, 1);
+    assert!(
+        finished_notices(&reopened, "agentFloor01").is_empty(),
+        "the previous run's report did not finish it"
+    );
+    append_agent_line(&transcript, "Running the tests again.");
+    reopened.agent_watch_tick().await;
+    assert_eq!(
+        reopened.worker("agentFloor01").await.expect("worker").status,
+        WorkerStatus::Working
+    );
+    // The new run's own hand-back finishes it, with its message.
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Second run: tests pass."));
+    reopened.agent_watch_tick().await;
+    let worker = reopened.worker("agentFloor01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 2);
+    assert_eq!(worker.report.as_deref(), Some("Second run: tests pass."));
+    assert_eq!(finished_notices(&reopened, "agentFloor01").len(), 1);
+    reopened.shutdown().await;
 }

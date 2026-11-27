@@ -415,6 +415,54 @@ describe("native Phase 3 store integration", () => {
     expect(get(app).workers).toHaveLength(0);
   });
 
+  it("keepUnmerged deletes only the workers without unmerged work", async () => {
+    const losing = nativeWorker({ id: "ana", name: "Ana", status: "merged" });
+    const clean = nativeWorker({ id: "bo", name: "Bo", branch: "wt/agent-bo", status: "merged" });
+    let current = [losing, clean];
+    const transport: TeamTransport = {
+      ...makeTransport(clean),
+      snapshot: vi.fn(async () => ({
+        workers: current,
+        slots: 3,
+        active: 0,
+        usage: emptyProjectUsageView(),
+      })),
+      deletePreview: vi.fn(async (ids: string[]) => ids.map((id) => ({
+        worker_id: id,
+        name: id === "ana" ? "Ana" : "Bo",
+        branch: `wt/agent-${id}`,
+        live: false,
+        checkout: true,
+        pool: false,
+        uncommitted: false,
+        unmerged_commits: id === "ana" ? 2 : 0,
+        shared_branch: false,
+        blocked: null,
+        superseded_by: null,
+      }))),
+      deleteWorkers: vi.fn(async (ids: string[]) => {
+        current = current.filter((worker) => !ids.includes(worker.id));
+        return {
+          results: ids.map((id) => ({ worker_id: id, name: id === "ana" ? "Ana" : "Bo", error: null })),
+          snapshot: { workers: current, slots: 3, active: 0, usage: emptyProjectUsageView() },
+        };
+      }),
+    };
+    team.transport = transport;
+    actions.openProject("mnemo");
+    await vi.waitFor(() => expect(get(app).workers).toHaveLength(2));
+
+    await actions.requestDeleteOldWorkers();
+    await actions.confirmDeleteWorkers({ keepUnmerged: true });
+
+    // The clean worker goes; the one whose delete would lose its commits stays.
+    expect(transport.deleteWorkers).toHaveBeenCalledWith(["bo"], false);
+    expect(get(app).workers.map((worker) => worker.id)).toEqual(["ana"]);
+    expect(get(app).toast?.message).toBe(
+      "Deleted 1 worker and its history; kept 1 with unmerged work.",
+    );
+  });
+
   it("offers only finished workers for bulk deletion", async () => {
     const active = makeTransport(nativeWorker());
     await openNativeTeam(active);

@@ -146,13 +146,18 @@ impl TeamRuntime {
             | WorkerStatus::Conflict => true,
             _ => return Err(agent_worker_refusal(record).unwrap_or_default()),
         };
+        let mut run_floor = None;
         if idle {
             // A new run, recorded before the worker is back at work: no
             // watcher pass may see it working without the new run's floor
-            // and take the previous run's finish for this one.
-            self.agent_watch.note_run_start(record, now_key());
+            // and take the previous run's finish for this one. The floor is
+            // kept on the record, so it also survives a Mnemo restart.
+            run_floor = self.agent_watch.note_run_start(record, now_key());
         }
         self.update_worker(&record.id, |worker| {
+            if idle {
+                worker.claude_agent_run_floor = run_floor;
+            }
             append_inbox(
                 worker,
                 InboxEntry {

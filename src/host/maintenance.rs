@@ -49,25 +49,71 @@ pub enum ReconcileEvent {
     },
 }
 
-/// Only one maintenance operation runs at a time: a module-level busy flag
-/// rejects a second concurrent command (the UI disables both buttons while an
-/// op runs, but the guard also covers a deep-linked second invocation).
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// The single-operation flag: a maintenance operation claims it once and holds
+/// the returned [`BusyGuard`] for its whole run. The flag is the process-wide
+/// [`BUSY`], or a test-local instance — so the one-at-a-time rule is testable
+/// without depending on (or disturbing) whatever else in the test binary claims
+/// the global flag.
+#[derive(Debug)]
+pub struct BusyFlag(AtomicBool);
 
-/// Drops the busy flag when the spawned task finishes — including on panic,
-/// so a crashed task can never wedge maintenance off permanently.
-/// `pub(crate)` so the startup derived-index bootstrap (main.rs) can claim
-/// the same single-op guard (review LOW 3: the bootstrap must not interleave
-/// with a manual Rebuild).
-pub struct BusyGuard;
+impl BusyFlag {
+    /// A fresh, unclaimed flag.
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
 
-impl Drop for BusyGuard {
-    fn drop(&mut self) {
-        BUSY.store(false, Ordering::Release);
+    /// Claim the flag for the caller's operation, or return [`MaintenanceBusy`]
+    /// when another operation already holds it.
+    ///
+    /// Taking `&'static self` ties the returned guard to the flag it claimed: a
+    /// guard can only exist for a flag that outlives it, and its `Drop` clears
+    /// exactly that flag — never another flag's claim.
+    pub fn claim(&'static self) -> Result<BusyGuard, MaintenanceBusy> {
+        if self
+            .0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Ok(BusyGuard { flag: self })
+        } else {
+            Err(MaintenanceBusy {
+                message: String::from("a memory maintenance operation is already running"),
+            })
+        }
     }
 }
 
-/// Returned by [`claim_busy`] when another maintenance operation holds the
+impl Default for BusyFlag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Only one maintenance operation runs at a time: the process-wide busy flag
+/// rejects a second concurrent command (the UI disables both buttons while an
+/// op runs, but the guard also covers a deep-linked second invocation).
+static BUSY: BusyFlag = BusyFlag::new();
+
+/// Holds the claim it was created from and clears exactly that flag when
+/// dropped — including on panic, so a crashed task can never wedge maintenance
+/// off permanently, and can never free another operation's claim.
+///
+/// The field is private and there is no other constructor: a guard only comes
+/// from [`BusyFlag::claim`], so it cannot release a flag it did not claim.
+#[derive(Debug)]
+pub struct BusyGuard {
+    /// The flag this guard claimed.
+    flag: &'static BusyFlag,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.flag.0.store(false, Ordering::Release);
+    }
+}
+
+/// Returned by [`BusyFlag::claim`] when another maintenance operation holds the
 /// flag. Carries the user-facing message the app surfaces as an IPC error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintenanceBusy {
@@ -83,19 +129,10 @@ impl std::fmt::Display for MaintenanceBusy {
 
 impl std::error::Error for MaintenanceBusy {}
 
-/// Claim the busy flag, or error when an operation is already running.
-/// `pub(crate)` for the startup bootstrap (see [`BusyGuard`]).
-pub fn claim_busy() -> Result<(), MaintenanceBusy> {
-    if BUSY
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        Ok(())
-    } else {
-        Err(MaintenanceBusy { message: String::from(
-            "a memory maintenance operation is already running",
-        ) })
-    }
+/// Claim the process-wide busy flag, or error when an operation is already
+/// running. The returned [`BusyGuard`] holds the claim until it is dropped.
+pub fn claim_busy() -> Result<BusyGuard, MaintenanceBusy> {
+    BUSY.claim()
 }
 
 /// Minimum rows between forwarded embedding-progress events. One IPC event
@@ -111,4 +148,49 @@ pub const PROGRESS_EVERY: usize = 50;
 /// codegraph reindex command shares the same throttle policy.
 pub fn should_forward_progress(done: usize, total: usize, every: usize) -> bool {
     done == 1 || done == total || done.is_multiple_of(every)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BusyFlag;
+
+    /// A leaked test-local flag: [`BusyFlag::claim`] only hands out guards for
+    /// `'static` flags, and a test must never touch the process-global `BUSY`
+    /// (that shared flag is what made the upkeep busy test flaky).
+    fn local_flag() -> &'static BusyFlag {
+        Box::leak(Box::new(BusyFlag::new()))
+    }
+
+    /// Regression: a guard releases exactly the flag it claimed. Dropping an
+    /// unrelated flag's guard leaves this claim held — the old unit-struct
+    /// `BusyGuard` cleared the process-global flag unconditionally, so any
+    /// operation's guard could free (or wedge) another operation's claim.
+    #[test]
+    fn a_guard_releases_only_its_own_claim() {
+        let held = local_flag();
+        let other = local_flag();
+
+        let held_guard = held.claim().expect("the first claim of the held flag wins");
+        {
+            let other_guard = other.claim().expect("the other flag is free");
+            // An unrelated guard's drop must leave `held` claimed.
+            drop(other_guard);
+        }
+
+        let still_busy = held
+            .claim()
+            .expect_err("the held flag stays claimed after another flag's guard drops");
+        assert_eq!(
+            still_busy.to_string(),
+            "a memory maintenance operation is already running",
+            "the refusal the caller surfaces as its IPC error"
+        );
+
+        // Only the held flag's own guard frees it.
+        drop(held_guard);
+        let again = held
+            .claim()
+            .expect("the held flag frees when its own guard drops");
+        drop(again);
+    }
 }

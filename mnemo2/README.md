@@ -223,7 +223,9 @@ only the app.
   telemetry, review, inbox messages, checkout, and `wt/agent-*` branch. A live
   session is stopped first; a merge in progress blocks deletion. Unmerged
   commits and uncommitted changes are discarded only when the confirmation
-  says so (`team_delete` with `discard_work`). Deletion releases a pool checkout
+  says so (`team_delete` with `discard_work`). When some of the selected
+  workers hold work the lead branch lacks, the sheet also offers to delete the
+  others and keep those workers. Deletion releases a pool checkout
   instead of removing its folder. A branch that another worker record still
   uses (legacy ids sharing an 8-character prefix) is kept until its last record
   is deleted. The lead has no delete tool.

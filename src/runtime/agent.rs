@@ -2167,7 +2167,12 @@ mod tests {
     /// previous one must still be delivered. The old drain loops broke on the
     /// first 500ms gap between fan-in events — exactly the flake this helper
     /// removes — so this test fails against the pre-fix wait.
-    #[tokio::test]
+    ///
+    /// The gap runs on tokio's virtual clock (`start_paused`): the wall-clock
+    /// sleep made this a load-dependent wait, and the pre-fix 500 ms timeout
+    /// is still the first timer to fire under paused time, so the red stays
+    /// real without the suite spending 800 ms (plan 35da667e C2).
+    #[tokio::test(start_paused = true)]
     async fn next_event_waits_out_a_gap_longer_than_the_old_idle_break() {
         let (tx, mut rx) = mpsc::channel::<(u64, AgentEvent)>(8);
         let sender = tokio::spawn(async move {
@@ -2175,6 +2180,9 @@ mod tests {
             assert!(tx.send((1, AgentEvent::Started)).await.is_ok());
         });
 
+        // The paused runtime advances to the sender's 800 ms timer on its
+        // own; a pre-fix 500 ms idle break would be the earlier timer and
+        // return `None` here instead.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let event = next_event(&mut rx, deadline).await;
         assert!(
@@ -2266,28 +2274,33 @@ mod tests {
             })
             .await
             .unwrap();
-        // Cancel after a moment.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Wait on the event itself, never on a fixed sleep: under load the
+        // mock model's first delta can arrive seconds after the prompt (plan
+        // 35da667e C2).
+        let events = await_event(&mut fanin_rx, "the mock model's TextDelta", |event| {
+            matches!(event, AgentEvent::TextDelta(text) if text == "Done!")
+        })
+        .await;
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Started)),
+            "the prompt must start a turn; events: {events:?}"
+        );
+
+        // Cancel ends the task: Finished, then Exited closes the run. The old
+        // test slept 100 ms and never checked either event.
         cmd_tx.send(AgentCommand::Cancel).await.unwrap();
+        let tail = await_event(&mut fanin_rx, "Exited after Cancel", |event| {
+            matches!(event, AgentEvent::Exited)
+        })
+        .await;
+        assert!(
+            tail.iter()
+                .any(|e| matches!(e, AgentEvent::Finished { .. })),
+            "Cancel must finish the turn before the task exits; events: {tail:?}"
+        );
 
-        // Collect events until the run ends (Cancel ends it, closing the
-        // channel) — bounded by the overall deadline.
-        let deadline = tokio::time::Instant::now() + TURN_DEADLINE;
-        let mut events = Vec::new();
-        while let Some(event) = next_event(&mut fanin_rx, deadline).await {
-            events.push(event);
-            if events.len() > 20 {
-                break;
-            }
-        }
-
-        // Should have seen Started + TextDelta("Done!") + Finished.
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Started)));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "Done!")));
-
-        let _ = handle.await;
+        handle.await.expect("the agent task must end after Cancel");
     }
 
     #[tokio::test]

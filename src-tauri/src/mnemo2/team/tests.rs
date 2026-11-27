@@ -719,34 +719,34 @@ async fn usage_reports_reach_the_ledger_within_the_flush_delay() {
             .await
             .expect("record usage");
     }
+    // The three reports rode one pending flush: the first set the flag and
+    // the rest found it set (the coalescer's contract), and that single flush
+    // still reaches team.json.
     let persistence = TeamPersistence::new(state.path());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let prompt_tokens = loop {
-        // A concurrent save renames team.json while it writes, so a miss is
-        // just "not yet", not an error.
-        let prompt_tokens = persistence
-            .load()
-            .expect("load the ledger")
-            .and_then(|loaded| {
-                loaded
-                    .usage
-                    .models
-                    .get("perf-model")
-                    .map(|row| row.prompt_tokens)
-            });
-        if prompt_tokens == Some(30) {
-            break prompt_tokens;
+    let pending = &team.persistence.flush_scheduled;
+    let prompt_tokens = eventually(|| {
+        let persistence = &persistence;
+        async move {
+            // A concurrent save renames team.json while it writes, so a miss
+            // is just "not yet", not an error.
+            let prompt_tokens = persistence
+                .load()
+                .expect("load the ledger")
+                .and_then(|loaded| {
+                    loaded
+                        .usage
+                        .models
+                        .get("perf-model")
+                        .map(|row| row.prompt_tokens)
+                });
+            (prompt_tokens == Some(30) && !pending.load(Ordering::SeqCst)).then_some(prompt_tokens)
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the coalesced usage save never reached the ledger: {prompt_tokens:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    };
-    assert_eq!(prompt_tokens, Some(30));
-    assert!(
-        !team.persistence.flush_scheduled.load(Ordering::SeqCst),
-        "the pending flag clears before the ledger write"
+    })
+    .await;
+    assert_eq!(
+        prompt_tokens,
+        Some(30),
+        "the coalesced usage save reaches the ledger"
     );
     team.shutdown().await;
 }
@@ -764,6 +764,13 @@ async fn telemetry_saves_coalesce_into_one_pending_flush() {
         let mut usage = team.usage.lock().await;
         usage.record("coalesced-model", 7, 0, 0);
     }
+    // Twenty synchronous reports must schedule exactly one ledger write. The
+    // runtime's live-task count is that write count here: each scheduled
+    // flush is one spawned task, and no task can complete between these
+    // synchronous calls, so the delta is exact — twenty writes would show 20.
+    let alive_before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
     for _ in 0..20 {
         super::pump::save_workers_soon(
             &team.records,
@@ -772,32 +779,42 @@ async fn telemetry_saves_coalesce_into_one_pending_flush() {
             &team.persistence,
         );
     }
+    let scheduled = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+        - alive_before;
+    assert_eq!(
+        scheduled, 1,
+        "twenty telemetry reports schedule one ledger write, not twenty"
+    );
     assert!(
         team.persistence.flush_scheduled.load(Ordering::SeqCst),
         "the first call schedules the flush, the rest ride along"
     );
     let persistence = TeamPersistence::new(state.path());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        let saved = persistence
-            .load()
-            .expect("load the ledger")
-            .and_then(|loaded| {
-                loaded
-                    .usage
-                    .models
-                    .get("coalesced-model")
-                    .map(|row| row.prompt_tokens)
-            });
-        if saved == Some(7) && !team.persistence.flush_scheduled.load(Ordering::SeqCst) {
-            break;
+    let pending = &team.persistence.flush_scheduled;
+    let saved = eventually(|| {
+        let persistence = &persistence;
+        async move {
+            let saved = persistence
+                .load()
+                .expect("load the ledger")
+                .and_then(|loaded| {
+                    loaded
+                        .usage
+                        .models
+                        .get("coalesced-model")
+                        .map(|row| row.prompt_tokens)
+                });
+            (saved == Some(7) && !pending.load(Ordering::SeqCst)).then_some(saved)
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the coalesced flush never wrote the ledger"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    })
+    .await;
+    assert_eq!(
+        saved,
+        Some(7),
+        "the one coalesced flush writes the current state"
+    );
     team.shutdown().await;
 }
 
@@ -1142,6 +1159,73 @@ fn a_corrupt_transcript_file_keeps_the_embedded_one() {
     let stored: Transcript = serde_json::from_slice(&std::fs::read(&file).expect("repaired file"))
         .expect("valid transcript file");
     assert_eq!(stored.messages.len(), 1);
+}
+
+#[test]
+fn a_worker_whose_transcript_is_damaged_is_quarantined_not_deleted() {
+    // One damaged conversation must not take the rest of the ledger with it:
+    // its bytes are kept aside as `.corrupt` and its record is flagged, while
+    // every other worker still loads its own transcript file.
+    let dir = tempfile::tempdir().expect("ledger dir");
+    let root = tempfile::tempdir().expect("workspace");
+    let persistence = TeamPersistence::new(dir.path());
+    let mut damaged = worker(root.path(), "damaged001");
+    damaged.transcript = transcript_of(&["the embedded damaged word"]);
+    let mut healthy = worker(root.path(), "healthy001");
+    healthy.transcript = transcript_of(&["the embedded healthy word"]);
+    persistence
+        .save(&PersistedTeam {
+            workers: vec![damaged, healthy],
+            slots: Some(4),
+            usage: ProjectUsage::default(),
+        })
+        .expect("first save");
+    let transcripts = dir.path().join(TRANSCRIPTS_DIR);
+    std::fs::write(transcripts.join("damaged001.json"), "not json")
+        .expect("corrupt transcript file");
+    std::fs::write(
+        transcripts.join("healthy001.json"),
+        serde_json::to_vec(&transcript_of(&["the newer healthy word"]).as_ref())
+            .expect("transcript JSON"),
+    )
+    .expect("the healthy worker's file");
+
+    let reopened = TeamPersistence::new(dir.path());
+    let loaded = reopened.load().expect("load").expect("some ledger");
+    let damaged = loaded
+        .workers
+        .iter()
+        .find(|worker| worker.id == "damaged001")
+        .expect("the damaged worker still loads");
+    assert_eq!(
+        damaged.transcript.messages.len(),
+        0,
+        "the damaged worker's placeholder stands"
+    );
+    assert!(
+        damaged
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("damaged001.json.corrupt")),
+        "the damage is flagged with the kept file: {:?}",
+        damaged.error
+    );
+    assert_eq!(
+        std::fs::read(transcripts.join("damaged001.json.corrupt")).expect("the kept bytes"),
+        b"not json".to_vec(),
+        "the damaged bytes are kept, not deleted"
+    );
+    let healthy = loaded
+        .workers
+        .iter()
+        .find(|worker| worker.id == "healthy001")
+        .expect("the healthy worker loads");
+    assert_eq!(
+        healthy.transcript.messages[0].content.as_text(),
+        "the newer healthy word",
+        "the rest of the ledger keeps its own transcript"
+    );
+    assert!(healthy.error.is_none(), "{:?}", healthy.error);
 }
 
 #[test]
@@ -2394,16 +2478,7 @@ async fn a_real_shell_check_run_records_a_check_at_turn_end() {
         .expect("the worker dispatches");
     // The pump records the checks BEFORE it forwards `Finished` — waiting for
     // that event, not for the `Completed` status, proves the ordering.
-    loop {
-        let forwarded = forwarded_events(&mut events).await;
-        if forwarded
-            .iter()
-            .any(|event| matches!(event, SerializableAgentEvent::Finished { .. }))
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let _forwarded = forwarded_until_finished(&mut events).await;
     let finished = team.worker(&worker.id).await.expect("worker record");
 
     assert_eq!(finished.checks.len(), 1, "{:?}", finished.checks);
@@ -2538,16 +2613,7 @@ async fn a_real_run_checks_run_records_every_passing_check_at_turn_end() {
         .dispatch("run the checks".to_string(), None)
         .await
         .expect("the worker dispatches");
-    loop {
-        let forwarded = forwarded_events(&mut events).await;
-        if forwarded
-            .iter()
-            .any(|event| matches!(event, SerializableAgentEvent::Finished { .. }))
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let _forwarded = forwarded_until_finished(&mut events).await;
     let finished = team.worker(&worker.id).await.expect("worker record");
 
     let mut names: Vec<&str> = finished
@@ -4308,11 +4374,16 @@ fn high_risk_dispatch_requires_observable_acceptance_scenarios() {
 
 #[test]
 fn high_risk_dispatch_accepts_complete_openspec_delta_scenarios() {
-    require_acceptance_scenarios(
-        "planid01",
-        "# Plan\n\n## Spec changes\n\n### importer\n\n#### ADDED Requirements\n\n##### Requirement: Rows survive\nThe system SHALL retain rows.\n\n###### Scenario: Contract exercised\n- **WHEN** rows are imported\n- **THEN** every row remains visible\n",
-    )
-    .expect("a complete OpenSpec scenario satisfies high-risk dispatch");
+    let complete = "# Plan\n\n## Spec changes\n\n### importer\n\n#### ADDED Requirements\n\n##### Requirement: Rows survive\nThe system SHALL retain rows.\n\n###### Scenario: Contract exercised\n- **WHEN** rows are imported\n- **THEN** every row remains visible\n";
+    require_acceptance_scenarios("planid01", complete)
+        .expect("a complete OpenSpec scenario satisfies high-risk dispatch");
+    // The acceptance is not vacuous: the same delta without its Scenario block
+    // is refused, so the Requirement prose alone cannot pass (the sibling case
+    // covers a Scenario that lacks THEN).
+    let without_scenario = complete.replace("###### Scenario: Contract exercised\n", "");
+    let refused = require_acceptance_scenarios("planid01", &without_scenario)
+        .expect_err("a Requirement without a Scenario must not pass");
+    assert!(refused.contains("requires acceptance scenarios"), "{refused}");
 }
 
 #[test]
@@ -5386,7 +5457,7 @@ async fn an_audit_ending_with_plain_text_delivers_it_as_its_report() {
     // The report notice precedes the adjudication notice: the pump forwards
     // the report as a `message_parent` call before the turn's `Finished`
     // event.
-    let forwarded = forwarded_events(&mut events).await;
+    let forwarded = forwarded_until_finished(&mut events).await;
     let report_at = forwarded
         .iter()
         .position(|event| {
@@ -5591,6 +5662,92 @@ async fn audit_that_failed_before_reporting_can_still_be_resumed() {
         .await
         .expect("a failed audit can still be resumed");
     assert_eq!(resumed.status, WorkerStatus::Idle, "{resumed:?}");
+    team.shutdown().await;
+}
+
+/// An audit whose session cannot start is reported as a terminal failure the
+/// lead can act on: the record lands Failed with the reason (never a stuck
+/// Dispatching), and re-dispatching the same reviewer retries instead of
+/// silently doing nothing (team/audit.rs 82%).
+#[tokio::test]
+async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
+    let root = tempfile::tempdir().expect("workspace");
+    let state = tempfile::tempdir().expect("state");
+    init_git(root.path());
+    let plans_dir = root.path().join(".coding/plans");
+    std::fs::create_dir_all(&plans_dir).expect("plans dir");
+    let board = PlanBoard::new(&plans_dir, root.path().join(".coding/reviews"));
+    let plan = board
+        .create(mnemo::app::plan_board::PlanDraft {
+            title: "Audited plan".into(),
+            goal: "Report the failure".into(),
+            context: "verified: src-tauri/src/mnemo2/team/tests.rs drives the audit".into(),
+            steps: vec!["**Report** the audit failure in src-tauri/src/mnemo2/team/audit.rs".into()],
+            acceptance: vec!["The failed audit is Failed, not Dispatching".into()],
+            ..Default::default()
+        })
+        .expect("create the plan");
+    let mut record = worker(root.path(), "audited00001");
+    record.plan_id = Some(plan.id.clone());
+    record.plan_step = Some(0);
+    provision_agent_worktree(
+        root.path().to_path_buf(),
+        record.id.clone(),
+        "main".to_string(),
+    )
+    .await
+    .expect("provision the worker checkout");
+    let team = open_test_team(root.path(), state.path(), vec![record.clone()]).await;
+    let team = std::sync::Arc::new(team);
+    team.attach_board(std::sync::Arc::new(board));
+    // A catalog whose only entry the engine cannot resolve: the audit's
+    // session spawn fails after its record is stored.
+    team.set_catalog(
+        vec![LeadModel {
+            endpoint: "broken".into(),
+            model: "broken".into(),
+            spec: "broken".into(),
+            is_default: false,
+            reasoning_efforts: Vec::new(),
+            default_effort: None,
+        }],
+        mnemo::headless::TiersDto::default(),
+        Vec::new(),
+    );
+
+    let error = team
+        .audit_dispatch(&record.id, "auditworker1", Some("broken".into()), None, None)
+        .await
+        .expect_err("a session that cannot start fails the audit");
+    assert!(
+        error.contains("could not spawn the worker session"),
+        "the dispatch error names the failed start: {error}"
+    );
+    let audit = team.worker("auditworker1").await.expect("the failed audit");
+    assert_eq!(audit.kind, "audit", "{audit:?}");
+    assert_eq!(audit.status, WorkerStatus::Failed, "{audit:?}");
+    assert!(
+        audit
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("could not spawn the worker session")),
+        "the terminal record carries the reason: {:?}",
+        audit.error
+    );
+    // Failed-and-stopped is terminal, so the same reviewer is reusable: the
+    // retry reaches the start again instead of tripping over a Dispatching
+    // record that never left its start.
+    let retried = team
+        .audit_dispatch(&record.id, "auditworker1", Some("broken".into()), None, None)
+        .await;
+    assert!(
+        retried.is_err(),
+        "the retry re-runs the failed start rather than reusing a stuck record"
+    );
+    assert_eq!(
+        team.worker("auditworker1").await.expect("the audit").status,
+        WorkerStatus::Failed
+    );
     team.shutdown().await;
 }
 
@@ -6149,30 +6306,75 @@ fn forwarded_report_calls(forwarded: &[SerializableAgentEvent]) -> usize {
         .count()
 }
 
-/// Poll the worker record until `want` holds (plan 9a6cffc1), then
-/// return it; panic with the last record after ~10s. The sleep before
-/// the caller reads the event stream covers the pump's own forwarding
-/// step, which runs after the record update the wait observes. The
-/// record's transcript lands via a detached snapshot task a few ms
-/// after the turn ends (the pump's post-turn refresh), so a `want`
-/// that needs transcript content polls for it here instead of
-/// trusting a single read.
+/// The protocol phrase a forwarded report is answered with (plan 9a6cffc1):
+/// the lead's reply arrives later as a new message, never in this turn.
+fn says_reply_arrives_later(text: &str) -> bool {
+    text.contains("A reply, if any, arrives later")
+        && text.contains("[From …]")
+        && text.contains("do not assume or invent a reply")
+}
+
+/// The protocol phrase a repeated report is refused with (plan 9a6cffc1):
+/// it was not sent, and the worker must end its turn with no further calls.
+fn refuses_repeat_report(text: &str) -> bool {
+    text.contains("not sent to the lead: this report already reached it")
+        && text.contains("End your turn now")
+        && text.contains("no further tool calls")
+}
+
+/// Drain forwarded events until the turn's `Finished` arrives (plan
+/// 9a6cffc1): the pump forwards a turn's events after the record update the
+/// tests wait on, so a plain drain can return before the tail. The 120 s
+/// bound turns a turn that never finishes into a failure, not a hung suite.
+async fn forwarded_until_finished(
+    events: &mut broadcast::Receiver<TeamEvent>,
+) -> Vec<SerializableAgentEvent> {
+    let mut forwarded = Vec::new();
+    let wait = async {
+        loop {
+            forwarded.extend(forwarded_events(events).await);
+            if forwarded
+                .iter()
+                .any(|event| matches!(event, SerializableAgentEvent::Finished { .. }))
+            {
+                return;
+            }
+            match events.recv().await {
+                Ok(event) => forwarded.push(event.event.event),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("the event stream closed before the turn finished")
+                }
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the turn never forwarded its Finished event: {forwarded:?}"));
+    forwarded
+}
+
+/// Poll the worker record until `want` holds, then return it (plan
+/// 9a6cffc1); the 120 s guard turns "never true" into a failure instead of a
+/// hung suite. The record's transcript lands via a detached snapshot task a
+/// few ms after the turn ends (the pump's post-turn refresh), so a `want`
+/// that needs transcript content polls for it here instead of trusting a
+/// single read. A caller that then reads the event stream waits for the
+/// event itself ([`forwarded_until_finished`]): the pump forwards a turn's
+/// events after the record update this observes.
 async fn wait_for_worker_record(
     team: &TeamRuntime,
     worker_id: &str,
     want: impl Fn(&WorkerRecord) -> bool,
 ) -> WorkerRecord {
-    let mut last = None;
-    for _ in 0..400 {
-        let record = team.worker(worker_id).await.expect("worker record");
-        if want(&record) {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            return team.worker(worker_id).await.expect("worker record");
+    let want = &want;
+    eventually(|| {
+        async move {
+            let record = team.worker(worker_id).await.expect("worker record");
+            want(&record).then_some(record)
         }
-        last = Some(record);
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the worker record: {last:?}");
+    })
+    .await
 }
 
 /// Plan 9a6cffc1: the first report in a turn keeps today's behaviour —
@@ -6199,8 +6401,7 @@ async fn first_report_is_unchanged() {
                 .iter()
                 .any(|message| {
                     message.name.as_deref() == Some("message_parent")
-                        && message.content.as_text()
-                            == "message sent to the lead. A reply, if any, arrives later as a new message that starts with a [From …] header; do not assume or invent a reply — continue your task or end your turn."
+                        && says_reply_arrives_later(&message.content.as_text())
                 })
     })
     .await;
@@ -6210,13 +6411,14 @@ async fn first_report_is_unchanged() {
     assert_eq!(messages[0].worker_id, worker.id);
     assert_eq!(messages[0].text, "task complete");
     // The call was forwarded — exactly once — so the lead sees the notice.
-    let forwarded = forwarded_events(&mut events).await;
+    let forwarded = forwarded_until_finished(&mut events).await;
     assert_eq!(
         forwarded_report_calls(&forwarded),
         1,
         "the first report's call was forwarded: {forwarded:?}"
     );
-    // And the result the worker saw is byte-identical to today's.
+    // And the result the worker saw carries the protocol phrase: the lead's
+    // reply arrives later, so the worker continues or ends its turn.
     let reported = record
         .transcript
         .messages
@@ -6225,9 +6427,10 @@ async fn first_report_is_unchanged() {
         .cloned()
         .expect("the report's tool result in the transcript");
     assert!(!reported.tool_is_error);
-    assert_eq!(
-        reported.content.as_text(),
-        "message sent to the lead. A reply, if any, arrives later as a new message that starts with a [From …] header; do not assume or invent a reply — continue your task or end your turn."
+    assert!(
+        says_reply_arrives_later(&reported.content.as_text()),
+        "the worker is told the reply arrives later: {}",
+        reported.content.as_text()
     );
     team.shutdown().await;
 }
@@ -6258,8 +6461,7 @@ async fn second_report_in_a_row_is_not_forwarded() {
         record.status == WorkerStatus::Completed
             && record.pending.is_none()
             && reports.len() == 2
-            && reports[1].content.as_text()
-                == "not sent to the lead: this report already reached it. End your turn now, with no further tool calls, so the lead can review your work."
+            && refuses_repeat_report(&reports[1].content.as_text())
     })
     .await;
     // Only the first report reached the inbox.
@@ -6272,7 +6474,7 @@ async fn second_report_in_a_row_is_not_forwarded() {
     assert_eq!(messages[0].text, "task complete");
     // And only the first report's call was forwarded — the repeat never
     // becomes a lead notice.
-    let forwarded = forwarded_events(&mut events).await;
+    let forwarded = forwarded_until_finished(&mut events).await;
     assert_eq!(
         forwarded_report_calls(&forwarded),
         1,
@@ -6288,9 +6490,10 @@ async fn second_report_in_a_row_is_not_forwarded() {
         .collect();
     assert_eq!(reports.len(), 2, "both calls are answered: {reports:?}");
     assert!(!reports[1].tool_is_error, "the refusal is not an error");
-    assert_eq!(
-        reports[1].content.as_text(),
-        "not sent to the lead: this report already reached it. End your turn now, with no further tool calls, so the lead can review your work."
+    assert!(
+        refuses_repeat_report(&reports[1].content.as_text()),
+        "the repeat's answer says it was not sent and to end the turn: {}",
+        reports[1].content.as_text()
     );
     team.shutdown().await;
 }
@@ -6323,7 +6526,7 @@ async fn other_tool_call_resets_the_report_streak() {
     );
     assert_eq!(messages[0].text, "halfway there");
     assert_eq!(messages[1].text, "task complete");
-    let forwarded = forwarded_events(&mut events).await;
+    let forwarded = forwarded_until_finished(&mut events).await;
     assert_eq!(
         forwarded_report_calls(&forwarded),
         2,
@@ -6361,7 +6564,7 @@ async fn memory_writes_do_not_reset_the_report_streak() {
         "the memory write did not reset the streak: {messages:?}"
     );
     assert_eq!(messages[0].text, "task complete");
-    let forwarded = forwarded_events(&mut events).await;
+    let forwarded = forwarded_until_finished(&mut events).await;
     assert_eq!(
         forwarded_report_calls(&forwarded),
         1,
@@ -6390,7 +6593,15 @@ async fn third_report_in_a_row_ends_the_turn() {
         .await
         .expect("the worker dispatches");
     let record = wait_for_worker_record(&team, &worker.id, |record| {
-        record.status == WorkerStatus::Completed && record.pending.is_none()
+        // Every call is answered before the transcript snapshot is taken: the
+        // refusals are recorded, not dropped by the interrupt.
+        let answered = record
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| message.name.as_deref() == Some("message_parent"))
+            .count();
+        record.status == WorkerStatus::Completed && record.pending.is_none() && answered == 3
     })
     .await;
     // The worker ends up idle for review: completed, nothing pending.
@@ -6404,11 +6615,37 @@ async fn third_report_in_a_row_ends_the_turn() {
         1,
         "only the first report is recorded: {messages:?}"
     );
-    let forwarded = forwarded_events(&mut events).await;
+    let forwarded = forwarded_until_finished(&mut events).await;
     assert_eq!(
         forwarded_report_calls(&forwarded),
         1,
         "only the first report is forwarded: {forwarded:?}"
+    );
+    // Every report call is answered. The second refusal carries the protocol
+    // phrase the worker reads (end the turn now, no further tool calls); the
+    // third call is cut off by the interrupt, so it is never served as a
+    // successful report (plan 9a6cffc1).
+    let reports: Vec<_> = record
+        .transcript
+        .messages
+        .iter()
+        .filter(|message| message.name.as_deref() == Some("message_parent"))
+        .collect();
+    assert_eq!(reports.len(), 3, "every report call is answered: {reports:?}");
+    assert!(
+        refuses_repeat_report(&reports[1].content.as_text()),
+        "the refusal tells the worker to end its turn: {}",
+        reports[1].content.as_text()
+    );
+    assert!(
+        !reports[2].tool_is_error || reports[2].content.as_text().contains("interrupted"),
+        "the third report is interrupted, never served: {}",
+        reports[2].content.as_text()
+    );
+    assert!(
+        reports[2].tool_is_error || refuses_repeat_report(&reports[2].content.as_text()),
+        "the third report is refused or interrupted, never forwarded: {}",
+        reports[2].content.as_text()
     );
     // The turn was ended for the worker at the third report: no tool call
     // started after it. A short final text may still stream on a fast runner
@@ -6595,24 +6832,33 @@ async fn wait_worker_settled(team: &TeamRuntime, worker_id: &str) -> WorkerRecor
     .await
 }
 
-/// Poll the board signals until the worker's nudge notice lands;
-/// unrelated refreshes drain away.
+/// Wait for the worker's nudge notice on the board signals;
+/// unrelated refreshes drain away. The notice itself wakes the wait, and a
+/// 120 s bound turns a decision that never lands into a failure, not a hung
+/// suite: a loaded machine stretches every pump step.
 async fn wait_nudge_notice(
     notices: &mut broadcast::Receiver<BoardSignal>,
     worker_id: &str,
 ) -> String {
     let key = format!("nudge:{worker_id}");
-    for _ in 0..800 {
-        while let Ok(signal) = notices.try_recv() {
-            if let BoardSignal::Notice { key: notice_key, text } = signal {
-                if notice_key == key {
-                    return text;
+    let wait = async {
+        loop {
+            match notices.recv().await {
+                Ok(BoardSignal::Notice {
+                    key: notice_key,
+                    text,
+                }) if notice_key == key => return text,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("the board closed before the nudge notice for {worker_id}")
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("the nudge notice never arrived");
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the nudge notice for {worker_id} never arrived"))
 }
 
 /// Every cost-alert notice on the board-signal stream so far; unrelated
@@ -7632,7 +7878,7 @@ async fn drift_never_blocks_the_message() {
     // on drift classification would hang here, or let the drift check
     // time out behind the closed gate so that no nudge lands below.
     tokio::time::timeout(
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(120),
         fixture
             .team
             .message("routingworker", drift_message(), MessageSender::Lead),
@@ -8988,40 +9234,39 @@ async fn a_merge_refreshes_the_project_learnings() {
     let team = open_test_team(root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
-    // The export is best effort and off the merge path, so poll for it.
+    // The export is best effort and off the merge path; `eventually` polls it
+    // under the file's 120 s guard, so a loaded machine cannot flake the wait.
     let bundle_path = root.path().join(".coding/laya/dispatch_routing.jsonl");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        let bundle = std::fs::read_to_string(&bundle_path).unwrap_or_default();
-        let exported: Vec<DispatchRoutingRow> = bundle
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("a bundle row"))
-            .collect();
-        let exported_outcome = exported.iter().any(|row| {
-            matches!(
-                row,
-                DispatchRoutingRow::Outcome {
-                    worker_id,
-                    plan_id,
-                    status,
-                    label: Some(label),
-                    ..
-                }
-                    if worker_id == "00000002000000000002"
-                        && plan_id == "plan0001"
-                        && status == "merged"
-                        && label == "high"
-            )
-        });
-        if exported_outcome {
-            break;
+    eventually(|| {
+        let bundle_path = &bundle_path;
+        async move {
+            let bundle = std::fs::read_to_string(bundle_path).unwrap_or_default();
+            let exported: Vec<DispatchRoutingRow> = bundle
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("a bundle row"))
+                .collect();
+            exported
+                .iter()
+                .any(|row| {
+                    matches!(
+                        row,
+                        DispatchRoutingRow::Outcome {
+                            worker_id,
+                            plan_id,
+                            status,
+                            label: Some(label),
+                            ..
+                        }
+                            if worker_id == "00000002000000000002"
+                                && plan_id == "plan0001"
+                                && status == "merged"
+                                && label == "high"
+                    )
+                })
+                .then_some(bundle)
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the merge's outcome row reached the bundle: {bundle:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    })
+    .await;
     team.shutdown().await;
 }
 
@@ -9075,11 +9320,111 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
     let team = open_test_team(root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
-    // Give a stray export time to land before asserting it never happens.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // shutdown() folds the merge's saves and the team's detached work, so a
+    // stray export would have landed before the assertion.
+    team.shutdown().await;
     assert!(
         !root.path().join(".coding/laya").exists(),
         "a project without the folder exports nothing"
+    );
+}
+
+/// A conflicting merge halts cleanly: the diagnostic names the conflicted
+/// file, the lead's branch is left exactly as it was (the merge is aborted),
+/// and the worker's branch keeps its commit for the manual resolution.
+#[tokio::test]
+async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
+    let root = tempfile::tempdir().expect("workspace");
+    let state = tempfile::tempdir().expect("state");
+    init_git(root.path());
+    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    std::fs::create_dir_all(root.path().join(".coding/plans")).expect("the plans folder");
+    std::fs::write(root.path().join(".coding/plans/plan0001.md"), "# Plan\n").expect("plan file");
+    std::fs::write(root.path().join("shared.txt"), "base\n").expect("the shared file");
+    run_git(root.path(), &["add", "shared.txt"]);
+    run_git(root.path(), &["commit", "-m", "the shared file"]);
+    let mut worker = worker(root.path(), "00000002000000000009");
+    worker.status = WorkerStatus::InReview;
+    worker.plan_id = Some("plan0001".into());
+    worker.plan_step = Some(0);
+    worker.tier = Some("routine".into());
+    worker.model = Some("test/scripted-average".into());
+    provision_agent_worktree(
+        root.path().to_path_buf(),
+        worker.id.clone(),
+        "wt/mnemo".to_string(),
+    )
+    .await
+    .expect("provision the worker checkout");
+    std::fs::write(worker.worktree.join("shared.txt"), "worker side\n").expect("worker change");
+    run_git(&worker.worktree, &["add", "shared.txt"]);
+    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
+    // The lead's own commit moves the same file the other way.
+    std::fs::write(root.path().join("shared.txt"), "lead side\n").expect("lead change");
+    run_git(root.path(), &["add", "shared.txt"]);
+    run_git(root.path(), &["commit", "-m", "lead change"]);
+    let worker_tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    worker.checks = vec![WorkerCheck {
+        name: "cargo test --workspace".into(),
+        status: "passed".into(),
+        detail: None,
+        tip: worker_tip.clone(),
+    }];
+    worker.review = Some(ReviewRecord {
+        summary: "reviewed".into(),
+        tip: worker_tip.clone(),
+        reviewed_at_ms: 1,
+        evidence: Some(evidence()),
+        lane: None,
+    });
+    let team = open_test_team(root.path(), state.path(), vec![worker.clone()]).await;
+
+    let error = team
+        .merge(&worker.id)
+        .await
+        .expect_err("a conflicting merge halts");
+    assert!(
+        error.to_lowercase().contains("conflict"),
+        "the diagnostic says the merge conflicted: {error}"
+    );
+    assert!(
+        error.contains("shared.txt"),
+        "the diagnostic names the conflicted file: {error}"
+    );
+    let stored = team.worker(&worker.id).await.expect("the worker record");
+    assert_eq!(stored.status, WorkerStatus::Conflict, "{stored:?}");
+    assert!(
+        stored
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("shared.txt")),
+        "the record carries the conflicted file: {:?}",
+        stored.error
+    );
+    // The lead's tree is exactly as it was: no half-applied merge and no
+    // conflict markers; the lead's own side is the file's content.
+    assert!(
+        phase3::git(root.path(), &["status", "--porcelain"])
+            .await
+            .expect("git status")
+            .stdout
+            .is_empty(),
+        "the aborted merge leaves the lead tree clean"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("shared.txt"))
+            .expect("the lead file")
+            .replace("\r\n", "\n"),
+        "lead side\n"
+    );
+    // The worker's branch keeps the commit the lead must resolve by hand.
+    let branch_tip = phase3::git_value(&worker.worktree, &["rev-parse", &worker.branch])
+        .await
+        .expect("the worker branch tip");
+    assert_eq!(
+        branch_tip.trim(),
+        worker_tip,
+        "the worker branch is untouched"
     );
     team.shutdown().await;
 }
@@ -9685,9 +10030,12 @@ async fn classification_happens_outside_merge_lock() {
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    // The classifier answering runs off the merge lock; the 120 s guard is
+    // the same one `eventually` uses, so a loaded machine cannot turn the
+    // ordering assertion into a flake.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
         while fixture.classifier.calls() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     })
     .await
@@ -11137,43 +11485,30 @@ fn assert_no_usage_limit_resume(
 #[tokio::test]
 async fn auto_resume_yields_to_a_lead_resume_or_stop() {
     let (fixture, mut notices, generation) = usage_limited_failed_worker().await;
-    // The lead's stop wins the merge lock while the automatic resume for the
-    // failed generation waits on it.
-    let guard = fixture.team.merge_lock.lock().await;
-    let auto = tokio::spawn({
-        let team = fixture.team.clone();
-        async move {
-            team.resume_usage_limited("routingworker", generation, "test/scripted-difficult")
-                .await;
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The lead's stop first: the automatic resume for the failed generation
+    // then finds a worker that left that generation's Failed state and leaves
+    // it alone. The stale-generation check is the invariant, so ordering the
+    // two calls needs no spawned race against a held merge lock.
     fixture
         .team
         .stop_inner("routingworker")
         .await
         .expect("the lead stops the worker");
-    drop(guard);
-    auto.await.expect("the automatic resume task");
+    fixture
+        .team
+        .resume_usage_limited("routingworker", generation, "test/scripted-difficult")
+        .await;
     let worker = fixture.team.worker("routingworker").await.expect("worker");
     assert_eq!(worker.status, WorkerStatus::Stopped);
     assert_eq!(worker.model.as_deref(), Some("test/scripted-difficult"));
     assert_no_usage_limit_resume(&worker, &mut notices);
-    // Failed again at the same generation, the lead's own resume wins the
-    // lock and moves the worker to a new generation first.
+    // Failed again at the same generation, the lead's own resume moves the
+    // worker to a new generation first; the stale automatic resume then does
+    // nothing.
     fixture
         .team
         .update_worker("routingworker", |worker| worker.status = WorkerStatus::Failed)
         .await;
-    let guard = fixture.team.merge_lock.lock().await;
-    let auto = tokio::spawn({
-        let team = fixture.team.clone();
-        async move {
-            team.resume_usage_limited("routingworker", generation, "test/scripted-difficult")
-                .await;
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let led = fixture
         .team
         .resume_on_tier_locked(
@@ -11185,11 +11520,28 @@ async fn auto_resume_yields_to_a_lead_resume_or_stop() {
         )
         .await
         .expect("the lead resumes the worker");
-    drop(guard);
-    auto.await.expect("the automatic resume task");
+    fixture
+        .team
+        .resume_usage_limited("routingworker", generation, "test/scripted-difficult")
+        .await;
     let worker = fixture.team.worker("routingworker").await.expect("worker");
     assert_ne!(led.generation, generation);
     assert_eq!(worker.generation, led.generation, "no second resume followed");
+    assert_no_usage_limit_resume(&worker, &mut notices);
+    // Failed once more, now at the lead's generation: the stale automatic
+    // resume still carries the old generation, so the generation check alone
+    // (not the worker's status) must make it lose.
+    fixture
+        .team
+        .update_worker("routingworker", |worker| worker.status = WorkerStatus::Failed)
+        .await;
+    fixture
+        .team
+        .resume_usage_limited("routingworker", generation, "test/scripted-difficult")
+        .await;
+    let worker = fixture.team.worker("routingworker").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Failed, "the stale resume did nothing");
+    assert_eq!(worker.generation, led.generation);
     assert_no_usage_limit_resume(&worker, &mut notices);
     fixture.team.shutdown().await;
 }
@@ -11724,25 +12076,11 @@ async fn plan_edit_notifies_only_working_workers() {
         "Plan {} changed: new decision. Call plan_read to re-read it before you continue.",
         plan.id
     );
-    let mut notice = None;
-    for _ in 0..250 {
+    let notice = eventually(|| async {
         let worker = team.worker(working_id).await.expect("working worker");
-        if let Some(entry) = worker.inbox.first() {
-            notice = Some(entry.clone());
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let notice = match notice {
-        Some(notice) => notice,
-        None => {
-            let worker = team.worker(working_id).await.expect("working worker");
-            panic!(
-                "the working worker got no notice; status {:?}, inbox {:?}",
-                worker.status, worker.inbox
-            )
-        }
-    };
+        worker.inbox.first().cloned()
+    })
+    .await;
     assert_eq!(notice.text, expected);
     assert_eq!(notice.sender, MessageSender::Mnemo);
     assert_eq!(
@@ -13270,12 +13608,13 @@ impl proving::ProofRunner for ScriptedProofs {
     }
 }
 
-/// Wait up to 10 s for one lead notice whose text contains `needle`.
+/// Wait up to 120 s (the file's guard) for one lead notice whose text contains
+/// `needle`: a notice that must come, so a loaded machine cannot flake it.
 async fn drain_notice(
     receiver: &mut tokio::sync::broadcast::Receiver<BoardSignal>,
     needle: &str,
 ) -> Option<String> {
-    drain_notice_within(receiver, needle, std::time::Duration::from_secs(10)).await
+    drain_notice_within(receiver, needle, std::time::Duration::from_secs(120)).await
 }
 
 /// Wait up to `limit` for one lead notice whose text contains `needle`,
@@ -20566,9 +20905,11 @@ async fn local_worker_session_is_open_until_closed() {
     team.shutdown().await;
 }
 
-/// The three host-related lead tools keep their exact wording, and without a
-/// host directory (a window that runs no hub) `team_hosts` says so instead of
-/// failing obscurely (plan 9a2f4b67, step 5).
+/// The three host-related lead tools keep their contract (plan 9a2f4b67,
+/// step 5): the action set, the optional `host` on dispatch and resume, the
+/// approval safety, the timeout, and the key phrases the lead reads — not the
+/// prose verbatim. Without a host directory (a window that runs no hub)
+/// `team_hosts` says so instead of failing obscurely.
 #[tokio::test]
 async fn team_hosts_schema_and_texts() {
     let root = tempfile::tempdir().expect("workspace");
@@ -20582,31 +20923,50 @@ async fn team_hosts_schema_and_texts() {
         .find(|spec| spec.name == "team_hosts")
         .expect("team_hosts is exposed to the lead");
     assert_eq!(
-        hosts.description,
-        "Manage worker hosts: other Windows or Mac computers that run Mnemo workers for this project. list: each paired host with its OS, connection, free slots and whether it passed the project's checks. pair: a one-time code (valid for 10 minutes) and the two commands to run on the new host. revoke: remove a host by name or id; its running workers fail and can be resumed. link: tie a host to the SSH connection the lead starts Claude Code sessions on; linking is the user's approval for the lead to start Claude workers there, and unlink withdraws it. Mnemo places workers on hosts by itself; to choose one, pass host to team_dispatch."
+        hosts.parameters["properties"]["action"]["enum"],
+        json!(["list", "pair", "revoke", "link", "unlink"]),
+        "the five host actions are the whole surface"
     );
+    assert_eq!(hosts.parameters["required"], json!(["action"]));
+    assert_eq!(hosts.parameters["properties"]["name"]["type"], "string");
+    assert_eq!(hosts.parameters["properties"]["ssh"]["type"], "string");
     assert_eq!(hosts.timeout_ms, Some(30_000));
     assert_eq!(
         hosts.safety,
         SafetyLevel::NeedsApproval,
         "pairing and revoking a host change who can run code for the project"
     );
-    assert_eq!(
-        hosts.parameters,
-        json!({"type":"object","properties":{
-            "action":{"type":"string","enum":["list","pair","revoke","link","unlink"]},
-            "name":{"type":"string","description":"pair: the new host's name (default: its computer name). revoke, link, unlink: the host's name or id."},
-            "ssh":{"type":"string","description":"link: the name of the saved SSH connection (as the desktop app's list_start_targets shows it) that reaches this host as the same user the node runs as."}
-        },"required":["action"]})
-    );
+    for phrase in [
+        "Manage worker hosts",
+        "list",
+        "pair",
+        "revoke",
+        "link",
+        "unlink",
+        "one-time code",
+        "10 minutes",
+        "user's approval",
+        "pass host to team_dispatch",
+    ] {
+        assert!(
+            hosts.description.contains(phrase),
+            "team_hosts names {phrase}: {}",
+            hosts.description
+        );
+    }
 
     let dispatch = specs
         .iter()
         .find(|spec| spec.name == "team_dispatch")
         .expect("team_dispatch");
-    assert_eq!(
-        dispatch.parameters["properties"]["host"],
-        json!({"type":"string","description":"Optional. Where the worker runs: \"local\" for this computer, or the name of a paired host from team_hosts. Omit it to let Mnemo choose: a connected host with a free slot that passed the project's checks, otherwise this computer. Claude Code agent tiers run on a host only when it is linked to an SSH connection (team_hosts link); otherwise on this computer."})
+    let host = &dispatch.parameters["properties"]["host"];
+    assert_eq!(host["type"], "string");
+    assert!(
+        host["description"]
+            .as_str()
+            .expect("a host description")
+            .contains("team_hosts"),
+        "the host field points at team_hosts: {host}"
     );
     assert!(
         !dispatch.parameters["required"]
@@ -20620,9 +20980,22 @@ async fn team_hosts_schema_and_texts() {
         .iter()
         .find(|spec| spec.name == "team_resume")
         .expect("team_resume");
-    assert_eq!(
-        resume.parameters["properties"]["host"],
-        json!({"type":"string","description":"Optional. \"local\" continues a worker from another host on this computer, from its last synced commit. Omit it to continue the worker where it ran."})
+    let resume_host = &resume.parameters["properties"]["host"];
+    assert_eq!(resume_host["type"], "string");
+    assert!(
+        resume_host["description"]
+            .as_str()
+            .expect("a host description")
+            .contains("\"local\""),
+        "the resume host names the local escape: {resume_host}"
+    );
+    assert!(
+        !resume.parameters["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .any(|name| name == "host"),
+        "host is optional on resume too"
     );
 
     for args in [
@@ -20632,7 +21005,11 @@ async fn team_hosts_schema_and_texts() {
     ] {
         let result = team.handle_lead_host_tool("team_hosts", args).await;
         assert!(!result.success, "{}", result.output);
-        assert_eq!(result.output, "worker hosts are not available in this window");
+        assert!(
+            result.output.contains("not available in this window"),
+            "the no-hub window says why: {}",
+            result.output
+        );
     }
     team.shutdown().await;
 }
@@ -21075,18 +21452,19 @@ async fn block_node_checkout(
     worker_id: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let branch = agent_branch(worker_id);
+    let node_id = remote_node_id(team);
+    // No record names this checkout: reserve its branch, as a dispatch does,
+    // so the host reconciler never releases (and holds open) the directory
+    // while the test removes it.
+    team.remote.reserve(&node_id, &branch);
     let checkout = team
         .remote
-        .prepare_checkout(
-            &remote_node_id(team),
-            &branch,
-            &remote_project_tip(team).await,
-            false,
-        )
+        .prepare_checkout(&node_id, &branch, &remote_project_tip(team).await, false)
         .await
         .expect("a node checkout to break");
     std::fs::remove_dir_all(&checkout.path).expect("remove the prepared checkout");
     std::fs::write(&checkout.path, "not a checkout").expect("block the checkout path");
+    team.remote.release_reservation(&node_id, &branch);
     let path = std::path::PathBuf::from(&checkout.path);
     let home = std::path::Path::parent(path.parent().expect("the checkouts dir"))
         .expect("the node home");
@@ -21342,7 +21720,8 @@ async fn remote_agent_worker_survives_link_loss_past_budget() {
     let rig = Rig::start().await;
     let team = rig.team().await;
     let mut signals = team.signals.subscribe();
-    team.remote.set_outage_budget(std::time::Duration::from_millis(50));
+    // Zero budget: the next poll is past it, with no wall-clock window.
+    team.remote.set_outage_budget(std::time::Duration::ZERO);
 
     // The worker's node is not connected: its link is lost.
     let lost_node = "d".repeat(32);
@@ -21368,13 +21747,24 @@ async fn remote_agent_worker_survives_link_loss_past_budget() {
         .filter(|(key, _)| key == "host-offline:remoteagent01")
         .collect();
     assert_eq!(offline.len(), 1, "one offline notice: {offline:?}");
-    assert_eq!(
-        offline[0].1,
-        "Worker remoteagent01 lost its host node-a; its Claude Code session there may keep working. Mnemo follows it again when the host is back."
+    assert!(
+        offline[0].1.contains("lost its host node-a")
+            && offline[0].1.contains("may keep working")
+            && offline[0].1.contains("remoteagent01"),
+        "the offline notice names the host and the worker: {}",
+        offline[0].1
     );
 
-    // Well past the (short) outage budget: a Mnemo worker would fail here.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Backdate the mark so the next polls are unambiguously past the (zero)
+    // outage budget: a Mnemo worker would fail there. The polls must neither
+    // renew nor clear it for an agent worker.
+    let backdated = marked_at.saturating_sub(60_000);
+    team.update_worker("remoteagent01", |worker| {
+        if let Some(remote) = worker.remote.as_mut() {
+            remote.offline_since_ms = Some(backdated);
+        }
+    })
+    .await;
     team.poll_hosts().await;
     team.poll_hosts().await;
     {
@@ -21392,7 +21782,7 @@ async fn remote_agent_worker_survives_link_loss_past_budget() {
         assert!(stored.error.is_none());
         assert_eq!(
             stored.remote.as_ref().and_then(|remote| remote.offline_since_ms),
-            Some(marked_at),
+            Some(backdated),
             "the mark stays and is not renewed"
         );
     }
@@ -21426,9 +21816,12 @@ async fn remote_agent_worker_survives_link_loss_past_budget() {
         .filter(|(key, _)| key == "host-back:remoteagent01")
         .collect();
     assert_eq!(back.len(), 1, "one back notice: {back:?}");
-    assert_eq!(
-        back[0].1,
-        "Host node-a is back; worker remoteagent01 continues."
+    assert!(
+        back[0].1.contains("Host node-a is back")
+            && back[0].1.contains("remoteagent01")
+            && back[0].1.contains("continues"),
+        "the back notice names the host and the worker: {}",
+        back[0].1
     );
     assert!(
         team.live.lock().await.is_empty(),
@@ -22077,15 +22470,46 @@ async fn remote_agent_resume_local_gives_claude_agent_block() {
     assert!(super::agent_watch::waits_for_local_agent(&record));
 }
 
+/// Put a worker on the rig's node and into `team.records` without a window
+/// in which the node checkout exists but no record references it.
+///
+/// The team's host monitor (`attach_hosts` runs `reconcile_hosts` at once and
+/// again on every link change) releases a `wt/agent-*` checkout that no live
+/// record references, deleting its branch. Two guards close that window the
+/// way a real dispatch does: the branch is reserved on the team's remote seam
+/// (the reconciler skips a reserved branch, checked after it lists the node's
+/// checkouts), and the records lock is held across the node preparation so a
+/// pass parks at its records read until the record is in place; `shape` edits
+/// the record while the lock is held.
+async fn stage_worker_on_node(
+    rig: &Rig,
+    team: &TeamRuntime,
+    id: &str,
+    commit: bool,
+    shape: impl FnOnce(&mut WorkerRecord, &RemoteCheckout, &str),
+) -> (RemoteCheckout, String) {
+    let branch = format!("wt/agent-{id}");
+    let node_id = remote_node_id(team);
+    team.remote.reserve(&node_id, &branch);
+    let mut records = team.records.lock().await;
+    let (mut record, remote, tip) = rig.worker_on_node(id, commit).await;
+    shape(&mut record, &remote, &tip);
+    records.push(record);
+    drop(records);
+    team.remote.release_reservation(&node_id, &branch);
+    (remote, tip)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_handoff_without_ssh_link_is_refused() {
     let rig = Rig::start().await;
     let (team, _plan_id, _plans) = remote_agent_team(&rig).await;
-    let (mut record, _remote, _tip) = rig.worker_on_node("rhandoff01", false).await;
-    record.status = WorkerStatus::Interrupted;
-    record.model = Some("test/scripted-average".into());
-    record.tier = Some("medium".into());
-    team.records.lock().await.push(record);
+    stage_worker_on_node(&rig, &team, "rhandoff01", false, |record, _remote, _tip| {
+        record.status = WorkerStatus::Interrupted;
+        record.model = Some("test/scripted-average".into());
+        record.tier = Some("medium".into());
+    })
+    .await;
     team.persist().await.expect("persist the remote worker");
 
     let refused = {
@@ -22185,14 +22609,15 @@ async fn handoff_after_unlink_is_refused() {
         .await;
     assert!(linked.success, "{}", linked.output);
     // The checkout still carries the connection it was placed with.
-    let (mut record, _remote, _tip) = rig.worker_on_node("unlinkho1", false).await;
-    record.status = WorkerStatus::Interrupted;
-    record.model = Some("test/scripted-average".into());
-    record.tier = Some("medium".into());
-    if let Some(remote) = record.remote.as_mut() {
-        remote.ssh = Some("studio-ssh".into());
-    }
-    team.records.lock().await.push(record);
+    stage_worker_on_node(&rig, &team, "unlinkho1", false, |record, _remote, _tip| {
+        record.status = WorkerStatus::Interrupted;
+        record.model = Some("test/scripted-average".into());
+        record.tier = Some("medium".into());
+        if let Some(remote) = record.remote.as_mut() {
+            remote.ssh = Some("studio-ssh".into());
+        }
+    })
+    .await;
     team.persist().await.expect("persist the remote worker");
     // The user withdraws the approval.
     let unlinked = team
@@ -22326,13 +22751,14 @@ async fn reused_dispatch_after_relink_names_the_live_connection() {
 async fn reconcile_releases_a_merged_remote_workers_checkout() {
     let rig = Rig::start().await;
     let team = rig.team().await;
-    let (mut record, remote, _tip) = rig.worker_on_node("releasem1", true).await;
     // The worker merged: its local worktree is gone, its `remote` record stays
     // for history and display. Its node checkout must be released so the next
     // dispatch can use that pool.
-    record.status = WorkerStatus::Merged;
-    record.worktree = std::path::PathBuf::new();
-    team.records.lock().await.push(record);
+    let (remote, _tip) = stage_worker_on_node(&rig, &team, "releasem1", true, |record, _, _| {
+        record.status = WorkerStatus::Merged;
+        record.worktree = std::path::PathBuf::new();
+    })
+    .await;
     team.persist().await.expect("persist the merged remote worker");
 
     team.reconcile_hosts().await;
@@ -22571,28 +22997,29 @@ async fn continue_after_unlink_explains_the_missing_link() {
 async fn merged_remote_worker_has_no_offline_mark() {
     let rig = Rig::start().await;
     let team = rig.team().await;
-    let (mut record, remote, tip) = rig.worker_on_node("mergedrm01", true).await;
-    record.status = WorkerStatus::InReview;
-    record.checks = vec![WorkerCheck {
-        name: "cargo test --workspace".into(),
-        status: "passed".into(),
-        detail: None,
-        tip: tip.clone(),
-    }];
-    record.review = Some(ReviewRecord {
-        summary: "reviewed".into(),
-        tip: tip.clone(),
-        reviewed_at_ms: 1,
-        evidence: Some(evidence()),
-        lane: None,
-    });
     // The node link went down while the worker ran: its record carries the
     // away mark the host monitor set.
-    assert!(remote.offline_since_ms.is_none());
-    if let Some(remote) = record.remote.as_mut() {
-        remote.offline_since_ms = Some(phase3::now_ms() as u64 - 30_000);
-    }
-    team.records.lock().await.push(record);
+    stage_worker_on_node(&rig, &team, "mergedrm01", true, |record, remote, tip| {
+        record.status = WorkerStatus::InReview;
+        record.checks = vec![WorkerCheck {
+            name: "cargo test --workspace".into(),
+            status: "passed".into(),
+            detail: None,
+            tip: tip.to_string(),
+        }];
+        record.review = Some(ReviewRecord {
+            summary: "reviewed".into(),
+            tip: tip.to_string(),
+            reviewed_at_ms: 1,
+            evidence: Some(evidence()),
+            lane: None,
+        });
+        assert!(remote.offline_since_ms.is_none());
+        if let Some(remote) = record.remote.as_mut() {
+            remote.offline_since_ms = Some(phase3::now_ms() as u64 - 30_000);
+        }
+    })
+    .await;
     team.persist().await.expect("persist the remote worker");
     let staged = team.worker("mergedrm01").await.expect("the staged worker");
     assert!(

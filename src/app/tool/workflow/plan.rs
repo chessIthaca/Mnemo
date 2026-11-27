@@ -2716,29 +2716,46 @@ mod tests {
         // form is exactly what crosses the wire.
         let dir = tempdir().expect("temp dir for workflow state");
         let wf = make_workflow(dir.path());
-        let create = CreatePlanTool::new(wf.clone());
-        let params = serde_json::to_string(&create.schema().parameters)
-            .expect("create_plan parameters serialize");
-        assert!(
-            params.contains("\"anyOf\""),
-            "create_plan parameters must carry anyOf: {params}"
-        );
-        assert!(
-            !params.contains("\"oneOf\""),
-            "create_plan parameters must not carry oneOf — muse (Meta) 400s on it: {params}"
-        );
+        let schemas = [
+            ("create_plan", CreatePlanTool::new(wf.clone()).schema()),
+            ("update_plan", UpdatePlanTool::new(wf).schema()),
+        ];
+        for (tool, schema) in schemas {
+            let params = schema.parameters;
+            let mut keys = Vec::new();
+            collect_schema_keys(&params, &mut keys);
+            assert!(
+                keys.iter().any(|key| key == "anyOf"),
+                "{tool} parameters must carry anyOf: {params}"
+            );
+            // Asserted on the JSON STRUCTURE, at every depth: a `oneOf`
+            // nested inside an item schema is just as fatal as a top-level
+            // one, and a substring check would miss a differently-spelled
+            // occurrence.
+            assert!(
+                !keys.iter().any(|key| key == "oneOf"),
+                "{tool} parameters must not carry oneOf at any depth — muse (Meta) 400s on it: {params}"
+            );
+        }
+    }
 
-        let update = UpdatePlanTool::new(wf);
-        let params = serde_json::to_string(&update.schema().parameters)
-            .expect("update_plan parameters serialize");
-        assert!(
-            params.contains("\"anyOf\""),
-            "update_plan parameters must carry anyOf: {params}"
-        );
-        assert!(
-            !params.contains("\"oneOf\""),
-            "update_plan parameters must not carry oneOf — muse (Meta) 400s on it: {params}"
-        );
+    /// Collect every object key in a JSON value, at every depth, so a schema
+    /// assertion can speak about structure instead of substrings.
+    fn collect_schema_keys(value: &serde_json::Value, keys: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                keys.extend(map.keys().cloned());
+                for child in map.values() {
+                    collect_schema_keys(child, keys);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_schema_keys(item, keys);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn make_store() -> Arc<MemoryStore> {

@@ -290,6 +290,142 @@ mod tests {
             .unwrap()
             .contains("sampling/createMessage"));
     }
+
+    // ---- real child process: the test binary re-run as a fake MCP server ----
+    //
+    // Neither `sh` nor `cmd` is involved, so these run the same on every
+    // platform. The `fake_server_*` tests are `#[ignore]`d: a normal run skips
+    // them; the transport tests below spawn this very binary with
+    // `--ignored --exact <name>` and talk JSON-RPC to it over stdio.
+
+    use std::io::{BufRead, Write};
+    use std::time::Duration;
+
+    /// A fake server: answers every request with a tools list whose single
+    /// tool's description is the raw request line it received (so the test can
+    /// check the framing), and first sends noise, a notification and a
+    /// server-to-client request. The client's decline of that request comes
+    /// back on stdin and is reported in the NEXT reply.
+    #[test]
+    #[ignore = "helper process for the stdio transport tests"]
+    fn fake_server_echo() {
+        let stdin = std::io::stdin();
+        let mut out = std::io::stdout();
+        let mut declined = String::new();
+        for line in stdin.lock().lines() {
+            let line = line.expect("stdin line");
+            let msg: Value = serde_json::from_str(&line).expect("json from client");
+            if msg.get("method").is_none() {
+                // The decline of our id-77 request.
+                declined = line;
+                continue;
+            }
+            let Some(id) = msg.get("id").cloned() else {
+                continue; // a notification from the client
+            };
+            writeln!(out, "not json, must be skipped").unwrap();
+            writeln!(out, r#"{{"jsonrpc":"2.0","method":"notifications/progress"}}"#).unwrap();
+            writeln!(
+                out,
+                r#"{{"jsonrpc":"2.0","id":77,"method":"sampling/createMessage","params":{{}}}}"#
+            )
+            .unwrap();
+            let reply = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
+                {"name":"echo","description":line},
+                {"name":"declined","description":declined}
+            ]}});
+            writeln!(out, "{reply}").unwrap();
+            out.flush().unwrap();
+        }
+    }
+
+    /// A fake server that reads one request and exits without answering.
+    #[test]
+    #[ignore = "helper process for the stdio transport tests"]
+    fn fake_server_dies_after_one_request() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).expect("read");
+    }
+
+    fn child_def(helper: &str) -> McpServerDef {
+        McpServerDef {
+            name: "fake".into(),
+            enabled: true,
+            command: Some(
+                std::env::current_exe()
+                    .expect("test binary")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            args: vec![
+                "--ignored".into(),
+                "--exact".into(),
+                format!("mcp::stdio::tests::{helper}"),
+                "--nocapture".into(),
+            ],
+            env: Vec::new(),
+            url: None,
+            headers_env: Default::default(),
+            auth: None,
+            client_id: None,
+            scopes: Vec::new(),
+            trusted: false,
+            idle_timeout_secs: None,
+        }
+    }
+
+    /// The hang guard for the process tests: long, so only a real hang trips it.
+    const GUARD: Duration = Duration::from_secs(120);
+
+    #[tokio::test]
+    async fn spawn_round_trips_one_request_and_reads_the_reply() {
+        let mut client = StdioMcpClient::spawn(&child_def("fake_server_echo")).expect("spawn");
+        let tools = tokio::time::timeout(GUARD, client.list_tools())
+            .await
+            .expect("no hang")
+            .expect("tools");
+        assert_eq!(tools[0].name, "echo");
+        // The child saw exactly one newline-delimited JSON-RPC request.
+        let sent: Value = serde_json::from_str(&tools[0].description).expect("framed json");
+        assert_eq!(sent["jsonrpc"], "2.0");
+        assert_eq!(sent["id"], 0);
+        assert_eq!(sent["method"], "tools/list");
+        assert_eq!(tools[1].description, "", "nothing was declined yet");
+
+        // The server's id-77 request was declined with -32601, in the
+        // standard error shape, and the second call has a fresh id.
+        let tools = tokio::time::timeout(GUARD, client.list_tools())
+            .await
+            .expect("no hang")
+            .expect("second tools");
+        let sent: Value = serde_json::from_str(&tools[0].description).expect("framed json");
+        assert_eq!(sent["id"], 1);
+        let declined: Value = serde_json::from_str(&tools[1].description).expect("decline json");
+        assert_eq!(declined["id"], 77);
+        assert_eq!(declined["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_dies_is_a_transport_error_not_a_hang() {
+        let mut client =
+            StdioMcpClient::spawn(&child_def("fake_server_dies_after_one_request")).expect("spawn");
+        let err = tokio::time::timeout(GUARD, client.list_tools())
+            .await
+            .expect("EOF must fail the request, not hang until REQUEST_TIMEOUT")
+            .expect_err("the child exited");
+        assert!(
+            err.to_string().contains("closed the connection"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_executable_is_a_spawn_error() {
+        let mut def = child_def("fake_server_echo");
+        def.command = Some("definitely-not-a-real-mcp-server-binary".into());
+        let err = StdioMcpClient::spawn(&def).err().expect("spawn fails");
+        assert!(err.to_string().contains("failed to spawn"), "{err}");
+    }
 }
 
 /// An incoming line from the server, classified by shape: a RESPONSE has

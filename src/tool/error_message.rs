@@ -436,17 +436,26 @@ fn type_word(expected: &str) -> String {
 /// Map the ACTUAL-value word from serde's `invalid type:` description to a
 /// user-facing noun phrase. The actual is serde's `Unexpected` display,
 /// e.g. `string "5"` — take the leading word.
+///
+/// serde's own wording leads each kind, except for the two compound forms:
+/// `Unexpected::Float` displays as `floating point `1.5`` and
+/// `Unexpected::Char` as `character `x``, so the live first word is
+/// "floating" / "character". The `float` / `char` arms stay for direct
+/// callers (and for custom visitors that spell the short form).
+/// serde's variant words (`unit variant`, `newtype struct`, `Option
+/// value`, …) are not reachable from a `serde_json` tool-argument error —
+/// they pass their leading word through rather than guessing a noun.
 fn actual_word(actual: &str) -> String {
     let word = actual.split_whitespace().next().unwrap_or(actual);
     match word {
         "string" => "a string".into(),
         "integer" => "an integer".into(),
-        "float" => "a number".into(),
+        "float" | "floating" => "a number".into(),
         "boolean" => "a boolean".into(),
         "null" => "null".into(),
         "sequence" | "seq" => "an array".into(),
         "map" => "an object".into(),
-        "char" => "a character".into(),
+        "char" | "character" => "a character".into(),
         "unit" => "null".into(),
         "byte" | "byte_buf" => "a byte string".into(),
         other => other.to_string(),
@@ -576,6 +585,31 @@ mod tests {
         assert!(
             msg.contains("must be an integer, not a boolean"),
             "boolean actual must map to 'a boolean': {msg}"
+        );
+    }
+
+    /// A REAL serde error whose actual value is a float: serde renders
+    /// `Unexpected::Float` as `floating point `1.5``, so the leading word the
+    /// matcher sees is "floating", not "float". The model must still read
+    /// "not a number" (regression, plan 045bfba0: the live text said
+    /// "not floating" because `actual_word` only knew the "float" word).
+    #[test]
+    fn a_float_actual_from_serde_reads_as_a_number() {
+        // The same path the tool argument errors take: a `from_value` into a
+        // per-tool args struct with an integer field fed a float.
+        let err = serde_json::from_value::<Probe>(json!({"path": "a", "count": 1.5}))
+            .expect_err("a float count must fail to deserialize into u64");
+        let msg = sanitize_arguments_error("file_edit", &err);
+        // The type clause is the first sentence: "...must be an integer,
+        // not a number." — it must END with the mapped word.
+        let clause = msg.split(". ").next().unwrap_or(msg.as_str());
+        assert!(
+            clause.ends_with("not a number"),
+            "a float actual must read as 'not a number'; serde said {err:?}; got: {msg}"
+        );
+        assert!(
+            msg.contains("must be an integer, not a number."),
+            "the expected type stays 'an integer': {msg}"
         );
     }
 
@@ -881,13 +915,17 @@ mod tests {
     /// The `actual` side of serde's `invalid type:` Display → the noun the
     /// model reads. serde's `Unexpected` display leads with the kind word
     /// (`string "5"`, `integer `5``, `sequence`, `map`, `char`, `unit`,
-    /// `byte array`), so each kind must map and an unknown one must pass
+    /// `byte array`), and two kinds are compound (`floating point `1.5``,
+    /// `character `x``), so every kind must map and an unknown one must pass
     /// through.
     #[test]
     fn actual_word_maps_every_serde_actual_kind() {
         for (actual, word) in [
             ("string \u{22}5\u{22}", "a string"),
             ("integer `5`", "an integer"),
+            // serde's live compound wordings (`Unexpected::Float` / `Char`).
+            ("floating point `1.5`", "a number"),
+            ("character `x`", "a character"),
             ("float `1.5`", "a number"),
             ("boolean `true`", "a boolean"),
             ("null", "null"),
@@ -909,12 +947,10 @@ mod tests {
     /// above. integer/string/boolean are proven by the tests above; this covers
     /// the remaining actual and expected kinds end to end.
     ///
-    /// A real float-into-integer error is deliberately NOT asserted: serde
-    /// renders the actual as "floating point `1.5`", whose first word
-    /// ("floating") misses the `"float"` arm, so the live text is "not
-    /// floating" — a product bug outside this plan's tests-only scope (routed to
-    /// bug_fixing plan 045bfba0). The direct table above pins the arm's own
-    /// contract.
+    /// The float actual is pinned end to end by
+    /// `a_float_actual_from_serde_reads_as_a_number` (serde renders it
+    /// "floating point `1.5`", plan 045bfba0); the direct table above pins each
+    /// arm's own contract.
     #[test]
     fn real_serde_errors_feed_the_type_and_actual_vocabulary() {
         // One probe type, every wrong JSON kind: the ACTUAL side.

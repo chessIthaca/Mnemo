@@ -5,7 +5,7 @@
 //! Tests for run-file selection, project resolution and starting Mnemo2.
 
 use super::*;
-use crate::testutil::{closed_port, health, json_reply, write_run_file, FakeServer, Reply, Sandbox};
+use crate::testutil::{reserved_closed_port, health, json_reply, write_run_file, FakeServer, Reply, Sandbox};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -61,7 +61,7 @@ fn a_dead_entry_is_skipped_and_its_run_file_removed() {
     let sandbox = Sandbox::new();
     let project = sandbox.project_str();
     // The dead one is newer, so it is tried first.
-    let dead = write_run_file(&sandbox.run_dir, 201, closed_port(), "tok", Some(&project), 5000);
+    let dead = write_run_file(&sandbox.run_dir, 201, reserved_closed_port(), "tok", Some(&project), 5000);
     let server = live(202, Some(&project));
     write_run_file(&sandbox.run_dir, 202, server.port, "tok", Some(&project), 1000);
     let found = find_instance(&sandbox.env(), &sandbox.deep).expect("live instance");

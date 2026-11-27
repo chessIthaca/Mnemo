@@ -252,13 +252,20 @@ describe("BacklogSection", () => {
     expect(calls.onChanged).toHaveBeenCalledTimes(1);
   });
 
-  it("explains that the backlog lives in the desktop app outside it", async () => {
+  it("without a transport renders no rows and an Add that writes nothing", async () => {
     seedBacklogPreview(null);
     render(BacklogSection, { props: { transport: null } });
 
-    await waitFor(() =>
-      expect(screen.getByText(/open the Mnemo2 desktop app/)).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByRole("heading", { name: /^Backlog/ })).toBeTruthy());
+    expect(shownIdeas()).toEqual([]);
+    expect(screen.queryByRole("button", { name: /^Done/ })).toBeNull();
+
+    // Typing enables Add, but with nowhere to write the idea stays in the box.
+    const box = screen.getByLabelText("New backlog item") as HTMLTextAreaElement;
+    await fireEvent.input(box, { target: { value: "An idea" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(box.value).toBe("An idea");
+    expect(shownIdeas()).toEqual([]);
   });
 
   it("shows one line per idea until the row is expanded", async () => {

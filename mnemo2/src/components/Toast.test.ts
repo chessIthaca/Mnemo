@@ -45,7 +45,12 @@ describe("the popup", () => {
     await tick();
     expect(screen.getByText("Could not stop the team.")).toBeTruthy();
 
-    await vi.advanceTimersByTimeAsync(8000);
+    // Still there just before twelve seconds, gone just after.
+    await vi.advanceTimersByTimeAsync(7_600);
+    await tick();
+    expect(get(app).toast).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(200);
     await tick();
     expect(get(app).toast).toBeNull();
   });

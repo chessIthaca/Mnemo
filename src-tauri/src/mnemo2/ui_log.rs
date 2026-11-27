@@ -376,5 +376,13 @@ mod tests {
         // Neither call may panic or return an error the caller has to handle.
         record(Some(&project), dir.path(), &[entry("error", "Lost.")]);
         record(None, &config, &[entry("error", "Lost too.")]);
+
+        // Swallowing is per call: the failed writes neither poison the log nor
+        // stop a later good entry from landing.
+        let good_config = dir.path().join("config");
+        record(None, &good_config, &[entry("info", "Still recording.")]);
+        let lines = read_lines(&good_config.join("logs").join("mnemo2-ui.jsonl"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["message"], "Still recording.");
     }
 }

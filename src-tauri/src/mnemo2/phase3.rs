@@ -1044,6 +1044,10 @@ mod tests {
         assert!(review.lane.is_none());
     }
 
+    /// The evidence wire contract the review gate persists and reads back: the
+    /// six keys and their values, pinned against a literal map. Round-tripping
+    /// through the same serde types is symmetric, so a renamed field
+    /// (`intent` → `intentText`) would only show up here.
     #[test]
     fn review_evidence_round_trips() {
         let review = ReviewRecord {
@@ -1054,7 +1058,18 @@ mod tests {
             lane: Some("light review: test-only change".into()),
         };
         let value = serde_json::to_value(&review).expect("review JSON");
-        assert!(value.get("evidence").is_some());
+        assert_eq!(
+            value.get("evidence").expect("an evidence object"),
+            &serde_json::json!({
+                "unanchored_pass": true,
+                "intent": "the worker implements the scoped brief",
+                "execution": "the change flows through the documented path",
+                "integration": "the module fits the surrounding runtime",
+                "test_quality": "the regression reproduces the defect before the fix",
+                "residual_risk": "no residual risk beyond the reviewed diff",
+            }),
+            "the evidence wire keys and values: a rename loses the assessment"
+        );
         let restored: ReviewRecord =
             serde_json::from_value(value).expect("evidence round-trips");
         assert_eq!(restored, review);

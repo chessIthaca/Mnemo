@@ -32,6 +32,17 @@ pub const EXTERNAL_LEAD_MEMORY_REMINDER: &str = "Record durable SPEC:/DECISION:/
 /// The most notices an unread external queue keeps; the oldest are dropped.
 const EXTERNAL_QUEUE_CAP: usize = 256;
 
+/// The report of a Claude Code audit failed for changing its checkout: the
+/// reason first, then what the agent said.
+fn failed_audit_report(violation: &str, report: &str) -> String {
+    let violation = format!("Audit failed: {violation}.");
+    if report.trim().is_empty() {
+        violation
+    } else {
+        format!("{violation}\n\nThe agent's report (not used):\n{report}")
+    }
+}
+
 /// The state of an external lead (Claude Code leading over MCP) on one team.
 #[derive(Debug, Default)]
 pub(super) struct ExternalLead {
@@ -770,6 +781,12 @@ impl TeamRuntime {
                 "{worker_id} is {status}: team_agent_done needs a Working, Fixing or Interrupted agent worker"
             ));
         }
+        // A read-only audit agent that changed its checkout fails instead of
+        // finishing (plan c0387e12).
+        let (report, failed) = match self.audit_checkout_violation(&record).await {
+            Some(violation) => (failed_audit_report(&violation, &report), true),
+            None => (report, failed),
+        };
         let worker = self
             .close_agent_run_locked(&record, report, failed, false, snapshot_override)
             .await?;
@@ -808,8 +825,14 @@ impl TeamRuntime {
         if !same_run {
             return Ok(false);
         }
+        // A read-only audit agent that changed its checkout fails instead of
+        // finishing (plan c0387e12).
+        let (report, failed) = match self.audit_checkout_violation(&record).await {
+            Some(violation) => (failed_audit_report(&violation, &report), true),
+            None => (report, false),
+        };
         let worker = self
-            .close_agent_run_locked(&record, report, false, false, None)
+            .close_agent_run_locked(&record, report, failed, false, None)
             .await?;
         // Marked before the merge lock is released, so a team_agent_done
         // waiting on it finds the run finished.
@@ -824,7 +847,7 @@ impl TeamRuntime {
                 );
             }
         }
-        self.push_agent_done_notice(&worker, false, true);
+        self.push_agent_done_notice(&worker, failed, true);
         Ok(true)
     }
 

@@ -77,6 +77,8 @@ If you leave (your session ends, or you go silent for ten minutes and Mnemo rele
 
 A Mnemo worker can move onto an agent tier mid-step. While you lead, `team_resume` with that `tier` and no `model`, an auto escalation onto it, or Mnemo's usage-limit resume onto it stops the Mnemo session, keeps the worker's record, branch and commits, and hands the step to your agent. `team_resume` answers with the `claude_agent` block; the automatic moves send a notice that ends with the block as JSON. Launch your `Agent` with it as in step 1. The prompt tells the agent which model worked on the step before it, and to read `git status`, the log since the base commit and the diff before changing anything.
 
+An audit runs the same way. While you lead, `team_audit_dispatch` on an agent tier with no `model` answers with a `claude_agent` block that also has `subagent_type` `mnemo:mnemo-audit`, the plugin's read-only audit agent (Read, Grep and Glob only). Launch it as in step 1 and also pass that `subagent_type`; launching an audit's prompt as any other agent is refused. `team_resume` of an audit that has not reported onto an agent tier answers with the same block. When the agent ends, Mnemo checks the audit's checkout. If any file changed or was added, or HEAD moved off the audited tip, the audit fails and cannot be linked as `independent_reviewer_id`; dispatch a fresh audit. Audits on a worker host stay on Mnemo models.
+
 Passing `model` always means a Mnemo worker: `team_dispatch` starts one on it, and `team_resume` switches a Mnemo worker to it. When Mnemo2's own lead leads, the tier runs on its models as usual.
 
 ### Agent tiers on a worker host

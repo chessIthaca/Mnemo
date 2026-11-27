@@ -26,8 +26,8 @@ use super::agent_watch::agent_refusal_retry_hint;
 use super::lead_tools::{team_tool_error, worker_status_view};
 use super::placement::{NodeChoice, Placement, PlacementRequest};
 use super::record::{
-    agent_prompt, remote_agent_prompt, session_name, validate_worker_id, with_launch_token,
-    InboxKind, MessageSender, WorkerRecord, WorkerRouting, WorkerStatus,
+    agent_prompt, audit_agent_prompt, remote_agent_prompt, session_name, validate_worker_id,
+    with_launch_token, InboxKind, AUDIT_SUBAGENT_TYPE, MessageSender, WorkerRecord, WorkerRouting, WorkerStatus,
 };
 use super::routing::{ClaudeAgentDispatch, RoutedDispatch};
 use super::TeamRuntime;
@@ -181,6 +181,19 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
     worker.claude_agent.as_ref()?;
     if worker.remote.is_some() {
         return None;
+    }
+    if worker.kind == "audit" {
+        // An audit runs as the plugin's read-only agent: its definition, not
+        // the prompt, keeps it from writing (plan c0387e12).
+        return Some(json!({
+            "isolation": "worktree",
+            "subagent_type": AUDIT_SUBAGENT_TYPE,
+            "model": worker.claude_agent,
+            "worktree": worker.worktree,
+            "branch": worker.branch,
+            "prompt": with_launch_token(audit_agent_prompt(worker), worker.launch_token.as_deref()),
+            "effort": worker.claude_agent_effort,
+        }));
     }
     Some(json!({
         // Claude Code's own isolation: Mnemo's WorktreeCreate hook hands the

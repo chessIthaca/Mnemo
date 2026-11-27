@@ -122,7 +122,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_audit_dispatch".to_string(),
-                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
+                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. On a tier that runs as a Claude Code agent the answer carries a claude_agent block instead of a Mnemo session: launch it with the Agent tool using the block's subagent_type (the read-only mnemo:mnemo-audit agent), model, isolation and prompt unchanged; Mnemo finishes the audit when the agent ends and fails it if its checkout changed. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"reviewer_id":{"type":"string","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9]+$"},"tier":audit_tier,"model":{"type":"string"},"reasoning_effort":{"type":"string","enum":["max","high","medium","low","minimal","none"]},"brief":{"type":"string"}},"required":["worker_id","reviewer_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -776,16 +776,19 @@ impl TeamRuntime {
                 .get("brief")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let result = self
-                .audit_dispatch_with_tier(
-                    worker_id,
-                    reviewer_id,
-                    Some(requested_tier),
-                    model,
-                    reasoning_effort,
-                    brief,
-                )
-                .await
+            // From the attached external lead, a tier that runs as a Claude
+            // Code agent audits as the lead's read-only agent: the answer's
+            // claude_agent block carries it (plan c0387e12).
+            let result = Box::pin(self.audit_dispatch_from(
+                worker_id,
+                reviewer_id,
+                Some(requested_tier),
+                model,
+                reasoning_effort,
+                brief,
+                sender,
+            ))
+            .await
                 // Audits are never classified: no deferred label can land.
                 .map(|(worker, reused)| (worker, reused, false));
             return dispatch_result(

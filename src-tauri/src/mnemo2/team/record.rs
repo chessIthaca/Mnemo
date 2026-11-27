@@ -563,6 +563,35 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
     )
 }
 
+/// The Claude Code agent an audit runs as (plan c0387e12): the mnemo plugin's
+/// read-only `mnemo-audit` agent, whose definition gives it Read, Grep and
+/// Glob only. The plugin namespaces its agents, so the Agent tool names it
+/// `mnemo:mnemo-audit`.
+pub(crate) const AUDIT_SUBAGENT_TYPE: &str = "mnemo:mnemo-audit";
+
+/// Whether an Agent call's `subagent_type` names [`AUDIT_SUBAGENT_TYPE`],
+/// with or without the plugin's namespace.
+pub(crate) fn is_audit_subagent_type(subagent_type: &str) -> bool {
+    let subagent_type = subagent_type.trim();
+    subagent_type.eq_ignore_ascii_case(AUDIT_SUBAGENT_TYPE)
+        || subagent_type.eq_ignore_ascii_case("mnemo-audit")
+}
+
+/// The full task text for an audit that runs as a Claude Code agent: the
+/// same audit brief a Mnemo audit worker gets (plan, intent brief, target
+/// diff; never the implementation worker's summary), with its report sent as
+/// the agent's final message, plus the rules of a read-only agent.
+pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
+    let brief = record.brief.replace(
+        "through message_parent, then end your turn",
+        "in your final message, which ends your turn",
+    );
+    format!(
+        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is on branch {branch} at the audited tip; read the code there.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        branch = record.branch,
+    )
+}
+
 /// A fresh one-time launch token for an agent worker's next launch prompt:
 /// random, so only a prompt Mnemo handed out can carry it.
 pub(super) fn fresh_launch_token() -> String {

@@ -19857,8 +19857,10 @@ async fn without_an_external_lead_resume_switches_models() {
     fixture.team.shutdown().await;
 }
 
+/// Escalation never moves an audit to an agent; only the lead's own
+/// `team_resume` does, and then as the read-only audit agent (plan c0387e12).
 #[tokio::test]
-async fn audits_never_move_to_an_agent() {
+async fn audits_move_to_an_agent_only_on_the_leads_resume() {
     let fixture = agent_fixture(
         RoutingMode::Off,
         None,
@@ -19884,11 +19886,12 @@ async fn audits_never_move_to_an_agent() {
         let _guard = fixture.team.merge_lock.lock().await;
         fixture
             .team
-            .hand_to_agent_locked("handFour1", "high", ChangeSource::Lead)
+            .hand_to_agent_locked("handFour1", "high", ChangeSource::Escalation)
             .await
             .expect("no error")
     };
-    assert!(handed.is_none());
+    assert!(handed.is_none(), "escalation leaves audits on Mnemo models");
+    assert!(fixture.team.worker("handFour1").await.expect("worker").claude_agent.is_none());
     let answer = fixture
         .team
         .handle_lead_host_tool_from(
@@ -19897,12 +19900,18 @@ async fn audits_never_move_to_an_agent() {
             MessageSender::ExternalLead,
         )
         .await;
-    assert!(
-        answer.data.as_ref().is_none_or(|data| !data["claude_agent"].is_object()),
+    assert!(answer.success, "{}", answer.output);
+    let data = answer.data.as_ref().expect("the answer data");
+    assert_eq!(
+        data["claude_agent"]["subagent_type"],
+        json!(super::record::AUDIT_SUBAGENT_TYPE),
         "{}",
         answer.output
     );
-    assert!(fixture.team.worker("handFour1").await.expect("worker").claude_agent.is_none());
+    assert_eq!(
+        fixture.team.worker("handFour1").await.expect("worker").claude_agent.as_deref(),
+        Some("opus")
+    );
     fixture.team.shutdown().await;
 }
 
@@ -23333,4 +23342,254 @@ async fn team_status_hides_host_offline_for_finished_workers() {
         "{answer}"
     );
     team.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Audits on Claude Code agent tiers (plan c0387e12): an audit on a tier that
+// runs as a Claude Code agent while Claude Code leads is a read-only agent.
+// ---------------------------------------------------------------------------
+
+/// An idle implementation worker on the fixture's board plan, with a live
+/// checkout, ready to be audited.
+async fn audit_target_in(fixture: &RoutingFixture, id: &str) -> WorkerRecord {
+    let mut target = worker(fixture._root.path(), id);
+    target.plan_id = Some(fixture.plan_id.clone());
+    target.plan_step = Some(0);
+    target.report = Some("IMPLEMENTER SUMMARY: everything is perfect".to_string());
+    provision_agent_worktree(
+        fixture._root.path().to_path_buf(),
+        target.id.clone(),
+        "main".to_string(),
+    )
+    .await
+    .expect("provision the audit target");
+    fixture.team.records.lock().await.push(target.clone());
+    target
+}
+
+#[tokio::test]
+async fn a_high_tier_audit_runs_as_a_claude_agent_when_claude_code_leads() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let target = audit_target_in(&fixture, "tgtone0001").await;
+
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({
+                "worker_id": target.id,
+                "reviewer_id": "agentaudit01",
+                "brief": "Audit the step independently.",
+            }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let answer_json: Value =
+        serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
+            .expect("the audit answer JSON");
+    let block = &answer_json["result"]["claude_agent"];
+    assert_eq!(block["model"], json!("opus"), "{answer_json}");
+    assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{answer_json}");
+    let prompt = block["prompt"].as_str().expect("the audit prompt");
+    assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
+    assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
+    assert!(prompt.contains("Audit the step independently."), "{prompt}");
+    assert!(!prompt.contains("IMPLEMENTER SUMMARY"), "never the worker's summary: {prompt}");
+    assert!(!prompt.contains("commit your work"), "an audit commits nothing: {prompt}");
+    // The agent gate tells the audit's launch apart, without spending it.
+    assert_eq!(fixture.team.launch_token_is_audit(prompt).await, Some(true));
+    assert_eq!(fixture.team.launch_token_is_audit(prompt).await, Some(true));
+    assert_eq!(fixture.team.launch_token_is_audit("no token").await, None);
+    assert!(fixture.team.is_audit_worker("agentaudit01").await);
+    assert!(!fixture.team.is_audit_worker(&target.id).await);
+
+    let audit = fixture.team.worker("agentaudit01").await.expect("the audit record");
+    assert_eq!(audit.kind, "audit");
+    assert_eq!(audit.claude_agent.as_deref(), Some("opus"));
+    assert_eq!(audit.tier.as_deref(), Some("high"));
+    assert_eq!(audit.status, WorkerStatus::Working);
+    assert!(audit.launch_token.is_some());
+    assert!(
+        fixture.team.live.lock().await.get("agentaudit01").is_none(),
+        "a Claude audit has no Mnemo session"
+    );
+    let target = fixture.team.worker(&target.id).await.expect("the target");
+    assert_eq!(target.audits, 1, "the audit still counts on its target");
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mnemo_led_audit_keeps_the_tier_model() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    let target = audit_target_in(&fixture, "tgttwo0002").await;
+
+    // Mnemo2's own lead leads: the high tier runs on its Mnemo model.
+    let answer = fixture
+        .team
+        .handle_lead_host_tool(
+            "team_audit_dispatch",
+            json!({ "worker_id": target.id, "reviewer_id": "mnemoledau01" }),
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let data = answer.data.as_ref().expect("the answer data");
+    assert!(data["claude_agent"].is_null(), "{data}");
+    let audit = fixture.team.worker("mnemoledau01").await.expect("the audit record");
+    assert!(audit.claude_agent.is_none());
+    assert_eq!(audit.model.as_deref(), Some("test/scripted-difficult"));
+    assert_eq!(audit.tier.as_deref(), Some("high"));
+
+    // Claude Code leads, but an explicit Mnemo model keeps the audit on it.
+    let target = audit_target_in(&fixture, "tgtthree003").await;
+    assert!(fixture.team.attach_external_lead());
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({
+                "worker_id": target.id,
+                "reviewer_id": "explicitau02",
+                "model": "test/scripted-difficult",
+            }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let data = answer.data.as_ref().expect("the answer data");
+    assert!(data["claude_agent"].is_null(), "{data}");
+    let audit = fixture.team.worker("explicitau02").await.expect("the audit record");
+    assert!(audit.claude_agent.is_none());
+    assert_eq!(audit.model.as_deref(), Some("test/scripted-difficult"));
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_dirty_claude_audit_checkout_fails_the_audit() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let target = audit_target_in(&fixture, "tgtfour0004").await;
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target.id, "reviewer_id": "dirtyaudit01" }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let audit = fixture.team.worker("dirtyaudit01").await.expect("the audit record");
+    assert!(audit.claude_agent.is_some(), "{audit:?}");
+
+    // The agent wrote into its read-only checkout.
+    std::fs::write(audit.worktree.join("sneaky.txt"), "written by the audit").expect("write");
+    let finished = fixture
+        .team
+        .agent_done("dirtyaudit01", "No findings.".into(), false)
+        .await
+        .expect("the run closes");
+    assert_eq!(finished.status, WorkerStatus::Failed, "{finished:?}");
+    let report = finished.report.clone().unwrap_or_default();
+    assert!(report.starts_with("Audit failed:"), "{report}");
+    assert!(report.contains("sneaky.txt"), "{report}");
+    assert!(!audit_finished(&finished), "a failed audit has not reported");
+
+    // A failed audit can never be linked as the independent review.
+    let records = fixture.team.records.lock().await.clone();
+    let evidence = ReviewEvidence {
+        independent_reviewer_id: Some("dirtyaudit01".into()),
+        audit_adjudication: Some("Read the audit.".into()),
+        ..evidence()
+    };
+    let tip = finished.audit_tip.clone().expect("the audited tip");
+    let refused = super::audit::validate_audit_linkage(&records, &evidence, &target.id, &tip)
+        .expect_err("a failed audit is not linked");
+    assert!(refused.contains("not completed"), "{refused}");
+
+    // A clean checkout at the audited tip finishes as usual.
+    let target = audit_target_in(&fixture, "tgtfive0005").await;
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target.id, "reviewer_id": "cleanaudit01" }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let clean = fixture
+        .team
+        .agent_done("cleanaudit01", "No findings.".into(), false)
+        .await
+        .expect("the clean run closes");
+    assert_eq!(clean.status, WorkerStatus::Completed, "{clean:?}");
+    assert_eq!(clean.report.as_deref(), Some("No findings."));
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreported_audit_resumed_onto_an_agent_tier_gets_the_audit_agent_block() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    let target = audit_target_in(&fixture, "tgtsix0006").await;
+    // Dispatched while Mnemo2's own lead led: a Mnemo audit.
+    let (audit, _) = fixture
+        .team
+        .audit_dispatch(&target.id, "resumeaudit1", None, None, None)
+        .await
+        .expect("the Mnemo audit");
+    assert!(audit.claude_agent.is_none());
+    fixture.team.stop(&audit.id).await.expect("stop the audit");
+
+    assert!(fixture.team.attach_external_lead());
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_resume",
+            json!({ "worker_id": audit.id, "tier": "high" }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let data = answer.data.as_ref().expect("the answer data");
+    let block = &data["claude_agent"];
+    assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{data}");
+    assert_eq!(block["model"], json!("opus"), "{data}");
+    let prompt = block["prompt"].as_str().expect("the audit prompt");
+    assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
+    assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
+    assert!(!prompt.contains("already worked on this step"), "{prompt}");
+    let resumed = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(resumed.claude_agent.as_deref(), Some("opus"));
+    assert_eq!(resumed.status, WorkerStatus::Working);
+    assert!(fixture.rows().is_empty(), "audit switches are not training labels");
+    fixture.team.shutdown().await;
 }

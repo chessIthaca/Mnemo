@@ -1131,14 +1131,37 @@ impl Shared {
         // general-purpose agent, so only that type (or no type) is ever one
         // of those launches; any other type, and a Workflow call, keeps the
         // allow list or the ask below (2026-11-24 step 1 audit).
-        let worker_type =
-            subagent_type.is_empty() || subagent_type.eq_ignore_ascii_case("general-purpose");
+        // An audit on an agent tier launches as the plugin's read-only
+        // `mnemo-audit` agent (plan c0387e12), so that type is a worker
+        // launch too — and the only type an audit may launch as.
+        let audit_type = crate::mnemo2::team::is_audit_subagent_type(subagent_type);
+        let worker_type = subagent_type.is_empty()
+            || subagent_type.eq_ignore_ascii_case("general-purpose")
+            || audit_type;
         if let Some(target) = target.as_ref().filter(|_| worker_type) {
             let isolated = body.get("isolation").and_then(Value::as_str) == Some("worktree");
             let prompt = body
                 .get("prompt")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            // An audit's prompt with write tools, or a worker's prompt
+            // without them, is refused before its token is spent, so the
+            // lead can relaunch it with the right type.
+            match target.team.launch_token_is_audit(prompt).await {
+                Some(true) if !audit_type => {
+                    return json!({
+                        "decision": "deny",
+                        "reason": audit_launch_refusal(),
+                    });
+                }
+                Some(false) if audit_type => {
+                    return json!({
+                        "decision": "deny",
+                        "reason": format!("{subagent_type} is Mnemo's read-only audit agent; launch this worker's prompt without a subagent_type, as its claude_agent block says"),
+                    });
+                }
+                _ => {}
+            }
             // Mnemo's own launch is the one whose prompt carries the one-time
             // token Mnemo put on the first line of the prompt it handed the
             // lead. Taking it spends it, so that prompt is auto-approved
@@ -1155,6 +1178,14 @@ impl Shared {
             // transcripts, so the hook gets its answer inside its timeout.
             let view = target.team.agent_gate_view().await;
             if let Some(waiting) = view.waiting {
+                // A waiting audit's checkout only goes to its read-only agent:
+                // the WorktreeCreate hook would hand it to any isolated launch.
+                if !audit_type && target.team.is_audit_worker(&waiting.id).await {
+                    return json!({
+                        "decision": "deny",
+                        "reason": audit_launch_refusal(),
+                    });
+                }
                 // A launch for the waiting worker without its token: with
                 // worktree isolation Claude Code's own rules decide; without
                 // it the agent would miss its warm checkout (plan 4d920eec
@@ -1706,6 +1737,15 @@ fn waiting_launch_refusal(worker: &str, checkout: &str) -> String {
     WAITING_LAUNCH_REFUSAL
         .replace("{worker}", worker)
         .replace("{checkout}", checkout)
+}
+
+/// The gate's refusal for an audit's launch as anything but Mnemo's
+/// read-only audit agent (plan c0387e12).
+fn audit_launch_refusal() -> String {
+    format!(
+        "This launch is for a Mnemo audit, which runs only as the read-only audit agent: relaunch it with subagent_type \"{}\", isolation \"worktree\" and the claude_agent block's prompt unchanged.",
+        crate::mnemo2::team::AUDIT_SUBAGENT_TYPE
+    )
 }
 
 /// The gate's allow reason for a Claude Code agent worker's own launch: its

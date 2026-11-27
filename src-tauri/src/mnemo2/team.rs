@@ -90,6 +90,7 @@ pub use deletion::{
 pub(crate) use guardrails::{audit_prompt, executor_prompt};
 #[cfg(test)]
 pub(crate) use record::{KICKOFF, READ_BACK_KICKOFF};
+pub(crate) use record::{is_audit_subagent_type, AUDIT_SUBAGENT_TYPE};
 pub(crate) use nudge::tool_errors_text;
 pub(crate) use spawn::WorkerSessionSpec;
 pub use external_lead::{

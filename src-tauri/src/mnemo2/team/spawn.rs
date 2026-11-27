@@ -270,6 +270,7 @@ impl TeamRuntime {
             base_commit: Some(base_tip.clone()),
             routing: None,
             reroutes: Vec::new(),
+            audit_violation: None,
         };
         self.records.lock().await.push(record.clone());
         if let Err(err) = self.persist().await {

@@ -369,6 +369,11 @@ pub struct WorkerRecord {
     /// An audit worker delivered its read-only report; its job is over.
     #[serde(default)]
     pub report_delivered: bool,
+    /// Why a Claude Code audit failed its unchanged-checkout check when its
+    /// agent ended (plan c0387e12). Kept for good: such an audit is never
+    /// linked as an independent review, whatever its status becomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_violation: Option<String>,
     /// The final report of a Claude Code agent worker, recorded by
     /// `team_agent_done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -570,6 +575,35 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
     )
 }
 
+/// The Claude Code agent an audit runs as (plan c0387e12): the mnemo plugin's
+/// read-only `mnemo-audit` agent, whose definition gives it Read, Grep and
+/// Glob only. The plugin namespaces its agents, so the Agent tool names it
+/// `mnemo:mnemo-audit`.
+pub(crate) const AUDIT_SUBAGENT_TYPE: &str = "mnemo:mnemo-audit";
+
+/// Whether an Agent call's `subagent_type` names [`AUDIT_SUBAGENT_TYPE`]. Only
+/// the namespaced name counts: a bare `mnemo-audit` could be a project or
+/// user agent with full tools that shadows the plugin's.
+pub(crate) fn is_audit_subagent_type(subagent_type: &str) -> bool {
+    subagent_type.trim() == AUDIT_SUBAGENT_TYPE
+}
+
+/// The full task text for an audit that runs as a Claude Code agent: the
+/// same audit brief a Mnemo audit worker gets (plan, intent brief, target
+/// diff; never the implementation worker's summary), with its report sent as
+/// the agent's final message, plus the rules of a read-only agent.
+pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
+    let brief = record.brief.replace(
+        "through message_parent, then end your turn",
+        "in your final message, which ends your turn",
+    );
+    format!(
+        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        branch = record.branch,
+        checkout = record.worktree.display(),
+    )
+}
+
 /// A fresh one-time launch token for an agent worker's next launch prompt:
 /// random, so only a prompt Mnemo handed out can carry it.
 pub(super) fn fresh_launch_token() -> String {
@@ -744,8 +778,14 @@ fn default_worker_kind() -> String {
 /// `Completed`. A finished audit is never resumed, compacted, messaged or
 /// model-changed — dispatch a fresh audit instead.
 pub(super) fn audit_finished(record: &WorkerRecord) -> bool {
+    // A Claude Code audit that failed, or broke its read-only checkout, has
+    // ended for good too (plan c0387e12): its agent cannot be continued and
+    // its findings are never used.
     record.kind == "audit"
-        && (record.report_delivered || record.status == WorkerStatus::Completed)
+        && (record.report_delivered
+            || record.status == WorkerStatus::Completed
+            || record.audit_violation.is_some()
+            || (record.claude_agent.is_some() && record.status == WorkerStatus::Failed))
 }
 
 impl WorkerRecord {

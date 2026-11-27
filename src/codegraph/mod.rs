@@ -48,7 +48,7 @@ use serde::Serialize;
 use crate::codegraph::extract::{extract_file, extract_file_with, ParserCache, RefKind, Symbol, SymbolKind};
 use crate::codegraph::query::GraphView;
 use crate::codegraph::store::{
-    ContentHit, FileData, FileMeta, GraphStats, Store, UpsertEntry,
+    now_millis, ContentHit, FileData, FileMeta, GraphStats, MetaTouch, Store, UpsertEntry,
 };
 use crate::codegraph::walk::{is_code_extension, walk_searchable, Lang};
 use crate::error::Result;
@@ -908,6 +908,13 @@ impl CodeGraph {
         self.indexing.store(true, Ordering::Relaxed);
         let _indexing = IndexFlagGuard(&self.indexing);
         let started = std::time::Instant::now();
+        // The pass's recording clock (plan f56d7f6a): every row this pass
+        // writes gets this timestamp, and the mtime fast path may only trust
+        // an mtime that is safely OLDER than it. Taken before the walk, so
+        // it precedes every stat and read the pass performs — any write the
+        // pass could race with happens after this instant and therefore
+        // carries a later mtime tick (see [`RACY_MARGIN_MS`]).
+        let pass_started_ms = now_millis();
         // Walk EVERY searchable file (any extension), not just parseable
         // source: the FTS content index must cover exactly what the search
         // tool's walk engine scans, or the index path would silently miss
@@ -977,7 +984,7 @@ impl CodeGraph {
             let (tx, rx) = mpsc::channel::<()>();
             let workers = worker_count().min(jobs.len());
             wave_workers = wave_workers.max(workers);
-            let mut outputs: Vec<Vec<(usize, UpsertEntry)>> =
+            let mut outputs: Vec<Vec<(usize, JobOutcome)>> =
                 (0..workers).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
                 for out in outputs.iter_mut() {
@@ -992,10 +999,9 @@ impl CodeGraph {
                             let Some((path, rel)) = jobs.get(i) else {
                                 break;
                             };
-                            if let Some(entry) =
-                                extract_job(path, rel, stored, &mut parsers)
-                            {
-                                out.push((i, entry));
+                            let outcome = extract_job(path, rel, stored, &mut parsers);
+                            if !matches!(outcome, JobOutcome::Skip) {
+                                out.push((i, outcome));
                             }
                             let _ = tx.send(());
                         }
@@ -1014,42 +1020,61 @@ impl CodeGraph {
                 }
             });
 
-            // Apply the wave's entries in the walk's sorted order
+            // Apply the wave's results in the walk's sorted order
             // (deterministic regardless of worker interleaving).
-            let mut entries: Vec<(usize, UpsertEntry)> =
+            let mut outcomes: Vec<(usize, JobOutcome)> =
                 outputs.into_iter().flatten().collect();
-            entries.sort_unstable_by_key(|(i, _)| *i);
-            let entries: Vec<UpsertEntry> = entries.into_iter().map(|(_, e)| e).collect();
-            if entries.is_empty() {
+            outcomes.sort_unstable_by_key(|(i, _)| *i);
+            let mut entries: Vec<UpsertEntry> = Vec::new();
+            let mut touches: Vec<MetaTouch> = Vec::new();
+            for (_, outcome) in outcomes {
+                match outcome {
+                    JobOutcome::Skip => {}
+                    JobOutcome::Reindex(e) => entries.push(e),
+                    JobOutcome::Touch(t) => touches.push(t),
+                }
+            }
+            if entries.is_empty() && touches.is_empty() {
                 continue;
             }
             {
                 let mut store = self.store();
-                match store.upsert_files(&entries) {
-                    Ok(()) => reindexed += entries.len(),
-                    Err(e) => {
-                        // A batch failure (disk full, corruption) must not
-                        // lose the whole wave — fall back to per-file
-                        // application, logging failures like the old
-                        // sequential loop did.
-                        eprintln!("codegraph: wave upsert failed ({e}); applying per file");
-                        for entry in &entries {
-                            match store.upsert_file(
-                                &entry.path,
-                                &entry.content_hash,
-                                entry.mtime,
-                                &entry.data,
-                                &entry.content,
-                            ) {
-                                Ok(()) => reindexed += 1,
-                                Err(e) => {
-                                    eprintln!(
-                                        "codegraph: failed to index {}: {e}",
-                                        entry.path
-                                    );
+                if !entries.is_empty() {
+                    match store.upsert_files(&entries, pass_started_ms) {
+                        Ok(()) => reindexed += entries.len(),
+                        Err(e) => {
+                            // A batch failure (disk full, corruption) must not
+                            // lose the whole wave — fall back to per-file
+                            // application, logging failures like the old
+                            // sequential loop did.
+                            eprintln!("codegraph: wave upsert failed ({e}); applying per file");
+                            for entry in &entries {
+                                match store.upsert_file_at(
+                                    &entry.path,
+                                    &entry.content_hash,
+                                    entry.mtime,
+                                    pass_started_ms,
+                                    &entry.data,
+                                    &entry.content,
+                                ) {
+                                    Ok(()) => reindexed += 1,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "codegraph: failed to index {}: {e}",
+                                            entry.path
+                                        );
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+                // Verified-unchanged files whose meta needed refreshing
+                // (a touch, or a pre-column DB row): record the mtime + the
+                // pass clock so the NEXT pass can fast-path them.
+                if !touches.is_empty() {
+                    if let Err(e) = store.touch_files(&touches, pass_started_ms) {
+                        eprintln!("codegraph: failed to refresh {} file metas: {e}", touches.len());
                     }
                 }
             }
@@ -1142,6 +1167,10 @@ impl CodeGraph {
         // itself (which can only fail instantly) is never charged to the
         // budget.
         let start = Instant::now();
+        // The refresh pass's recording clock (plan f56d7f6a): taken before
+        // the first read, so every mtime this pass records is provably not
+        // racy against it.
+        let pass_started_ms = now_millis();
         let mut refreshed = 0usize;
         let mut touched_source = false;
         let mut pruned = false;
@@ -1191,7 +1220,7 @@ impl CodeGraph {
                 .unwrap_or(false);
             let result = if is_source {
                 touched_source = true;
-                self.reindex_one(&abs, rel, &hash, &bytes)
+                self.reindex_one(&abs, rel, &hash, &bytes, pass_started_ms)
             } else {
                 // Content-only, mirroring index()'s non-source arm.
                 match std::str::from_utf8(&bytes) {
@@ -1202,7 +1231,14 @@ impl CodeGraph {
                             refs: Vec::new(),
                             contains: Vec::new(),
                         };
-                        self.store().upsert_file(rel, &hash, mtime, &data, source)
+                        self.store().upsert_file_at(
+                            rel,
+                            &hash,
+                            mtime,
+                            pass_started_ms,
+                            &data,
+                            source,
+                        )
                     }
                     Err(_) => {
                         // Became binary since it was indexed — drop its
@@ -1383,6 +1419,9 @@ impl CodeGraph {
         let mut reparsed = 0usize;
         let mut capped = false;
         let mut touched_source = false;
+        // This escalation forces a re-parse, but its rows still record a
+        // pass clock (plan f56d7f6a) taken before the first read.
+        let pass_started_ms = now_millis();
         for path in walk_searchable(&self.root) {
             let Some(rel) = relpath(&self.root, &path) else {
                 continue;
@@ -1449,7 +1488,7 @@ impl CodeGraph {
                 continue;
             }
             let hash = content_hash(&bytes);
-            match self.reindex_one(&path, &rel, &hash, &bytes) {
+            match self.reindex_one(&path, &rel, &hash, &bytes, pass_started_ms) {
                 Ok(()) => {
                     reparsed += 1;
                     touched_source = true;
@@ -1576,7 +1615,16 @@ impl CodeGraph {
 
     /// Parse one file and replace its rows in the store. Separated from
     /// [`CodeGraph::index`] so the per-file lock scope is obvious.
-    fn reindex_one(&self, path: &Path, rel: &str, hash: &str, bytes: &[u8]) -> Result<()> {
+    /// `pass_started_ms` is the recording clock of the pass this re-parse
+    /// belongs to (see [`RACY_MARGIN_MS`]).
+    fn reindex_one(
+        &self,
+        path: &Path,
+        rel: &str,
+        hash: &str,
+        bytes: &[u8],
+        pass_started_ms: i64,
+    ) -> Result<()> {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return Ok(());
         };
@@ -1606,7 +1654,8 @@ impl CodeGraph {
         };
         // The walk already applied should_search's rules (ignored dirs, 1 MB
         // cap), so `source` is exactly the content `search` would see.
-        self.store().upsert_file(rel, hash, mtime, &data, &source)
+        self.store()
+            .upsert_file_at(rel, hash, mtime, pass_started_ms, &data, &source)
     }
 
     /// Test-only (backlog 648e0ad5): simulate a partial write — the file's
@@ -1648,9 +1697,10 @@ fn mtime_of(path: &Path) -> i64 {
         // Millisecond resolution (not seconds): two writes within the same
         // second would otherwise share an mtime, causing the M2 fast-path to
         // skip a genuinely changed file. Millis fit comfortably in i64 (safe
-        // until the year 10889) and are fine-grained enough that same-tick
-        // collisions are practically impossible — saves are human-paced and
-        // each index pass takes >1 ms.
+        // until the year 10889). Same-millisecond collisions ARE possible
+        // (plan f56d7f6a), which is why the fast path also requires the
+        // mtime to be safely older than the clock of the pass that recorded
+        // it — see [`RACY_MARGIN_MS`]; the resolution alone is not a proof.
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
@@ -1666,48 +1716,89 @@ fn worker_count() -> usize {
         .clamp(1, 8)
 }
 
+/// How many milliseconds of slack the mtime fast path requires between a
+/// file's recorded mtime and the clock of the pass that recorded it
+/// (plan f56d7f6a). An mtime is trusted only when it is safely OLDER than
+/// the recording pass: a write after the pass started must land in a later
+/// mtime tick, which holds even on coarse-grained filesystems because the
+/// comparison is against the pass's own wall clock, not the filesystem's
+/// resolution. 2 ms absorbs the millisecond truncation of both clocks while
+/// staying far below any human- or tool-paced write interval.
+const RACY_MARGIN_MS: i64 = 2;
+
+/// What one file's parallel-extract job produced (backlog 5a85e36c + the
+/// racy-mtime fix, plan f56d7f6a): the store work the file needs, if any.
+enum JobOutcome {
+    /// Nothing to write — fast-path skip, unreadable, or binary.
+    Skip,
+    /// New or changed content (or a content/version backfill): replace the
+    /// file's rows.
+    Reindex(UpsertEntry),
+    /// The hash was verified unchanged, but the row's mtime/clock must be
+    /// refreshed so a later pass can trust the fast path (a touch without a
+    /// content edit, a same-tick index, or a pre-column DB row).
+    Touch(MetaTouch),
+}
+
+/// Whether a stored row may take the mtime fast path for `disk_mtime`: the
+/// recorded mtime matches the disk AND is safely older than the clock of
+/// the pass that recorded it. A missing clock (a DB from before the column
+/// existed) is never safe — the file is hashed once and re-stamped.
+fn mtime_is_safe(stored_mtime: Option<i64>, stored_clock: Option<i64>, disk_mtime: i64) -> bool {
+    match (stored_mtime, stored_clock) {
+        (Some(mtime), Some(clock)) => {
+            mtime == disk_mtime && mtime < clock.saturating_sub(RACY_MARGIN_MS)
+        }
+        _ => false,
+    }
+}
+
 /// One file's parallel-extract work (backlog 5a85e36c): the mtime/hash
 /// fast-path check against the batch-loaded `stored` map, the read, the
 /// hash, and the parse+extract — everything that does not touch the
-/// store. Returns `None` for skipped files (unchanged since last index,
-/// unreadable, binary), mirroring the old sequential loop's skip rules
-/// exactly.
+/// store. The caller records its pass clock on every write (see
+/// [`RACY_MARGIN_MS`]).
 fn extract_job(
     path: &Path,
     rel: &str,
     stored: &HashMap<String, FileMeta>,
     parsers: &mut ParserCache,
-) -> Option<UpsertEntry> {
-    // M2: mtime fast-path. When the on-disk mtime is unchanged since
-    // the last index, the file's content cannot have changed — skip
-    // the read+hash entirely (the stored hash is still valid). When
-    // the mtime *did* advance, fall through to the authoritative
-    // hash comparison, so editors that touch a file without changing
-    // its content still don't trigger a re-parse. This turns a full
-    // project re-read into a stat-only sweep on steady-state passes.
+) -> JobOutcome {
+    // M2: mtime fast-path. When the on-disk mtime is unchanged since the
+    // last index AND is safely older than the pass that recorded it, the
+    // file's content cannot have changed — skip the read+hash entirely
+    // (the stored hash is still valid). A same-tick write keeps the mtime
+    // unchanged, which is why the recording clock is required (plan
+    // f56d7f6a); a missing clock (old DB) is equally untrusted. Everything
+    // else falls through to the authoritative hash comparison, so editors
+    // that touch a file without changing its content still don't trigger a
+    // re-parse. This turns a full project re-read into a stat-only sweep on
+    // steady-state passes.
     let disk_mtime = mtime_of(path);
     let meta = stored.get(rel);
     let stored_hash = meta.and_then(|m| m.content_hash.as_deref());
     let stored_mtime = meta.and_then(|m| m.mtime);
+    let stored_clock = meta.and_then(|m| m.indexed_at_ms);
     let has_content = meta.map(|m| m.has_content).unwrap_or(false);
     let indexed_version = meta.and_then(|m| m.extract_version);
+    let mtime_safe = mtime_is_safe(stored_mtime, stored_clock, disk_mtime);
     // The extract-version clause keeps the fast path honest for the
     // version backfill (plan 0d53d659): an unchanged mtime alone must not
     // skip a file whose rows predate the current extractor.
-    if stored_mtime == Some(disk_mtime)
+    if mtime_safe
         && has_content
         && stored_hash.is_some()
         && indexed_version == Some(schema::EXTRACTOR_VERSION)
     {
         // Unchanged since last index — already indexed with identical
         // content. Skip the read+hash+reparse.
-        return None;
+        return JobOutcome::Skip;
     }
 
     // Hash the content; unreadable files are skipped, not fatal.
     let Ok(bytes) = std::fs::read(path) else {
         eprintln!("codegraph: skipping unreadable file {}", path.display());
-        return None;
+        return JobOutcome::Skip;
     };
     let hash = content_hash(&bytes);
 
@@ -1724,7 +1815,19 @@ fn extract_job(
         || !has_content
         || indexed_version != Some(schema::EXTRACTOR_VERSION);
     if !needs_reindex {
-        return None;
+        // The hash is authoritative and says the content is unchanged, so
+        // no re-parse — but if the fast path could not have proven that
+        // (mtime touched, same-tick index, or no clock yet), record the
+        // disk mtime and this pass's clock. Without the write an old DB
+        // would hash every file on every pass and a touched file would
+        // never regain the fast path.
+        if mtime_safe {
+            return JobOutcome::Skip;
+        }
+        return JobOutcome::Touch(MetaTouch {
+            path: rel.to_string(),
+            mtime: disk_mtime,
+        });
     }
     let lang = path
         .extension()
@@ -1758,7 +1861,9 @@ fn extract_job(
             // Content-only: no tree-sitter grammar, but the text is
             // searchable. Mirrors the walk engine's skip rule — a
             // non-UTF-8 file (binary) is never indexed.
-            let source = std::str::from_utf8(&bytes).ok()?;
+            let Ok(source) = std::str::from_utf8(&bytes) else {
+                return JobOutcome::Skip;
+            };
             (
                 FileData {
                     symbols: Vec::new(),
@@ -1769,8 +1874,10 @@ fn extract_job(
             )
         }
     };
+    // Re-read the mtime AFTER the read/parse: the stored mtime must pair
+    // with the bytes just hashed, and this pass's clock predates both.
     let mtime = mtime_of(path);
-    Some(UpsertEntry {
+    JobOutcome::Reindex(UpsertEntry {
         path: rel.to_string(),
         content_hash: hash,
         mtime,
@@ -2346,6 +2453,18 @@ mod tests {
         std::fs::write(root.join("app.ts"), "export function boot() {}\n").unwrap();
     }
 
+    /// Set a file's last-write time (`std::fs::File::set_modified` — std, no
+    /// new dependency). The racy-mtime tests use it to force the exact mtime
+    /// state they need instead of racing the filesystem clock.
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
     #[test]
     fn first_index_parses_all_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -2682,7 +2801,9 @@ mod tests {
         // M2: the indexer records each file's mtime and uses it as a skip
         // fast-path on steady-state passes. After the first index, the stored
         // mtime must match the on-disk mtime, and a second pass must reindex
-        // nothing — proving the fast-path fired (not the hash comparison).
+        // nothing. (Whether the second pass takes the stat-only path or
+        // hashes a just-written fixture whose mtime is not yet safely older
+        // than the recording pass is covered by the racy-mtime tests below.)
         let dir = tempfile::tempdir().unwrap();
         fixture(dir.path());
         let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
@@ -2718,6 +2839,110 @@ mod tests {
             "pub fn helper() -> u32 { 42 }\n",
         )
         .unwrap();
+        let stats = graph.index(None).unwrap();
+        assert_eq!(
+            stats.files_reindexed, 1,
+            "edited file not skipped by fast-path"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_file_indexed_long_ago_is_still_skipped() {
+        // Steady state (plan f56d7f6a acceptance): a file whose recorded
+        // mtime is safely older than the pass that recorded it keeps the
+        // stat-only fast path. Proved by forging a content change that
+        // keeps the recorded mtime: a pass that trusts the fast path skips
+        // the read (0 re-indexed); a pass that read the file would see the
+        // new hash and re-index it.
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
+        graph.index(None).unwrap();
+
+        let lib = dir.path().join("src/lib.rs");
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        set_mtime(&lib, long_ago);
+        // One pass hashes the file, finds the content unchanged, and
+        // records the new mtime + its clock (the meta-refresh path).
+        let stats = graph.index(None).unwrap();
+        assert_eq!(stats.files_reindexed, 0, "content unchanged");
+        assert_eq!(
+            graph.store().file_mtime("src/lib.rs").unwrap(),
+            Some(1_000_000),
+            "the pass records the touched mtime"
+        );
+        assert_eq!(mtime_of(&lib), 1_000_000);
+
+        // Forge a content change while preserving the (now safely old)
+        // mtime: only a stat-only pass can report 0.
+        std::fs::write(&lib, "pub fn helper() -> u32 { 42 }\n").unwrap();
+        set_mtime(&lib, long_ago);
+        let stats = graph.index(None).unwrap();
+        assert_eq!(
+            stats.files_reindexed, 0,
+            "fast path skipped the read (mtime safely older than its clock)"
+        );
+    }
+
+    #[test]
+    fn a_db_without_the_index_clock_hashes_once_then_records_it() {
+        // Plan f56d7f6a: an existing DB predates `cg_files.indexed_at_ms`.
+        // Its rows carry no recording clock, so the next pass must hash
+        // them once (no re-parse — the hash matches) and record the clock;
+        // it must not force a full re-extraction (no EXTRACTOR_VERSION
+        // bump) and must not leave the files racy forever.
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
+        graph.index(None).unwrap();
+
+        graph.store().clear_index_clocks_for_test().unwrap();
+        let metas = graph.store().stored_file_meta().unwrap();
+        assert!(
+            metas.values().all(|m| m.indexed_at_ms.is_none()),
+            "simulated old DB has no clock"
+        );
+
+        let stats = graph.index(None).unwrap();
+        assert_eq!(stats.files_reindexed, 0, "hashes match — no re-parse");
+        let metas = graph.store().stored_file_meta().unwrap();
+        assert!(
+            metas.values().all(|m| m.indexed_at_ms.is_some()),
+            "one pass records the clock on every row"
+        );
+    }
+
+    #[test]
+    fn an_edit_in_the_same_millisecond_as_the_index_is_reindexed() {
+        // Racy mtime (plan f56d7f6a): an mtime recorded by an index pass is
+        // only proof of "unchanged" when it is safely OLDER than that pass —
+        // a write landing in the same millisecond tick leaves the mtime
+        // identical, so the fast path must not trust it. Deterministic setup
+        // without a clock seam: give the file a FUTURE mtime and let one
+        // pass record it (a file written "after" the pass clock is the same
+        // tick collision taken to its extreme), then edit the content and
+        // set the edit's mtime back to exactly the recorded one.
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
+        graph.index(None).unwrap();
+
+        let lib = dir.path().join("src/lib.rs");
+        let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+        set_mtime(&lib, future);
+        // Records the row's mtime (and, after the fix, its recording clock)
+        // with the file mtime ahead of the pass clock: NOT safely older, so
+        // the next pass must hash instead of trusting the fast path.
+        graph.index(None).unwrap();
+
+        std::fs::write(&lib, "pub fn helper() -> u32 { 42 }\n").unwrap();
+        let stored = graph.store().file_mtime("src/lib.rs").unwrap().unwrap();
+        set_mtime(
+            &lib,
+            std::time::UNIX_EPOCH + Duration::from_millis(stored as u64),
+        );
+        assert_eq!(mtime_of(&lib), stored, "the edit keeps the indexed mtime");
+
         let stats = graph.index(None).unwrap();
         assert_eq!(
             stats.files_reindexed, 1,

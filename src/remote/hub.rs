@@ -110,6 +110,10 @@ pub trait HubServices: Send + Sync + 'static {
     /// The hub's shared memory store, or `None` while it is unavailable.
     fn memory(&self) -> Option<Arc<dyn MemoryStoreTrait>>;
     /// The catalog the node mirrors for its model routing.
+    ///
+    /// The hub calls this under its catalog-send ordering lock (never under
+    /// the live-link map lock), so a slow read delays only other catalog
+    /// sends, not node calls.
     fn catalog(&self) -> ModelCatalog;
 }
 
@@ -233,6 +237,10 @@ struct HubState {
     llm: Arc<LlmHandler>,
     memory: Arc<MemoryHandler>,
     live: StdMutex<HashMap<String, LiveNode>>,
+    /// Orders catalog sends: `push_catalog` and `attach` hold it across their
+    /// catalog read and the sends (or the insert) it feeds, so a catalog read
+    /// earlier is never sent after one read later. Always taken before `live`.
+    catalog_send: StdMutex<()>,
     /// The per-connection tasks, so a shutdown aborts the ones parked on a
     /// link instead of leaving them to notice the socket went away.
     connections: StdMutex<Vec<JoinHandle<()>>>,
@@ -276,6 +284,7 @@ impl HubServer {
             llm: LlmHandler::new(adapter.clone()),
             memory: MemoryHandler::new(adapter),
             live: StdMutex::new(HashMap::new()),
+            catalog_send: StdMutex::new(()),
             connections: StdMutex::new(Vec::new()),
             followers: StdMutex::new(Vec::new()),
             changed,
@@ -343,17 +352,27 @@ impl HubServer {
     /// Push the current model catalog to every attached node. The hub also
     /// pushes it automatically whenever a link attaches.
     pub fn push_catalog(&self) {
-        // Read the catalog under the live lock, as `attach` does: catalog reads
-        // and their sends then happen in one order, so a slower push can never
-        // deliver an older catalog after a newer push or attach did.
-        let live = self
+        // Hold the catalog-send lock across the read and the sends, as
+        // `attach` does: catalog reads and their sends then happen in one
+        // order, so a slower push can never deliver an older catalog after a
+        // newer push or attach did. The live map is only snapshotted, so a
+        // slow catalog read never blocks node calls.
+        let _ordered = self
             .state
-            .live
+            .catalog_send
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let payload = json!({ "catalog": self.state.services.catalog() });
-        for node in live.values() {
-            node.link.notify(CATALOG_CHANGED, payload.clone());
+        let links: Vec<Link> = self
+            .state
+            .live
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .map(|node| node.link.clone())
+            .collect();
+        for link in links {
+            link.notify(CATALOG_CHANGED, payload.clone());
         }
     }
 
@@ -966,6 +985,16 @@ fn attach(state: &Arc<HubState>, node_id: &str, link: Link) -> Option<u64> {
     let adapter = Arc::new(ServicesAdapter(state.services.clone()));
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let previous = {
+        // Hold the catalog-send lock across the catalog read and the insert,
+        // as `push_catalog` does: a push either runs before this (and this
+        // read already sees its catalog) or after the insert (and reaches
+        // this link), never in between. The read runs before `live` is
+        // taken, so a slow catalog read never blocks node calls.
+        let _ordered = state
+            .catalog_send
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let payload = json!({ "catalog": state.services.catalog() });
         let mut live = state
             .live
             .lock()
@@ -977,10 +1006,7 @@ fn attach(state: &Arc<HubState>, node_id: &str, link: Link) -> Option<u64> {
             link.close();
             return None;
         }
-        // Read the catalog under the live lock, as `push_catalog` does: a push
-        // either runs before this (and this read already sees its catalog) or
-        // after the insert below (and reaches this link), never in between.
-        link.notify(CATALOG_CHANGED, json!({ "catalog": state.services.catalog() }));
+        link.notify(CATALOG_CHANGED, payload);
         let version_watch = spawn_version_watch(adapter, link.clone());
         live.insert(
             node_id.to_string(),

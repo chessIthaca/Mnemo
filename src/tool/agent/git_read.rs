@@ -405,4 +405,74 @@ mod tests {
             result.output
         );
     }
+
+    /// The schema is the model-facing contract: an argument the tool parses
+    /// must be advertised (a field missing from the schema is a defect the
+    /// model hits — it cannot know to send it), and an argument serde REQUIRES
+    /// must be marked required (a missing `required` entry is the same defect
+    /// from the other side).
+    ///
+    /// The review's proposed name said "op enum"; these three tools are one
+    /// read op each and take no `op` argument, so the parsed-argument surface
+    /// is the equivalent guard. name/category/safety stay unasserted on purpose
+    /// (the tool surface matrix in `tool/mod.rs` pins the AutoRun membership);
+    /// the per-tool descriptor gap is what this covers.
+    #[test]
+    fn git_read_schemas_advertise_every_parsed_argument() {
+        let dir = tempdir().unwrap();
+
+        let log = GitLogTool::new(dir.path()).schema();
+        let props = log.parameters["properties"]
+            .as_object()
+            .expect("git_log properties");
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["limit", "path"], "git_log schema: {}", log.parameters);
+        assert_eq!(props["limit"]["type"], "integer", "git_log limit type");
+        assert_eq!(props["path"]["type"], "string", "git_log path type");
+        // Both arguments are optional (`Option` + `#[serde(default)]`): a
+        // `required` list would make a valid bare call look invalid.
+        assert!(
+            log.parameters.get("required").is_none(),
+            "git_log takes no required argument: {}",
+            log.parameters
+        );
+
+        let show = GitShowTool::new(dir.path()).schema();
+        let props = show.parameters["properties"]
+            .as_object()
+            .expect("git_show properties");
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["commit", "stat"],
+            "git_show schema: {}",
+            show.parameters
+        );
+        assert_eq!(props["commit"]["type"], "string", "git_show commit type");
+        assert_eq!(props["stat"]["type"], "boolean", "git_show stat type");
+        // `commit` is a required field of GitShowArgs — the schema must say so,
+        // or the model is never told the call needs it.
+        assert_eq!(
+            show.parameters["required"],
+            json!(["commit"]),
+            "git_show required"
+        );
+
+        let status = GitStatusTool::new(dir.path()).schema();
+        let props = status.parameters["properties"]
+            .as_object()
+            .expect("git_status properties");
+        assert!(
+            props.is_empty(),
+            "git_status takes no arguments: {}",
+            status.parameters
+        );
+        assert!(
+            status.parameters.get("required").is_none(),
+            "git_status requires nothing: {}",
+            status.parameters
+        );
+    }
 }

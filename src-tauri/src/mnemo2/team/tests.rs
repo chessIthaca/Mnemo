@@ -1860,6 +1860,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         claude_agent_effort: None,
         claude_agent_id: None,
         claude_agent_transcript: None,
+        claude_agent_run_floor: None,
         handed_back: None,
         launch_token: None,
         claude_session: None,
@@ -23636,4 +23637,86 @@ async fn an_empty_diff_runs_the_checks() {
     assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
     assert!(!notice.contains("SKIPPED"), "{notice}");
     team.shutdown().await;
+}
+
+/// A Mnemo restart keeps the run's floor: the previous run's hand-back does
+/// not finish the run the lead continued before the restart (plan 3a8c46ab).
+#[tokio::test]
+async fn a_restart_keeps_the_run_floor_so_an_old_handback_does_not_finish() {
+    let (fixture, projects, transcript) = agent_watch_fixture("agentFloor01").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, FINISHED_TRANSCRIPT);
+    assert!(start_agent(team, "agentFloor01", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentFloor01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 1);
+    assert_eq!(finished_notices(team, "agentFloor01").len(), 1);
+    // The lead continues the agent: the current run starts at the
+    // transcript's length now, and the record keeps that floor.
+    continue_agent(team, "agentFloor01").await;
+    let floor = std::fs::metadata(&transcript).expect("transcript").len();
+    let worker = team.worker("agentFloor01").await.expect("worker");
+    assert_eq!(
+        worker.claude_agent_run_floor,
+        Some(floor),
+        "the run's floor is on the record"
+    );
+    // A Mnemo restart: the team comes back from its saved team.json.
+    let state_dir = team.state_dir().to_path_buf();
+    let root = team.workspace_root.clone();
+    team.shutdown().await;
+    let saved = std::fs::read_to_string(state_dir.join("team.json")).expect("team.json");
+    assert!(saved.contains("\"claude_agent_run_floor\""), "{saved}");
+    let persisted = TeamPersistence::new(&state_dir)
+        .load()
+        .expect("load the ledger")
+        .expect("a saved ledger");
+    let record = persisted
+        .workers
+        .into_iter()
+        .find(|worker| worker.id == "agentFloor01")
+        .expect("the saved worker");
+    assert_eq!(
+        record.claude_agent_run_floor,
+        Some(floor),
+        "the floor survives the save"
+    );
+    let state = tempfile::tempdir().expect("state");
+    let config = tempfile::tempdir().expect("config");
+    let _projects_root = ThreadProjectsRoot::set(projects.path());
+    let reopened = open_test_team_with_config(&root, state.path(), vec![record], config.path()).await;
+    assert!(reopened.attach_external_lead());
+    // The previous run's hand-back is still in the transcript and the meta
+    // flag still says finished: the current run is not finished by either.
+    reopened.agent_watch_tick().await;
+    let worker = reopened.worker("agentFloor01").await.expect("worker");
+    assert!(
+        matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing),
+        "{:?}",
+        worker.status
+    );
+    assert_eq!(worker.turns, 1);
+    assert!(
+        finished_notices(&reopened, "agentFloor01").is_empty(),
+        "the previous run's report did not finish it"
+    );
+    append_agent_line(&transcript, "Running the tests again.");
+    reopened.agent_watch_tick().await;
+    assert_eq!(
+        reopened.worker("agentFloor01").await.expect("worker").status,
+        WorkerStatus::Working
+    );
+    // The new run's own hand-back finishes it, with its message.
+    append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Second run: tests pass."));
+    reopened.agent_watch_tick().await;
+    let worker = reopened.worker("agentFloor01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 2);
+    assert_eq!(worker.report.as_deref(), Some("Second run: tests pass."));
+    assert_eq!(finished_notices(&reopened, "agentFloor01").len(), 1);
+    reopened.shutdown().await;
 }

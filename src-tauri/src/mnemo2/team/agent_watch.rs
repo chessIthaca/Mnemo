@@ -299,11 +299,11 @@ impl AgentWatch {
 
     /// A registered agent worker went back to work (a continuation or a fix
     /// round): its next finish must come from the transcript growing past
-    /// where it is now, and its silence counts from now.
-    pub(super) fn note_run_start(&self, worker: &WorkerRecord, now: u128) {
-        let Some(agent_id) = worker.claude_agent_id.clone() else {
-            return;
-        };
+    /// where it is now, and its silence counts from now. Returns the floor
+    /// for the caller to keep on the record, so a restart does not reopen the
+    /// previous run; `None` when the worker has no registered agent.
+    pub(super) fn note_run_start(&self, worker: &WorkerRecord, now: u128) -> Option<u64> {
+        let agent_id = worker.claude_agent_id.clone()?;
         // A remote worker's transcript lives on its host: the floor is the
         // length the host last reported, never a hub path's.
         let local_len = || {
@@ -321,15 +321,13 @@ impl AgentWatch {
         let mut inner = self.lock();
         let observed = inner.states.entry(worker.id.clone()).or_default();
         if observed.agent_id != agent_id {
-            *observed = Observed {
-                agent_id,
-                registered_ms: now,
-                ..Observed::default()
-            };
+            // The floor is set below, from this run's start.
+            *observed = Observed::starting(&agent_id, now, None);
         }
         observed.run_floor = Some(len);
         observed.run_start_ms = now;
         observed.stall_noticed = false;
+        Some(len)
     }
 
     /// Stop the watcher task, and wait until the aborted task is dropped (it
@@ -607,6 +605,18 @@ fn fingerprint(file: &mut std::fs::File, len: u64) -> Option<u64> {
 }
 
 impl Observed {
+    /// A fresh reading state for `agent_id` at `at_ms`, seeded with the run
+    /// floor the record carries: after a restart, or when the watch first
+    /// sees the worker, the previous run's hand-back stays before the floor.
+    fn starting(agent_id: &str, at_ms: u128, run_floor: Option<u64>) -> Observed {
+        Observed {
+            agent_id: agent_id.to_string(),
+            registered_ms: at_ms,
+            run_floor,
+            ..Observed::default()
+        }
+    }
+
     /// Forget everything read: the file is new or was replaced.
     fn reset_reading(&mut self) {
         self.offset = 0;
@@ -750,11 +760,7 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
     let mut inner = watch.lock();
     let observed = inner.states.entry(worker.id.clone()).or_default();
     if observed.agent_id != agent_id {
-        *observed = Observed {
-            agent_id: agent_id.clone(),
-            registered_ms: now,
-            ..Observed::default()
-        };
+        *observed = Observed::starting(&agent_id, now, worker.claude_agent_run_floor);
     }
     if observed.path != path {
         observed.path = path.clone();
@@ -809,11 +815,7 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
     let seen = inner.remote_seen.get(&worker.id).cloned().unwrap_or_default();
     let observed = inner.states.entry(worker.id.clone()).or_default();
     if observed.agent_id != agent_id {
-        *observed = Observed {
-            agent_id: agent_id.clone(),
-            registered_ms: now,
-            ..Observed::default()
-        };
+        *observed = Observed::starting(&agent_id, now, worker.claude_agent_run_floor);
     }
     observed.offset = seen.size;
     observed.tool_calls = seen.tool_calls;
@@ -1232,6 +1234,7 @@ async fn watch_remote(
                         (None, Some(session)) if worker.claude_agent_id.is_none() => {
                             record.claude_agent_id = Some(session.clone());
                             record.claude_agent_transcript = answer.transcript.clone();
+                            record.claude_agent_run_floor = None;
                             discovered = true;
                             true
                         }
@@ -1387,6 +1390,7 @@ pub(super) fn hand_back(worker: &mut WorkerRecord, at_ms: u64) {
     worker.claude_agent_effort = None;
     worker.claude_agent_id = None;
     worker.claude_agent_transcript = None;
+    worker.claude_agent_run_floor = None;
     worker.compacting = false;
     worker.status = WorkerStatus::Interrupted;
     worker.error = Some(HANDED_BACK_REASON.to_string());
@@ -1912,6 +1916,8 @@ impl TeamRuntime {
             }
             record.claude_agent_id = Some(agent_id.to_string());
             record.claude_agent_transcript = transcript.clone();
+            // A new agent has a new transcript: no run floor yet.
+            record.claude_agent_run_floor = None;
             // The launch is activity: an agent whose transcript never shows
             // up stalls ten minutes from now, also across a restart.
             record.last_activity_ms = record.last_activity_ms.max(phase3::now_ms());
@@ -1992,6 +1998,7 @@ impl TeamRuntime {
                 // Another session: its transcript is found afresh.
                 record.claude_agent_id = None;
                 record.claude_agent_transcript = None;
+                record.claude_agent_run_floor = None;
                 replaced = true;
             }
             record.claude_session = Some(session.to_string());

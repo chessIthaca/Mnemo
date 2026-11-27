@@ -363,8 +363,13 @@ all live. Setup and day-to-day use are in
     anyway" reveals the chat behind a slim bar. Detaching brings the plain
     chat back.
   - Sending to the built-in lead asks for confirmation.
-  - The lead detaches when the Claude session ends or after 10 minutes
-    without a call or a waiter.
+  - The lead detaches when the Claude session ends. After 10 minutes without
+    a call or a waiter it is only released for silence: worker notices wait for
+    its next call, waiter or hook and arrive in order. If it does not come back
+    within 30 minutes (`agent_hand_back_minutes`), the release becomes a detach
+    and the built-in lead takes over. A running waiter also re-checks the
+    workers every 5 minutes itself, with no model, and reports a change no
+    notice announced.
 - **Claude Code's own agents.** While a project is attached, a PreToolUse hook
   makes Claude Code ask the user before `Agent`/`Task`/`Workflow` runs, so
   delegated work goes to Mnemo workers. `Explore` and `claude-code-guide`

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use std::collections::BTreeMap;
+
 use crate::instance::{
     call, find_instance, find_instance_for_hook, registered_root, root_body, Env, Instance,
     HOOK_TIMEOUT,
@@ -1040,6 +1042,227 @@ fn reply_notices(reply: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The first line of what the waiter's own check returns.
+pub const RECOVERED_PREFIX: &str =
+    "[TeamManager notice — not the human] (recovered by the waiter's 5-minute check)";
+
+/// The check names that record a regression proof or a mutation check; not
+/// the project's own commands.
+const PROOF_CHECK: &str = "regression test fails without the fix";
+const MUTATION_CHECK_PREFIX: &str = "mutation:";
+
+/// `/lead/reconcile`: the workers' state and what the notices announced, and
+/// `ack` keys to record as announced. Read-only otherwise. `None` when no
+/// instance answers.
+fn fetch_reconcile(env: &Env, ack: &[String]) -> Option<Value> {
+    let instance = wait_instance(env)?;
+    let mut body = root_body(&instance);
+    if !ack.is_empty() {
+        body["ack"] = json!(ack);
+    }
+    call(&instance, "/lead/reconcile", &body, HOOK_TIMEOUT)
+}
+
+/// One read of the workers, and the announcements known when it was taken.
+struct Baseline {
+    workers: Vec<Value>,
+    /// Newest announcement number seen.
+    seq: u64,
+    /// Every announcement kept, `(seq, key)`.
+    announced: Vec<(u64, String)>,
+}
+
+impl Baseline {
+    fn parse(reply: &Value) -> Option<Self> {
+        let workers = reply.get("workers")?.as_array()?.clone();
+        let announced = reply
+            .get("announced")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|entry| {
+                        Some((entry.get("seq")?.as_u64()?, entry.get("key")?.as_str()?.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            workers,
+            seq: reply.get("seq").and_then(Value::as_u64).unwrap_or(0),
+            announced,
+        })
+    }
+
+    fn worker(&self, id: &str) -> Option<&Value> {
+        self.workers
+            .iter()
+            .find(|worker| worker.get("id").and_then(Value::as_str) == Some(id))
+    }
+}
+
+/// A change the lead must act on that no notice announced.
+struct Recovered {
+    line: String,
+    /// What to record as announced once shown.
+    key: String,
+}
+
+/// The latest result per command of the project's own checks at `tip`.
+fn results_at(worker: Option<&Value>, tip: &str) -> BTreeMap<String, String> {
+    let mut results = BTreeMap::new();
+    for check in worker
+        .and_then(|worker| worker.get("checks"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(name), Some(status)) = (
+            check.get("name").and_then(Value::as_str),
+            check.get("status").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if check.get("tip").and_then(Value::as_str) == Some(tip) && !is_proof_check(name) {
+            results.insert(name.to_string(), status.to_string());
+        }
+    }
+    results
+}
+
+fn is_proof_check(name: &str) -> bool {
+    name == PROOF_CHECK || name.starts_with(MUTATION_CHECK_PREFIX)
+}
+
+fn short_tip(tip: &str) -> &str {
+    tip.get(..8).unwrap_or(tip)
+}
+
+/// What changed between two reads that the lead must act on (a worker became
+/// completed, failed or interrupted; a check run on a tip finished; a
+/// regression proof finished) and that no notice added since `before`
+/// announced. Anything else (activity, tokens, the review) is ignored.
+fn recover_changes(before: &Baseline, now: &Baseline) -> Vec<Recovered> {
+    let announced: Vec<&str> = now
+        .announced
+        .iter()
+        .filter(|(seq, _)| *seq > before.seq)
+        .map(|(_, key)| key.as_str())
+        .collect();
+    let covered = |prefix: String| announced.iter().any(|key| key.starts_with(&prefix));
+    let mut found = Vec::new();
+    for worker in &now.workers {
+        let Some(id) = worker.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let old = before.worker(id);
+        let status = |worker: Option<&Value>| {
+            worker
+                .and_then(|worker| worker.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let (old_status, new_status) = (status(old), status(Some(worker)));
+        let turn = worker.get("turn").and_then(Value::as_str).unwrap_or("0.0");
+        if old_status != new_status {
+            let (kind, line) = match new_status.as_str() {
+                "completed" => (
+                    "finished",
+                    format!("worker_id={id} finished its turn (recovered). Call team_check, then team_review."),
+                ),
+                "failed" => (
+                    "failed",
+                    format!("worker_id={id} failed (recovered). Call team_status."),
+                ),
+                "interrupted" => (
+                    "interrupted",
+                    format!("worker_id={id} was interrupted (recovered). Call team_status, then team_resume it."),
+                ),
+                _ => ("", String::new()),
+            };
+            if !kind.is_empty() && !covered(format!("{id}|{kind}|")) {
+                let detail = if kind == "interrupted" { "*" } else { turn };
+                found.push(Recovered { line, key: format!("{id}|{kind}|{detail}") });
+            }
+        }
+        // The newest project check on the worker is the run that just ended.
+        let new_checks = worker.get("checks").and_then(Value::as_array);
+        let latest_tip = new_checks
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|check| {
+                check
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !is_proof_check(name))
+            })
+            .and_then(|check| check.get("tip").and_then(Value::as_str));
+        if let Some(tip) = latest_tip {
+            let results = results_at(Some(worker), tip);
+            if results != results_at(old, tip) && !covered(format!("{id}|checks|{}", short_tip(tip))) {
+                let failed = results.values().filter(|status| *status != "passed").count();
+                let passed = results.len() - failed;
+                let next = if failed == 0 {
+                    "Merge it with team_merge."
+                } else {
+                    "Route the failures with team_route_fix."
+                };
+                found.push(Recovered {
+                    line: format!(
+                        "worker_id={id} Mnemo's checks for {id} at {} finished: {passed} passed, {failed} failed (recovered). {next}",
+                        short_tip(tip)
+                    ),
+                    key: format!("{id}|checks|{}", short_tip(tip)),
+                });
+            }
+        }
+        // A proof is a check named PROOF_CHECK that the earlier read lacked.
+        let proofs = |worker: Option<&Value>| -> Vec<(String, String)> {
+            worker
+                .and_then(|worker| worker.get("checks"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|check| check.get("name").and_then(Value::as_str) == Some(PROOF_CHECK))
+                .map(|check| {
+                    (
+                        check.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                        check.get("tip").and_then(Value::as_str).unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        };
+        let old_proofs = proofs(old);
+        if let Some((status, tip)) = proofs(Some(worker))
+            .into_iter()
+            .rev()
+            .find(|proof| !old_proofs.contains(proof))
+        {
+            if !covered(format!("{id}|proof|")) {
+                found.push(Recovered {
+                    line: format!(
+                        "worker_id={id} regression proof for {id} finished at {}: {status} (recovered).",
+                        short_tip(&tip)
+                    ),
+                    key: format!("{id}|proof|*"),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The text `wait` prints for recovered changes: one notice, a line each.
+fn recovered_text(changes: &[Recovered]) -> String {
+    let mut text = RECOVERED_PREFIX.to_string();
+    for change in changes {
+        text.push('\n');
+        text.push_str(&change.line);
+    }
+    text
+}
+
 /// What `wait` prints for a `/lead/wait` reply. Notices win; otherwise the
 /// server's `status` decides, and a reply without one reads as before.
 fn describe_wait_reply(reply: &Value, timeout_s: u64) -> String {
@@ -1067,21 +1290,55 @@ fn describe_wait_reply(reply: &Value, timeout_s: u64) -> String {
 /// command for (the session itself cannot know it): staking the lead with
 /// that name is what lets the session's own hooks re-attach it after an
 /// idle release.
+///
+/// Every `env.reconcile_every` (five minutes) it also re-reads the workers
+/// itself, with no model involved, and returns at once with what changed that
+/// no notice announced ([`recover_changes`]). The overall `timeout_s` holds.
 pub fn wait(env: &Env, timeout_s: u64, session: Option<&str>) -> String {
-    let read_timeout = Duration::from_secs(timeout_s).saturating_add(WAIT_SLACK);
     let session = session.map(str::trim).filter(|session| !session.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let mut baseline = fetch_reconcile(env, &[]).and_then(|reply| Baseline::parse(&reply));
     let mut unreachable_since: Option<Instant> = None;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(env.reconcile_every);
+        let slice_s = (slice.as_secs() + u64::from(slice.subsec_nanos() > 0)).max(1);
+        let slice_started = Instant::now();
         let reply = wait_instance(env).and_then(|instance| {
             let mut body = root_body(&instance);
-            body["timeout_s"] = json!(timeout_s);
+            body["timeout_s"] = json!(slice_s);
             if let Some(session) = session {
                 body["session"] = json!(session);
             }
+            let read_timeout = Duration::from_secs(slice_s).saturating_add(WAIT_SLACK);
             call(&instance, "/lead/wait", &body, read_timeout)
         });
         if let Some(reply) = reply {
-            return describe_wait_reply(&reply, timeout_s);
+            unreachable_since = None;
+            let timed_out = reply_notices(&reply).is_empty()
+                && reply.get("status").and_then(Value::as_str) == Some("timeout");
+            if !timed_out || remaining <= slice {
+                return describe_wait_reply(&reply, timeout_s);
+            }
+            // A server that answered early still leaves one period between
+            // two checks.
+            if let Some(rest) = env.reconcile_every.checked_sub(slice_started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+            if let Some(now) = fetch_reconcile(env, &[]).and_then(|reply| Baseline::parse(&reply)) {
+                if let Some(before) = &baseline {
+                    let changes = recover_changes(before, &now);
+                    if !changes.is_empty() {
+                        let keys: Vec<String> =
+                            changes.iter().map(|change| change.key.clone()).collect();
+                        // Mark them announced, so no waiter shows them twice.
+                        let _ = fetch_reconcile(env, &keys);
+                        return recovered_text(&changes);
+                    }
+                }
+                baseline = Some(now);
+            }
+            continue;
         }
         let since = *unreachable_since.get_or_insert_with(Instant::now);
         if since.elapsed() >= env.wait_reach_timeout {

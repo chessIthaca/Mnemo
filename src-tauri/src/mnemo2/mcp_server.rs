@@ -716,8 +716,8 @@ impl Shared {
                 Response::json(200, &json!({ "shown": true }))
             }
             "/mcp" => self.mcp(request).await,
-            "/lead/notices" | "/lead/wait" | "/lead/gate-agent" | "/lead/detach"
-            | "/lead/worktree-claim" => self.lead_route(request).await,
+            "/lead/notices" | "/lead/wait" | "/lead/reconcile" | "/lead/gate-agent"
+            | "/lead/detach" | "/lead/worktree-claim" => self.lead_route(request).await,
             "/lead/summary" | "/lead/show-worker" => self.lead_route(request).await,
             "/lead/open" => self.lead_open(request).await,
             _ => Response::error(404, "unknown route"),
@@ -884,6 +884,7 @@ impl Shared {
         match request.path.as_str() {
             "/lead/notices" => self.notices(target, body).await,
             "/lead/wait" => self.wait(target, body).await,
+            "/lead/reconcile" => self.reconcile(target, body).await,
             "/lead/gate-agent" => Response::json(200, &self.gate_agent(target, body).await),
             "/lead/worktree-claim" => {
                 Response::json(200, &self.worktree_claim(target, body).await)
@@ -1139,6 +1140,21 @@ impl Shared {
             &json!({ "notices": outcome.notices, "status": outcome.status.as_str() }),
         )
         .carrying(&target.team, outcome.notices)
+    }
+
+    /// The waiter's five-minute check: the workers' state and what the
+    /// notices announced, plus any `ack` keys the waiter just showed the lead
+    /// (recorded as announced). It changes no worker, calls no model and does
+    /// not count as the lead calling in.
+    async fn reconcile(&self, target: Option<Target>, body: Value) -> Response {
+        let Some(target) = target else {
+            return Response::json(200, &json!({ "workers": [], "announced": [], "seq": 0 }));
+        };
+        if let Some(keys) = body.get("ack").and_then(Value::as_array) {
+            let keys = keys.iter().filter_map(Value::as_str).map(str::to_string);
+            target.team.acknowledge_announced(keys.collect());
+        }
+        Response::json(200, &target.team.reconcile_view().await)
     }
 
     /// The WorktreeCreate hook's question (plan 4d920eec decisions 1-3): the
@@ -2502,7 +2518,7 @@ mod tests {
     #[tokio::test]
     async fn every_route_needs_the_bearer_token() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
-        for path in ["/health", "/app/quit", "/mcp", "/lead/notices", "/lead/wait", "/nope"] {
+        for path in ["/health", "/app/quit", "/mcp", "/lead/notices", "/lead/wait", "/lead/reconcile", "/nope"] {
             let (status, _) = fixture.post(path, None, &[], "{}").await;
             assert_eq!(status, 401, "{path} without a token");
             let (status, _) = fixture.post(path, Some("wrong"), &[], "{}").await;
@@ -4314,6 +4330,39 @@ mod tests {
         assert_eq!(other["attached"], false);
         let (status, _) = fixture.post("/lead/notices", Some("tok-123"), &[], "{}").await;
         assert_eq!(status, 400, "a root is required");
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_reports_workers_and_what_notices_announced() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture.attach().await;
+
+        // A check notice and a turn notice announce their changes; a plain
+        // notice announces nothing.
+        team.push_external_notice(format!(
+            "{}\nworker_id=w1\nMnemo ran the checks for w1 at abcdef01 and all passed.",
+            crate::mnemo2::runtime::TEAM_NOTICE_PREFIX
+        ));
+        team.push_external_notice("plain".into());
+        let seen = fixture.lead_post("/lead/reconcile", json!({ "root": root })).await;
+        assert_eq!(seen["workers"], json!([]));
+        assert_eq!(seen["announced"], json!([{ "seq": 1, "key": "w1|checks|abcdef01" }]));
+
+        // The waiter's `ack` records what it showed, with a rising number.
+        let acked = fixture
+            .lead_post("/lead/reconcile", json!({ "root": root, "ack": ["w2|proof|*"] }))
+            .await;
+        assert_eq!(acked["seq"], 2);
+        assert_eq!(acked["announced"][1], json!({ "seq": 2, "key": "w2|proof|*" }));
+
+        // Reading it neither drains the notices nor needs a project.
+        let queued = fixture.lead_post("/lead/notices", json!({ "root": root, "mode": "peek" })).await;
+        assert_eq!(queued["notices"].as_array().map(Vec::len), Some(2));
+        let none = fixture.lead_post("/lead/reconcile", json!({ "root": "/definitely/not/here" })).await;
+        assert_eq!(none["workers"], json!([]));
         fixture.shutdown().await;
     }
 

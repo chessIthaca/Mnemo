@@ -275,7 +275,6 @@ describe("openProject restores the last workbench tab", () => {
   it("reopens the saved tab at its saved width for a registered project", async () => {
     await actions.loadProjects();
     await actions.openProject("C:/picked");
-    await settle();
 
     const state = get(app);
     expect(state.projectId).toBe("C:/picked");

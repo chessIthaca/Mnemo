@@ -18,9 +18,12 @@
 //! survivor becomes a review finding.
 //!
 //! Both proofs are configured from the project's `.coding/checks.toml`
-//! (`[regression]`, `[mutation]`). `[regression]` falls back to the cargo
-//! command for a cargo workspace; `[mutation]` has no default and must be
-//! configured.
+//! (`[regression]`, `[regression_js]`, `[mutation]`). `[regression]` falls back
+//! to the cargo command for a cargo workspace. A plan's regression test that is
+//! not a Rust test but the exact title of an `it(...)`/`test(...)` call in a
+//! `*.test.ts`, `*.test.tsx` or `*.test.js` file runs with vitest from its
+//! package folder, and `[regression_js]` overrides that command. `[mutation]`
+//! has no default and must be configured.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -62,6 +65,19 @@ const CARGO_REGRESSION_COMMAND: &str = "cargo test --workspace -- {name}";
 /// cargo prints `test <name> ... ok` for a test that ran.
 const CARGO_REGRESSION_RAN: &str = "{name} ... ";
 
+/// The `[regression_js]` command a vitest project gets without the table: run
+/// the one test file holding the plan's title, filtered to that title. The
+/// title is shell-quoted before it is filled in.
+const JS_REGRESSION_COMMAND: &str = "npx vitest run {file} -t {name}";
+
+/// The file suffixes a vitest test file can carry when the proof looks for the
+/// plan's test title.
+const JS_TEST_SUFFIXES: [&str; 3] = [".test.ts", ".test.tsx", ".test.js"];
+
+/// Folders a test-file scan never enters: build output, dependencies and Git's
+/// own store hold no test the proof may run.
+const SCAN_SKIP: [&str; 3] = ["node_modules", "target", ".git"];
+
 /// The hub→node method that runs the regression red check.
 pub const PROOF_PROVE: &str = "proof.prove";
 
@@ -82,6 +98,9 @@ pub const MUTATE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct ProofConfig {
     /// The `[regression]` table, or the cargo default for a cargo workspace.
     pub regression: Option<RegressionCfg>,
+    /// The `[regression_js]` table: how a vitest test title runs. Without it a
+    /// vitest title still runs with [`JS_REGRESSION_COMMAND`].
+    pub regression_js: Option<RegressionCfg>,
     /// The `[mutation]` table. There is no default: a project opts in.
     pub mutation: Option<MutationCfg>,
 }
@@ -104,12 +123,14 @@ pub struct MutationCfg {
     pub missed: String,
 }
 
-/// The two optional tables of `.coding/checks.toml`; every other key (`commands`
+/// The optional tables of `.coding/checks.toml`; every other key (`commands`
 /// included) is ignored, so the check allow-list keeps its own shape.
 #[derive(Debug, Default, Deserialize)]
 struct ProofTables {
     #[serde(default)]
     regression: Option<RegressionCfg>,
+    #[serde(default)]
+    regression_js: Option<RegressionCfg>,
     #[serde(default)]
     mutation: Option<MutationCfg>,
 }
@@ -126,6 +147,7 @@ pub fn load_proof_config(workspace_root: &Path) -> ProofConfig {
         match toml::from_str::<ProofTables>(&text) {
             Ok(tables) => {
                 config.regression = tables.regression;
+                config.regression_js = tables.regression_js;
                 config.mutation = tables.mutation;
             }
             Err(error) => {
@@ -495,6 +517,12 @@ async fn run_shell(
     limit: Duration,
     slots: Option<&HeavySlots>,
 ) -> Result<ShellRun, String> {
+    // A test can replace the shell entirely, so no real cargo or npm run is
+    // needed to exercise the proof flow.
+    #[cfg(test)]
+    if let Some(seam) = SHELL_SEAM.with(|seam| seam.borrow().clone()) {
+        return Ok(seam(script, cwd));
+    }
     // Plan d3336a8a step 3: a proof builds and tests, so it is HEAVY. Wait for
     // one of the machine's slots BEFORE the timeout clock starts, so a proof
     // queued behind another instance's build is never reported as a timed-out
@@ -609,6 +637,19 @@ type Seam = (String, String, Vec<String>);
 thread_local! {
     /// Makes one git subcommand of the proof slow (see [`Seam`]).
     static APPLY_SEAM: std::cell::RefCell<Option<Seam>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: the replacement for one proof run — the script and the folder it
+/// would run in — so a unit test can exercise the regression flow without
+/// spawning cargo, npm or vitest.
+#[cfg(test)]
+type ShellSeam = std::sync::Arc<dyn Fn(&str, &Path) -> ShellRun + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces every proof command while a test has it installed.
+    static SHELL_SEAM: std::cell::RefCell<Option<ShellSeam>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -830,7 +871,358 @@ impl Drop for RestoreGuard<'_> {
     }
 }
 
+/// How one run of the regression command proves that the test itself ran.
+enum RanProof {
+    /// The output contains this text (cargo prints `test <name> ... ok`).
+    Text(String),
+    /// A vitest run: its summary must count at least one executed test.
+    VitestSummary,
+}
+
+impl RanProof {
+    /// Whether `output` proves the regression test executed.
+    fn proved(&self, output: &str) -> bool {
+        match self {
+            RanProof::Text(text) => output.contains(text),
+            RanProof::VitestSummary => vitest_executed_tests(output).is_some_and(|count| count > 0),
+        }
+    }
+}
+
+/// One resolved regression run: the command, the folder it runs in, and how its
+/// output proves the test executed.
+struct RegressionRun {
+    /// The command with `{file}` and `{name}` filled in.
+    command: String,
+    /// The folder the command runs in: the checkout root for cargo, the test
+    /// file's package folder for vitest.
+    cwd: PathBuf,
+    /// What proves the test itself ran.
+    ran: RanProof,
+}
+
+/// The runner [`regression_run`] chose for the plan's regression test.
+enum RegressionChoice {
+    /// A run that can be executed.
+    Run(RegressionRun),
+    /// The proof cannot be run here; the reason names what is missing.
+    Inconclusive(String),
+}
+
+/// Choose how the plan's regression test runs in `checkout`.
+///
+/// A Rust test of the name wins when both exist: a name that is a Rust
+/// identifier is looked up as a test in the checkout's `.rs` files before a
+/// vitest title of the same name is used. Otherwise a title of an
+/// `it(...)`/`test(...)` call in a `*.test.ts`/`*.test.tsx`/`*.test.js` file
+/// runs with vitest from the nearest folder holding a `package.json` (the file
+/// is passed relative to that folder). A title in two test files cannot be
+/// proven: the reason names both. Without a title the configured cargo command
+/// runs in the checkout root; with neither, the proof is inconclusive.
+fn regression_run(
+    cargo: Option<&RegressionCfg>,
+    js: Option<&RegressionCfg>,
+    test: &str,
+    checkout: &Path,
+) -> RegressionChoice {
+    let files = js_test_files(checkout, test);
+    if files.is_empty() {
+        return match cargo {
+            Some(cfg) => RegressionChoice::Run(cargo_run(cfg, checkout, test)),
+            None => RegressionChoice::Inconclusive(format!(
+                "{test} is not a vitest test title and no [regression] command is configured: \
+                 add a [regression] table to .coding/checks.toml"
+            )),
+        };
+    }
+    // A Rust test of that name wins if both exist.
+    if has_rust_test(checkout, test) {
+        return match cargo {
+            Some(cfg) => RegressionChoice::Run(cargo_run(cfg, checkout, test)),
+            None => RegressionChoice::Inconclusive(format!(
+                "{test} is a Rust test, but no [regression] command is configured: \
+                 add a [regression] table to .coding/checks.toml"
+            )),
+        };
+    }
+    let [file] = files.as_slice() else {
+        return RegressionChoice::Inconclusive(format!(
+            "the vitest title {test:?} lives in {} test files ({}); make it unique so the proof \
+             knows which one to run",
+            files.len(),
+            files.join(", ")
+        ));
+    };
+    let Some((cwd, relative)) = package_folder(checkout, file) else {
+        return RegressionChoice::Inconclusive(format!(
+            "no package.json above {file}, so its vitest package cannot be found"
+        ));
+    };
+    RegressionChoice::Run(match js {
+        Some(cfg) => RegressionRun {
+            command: cfg
+                .command
+                .replace("{file}", &relative)
+                .replace("{name}", &shell_quote(test)),
+            cwd,
+            ran: RanProof::Text(cfg.ran.replace("{name}", test)),
+        },
+        None => RegressionRun {
+            command: JS_REGRESSION_COMMAND
+                .replace("{file}", &relative)
+                .replace("{name}", &shell_quote(test)),
+            cwd,
+            ran: RanProof::VitestSummary,
+        },
+    })
+}
+
+/// The configured cargo run: the command in the checkout root, proven by the
+/// `[regression]` `ran` text.
+fn cargo_run(cfg: &RegressionCfg, checkout: &Path, test: &str) -> RegressionRun {
+    RegressionRun {
+        command: cfg.command.replace("{name}", test),
+        cwd: checkout.to_path_buf(),
+        ran: RanProof::Text(cfg.ran.replace("{name}", test)),
+    }
+}
+
+/// Quote one word for the platform shell [`shell_command`] runs: a PowerShell
+/// single-quoted string (an embedded quote is doubled) on Windows, an `sh`
+/// single-quoted string (an embedded quote is `'\''`) elsewhere.
+fn shell_quote(word: &str) -> String {
+    if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// How many tests a vitest run executed: the `passed` and `failed` counts of
+/// its final `Tests  1 failed | 2 passed | 3 skipped (6)` summary line. `None`
+/// when the output holds no summary line.
+fn vitest_executed_tests(output: &str) -> Option<usize> {
+    output.lines().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("Tests")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = rest.trim();
+        let before_total = rest.strip_suffix(')')?.rsplit_once('(')?.0;
+        let mut executed = 0;
+        for part in before_total.split('|') {
+            let (count, label) = part.trim().split_once(char::is_whitespace)?;
+            let count = count.parse::<usize>().ok()?;
+            match label.trim() {
+                "passed" | "failed" => executed += count,
+                "skipped" | "todo" => {}
+                _ => return None,
+            }
+        }
+        Some(executed)
+    })
+}
+
+/// Every `*.test.ts`/`*.test.tsx`/`*.test.js` file under `root` (repo-relative,
+/// `/`-separated, sorted) whose `it(...)`/`test(...)` title is exactly `title`.
+/// `node_modules`, `target` and `.git` are never entered.
+fn js_test_files(root: &Path, title: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if SCAN_SKIP.iter().any(|skip| name == *skip) {
+                    continue;
+                }
+                stack.push(path);
+            } else if kind.is_file() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !JS_TEST_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if has_js_title(&source, title) {
+                    let rel = path.strip_prefix(root).unwrap_or(&path);
+                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Whether `source` holds an `it(...)`/`test(...)` call whose first string
+/// argument is exactly `title`. The literal may use single quotes, double
+/// quotes or backticks, with backslash escapes; `it.skip(...)` and
+/// `test.each(...)` are not such calls.
+fn has_js_title(source: &str, title: &str) -> bool {
+    for call in ["it", "test"] {
+        let mut from = 0;
+        while let Some(offset) = source[from..].find(call) {
+            let start = from + offset;
+            from = start + call.len();
+            let bare = source[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|previous| !is_js_ident_char(previous));
+            if !bare {
+                continue;
+            }
+            let after = source[from..].trim_start();
+            let Some(after) = after.strip_prefix('(') else {
+                continue;
+            };
+            let argument = after.trim_start();
+            let Some(quote) = argument
+                .chars()
+                .next()
+                .filter(|quote| matches!(quote, '\'' | '"' | '`'))
+            else {
+                continue;
+            };
+            let Some(literal) = js_string_literal(&argument[1..], quote) else {
+                continue;
+            };
+            if literal == title {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a character can continue a JavaScript identifier.
+fn is_js_ident_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_' || character == '$'
+}
+
+/// The text of the JavaScript string literal that starts at `rest` and closes
+/// with `quote`, with backslash escapes resolved.
+fn js_string_literal(rest: &str, quote: char) -> Option<String> {
+    let mut value = String::new();
+    let mut escaped = false;
+    for character in rest.chars() {
+        if escaped {
+            value.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == quote {
+            return Some(value);
+        } else {
+            value.push(character);
+        }
+    }
+    None
+}
+
+/// Whether `name` is a Rust function name, so looking it up as a Rust test is
+/// worth a scan: a name with a space or punctuation is never one.
+fn is_rust_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    matches!(characters.next(), Some(character) if character.is_ascii_alphabetic() || character == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// Whether a Rust test named exactly `name` lives under `root`: a `fn`
+/// definition whose preceding attribute line is a test attribute (`#[test]`,
+/// `#[tokio::test]`, ...). The scan enters no `node_modules`, `target` or
+/// `.git`, and a name that is not a Rust identifier skips it.
+fn has_rust_test(root: &Path, name: &str) -> bool {
+    if !is_rust_identifier(name) {
+        return false;
+    }
+    let definition = format!("fn {name}(");
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if SCAN_SKIP.iter().any(|skip| name == *skip) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let trimmed = line.trim_start();
+                let is_definition = trimmed.starts_with(&definition)
+                    || trimmed.contains(&format!(" {definition}"));
+                if !is_definition {
+                    continue;
+                }
+                let mut above = index;
+                while above > 0 {
+                    above -= 1;
+                    let previous = lines[above].trim();
+                    if previous.is_empty() || previous.starts_with("//") {
+                        continue;
+                    }
+                    if previous.starts_with('#') && previous.ends_with("test]") {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The nearest folder at or above a test file's own folder that holds a
+/// `package.json`, with the file path relative to it (for the vitest command).
+fn package_folder(checkout: &Path, file: &str) -> Option<(PathBuf, String)> {
+    let mut folder = Path::new(file).parent()?.to_path_buf();
+    loop {
+        if checkout.join(&folder).join("package.json").is_file() {
+            let relative = Path::new(file)
+                .strip_prefix(&folder)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            return Some((checkout.join(&folder), relative));
+        }
+        if folder.as_os_str().is_empty() {
+            return None;
+        }
+        folder = folder.parent()?.to_path_buf();
+    }
+}
+
 /// Prove the plan's regression test fails without the change's source hunks.
+///
+/// The runner comes from [`regression_run`]: a Rust test name runs the
+/// configured `[regression]` command in the checkout root, a vitest test title
+/// runs with vitest from its package folder (or the `[regression_js]`
+/// command), and a test neither runner can run is inconclusive before anything
+/// executes.
 ///
 /// The checkout must sit at `tip` with a clean status when the proof starts;
 /// anything else is [`RedOutcome::Inconclusive`] and the checkout is untouched.
@@ -842,7 +1234,8 @@ pub async fn prove_regression(
     checkout: PathBuf,
     base: String,
     tip: String,
-    cfg: RegressionCfg,
+    cargo: Option<RegressionCfg>,
+    js: Option<RegressionCfg>,
     test: String,
     slots: Option<&HeavySlots>,
 ) -> Result<RedOutcome, String> {
@@ -863,11 +1256,22 @@ pub async fn prove_regression(
             ),
         });
     }
-    let script = cfg.command.replace("{name}", &test);
-    let ran = cfg.ran.replace("{name}", &test);
+    let run = {
+        let checkout = checkout.clone();
+        let test = test.clone();
+        tokio::task::spawn_blocking(move || {
+            regression_run(cargo.as_ref(), js.as_ref(), &test, &checkout)
+        })
+        .await
+        .map_err(|error| format!("the regression runner selection failed: {error}"))?
+    };
+    let run = match run {
+        RegressionChoice::Run(run) => run,
+        RegressionChoice::Inconclusive(reason) => return Ok(RedOutcome::Inconclusive { reason }),
+    };
 
     // 2. The test must pass at the tip, or there is nothing to prove.
-    match run_shell(&script, &checkout, REGRESSION_LIMIT, slots).await? {
+    match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots).await? {
         ShellRun::TimedOut => {
             return Ok(RedOutcome::Inconclusive {
                 reason: "the regression test did not finish within 20 minutes at the tip"
@@ -875,7 +1279,7 @@ pub async fn prove_regression(
             });
         }
         ShellRun::Finished { success, output } => {
-            if !success || !output.contains(&ran) {
+            if !success || !run.ran.proved(&output) {
                 return Ok(RedOutcome::Inconclusive {
                     reason: format!(
                         "the regression test does not pass at the tip, or was not found: {}",
@@ -948,7 +1352,7 @@ pub async fn prove_regression(
         // 4. The test must now fail. A non-zero exit is the proof; a passing
         //    run is the finding; a passing run that no longer reports the test
         //    proves nothing either way.
-        match run_shell(&script, &checkout, REGRESSION_LIMIT, slots).await {
+        match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots).await {
             Err(error) => Err(error),
             Ok(ShellRun::TimedOut) => Ok(RedOutcome::Inconclusive {
                 reason: "the regression test did not finish within 20 minutes without the fix"
@@ -958,7 +1362,7 @@ pub async fn prove_regression(
                 RedOutcome::Red {
                     output: tail(&output, OUTPUT_TAIL),
                 }
-            } else if output.contains(&ran) {
+            } else if run.ran.proved(&output) {
                 RedOutcome::NotRed {
                     output: tail(&output, OUTPUT_TAIL),
                 }
@@ -1178,8 +1582,11 @@ pub struct ProveNodeRequest {
     pub base: String,
     /// The commit being proved.
     pub tip: String,
-    /// How to run one regression test by name.
-    pub cfg: RegressionCfg,
+    /// The `[regression]` command (the cargo runner), when one is configured.
+    pub cfg: Option<RegressionCfg>,
+    /// The `[regression_js]` command (the vitest runner), when one is configured.
+    #[serde(default)]
+    pub js: Option<RegressionCfg>,
     /// The plan's regression test.
     pub test: String,
 }
@@ -1265,6 +1672,7 @@ async fn prove_on_node(params: Value, ctx: &NodeCallCtx) -> Result<Value, Remote
         request.base,
         request.tip,
         request.cfg,
+        request.js,
         request.test,
         node_slots(ctx).as_ref(),
     )
@@ -1497,6 +1905,256 @@ mod tests {
         }
     }
 
+    /// A git repository whose base holds `mnemo2/package.json` and a source
+    /// file at `broken`, and whose tip fixes the source and adds the vitest
+    /// test files. Returns the base and tip commit ids.
+    fn vitest_repo(root: &Path, test_files: &[(&str, &str)]) -> (String, String) {
+        git_in(root, &["init", "-b", "wt/demo"]);
+        git_in(root, &["config", "user.name", "Proof Test"]);
+        git_in(root, &["config", "user.email", "proof@example.invalid"]);
+        git_in(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join(".gitignore"), "target/\nnode_modules/\n").expect("gitignore");
+        std::fs::create_dir_all(root.join("mnemo2/src")).expect("source dir");
+        std::fs::write(root.join("mnemo2/package.json"), "{\"name\": \"demo\"}\n")
+            .expect("package.json");
+        std::fs::write(root.join("mnemo2/src/source.ts"), "broken\n").expect("base source");
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "base"]);
+        let base = git_in(root, &["rev-parse", "HEAD"]);
+        std::fs::write(root.join("mnemo2/src/source.ts"), "fixed\n").expect("tip source");
+        for (path, text) in test_files {
+            let path = root.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("test folder");
+            }
+            std::fs::write(path, text).expect("test file");
+        }
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "tip"]);
+        let tip = git_in(root, &["rev-parse", "HEAD"]);
+        (base, tip)
+    }
+
+    /// A vitest file with one test title, the shape the proof looks for.
+    fn vitest_file(title: &str) -> String {
+        format!(
+            "import {{ expect, test }} from \"vitest\";\n\ntest(\"{title}\", () => {{\n  expect(1 + 1).toBe(2);\n}});\n"
+        )
+    }
+
+    /// Install a shell seam that records every proof run and answers like the
+    /// vitest suite on `mnemo2/src/source.ts` when the command's `cwd` is the
+    /// `mnemo2` package: passing while the source holds the fix, failing once
+    /// the fix is reverted. Returns the recorded `(script, cwd)` calls.
+    fn install_vitest_seam() -> std::sync::Arc<std::sync::Mutex<Vec<(String, PathBuf)>>> {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |script: &str, cwd: &Path| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((script.to_string(), cwd.to_path_buf()));
+                let fixed = std::fs::read_to_string(cwd.join("src/source.ts"))
+                    .is_ok_and(|text| text == "fixed\n");
+                ShellRun::Finished {
+                    success: fixed,
+                    output: if fixed {
+                        "Tests  1 passed | 2 skipped (3)\n".to_string()
+                    } else {
+                        "Tests  1 failed | 2 skipped (3)\n".to_string()
+                    },
+                }
+            }));
+        });
+        calls
+    }
+
+    #[tokio::test]
+    async fn a_vitest_title_runs_with_vitest_from_its_package() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let (base, tip) = vitest_repo(
+            &root,
+            &[(
+                "mnemo2/src/thing.test.ts",
+                &vitest_file("renders the list"),
+            )],
+        );
+        let calls = install_vitest_seam();
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            None,
+            None,
+            "renders the list".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        let recorded = calls.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        assert_eq!(recorded.len(), 2, "the tip run and the run without the fix");
+        assert_eq!(
+            recorded[0],
+            (
+                "npx vitest run src/thing.test.ts -t 'renders the list'".to_string(),
+                root.join("mnemo2")
+            ),
+            "the title runs with vitest from the file's package, quoted"
+        );
+        match outcome.expect("proof") {
+            RedOutcome::Red { output } => assert!(output.contains("1 failed"), "{output}"),
+            other => panic!("expected Red, got {other:?}"),
+        }
+        assert_eq!(git_in(&root, &["status", "--porcelain", "-uall"]), "");
+        assert_eq!(
+            std::fs::read_to_string(root.join("mnemo2/src/source.ts")).expect("source"),
+            "fixed\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rust_test_name_still_runs_cargo() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let rust_test = "#[test]\nfn renders() {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let (base, tip) = vitest_repo(
+            &root,
+            &[
+                ("tests/render.rs", rust_test),
+                ("mnemo2/src/render.test.ts", &vitest_file("renders")),
+            ],
+        );
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |script: &str, cwd: &Path| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((script.to_string(), cwd.to_path_buf()));
+                let fixed = std::fs::read_to_string(cwd.join("mnemo2/src/source.ts"))
+                    .is_ok_and(|text| text == "fixed\n");
+                ShellRun::Finished {
+                    success: fixed,
+                    output: if fixed {
+                        "renders ... ok\n".to_string()
+                    } else {
+                        "renders ... FAILED\n".to_string()
+                    },
+                }
+            }));
+        });
+        let cfg = cfg_for("cargo test --workspace -- {name}".to_string());
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            Some(cfg),
+            None,
+            "renders".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        let recorded = calls.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        assert_eq!(recorded.len(), 2, "the tip run and the run without the fix");
+        assert_eq!(
+            recorded[0],
+            (
+                "cargo test --workspace -- renders".to_string(),
+                root.clone()
+            ),
+            "a Rust test of the name still runs cargo in the checkout root"
+        );
+        match outcome.expect("proof") {
+            RedOutcome::Red { .. } => {}
+            other => panic!("expected Red, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_title_in_two_files_is_inconclusive() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let (base, tip) = vitest_repo(
+            &root,
+            &[
+                ("mnemo2/src/a.test.ts", &vitest_file("the same title")),
+                ("mnemo2/src/b.test.ts", &vitest_file("the same title")),
+            ],
+        );
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |script: &str, cwd: &Path| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((script.to_string(), cwd.to_path_buf()));
+                ShellRun::Finished {
+                    success: true,
+                    output: "Tests  1 passed (1)\n".to_string(),
+                }
+            }));
+        });
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            None,
+            None,
+            "the same title".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        match outcome.expect("proof") {
+            RedOutcome::Inconclusive { reason } => {
+                assert!(reason.contains("mnemo2/src/a.test.ts"), "{reason}");
+                assert!(reason.contains("mnemo2/src/b.test.ts"), "{reason}");
+            }
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+        assert!(
+            calls.lock().unwrap_or_else(|error| error.into_inner()).is_empty(),
+            "an ambiguous title runs nothing"
+        );
+    }
+
+    #[test]
+    fn the_vitest_ran_check_reads_the_summary() {
+        // Real vitest 5.1.1 summary lines.
+        assert_eq!(vitest_executed_tests("Tests  1 passed | 2 skipped (3)"), Some(1));
+        assert_eq!(vitest_executed_tests("Tests  1 failed | 2 passed (3)"), Some(3));
+        assert_eq!(vitest_executed_tests("Tests  1 failed | 8 skipped (9)"), Some(1));
+        assert_eq!(vitest_executed_tests("Tests  3 skipped (3)"), Some(0));
+        assert_eq!(vitest_executed_tests("Tests  2 todo | 1 passed (3)"), Some(1));
+        assert_eq!(
+            vitest_executed_tests("Test Files  1 passed (1)\n Tests  1 passed (1)\n"),
+            Some(1),
+            "the file count is not the test count"
+        );
+        assert_eq!(vitest_executed_tests("npx: command not found"), None);
+        assert!(RanProof::VitestSummary.proved("Tests  1 passed | 2 skipped (3)"));
+        assert!(RanProof::VitestSummary.proved("Tests  1 failed | 2 passed (3)"));
+        assert!(!RanProof::VitestSummary.proved("Tests  3 skipped (3)"));
+        assert!(!RanProof::VitestSummary.proved("Tests  0 passed (0)"));
+        assert!(!RanProof::VitestSummary.proved("npx: command not found"));
+    }
+
+    #[test]
+    fn shell_quote_keeps_a_title_one_word() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("with space"), "'with space'");
+        if cfg!(windows) {
+            assert_eq!(shell_quote("it's"), "'it''s'");
+        } else {
+            assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        }
+    }
+
     #[test]
     fn is_test_path_table() {
         assert!(is_test_path("src/memory/indexer/tests/openspec.rs"));
@@ -1671,7 +2329,15 @@ mod tests {
         let (base, tip) = demo_repo(&root);
         std::fs::create_dir_all(root.join("target")).expect("target dir");
         std::fs::write(root.join("target/warm.txt"), "warm\n").expect("warm cache");
-        let outcome = prove_regression(root.clone(), base, tip.clone(), cfg_for(red_script()), "demo".to_string(), None)
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            Some(cfg_for(red_script())),
+            None,
+            "demo".to_string(),
+            None,
+        )
             .await
             .expect("proof");
         match outcome {
@@ -1703,7 +2369,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(blind_script()),
+            Some(cfg_for(blind_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1730,7 +2397,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(silent_script()),
+            Some(cfg_for(silent_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1757,7 +2425,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(scribbling_script()),
+            Some(cfg_for(scribbling_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1799,7 +2468,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(red_script()),
+            Some(cfg_for(red_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1835,7 +2505,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(red_script()),
+            Some(cfg_for(red_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1865,7 +2536,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(mixed_script()),
+            Some(cfg_for(mixed_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1895,7 +2567,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(crlf_red_script()),
+            Some(cfg_for(crlf_red_script())),
+            None,
             "demo".to_string(),
             None,
         )
@@ -1946,7 +2619,8 @@ mod tests {
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(slow_second_run_script()),
+            Some(cfg_for(slow_second_run_script())),
+            None,
             "demo".to_string(),
             None,
         );
@@ -2017,7 +2691,8 @@ Start-Sleep -Seconds 3
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(slow_second_run_script()),
+            Some(cfg_for(slow_second_run_script())),
+            None,
             "demo".to_string(),
             None,
         );
@@ -2113,7 +2788,8 @@ $rest = $args[1..($args.Length-1)]
             root.clone(),
             base,
             tip.clone(),
-            cfg_for(script.to_string()),
+            Some(cfg_for(script.to_string())),
+            None,
             "demo".to_string(),
             None,
         );

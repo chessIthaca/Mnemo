@@ -10,6 +10,12 @@
 //! Every directory comes from `tempfile::tempdir()`, which lives under the
 //! checkout's `target/` (`.cargo/config.toml` `[env]`), never the system temp
 //! folder. Every listener is bound to 127.0.0.1 on an OS-picked port.
+//!
+//! Gated behind mnemo2-app's `slow-e2e` feature (`[[test]] required-features`):
+//! one wait test alone takes its full 60 s guard, so `cargo test --workspace`
+//! skips this suite and the `slow-e2e` check command in `.coding/checks.toml`
+//! runs it only for a change that can reach the `mnemo2-mcp` CLI or the MCP
+//! protocol. The lead, the merge train and CI run it always.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

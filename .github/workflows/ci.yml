@@ -44,8 +44,15 @@ jobs:
         run: npm test --workspace mnemo2
       # --workspace already lints and tests the Mnemo2 host because
       # mnemo2-app turns on mnemo-app's mnemo2 feature; a separate
-      # `-p`-prefixed run targeting just that package with `--features` would repeat them.
+      # `-p`-prefixed run targeting just that package would repeat them.
       - name: Clippy for the workspace
         run: cargo clippy --workspace --all-targets
+      # `mnemo2-app`'s remote/mcp end-to-end suites are `required-features =
+      # ["slow-e2e"]` targets, so the workspace runs skip them; CI lints and
+      # runs them explicitly to keep that coverage.
+      - name: Clippy the gated end-to-end targets (slow-e2e)
+        run: cargo clippy -p mnemo2-app --features slow-e2e --all-targets
       - name: Rust tests for the workspace
         run: cargo test --workspace --no-fail-fast
+      - name: Slow end-to-end suites (slow-e2e)
+        run: cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e

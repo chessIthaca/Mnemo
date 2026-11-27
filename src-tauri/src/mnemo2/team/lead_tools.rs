@@ -22,7 +22,7 @@ use crate::mnemo2::dispatch_routing::RoutingMode;
 use crate::mnemo2::phase3::{self, ReviewEvidence};
 
 use super::agent_watch;
-use super::audit::audit_agent_started_refusal;
+use super::audit::{audit_agent_started_refusal, AuditDispatch};
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
 use super::findings_ledger;
@@ -780,15 +780,15 @@ impl TeamRuntime {
             // From the attached external lead, a tier that runs as a Claude
             // Code agent audits as the lead's read-only agent: the answer's
             // claude_agent block carries it (plan c0387e12).
-            let result = Box::pin(self.audit_dispatch_from(
+            let result = Box::pin(self.audit_dispatch_from(AuditDispatch {
                 worker_id,
                 reviewer_id,
-                Some(requested_tier),
+                tier: Some(requested_tier),
                 model,
                 reasoning_effort,
                 brief,
                 sender,
-            ))
+            }))
             .await
                 // Audits are never classified: no deferred label can land.
                 .map(|(worker, reused)| (worker, reused, false));

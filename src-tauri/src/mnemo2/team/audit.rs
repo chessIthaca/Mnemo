@@ -48,6 +48,25 @@ pub(super) fn audit_agent_started_refusal(audit_id: &str) -> String {
     )
 }
 
+/// One audit dispatch request ([`TeamRuntime::audit_dispatch_from`]).
+pub(super) struct AuditDispatch<'a> {
+    /// The implementation worker to audit.
+    pub(super) worker_id: &'a str,
+    /// The audit worker's stable id.
+    pub(super) reviewer_id: &'a str,
+    /// The ladder tier to audit on (default `high`).
+    pub(super) tier: Option<&'a str>,
+    /// An exact Mnemo model, when the lead named one.
+    pub(super) model: Option<String>,
+    /// The reasoning effort, when the lead chose one.
+    pub(super) reasoning_effort: Option<String>,
+    /// The lead's extra audit instructions.
+    pub(super) brief: Option<String>,
+    /// Who asked: only the attached external lead's audits may run as a
+    /// Claude Code agent.
+    pub(super) sender: MessageSender,
+}
+
 /// Cap one brief section, keeping the cut visible to the reviewer.
 fn truncate_for_brief(text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -252,15 +271,15 @@ impl TeamRuntime {
         reasoning_effort: Option<String>,
         brief: Option<String>,
     ) -> Result<(WorkerRecord, bool), String> {
-        Box::pin(self.audit_dispatch_from(
+        Box::pin(self.audit_dispatch_from(AuditDispatch {
             worker_id,
             reviewer_id,
             tier,
             model,
             reasoning_effort,
             brief,
-            MessageSender::Lead,
-        ))
+            sender: MessageSender::Lead,
+        }))
         .await
     }
 
@@ -273,17 +292,19 @@ impl TeamRuntime {
     /// the read-only [`super::record::AUDIT_SUBAGENT_TYPE`]. Such an audit always runs on
     /// this computer, where that agent definition and the unchanged-checkout
     /// check at its end apply.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn audit_dispatch_from(
         &self,
-        worker_id: &str,
-        reviewer_id: &str,
-        tier: Option<&str>,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
-        brief: Option<String>,
-        sender: MessageSender,
+        request: AuditDispatch<'_>,
     ) -> Result<(WorkerRecord, bool), String> {
+        let AuditDispatch {
+            worker_id,
+            reviewer_id,
+            tier,
+            model,
+            reasoning_effort,
+            brief,
+            sender,
+        } = request;
         let _guard = self.merge_lock.lock().await;
         validate_worker_id(reviewer_id)?;
         if let Some(effort) = reasoning_effort.as_deref() {

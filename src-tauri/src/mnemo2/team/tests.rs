@@ -18777,6 +18777,75 @@ fn waiting_transcript() -> String {
     )
 }
 
+/// The id Claude Code gave the background command a fixture's agent started.
+const BACKGROUND_ID: &str = "btest7x2k";
+
+/// A transcript whose agent started a background command of its own and waits
+/// for its completion notification: Claude Code flags it finished, and it
+/// writes nothing while it waits.
+fn background_transcript() -> String {
+    format!(
+        "{FINISHED_TRANSCRIPT}{}\n{}\n{}\n",
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Running the full suite."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bg1",
+                        "name": "Bash",
+                        "input": {"command": "cargo test --workspace", "run_in_background": true},
+                    },
+                ],
+                "stop_reason": "tool_use",
+            },
+        }),
+        serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "tool_use_id": "toolu_bg1",
+                    "type": "tool_result",
+                    "content": format!(
+                        "Command running in background with ID: {BACKGROUND_ID}. Output is being written to: C:\\Users\\me\\AppData\\Local\\Temp\\claude\\tasks\\{BACKGROUND_ID}.output. You will be notified when it completes - do not poll that file or sleep while waiting."
+                    ),
+                    "is_error": false,
+                }],
+            },
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": WAITING_TEXT}],
+                "stop_reason": "end_turn",
+            },
+        })
+    )
+}
+
+/// The task notification Claude Code appends to the transcript when a
+/// background command ends: a meta user entry whose text names its task id.
+fn background_done_notice(id: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "role": "user",
+                "content": format!(
+                    "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n<task-notification>\n<task-id>{id}</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<status>completed</status>\n<summary>Background command \"cargo test --workspace\" completed (exit code 0)</summary>\n</task-notification>"
+                ),
+            },
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+        })
+    )
+}
+
 #[tokio::test]
 async fn a_handback_finishes_the_worker_with_its_message() {
     let (fixture, _projects, transcript) = agent_watch_fixture("agentHandback01").await;
@@ -18859,6 +18928,78 @@ async fn an_agent_that_never_hands_back_finishes_after_the_stall_window() {
     assert_eq!(worker.report.as_deref(), Some(WAITING_TEXT));
     assert_eq!(finished_notices(team, "agentHandback03").len(), 1);
     assert!(count_notices(&mut notices, "has written nothing").is_empty());
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_waiting_on_its_background_command_is_not_finished_by_silence() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentBackground01").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, &background_transcript());
+    assert!(start_agent(team, "agentBackground01", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    let mut notices = team.subscribe_board();
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    // Silent past the stall window while its own command still runs: the
+    // agent is waiting on that work, so the silence finishes nothing.
+    age_transcript(&transcript, 11 * 60);
+    team.agent_watch_tick().await;
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentBackground01").await.expect("worker");
+    assert_eq!(
+        worker.status,
+        WorkerStatus::Working,
+        "a pending background command holds the silence fallback back"
+    );
+    assert_eq!(worker.turns, 0);
+    assert!(finished_notices(team, "agentBackground01").is_empty());
+    let agent = status_agent(team, "agentBackground01").await;
+    assert_eq!(agent["finished"], false, "{agent}");
+    assert_eq!(agent["stalled"], false, "{agent}");
+    assert!(count_notices(&mut notices, "has written nothing").is_empty());
+    // The command reports back: nothing is pending, so the silence fallback
+    // takes the run as it does for any agent that never hands back.
+    append_agent_jsonl(&transcript, &background_done_notice(BACKGROUND_ID));
+    team.agent_watch_tick().await;
+    age_transcript(&transcript, 11 * 60);
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentBackground01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.turns, 1);
+    assert_eq!(worker.report.as_deref(), Some(WAITING_TEXT));
+    assert_eq!(finished_notices(team, "agentBackground01").len(), 1);
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lost_background_notification_stops_blocking_after_the_cap() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentBackground02").await;
+    let team = &fixture.team;
+    write_agent_transcript(&transcript, &background_transcript());
+    assert!(start_agent(team, "agentBackground02", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    let mut notices = team.subscribe_board();
+    // Inside the cap the pending command holds the stall notice back.
+    age_transcript(&transcript, 11 * 60);
+    team.agent_watch_tick().await;
+    let agent = status_agent(team, "agentBackground02").await;
+    assert_eq!(agent["stalled"], false, "{agent}");
+    assert!(count_notices(&mut notices, "has written nothing").is_empty());
+    // Past the cap a lost notification no longer blocks: the stall notice
+    // goes out as it does for any silent agent.
+    age_transcript(&transcript, 2 * 60 * 60 + 60);
+    team.agent_watch_tick().await;
+    let agent = status_agent(team, "agentBackground02").await;
+    assert_eq!(agent["stalled"], true, "{agent}");
+    team.agent_watch_tick().await;
+    let sent = count_notices(&mut notices, "has written nothing");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    // So does the fallback that finishes a run whose meta flag says finished.
+    std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+    team.agent_watch_tick().await;
+    let worker = team.worker("agentBackground02").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Completed);
+    assert_eq!(worker.report.as_deref(), Some(WAITING_TEXT));
     team.shutdown().await;
 }
 

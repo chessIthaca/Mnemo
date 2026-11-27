@@ -338,6 +338,10 @@ struct NodeState {
     /// Test hook: this many catalog applies fail before touching anything.
     #[cfg(test)]
     catalog_apply_failures: std::sync::atomic::AtomicU32,
+    /// Test hook: an injected failure signals the first channel, then waits
+    /// for the second before it returns, so a test can act mid-apply.
+    #[cfg(test)]
+    catalog_fail_pause: StdMutex<Option<CatalogFailPause>>,
     /// The repo, checkout and check surface the hub's `repo.*` calls drive.
     repo: RepoHost,
     /// The last hub epoch this node attached to.
@@ -345,6 +349,14 @@ struct NodeState {
     /// Set when the runtime stops; the forwarder and the dial loop watch it.
     shutdown: watch::Sender<bool>,
 }
+
+/// Test hook: (signalled when an injected failure starts, awaited before it
+/// returns).
+#[cfg(test)]
+type CatalogFailPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// One open session as the node keeps it.
 struct SessionEntry {
@@ -373,6 +385,8 @@ impl NodeState {
             catalog_gates: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             catalog_apply_failures: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            catalog_fail_pause: StdMutex::new(None),
             repo,
             last_epoch: StdMutex::new(None),
             shutdown,
@@ -541,7 +555,8 @@ impl LinkHandler for NodeHandler {
                     return;
                 };
                 #[cfg(test)]
-                let revision = catalog.revision.clone();                // The link delivers notes one at a time in arrival order, so
+                let revision = catalog.revision.clone();
+                // The link delivers notes one at a time in arrival order, so
                 // queueing here (the newest replacing any not yet applied)
                 // keeps that order; the spawned tasks may run in any order.
                 *self
@@ -647,6 +662,15 @@ async fn apply_catalog(
         )
         .is_ok()
     {
+        let pause = state
+            .catalog_fail_pause
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         return Err(NodeError::Io("injected catalog apply failure".into()));
     }
     let current = state
@@ -2574,6 +2598,40 @@ mod tests {
                 "round {round}: the node must end on the newer catalog"
             );
         }
+        state.finish().await.expect("the node state finishes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_older_apply_keeps_the_newer_queued_catalog() {
+        let (state, handler, _cancel) = node_with_engine("catalog-put-back").await;
+        let config = test_config(vec![endpoint("hub")]);
+        let older = ModelCatalog::from_config(&config, "older".into());
+        let newer = ModelCatalog::from_config(&config, "newer".into());
+        // The applier that takes the older catalog fails, and pauses inside
+        // that failure until the newer note is queued.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *state
+            .catalog_fail_pause
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((entered_tx, release_rx));
+        state
+            .catalog_apply_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let before = *state.catalog_notes_done.borrow();
+        handler.note(CATALOG_CHANGED, catalog_note(&older));
+        tokio::time::timeout(HANG_GUARD, entered_rx)
+            .await
+            .expect("the older apply should start failing")
+            .expect("the pause sender is alive");
+        handler.note(CATALOG_CHANGED, catalog_note(&newer));
+        release_tx.send(()).expect("the failing apply waits");
+        catalog_notes_settle(&state, before + 2).await;
+        assert_eq!(
+            applied_revision(&state),
+            Some(newer.revision.clone()),
+            "the failed apply must not put its older catalog over the newer queued one"
+        );
         state.finish().await.expect("the node state finishes");
     }
 

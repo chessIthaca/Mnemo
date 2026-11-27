@@ -211,3 +211,143 @@ fn log_refresh(stats: &IndexStats) {
         stats.files_scanned, stats.files_reindexed, stats.symbols, stats.edges, stats.elapsed_ms
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// A scratch directory inside the dev tree's `target/` — never %TEMP%:
+    /// fixtures a test leaves behind must stay in the checkout.
+    fn dev_tree_scratch(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the scratch dir");
+        dir
+    }
+
+    /// Write the one-file corpus (`lib.rs` with a single function) under
+    /// `dir` and return the path.
+    fn write_corpus(dir: &std::path::Path) -> PathBuf {
+        let file = dir.join("lib.rs");
+        std::fs::write(&file, "pub fn api_probe_symbol() {}\n").expect("write the fixture");
+        file
+    }
+
+    /// `status()` before an indexing pass is empty, `refresh()` schedules one
+    /// (and never stacks a second pass on a running one), after which the
+    /// status reports the indexed corpus; `rebuild()` re-derives the same
+    /// counts synchronously (plan 518f76dc review C §3 row 4).
+    #[tokio::test]
+    async fn headless_codegraph_api_refresh_and_rebuild_move_the_status() {
+        let dir = dev_tree_scratch("codegraph-api-refresh");
+        write_corpus(&dir);
+        let graph =
+            Arc::new(CodeGraph::open_in_memory(dir).expect("open an in-memory code graph"));
+        let api = CodegraphApi::from_parts(Some(graph.clone()));
+
+        let before = api.status().await.expect("status of an unindexed graph");
+        assert!(before.available);
+        assert_eq!(
+            (before.files, before.symbols),
+            (0, 0),
+            "an unindexed graph starts empty"
+        );
+        assert!(!before.indexing);
+
+        // A pass already running is NOT stacked: refresh reports that pass's
+        // status (the deterministic branch the method documents).
+        graph.set_indexing(true);
+        let running = api.refresh().await.expect("refresh while a pass runs");
+        assert!(
+            running.indexing,
+            "the returned status is the running pass, not a newly scheduled one"
+        );
+        graph.set_indexing(false);
+
+        // A free graph schedules the pass; the status moves to indexed.
+        api.refresh().await.expect("schedule the refresh");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let after = loop {
+            let status = api.status().await.expect("status during the refresh");
+            if !status.indexing && status.files > 0 {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the refresh pass must finish within the 120 s long guard; last status: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(after.files, 1, "the one fixture file is indexed");
+        assert!(after.symbols >= 1, "its function is indexed");
+        assert!(
+            after.last_indexed_at.is_some(),
+            "an indexed graph reports when it was indexed"
+        );
+
+        // rebuild() is the synchronous full pass: the same corpus yields the
+        // same counts, and the status agrees.
+        let rebuilt = api.rebuild().await.expect("rebuild");
+        assert_eq!(rebuilt.files_scanned, 1);
+        assert_eq!(rebuilt.symbols, after.symbols);
+        let status = api.status().await.expect("status after the rebuild");
+        assert_eq!(
+            (status.files, status.symbols),
+            (after.files, after.symbols)
+        );
+    }
+
+    /// A name query returns the indexed symbol; an unknown name and an
+    /// unknown `from_symbol` return an EMPTY graph, not an error — the Graph
+    /// tab must survive a click that races a re-index (plan 518f76dc review C
+    /// §3 row 5).
+    #[tokio::test]
+    async fn headless_codegraph_api_query_hit_and_miss() {
+        let dir = dev_tree_scratch("codegraph-api-query");
+        write_corpus(&dir);
+        let graph =
+            Arc::new(CodeGraph::open_in_memory(dir).expect("open an in-memory code graph"));
+        let api = CodegraphApi::from_parts(Some(graph));
+        api.rebuild().await.expect("index the fixture");
+
+        let hit = api
+            .query(Some("api_probe_symbol"), None, None, None)
+            .await
+            .expect("a name query is not an error");
+        assert_eq!(hit.nodes.len(), 1, "exactly the one matching symbol");
+        assert_eq!(hit.nodes[0].name, "api_probe_symbol");
+        assert_eq!(hit.nodes[0].kind.as_str(), "function");
+        assert_eq!(hit.nodes[0].file, "lib.rs");
+
+        let miss = api
+            .query(Some("no_such_symbol_xyz"), None, None, None)
+            .await
+            .expect("an unknown name is not an error");
+        assert!(
+            miss.nodes.is_empty(),
+            "an unknown name yields an empty graph"
+        );
+        assert!(miss.edges.is_empty());
+
+        let stale = api
+            .query(None, None, Some("no-such-symbol-id"), Some(2))
+            .await
+            .expect("an unknown focus is not an error");
+        assert!(
+            stale.nodes.is_empty(),
+            "an unknown from_symbol yields an empty graph, not an error"
+        );
+        assert!(stale.edges.is_empty());
+    }
+}

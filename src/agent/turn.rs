@@ -6339,3 +6339,222 @@ mod workflow_event_tests {
         );
     }
 }
+
+/// The pre-request helpers' own behaviour (plan 518f76dc review C §3 rows
+/// 6-8): the routed-lane fallback, the budget pause's numbers, and the
+/// no-lane guard. Kept apart from `workflow_event_tests`, which owns the
+/// workflow-event contract.
+#[cfg(test)]
+mod turn_helper_tests {
+    use super::*;
+    use crate::agent::loop_impl::AgentLoopConfig;
+    use crate::agent::workflow_handle::UnwiredWorkflow;
+    use crate::config::endpoints::{Endpoint, TierLadder};
+    use crate::config::{BudgetConfig, Config, SafetyMode};
+    use crate::model_resolver::ConfigModelResolver;
+    use crate::provider::{Capabilities, ProviderKind, ToolChoice};
+    use crate::tool::agent::sandbox::Sandbox;
+    use crate::tool::ToolRegistry;
+    use std::sync::RwLock;
+
+    /// A provider that must never be asked to complete: these tests drive the
+    /// helpers that run BEFORE a request is built.
+    struct SilentProvider {
+        caps: Capabilities,
+    }
+
+    impl SilentProvider {
+        fn new() -> Self {
+            Self {
+                caps: Capabilities::openai(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for SilentProvider {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAI
+        }
+
+        fn model(&self) -> &str {
+            "probe-model"
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _tool_choice: Option<ToolChoice>,
+        ) -> crate::error::Result<futures::stream::BoxStream<'_, LlmEvent>> {
+            unreachable!("the helper tests never issue a model request")
+        }
+    }
+
+    /// A loop with the free agent's neutral workflow and the shared test
+    /// defaults (Autonomous safety, a 128 K / 50 % context manager, no
+    /// memory, no vision).
+    fn test_loop() -> AgentLoop {
+        AgentLoop::new(
+            AgentLoopConfig {
+                provider: Arc::new(SilentProvider::new()),
+                tools: Arc::new(ToolRegistry::new()),
+                workflow: Arc::new(UnwiredWorkflow),
+                sandbox: Arc::new(
+                    Sandbox::new(env!("CARGO_MANIFEST_DIR"))
+                        .expect("the crate root is a usable sandbox"),
+                ),
+                safety_mode: SafetyMode::Autonomous,
+                context_manager: context::ContextManager::new(128_000, 0.5),
+                memory: None,
+                vision: None,
+            },
+            crate::project::Constitution::default(),
+        )
+    }
+
+    /// A loop whose resolver serves the tier ladder — `trivial` pointed at
+    /// `probe-endpoint/cheap-model` when `cheap` is set, an empty ladder
+    /// otherwise.
+    fn lane_loop(cheap: bool) -> AgentLoop {
+        let ladder = if cheap {
+            let mut ladder = TierLadder::default();
+            ladder
+                .tiers
+                .iter_mut()
+                .find(|tier| tier.id == "trivial")
+                .expect("the default ladder has a trivial rung")
+                .models = vec!["probe-endpoint/cheap-model".to_string()];
+            ladder
+        } else {
+            TierLadder::default()
+        };
+        let config = Config {
+            endpoints: vec![Endpoint {
+                name: "probe-endpoint".to_string(),
+                base_url: "http://127.0.0.1:1/v1/".to_string(),
+                ..Endpoint::default()
+            }],
+            tiers: ladder,
+            ..Config::default()
+        };
+        let resolver = ConfigModelResolver::new(
+            Arc::new(RwLock::new(config)),
+            Arc::new(crate::provider::trace::LlmRequestLog::new()),
+        );
+        test_loop().with_model_resolver(Arc::new(resolver))
+    }
+
+    /// A lane whose rung carries a model routes the turn to that model; a
+    /// lane with no target — or a loop with no resolver at all — reports
+    /// `None`, and the caller keeps the agent's own resolved model (plan
+    /// 518f76dc review C §3 row 6).
+    #[tokio::test]
+    async fn turn_resolve_routed_model_falls_back_to_the_agent_model() {
+        let routed = lane_loop(true);
+        let model = routed
+            .resolve_routed_model(model_routing::RouteTarget::Trivial)
+            .await
+            .expect("a configured lane resolves to its model");
+        assert_eq!(model.endpoint, "probe-endpoint");
+        assert_eq!(model.model, "cheap-model");
+
+        // The same loop with no lane target configured: the caller keeps the
+        // agent's resolved model.
+        let unconfigured = lane_loop(false);
+        assert!(
+            unconfigured
+                .resolve_routed_model(model_routing::RouteTarget::Trivial)
+                .await
+                .is_none(),
+            "a lane with no target must report None so the agent model wins"
+        );
+
+        // A loop without a resolver at all: the same fallback.
+        assert!(
+            test_loop()
+                .resolve_routed_model(model_routing::RouteTarget::Trivial)
+                .await
+                .is_none(),
+            "a loop with no resolver keeps the agent model"
+        );
+    }
+
+    /// A plan that has spent its token cap pauses the turn with a question
+    /// carrying the REAL spent/cap numbers (the model and the human both read
+    /// that text), and choosing to end the turn stops it (plan 518f76dc
+    /// review C §3 row 7). The cap here is the token cap: `BudgetConfig` has
+    /// no wall-clock cap, and the token cap is the one whose numbers the
+    /// question must carry.
+    #[tokio::test]
+    async fn turn_budget_gate_denial_carries_the_spent_and_cap_values() {
+        let budget = BudgetConfig {
+            enabled: true,
+            max_tokens_per_plan: 100,
+            ..BudgetConfig::default()
+        };
+        let agent = test_loop().with_budget_config(Arc::new(RwLock::new(budget)));
+        // Spend exactly the cap: tokens-in + tokens-out reach it.
+        agent.with_plan_spend(|spend| {
+            spend.note_plan("plan-under-test");
+            spend.note_tokens(60, 40);
+        });
+
+        let scope = ("plan-under-test".to_string(), Some(0usize));
+        let (fanin_tx, mut fanin_rx) = mpsc::channel::<(AgentId, AgentEvent)>(4);
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel::<AgentCommand>(4);
+        let mut state = TurnState::fresh();
+
+        let gate = agent.budget_gate(Some(&scope), false, &fanin_tx, 7, &mut cmd_rx, &mut state);
+        let answer = async {
+            let (_, event) = fanin_rx.recv().await.expect("the gate asks the human");
+            let AgentEvent::UserQuestion {
+                question,
+                options,
+                responder,
+                ..
+            } = event
+            else {
+                panic!("a reached cap must pause through a UserQuestion");
+            };
+            assert!(
+                question.contains("spent 100 tokens"),
+                "the denial carries what the plan spent: {question}"
+            );
+            assert!(
+                question.contains("cap 100"),
+                "the denial carries the cap it hit: {question}"
+            );
+            assert_eq!(
+                options.len(),
+                3,
+                "continue / double the cap / end the turn are the three answers"
+            );
+            responder
+                .send(crate::runtime::UserAnswer::Choice { index: 2 })
+                .expect("the gate still awaits the answer");
+        };
+
+        let (denial, ()) = tokio::join!(gate, answer);
+        let denial = denial.expect("ending the turn denies it");
+        assert_eq!(denial.finish_reason, FinishReason::Stop);
+        assert!(denial.text.is_empty(), "a budget stop produces no text");
+        assert_eq!(denial.tool_calls_made, 0);
+    }
+
+    /// An agent with no live plan is not a step lane: `step_lane_target`
+    /// reports `None`, so the turn routes nothing and the step ladder is
+    /// never consulted (plan 518f76dc review C §3 row 8).
+    #[tokio::test]
+    async fn turn_step_lane_target_returns_none_for_a_non_lane_agent() {
+        let agent = test_loop();
+        assert!(
+            agent.step_lane_target(7).await.is_none(),
+            "no live plan step means no lane target"
+        );
+    }
+}

@@ -220,3 +220,48 @@ impl AgentWorkflowHandle for UnwiredWorkflow {
         Arc::new(UnwiredWorkflow)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The free agent's fallback handle must report the neutral surface every
+    /// kernel guard reads: nothing to complete, no plan scope, the unfiltered
+    /// tool envelope, no plan lifecycle that expects progress, and a review
+    /// round stamp that is a no-op. Each value here is consumed by a loop
+    /// guard (the finish-capture guard, the dispatch gate, the auto-continue
+    /// keeper, the reviewer preamble), so a drift in any of them changes free
+    /// agent behaviour silently (plan 518f76dc review C §3 row 1).
+    #[tokio::test]
+    async fn unwired_workflow_reports_the_free_agent_defaults() {
+        let workflow = UnwiredWorkflow;
+
+        assert!(
+            !workflow.is_complete().await,
+            "the free agent has no live plan, so a turn is never complete"
+        );
+        // The state TOKEN stays "complete" (the neutral label the lifecycle
+        // consumers expect); only the completion FLAG is false. The two are a
+        // deliberate pair — flipping either changes the finish-capture guard.
+        assert_eq!(workflow.state().await, "complete");
+        assert_eq!(workflow.plan_scope().await, None);
+        assert_eq!(workflow.allowed_tools().await, ToolFilter::Complete);
+        assert_eq!(workflow.schema_filter().await, ToolFilter::Complete);
+        assert!(!workflow.completing_step_exits_executing(0).await);
+        assert_eq!(
+            workflow.plan_gate_snapshot().await,
+            ("complete".to_string(), None, None, None)
+        );
+        assert_eq!(workflow.plan_recall_text().await, None);
+        assert_eq!(workflow.active_skill_name().await, None);
+        assert_eq!(workflow.lane_step_snapshot().await, None);
+        assert_eq!(workflow.next_review_round().await, (1, None));
+        assert_eq!(
+            workflow.record_review_round("abc123").await,
+            Ok(()),
+            "an unstamped round only widens the next review; the free agent must not fail the spawn"
+        );
+        assert!(!workflow.expects_progress(false).await);
+        assert!(!workflow.expects_progress(true).await);
+    }
+}

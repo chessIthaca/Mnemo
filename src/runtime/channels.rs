@@ -1788,33 +1788,40 @@ mod tests {
     }
 
     #[test]
-    fn compact_started_into_serializable_no_sender_and_roundtrips() {
+    fn compact_started_into_serializable_projects_without_a_sender() {
         // A CompactStarted event (compaction-begin announcement) carries no
-        // oneshot and must round-trip as `{"kind":"compact_started"}`.
+        // oneshot. No contract fixture covers it, so the projection and the
+        // exact wire shape are pinned here — a self-round-trip could not
+        // observe a tag rename (plan 35da667e C6).
         let event = AgentEvent::CompactStarted;
         let SerializedEvent {
             event: serial,
-            approval_sender: sender,
-            ..
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
         } = event.into_serializable();
         assert!(matches!(serial, SerializableAgentEvent::CompactStarted));
-        assert!(sender.is_none(), "compact_started has no oneshot");
-
-        // Wire form: snake_case kind tag.
-        let json = serde_json::to_string(&serial).unwrap();
         assert!(
-            json.contains("\"kind\":\"compact_started\""),
-            "json: {json}"
+            approval_sender.is_none()
+                && question_sender.is_none()
+                && host_tool_sender.is_none()
+                && policy_hook_sender.is_none(),
+            "compact_started has no responder"
         );
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, SerializableAgentEvent::CompactStarted));
+        assert_eq!(
+            serde_json::to_value(&serial).unwrap(),
+            serde_json::json!({ "kind": "compact_started" })
+        );
     }
 
     #[test]
-    fn vision_describe_roundtrips_json() {
+    fn vision_describe_into_serializable_maps_usize_to_u32() {
         // A VisionDescribe event (image-parsing announcement) carries no
-        // oneshot and must round-trip as
-        // `{"kind":"vision_describe","index":1,...}` with u32 fields.
+        // oneshot, and its 1-based index/total are `usize` on the event but
+        // `u32` on the wire. The exact wire shape is locked by the
+        // event-vision-describe fixture, so only the projection is pinned
+        // here (plan 35da667e C6).
         let event = AgentEvent::VisionDescribe {
             index: 1,
             total: 2,
@@ -1822,47 +1829,33 @@ mod tests {
         };
         let SerializedEvent {
             event: serial,
-            approval_sender: sender,
-            ..
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
         } = event.into_serializable();
-        assert!(
-            matches!(
-                serial,
-                SerializableAgentEvent::VisionDescribe {
-                    index: 1,
-                    total: 2,
-                    ..
-                }
-            ),
-            "index/total must map usize → u32"
-        );
-        assert!(sender.is_none(), "vision_describe has no oneshot");
-
-        // Wire form: snake_case kind tag.
-        let json = serde_json::to_string(&serial).unwrap();
-        assert!(
-            json.contains("\"kind\":\"vision_describe\""),
-            "json: {json}"
-        );
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-        match back {
-            SerializableAgentEvent::VisionDescribe {
-                index,
-                total,
-                query,
-            } => {
-                assert_eq!(index, 1);
-                assert_eq!(total, 2);
+        match serial {
+            SerializableAgentEvent::VisionDescribe { index, total, query } => {
+                assert_eq!((index, total), (1, 2), "index/total must map usize → u32");
                 assert_eq!(query, "Describe this image in detail.");
             }
             _ => panic!("expected VisionDescribe"),
         }
+        assert!(
+            approval_sender.is_none()
+                && question_sender.is_none()
+                && host_tool_sender.is_none()
+                && policy_hook_sender.is_none(),
+            "vision_describe has no responder"
+        );
     }
 
     #[test]
-    fn vision_described_roundtrips_json() {
-        // A VisionDescribed event (image-parsing result) carries no oneshot
-        // and must round-trip as `{"kind":"vision_described",...}`.
+    fn vision_described_into_serializable_forwards_the_result() {
+        // A VisionDescribed event (image-parsing result) carries no oneshot;
+        // its index/total (usize → u32), success flag and description must
+        // reach the wire untouched so the transcript can show a failed image.
+        // The exact shape is locked by the event-vision-described fixture.
         let event = AgentEvent::VisionDescribed {
             index: 1,
             total: 1,
@@ -1871,99 +1864,112 @@ mod tests {
         };
         let SerializedEvent {
             event: serial,
-            approval_sender: sender,
-            ..
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
         } = event.into_serializable();
-        assert!(sender.is_none(), "vision_described has no oneshot");
-
-        let json = serde_json::to_string(&serial).unwrap();
-        assert!(
-            json.contains("\"kind\":\"vision_described\""),
-            "json: {json}"
-        );
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-        match back {
+        match serial {
             SerializableAgentEvent::VisionDescribed {
                 index,
                 total,
                 success,
                 description,
             } => {
-                assert_eq!(index, 1);
-                assert_eq!(total, 1);
+                assert_eq!((index, total), (1, 1), "index/total must map usize → u32");
                 assert!(!success);
                 assert_eq!(description, "vision is down");
             }
             _ => panic!("expected VisionDescribed"),
         }
+        assert!(
+            approval_sender.is_none()
+                && question_sender.is_none()
+                && host_tool_sender.is_none()
+                && policy_hook_sender.is_none(),
+            "vision_described has no responder"
+        );
     }
 
     #[test]
-    fn serializable_event_roundtrips_json() {
-        let event = SerializableAgentEvent::TextDelta { text: "hi".into() };
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(json.contains("\"kind\":\"text_delta\""));
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-        match back {
-            SerializableAgentEvent::TextDelta { text } => assert_eq!(text, "hi"),
-            _ => panic!("expected TextDelta"),
-        }
-    }
-
-    #[test]
-    fn parked_roundtrips_json() {
-        // A Parked event must serialize as
-        // `{"kind":"parked","reason":"interrupted",...}` and round-trip
-        // back — the pre-stall evidence (workflow state, descendants,
-        // streak) rides along so the watchdog ring and the UI banner can
-        // act on it.
-        let event = SerializableAgentEvent::Parked {
+    fn parked_projects_and_serializes_to_its_exact_wire_shape() {
+        // A Parked event must project into the pre-stall evidence (workflow
+        // state, descendants, streak) the watchdog ring and the UI banner act
+        // on. No contract fixture covers `parked`, so the exact wire shape is
+        // pinned here — a self-round-trip could not observe a tag rename
+        // (plan 35da667e C6).
+        let event = AgentEvent::Parked {
             reason: ParkReason::Interrupted,
             workflow_state: "Reviewing".into(),
             descendants_running: false,
             auto_continue_streak: 12,
         };
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(json.contains("\"kind\":\"parked\""));
-        assert!(json.contains("\"reason\":\"interrupted\""));
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-        match back {
-            SerializableAgentEvent::Parked {
-                reason,
-                workflow_state,
-                descendants_running,
-                auto_continue_streak,
-            } => {
-                assert_eq!(reason, ParkReason::Interrupted);
-                assert_eq!(workflow_state, "Reviewing");
-                assert!(!descendants_running);
-                assert_eq!(auto_continue_streak, 12);
-            }
-            _ => panic!("expected Parked"),
-        }
+        let SerializedEvent {
+            event: serial,
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
+        } = event.into_serializable();
+        assert!(
+            approval_sender.is_none()
+                && question_sender.is_none()
+                && host_tool_sender.is_none()
+                && policy_hook_sender.is_none(),
+            "parked has no responder"
+        );
+        assert_eq!(
+            serde_json::to_value(&serial).unwrap(),
+            serde_json::json!({
+                "kind": "parked",
+                "reason": "interrupted",
+                "workflow_state": "Reviewing",
+                "descendants_running": false,
+                "auto_continue_streak": 12,
+            })
+        );
     }
 
     #[test]
     fn suggestion_injected_roundtrips_json() {
-        // A SuggestionInjected event must serialize as
-        // `{"kind":"suggestion_injected","text":"...","images":[...]}` and
-        // round-trip back — the images (steered image attachments) ride
-        // along so the transcript's steer entry can render them.
+        // A SuggestionInjected event carries the steered text + images; the
+        // projection must forward both and carry no responder, and an
+        // explicit frame (not this event's own output) must decode with the
+        // images intact, so a renamed field drops the transcript's steer
+        // images loudly. The exact wire shape is locked by the
+        // event-suggestion-injected fixture (plan 35da667e C6).
         let event = AgentEvent::SuggestionInjected {
             text: "watch the types".into(),
             images: vec!["data:image/png;base64,xxx".into()],
         };
         let SerializedEvent {
             event: serial,
-            approval_sender: sender,
-            ..
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
         } = event.into_serializable();
-        assert!(sender.is_none(), "suggestion_injected has no oneshot");
-        let json = serde_json::to_string(&serial).unwrap();
-        assert!(json.contains("\"kind\":\"suggestion_injected\""));
-        assert!(json.contains("watch the types"));
-        assert!(json.contains("data:image/png;base64,xxx"));
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
+        assert!(
+            approval_sender.is_none()
+                && question_sender.is_none()
+                && host_tool_sender.is_none()
+                && policy_hook_sender.is_none(),
+            "suggestion_injected has no responder"
+        );
+        match serial {
+            SerializableAgentEvent::SuggestionInjected { text, images } => {
+                assert_eq!(text, "watch the types");
+                assert_eq!(images, vec!["data:image/png;base64,xxx".to_string()]);
+            }
+            _ => panic!("expected SuggestionInjected"),
+        }
+
+        let back: SerializableAgentEvent = serde_json::from_value(serde_json::json!({
+            "kind": "suggestion_injected",
+            "text": "watch the types",
+            "images": ["data:image/png;base64,xxx"],
+        }))
+        .unwrap();
         match back {
             SerializableAgentEvent::SuggestionInjected { text, images } => {
                 assert_eq!(text, "watch the types");
@@ -1976,9 +1982,9 @@ mod tests {
     #[test]
     fn model_changed_roundtrips_json() {
         // A ModelChanged event must serialize as
-        // `{"kind":"model_changed","model":"..."}` and round-trip back, so the
-        // frontend can update the per-agent model label immediately after a
-        // provider swap without a list_agents poll.
+        // `{"kind":"model_changed","model":"..."}`, so the frontend can update
+        // the per-agent model label immediately after a provider swap without
+        // a list_agents poll.
         //
         // The `provider` field (the serving endpoint's name — the frontend
         // needs it to disambiguate a model id listed under two endpoints,
@@ -1987,6 +1993,10 @@ mod tests {
         // the key still deserializes to `None` (`#[serde(default)]`). The
         // `reasoning_effort` field (the DISPLAY-space effective effort of the
         // model now serving, backlog 51dab4da) follows the same shape.
+        //
+        // Exact `to_value` comparisons, not `contains` substrings: a renamed
+        // or dropped field fails here, and the event-model-changed fixture
+        // pins the None-effort wire sample (plan 35da667e C6).
         let event = AgentEvent::ModelChanged {
             model: "gpt-5".into(),
             provider: Some("openai".into()),
@@ -1994,47 +2004,46 @@ mod tests {
         };
         let SerializedEvent {
             event: serial,
-            approval_sender: sender,
-            ..
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
         } = event.into_serializable();
-        assert!(sender.is_none(), "model_changed has no oneshot");
-        let json = serde_json::to_string(&serial).unwrap();
-        assert!(json.contains("\"kind\":\"model_changed\""));
-        assert!(json.contains("\"model\":\"gpt-5\""));
-        assert!(json.contains("\"provider\":\"openai\""));
-        assert!(json.contains("\"reasoning_effort\":\"low\""));
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-        match back {
-            SerializableAgentEvent::ModelChanged {
-                model,
-                provider,
-                reasoning_effort,
-            } => {
-                assert_eq!(model, "gpt-5");
-                assert_eq!(provider.as_deref(), Some("openai"));
-                assert_eq!(reasoning_effort.as_deref(), Some("low"));
-            }
-            _ => panic!("expected ModelChanged"),
-        }
+        assert!(
+            approval_sender.is_none()
+                && question_sender.is_none()
+                && host_tool_sender.is_none()
+                && policy_hook_sender.is_none(),
+            "model_changed has no responder"
+        );
+        assert_eq!(
+            serde_json::to_value(&serial).unwrap(),
+            serde_json::json!({
+                "kind": "model_changed",
+                "model": "gpt-5",
+                "provider": "openai",
+                "reasoning_effort": "low",
+            })
+        );
 
-        // None provider/effort: the keys are absent from the JSON, and absent
-        // deserializes back to None.
+        // None provider/effort: the keys are absent from the JSON, and an
+        // old-shape frame (written before the fields existed) decodes with
+        // both as None.
         let event = AgentEvent::ModelChanged {
             model: "mock".into(),
             provider: None,
             reasoning_effort: None,
         };
         let SerializedEvent { event: serial, .. } = event.into_serializable();
-        let json = serde_json::to_string(&serial).unwrap();
-        assert!(
-            !json.contains("\"provider\""),
-            "None provider must be skipped: {json}"
+        assert_eq!(
+            serde_json::to_value(&serial).unwrap(),
+            serde_json::json!({ "kind": "model_changed", "model": "mock" })
         );
-        assert!(
-            !json.contains("\"reasoning_effort\""),
-            "None effort must be skipped: {json}"
-        );
-        let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
+        let back: SerializableAgentEvent = serde_json::from_value(serde_json::json!({
+            "kind": "model_changed",
+            "model": "mock",
+        }))
+        .unwrap();
         match back {
             SerializableAgentEvent::ModelChanged {
                 model,

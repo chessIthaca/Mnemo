@@ -151,12 +151,51 @@ struct CommandOutcome {
     /// The command exited 0 but the pump's counting rule rejected it (it
     /// changed the checkout's files), so it is recorded as failed.
     changed_files: bool,
+    /// The command was not run: the change is documentation-only. It is
+    /// recorded as passed, with [`SKIPPED_DOCS_ONLY`] as its detail.
+    skipped: bool,
+}
+
+/// The detail of a command skipped for a documentation-only change.
+const SKIPPED_DOCS_ONLY: &str = "skipped: documentation-only change (no code changed)";
+
+/// The report of a documentation-only change: every command passed, none run.
+fn skipped_report(commands: &[String]) -> RunReport {
+    RunReport {
+        outcomes: commands
+            .iter()
+            .map(|command| CommandOutcome {
+                command: command.clone(),
+                passed: true,
+                headline: SKIPPED_DOCS_ONLY.to_string(),
+                failing: String::new(),
+                changed_files: false,
+                skipped: true,
+            })
+            .collect(),
+        missing: Vec::new(),
+    }
+}
+
+/// Whether the worker diff at `tip` changes Markdown files only, so the checks
+/// are skipped. The base is the merge-base of the lead HEAD and `tip`, the one
+/// the review lane uses. Any git error means "not docs-only": the checks run.
+async fn docs_only_worker_change(root: &Path, tip: &str) -> bool {
+    let Ok(base) = phase3::git_value(root, &["merge-base", "HEAD", tip]).await else {
+        return false;
+    };
+    phase3::docs_only_change(root, base.trim(), tip)
+        .await
+        .unwrap_or(false)
 }
 
 impl CommandOutcome {
     /// The check detail: `run by Mnemo:`, the exit code and run time, then the
     /// failing lines.
     fn detail(&self) -> String {
+        if self.skipped {
+            return SKIPPED_DOCS_ONLY.to_string();
+        }
         let mut detail = format!("run by Mnemo: {}", self.headline);
         if self.changed_files {
             detail.push_str(CHANGED_FILES);
@@ -502,6 +541,7 @@ fn build_report_at(
             headline,
             failing: if is_counted { String::new() } else { failing },
             changed_files: exit == Some(0) && !is_counted,
+            skipped: false,
         });
     }
     let missing = commands
@@ -568,6 +608,11 @@ impl CheckCtx {
             text.push('\n');
         }
         text.push_str(&format!("{subject}: {passed} passed, {failed} failed.\n"));
+        if outcomes.iter().any(|outcome| outcome.skipped) {
+            text.push_str(
+                "The checks were SKIPPED, not run: the change is documentation-only (it changes Markdown files only), so each command is recorded as passed without running.\n",
+            );
+        }
         for outcome in outcomes {
             text.push_str(&outcome.notice_block());
             text.push('\n');
@@ -598,7 +643,11 @@ impl CheckCtx {
             panic!("injected check run panic");
         }
         let header = format!("worker_id={worker_id}");
-        let outcomes = run_all(&worktree, &commands, &self.config_dir, false).await;
+        let outcomes = if docs_only_worker_change(&self.workspace_root, &tip).await {
+            Ok(skipped_report(&commands))
+        } else {
+            run_all(&worktree, &commands, &self.config_dir, false).await
+        };
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
@@ -677,13 +726,58 @@ impl CheckCtx {
         }
         let header = format!("worker_id={worker_id}");
         let host = remote.node_name.clone();
-        let text = match self.remote.run_checks(&remote, &commands, &tip).await {
+        let docs_only = self.remote_docs_only(worker_id, &tip).await;
+        let text = if docs_only {
+            self.record_remote(worker_id, &header, &host, &tip, &skipped_report(&commands))
+                .await
+        } else {
+            self.run_remote_checks(worker_id, &remote, &tip, &commands, &header, &host)
+                .await
+        };
+        // The claim goes before the notice, so the lead's next call is not
+        // refused for a run that already ended.
+        drop(guard);
+        self.notice(format!("checks:{worker_id}:{}", now_key()), text);
+    }
+
+    /// Whether a remote worker's tip changes Markdown files only. The hub reads
+    /// the diff from its shadow checkout; a shadow not on `tip` means "not
+    /// docs-only" and the node runs the checks.
+    async fn remote_docs_only(&self, worker_id: &str, tip: &str) -> bool {
+        let record = {
+            let records = self.records.lock().await;
+            records.iter().find(|worker| worker.id == worker_id).cloned()
+        };
+        let Some(record) = record else {
+            return false;
+        };
+        // The start of the run synced the shadow onto the node's tip; anything
+        // else (a stale shadow) is not a diff the hub can read.
+        match phase3::tip(&record.worktree).await {
+            Ok(shadow) if shadow == tip => {
+                docs_only_worker_change(&self.workspace_root, tip).await
+            }
+            _ => false,
+        }
+    }
+
+    /// Run the commands on the node and record what they measured.
+    async fn run_remote_checks(
+        &self,
+        worker_id: &str,
+        remote: &RemoteCheckout,
+        tip: &str,
+        commands: &[String],
+        header: &str,
+        host: &str,
+    ) -> String {
+        match self.remote.run_checks(remote, commands, tip).await {
             Err(error) => format!(
                 "{header}\nMnemo could not run the checks for {worker_id} on host {host}: {error}"
             ),
             Ok(answer) => match build_report_at(
                 &CheckoutRoot::Remote(&remote.path),
-                &commands,
+                commands,
                 &json!({}),
                 &answer.result,
             ) {
@@ -696,7 +790,7 @@ impl CheckCtx {
                     // test does not.
                     self.remote.note_check(
                         &remote.node_id,
-                        &checks_hash(&commands),
+                        &checks_hash(commands),
                         report.outcomes.iter().any(|outcome| outcome.passed),
                         environmental_reason(&answer.result, &report),
                     );
@@ -707,91 +801,101 @@ impl CheckCtx {
                             short(&answer.tip_after)
                         )
                     } else {
-                        let recorder = CheckRecorder::new(
-                            &self.records,
-                            &self.usage,
-                            &self.save_lock,
-                            &self.persistence,
-                        );
-                        let mut problem = None;
-                        for outcome in &report.outcomes {
-                            let check = WorkerCheck {
-                                name: outcome.command.clone(),
-                                status: if outcome.passed { "passed" } else { "failed" }.to_string(),
-                                detail: Some(outcome.detail()),
-                                tip: tip.clone(),
-                            };
-                            if let Err(error) = recorder.record_at_tip(worker_id, check).await {
-                                problem = Some(error);
-                                break;
-                            }
-                        }
-                        if problem.is_none() {
-                            problem = save_workers(
-                                &self.records,
-                                &self.usage,
-                                &self.save_lock,
-                                &self.persistence,
-                            )
-                            .await
-                            .err();
-                        }
-                        // The shadow must hold the tip those checks measured:
-                        // review, diff and merge read it, not the node.
-                        let record = {
-                            let records = self.records.lock().await;
-                            records
-                                .iter()
-                                .find(|worker| worker.id == worker_id)
-                                .cloned()
-                        };
-                        if let Some(record) = record {
-                            match self.remote.sync_shadow(&record, true).await {
-                                Ok(_) => {
-                                    // Persist the tip the shadow now holds: the
-                                    // offline message and the next sync read it.
-                                    if let Err(error) = save_workers(
-                                        &self.records,
-                                        &self.usage,
-                                        &self.save_lock,
-                                        &self.persistence,
-                                    )
-                                    .await
-                                    {
-                                        eprintln!(
-                                            "team: could not save the synced tip of {worker_id}: {error}"
-                                        );
-                                    }
-                                }
-                                Err(error) => eprintln!(
-                                    "team: could not sync the shadow of {worker_id} onto the tip its checks measured: {error}"
-                                ),
-                            }
-                        }
-                        let next = match (&problem, report.all_passed()) {
-                            (Some(error), _) => {
-                                format!("The results could not be recorded: {error}")
-                            }
-                            (None, true) => "Merge it with team_merge.".to_string(),
-                            (None, false) => "Route the failures with team_route_fix.".to_string(),
-                        };
-                        Self::notice_text(
-                            Some(&header),
-                            &format!(
-                                "Mnemo ran the checks for {worker_id} at {} on host {host}",
-                                short(&tip)
-                            ),
-                            &report,
-                            &next,
-                        )
+                        self.record_remote(worker_id, header, host, tip, &report).await
                     }
                 }
             },
+        }
+    }
+
+    /// Record `report` at `tip` for a remote worker, sync the hub shadow onto
+    /// that tip and build the notice. Shared by the real run and the
+    /// documentation-only skip.
+    async fn record_remote(
+        &self,
+        worker_id: &str,
+        header: &str,
+        host: &str,
+        tip: &str,
+        report: &RunReport,
+    ) -> String {
+        let recorder = CheckRecorder::new(
+            &self.records,
+            &self.usage,
+            &self.save_lock,
+            &self.persistence,
+        );
+        let mut problem = None;
+        for outcome in &report.outcomes {
+            let check = WorkerCheck {
+                name: outcome.command.clone(),
+                status: if outcome.passed { "passed" } else { "failed" }.to_string(),
+                detail: Some(outcome.detail()),
+                tip: tip.to_string(),
+            };
+            if let Err(error) = recorder.record_at_tip(worker_id, check).await {
+                problem = Some(error);
+                break;
+            }
+        }
+        if problem.is_none() {
+            problem = save_workers(
+                &self.records,
+                &self.usage,
+                &self.save_lock,
+                &self.persistence,
+            )
+            .await
+            .err();
+        }
+        // The shadow must hold the tip those checks measured:
+        // review, diff and merge read it, not the node.
+        let record = {
+            let records = self.records.lock().await;
+            records
+                .iter()
+                .find(|worker| worker.id == worker_id)
+                .cloned()
         };
-        // The claim goes before the notice, so the lead's next call is not
-        // refused for a run that already ended.
-        drop(guard);
-        self.notice(format!("checks:{worker_id}:{}", now_key()), text);
+        if let Some(record) = record {
+            match self.remote.sync_shadow(&record, true).await {
+                Ok(_) => {
+                    // Persist the tip the shadow now holds: the
+                    // offline message and the next sync read it.
+                    if let Err(error) = save_workers(
+                        &self.records,
+                        &self.usage,
+                        &self.save_lock,
+                        &self.persistence,
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "team: could not save the synced tip of {worker_id}: {error}"
+                        );
+                    }
+                }
+                Err(error) => eprintln!(
+                    "team: could not sync the shadow of {worker_id} onto the tip its checks measured: {error}"
+                ),
+            }
+        }
+        let next = match (&problem, report.all_passed()) {
+            (Some(error), _) => {
+                format!("The results could not be recorded: {error}")
+            }
+            (None, true) => "Merge it with team_merge.".to_string(),
+            (None, false) => "Route the failures with team_route_fix.".to_string(),
+        };
+        Self::notice_text(
+            Some(header),
+            &format!(
+                "Mnemo ran the checks for {worker_id} at {} on host {host}",
+                short(tip)
+            ),
+            report,
+            &next,
+        )
     }
 
     /// The same run in the lead checkout; nothing is recorded.

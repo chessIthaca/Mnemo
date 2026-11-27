@@ -219,6 +219,120 @@ fn lane_test_file(rel: &str) -> bool {
     })
 }
 
+/// How a changed path is classified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// A test file ([`lane_test_file`]).
+    Test,
+    /// A Markdown file that is not a test file.
+    Doc,
+    /// Anything else.
+    Other,
+}
+
+/// One file of a `git diff --numstat base tip`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedPath {
+    /// The path after the change, with `/` separators as Git prints them.
+    pub path: String,
+    /// For a rename or copy, the path before it.
+    pub old_path: Option<String>,
+    /// The classification of `path`.
+    pub kind: ChangeKind,
+    /// Whether Git reports the file as binary (`-` counts).
+    pub binary: bool,
+    /// Added plus deleted lines; 0 for a binary file.
+    pub lines: u64,
+}
+
+impl ChangedPath {
+    /// Whether the change touches Markdown files only: the path, and for a
+    /// rename the old path too, end in `.md` (case-insensitive), and the file
+    /// is not binary.
+    pub fn is_markdown_only(&self) -> bool {
+        let markdown = |path: &str| path.to_ascii_lowercase().ends_with(".md");
+        !self.binary && markdown(&self.path) && self.old_path.as_deref().is_none_or(markdown)
+    }
+}
+
+/// Split a numstat rename path (`a => b` or `dir/{a => b}/x`) into the old and
+/// new path; `None` for a plain path.
+fn split_rename(path: &str) -> Option<(String, String)> {
+    if !path.contains(" => ") {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (path.find('{'), path.rfind('}')) {
+        if open < close {
+            let (prefix, suffix) = (&path[..open], &path[close + 1..]);
+            let (old, new) = path[open + 1..close].split_once(" => ")?;
+            let join = |middle: &str| format!("{prefix}{middle}{suffix}").replace("//", "/");
+            return Some((join(old), join(new)));
+        }
+    }
+    let (old, new) = path.split_once(" => ")?;
+    Some((old.to_string(), new.to_string()))
+}
+
+/// Parse `git diff --numstat` output into the changed paths.
+fn parse_changed_paths(numstat: &str) -> Vec<ChangedPath> {
+    let mut changes = Vec::new();
+    for line in numstat.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut columns = line.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(raw)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            continue;
+        };
+        let (path, old_path) = match split_rename(raw) {
+            Some((old, new)) => (new, Some(old)),
+            None => (raw.to_string(), None),
+        };
+        let lower = path.to_ascii_lowercase();
+        let kind = if lane_test_file(&lower) {
+            ChangeKind::Test
+        } else if lower.ends_with(".md") {
+            ChangeKind::Doc
+        } else {
+            ChangeKind::Other
+        };
+        // `--numstat` prints `-` for binary files.
+        let (binary, lines) = match (added.parse::<u64>(), deleted.parse::<u64>()) {
+            (Ok(added), Ok(deleted)) => (false, added.saturating_add(deleted)),
+            _ => (true, 0),
+        };
+        changes.push(ChangedPath {
+            path,
+            old_path,
+            kind,
+            binary,
+            lines,
+        });
+    }
+    changes
+}
+
+/// The files `git diff --numstat base tip` reports in the repository at
+/// `root`, each classified. Shared by the review lane and the check skips.
+pub async fn changed_paths(
+    root: &Path,
+    base: &str,
+    tip: &str,
+) -> Result<Vec<ChangedPath>, String> {
+    let numstat = git_value(root, &["diff", "--numstat", base, tip]).await?;
+    Ok(parse_changed_paths(&numstat))
+}
+
+/// Whether the diff `base..tip` changes Markdown files only: at least one
+/// file, every path (and rename source) ends in `.md`, none is binary. An
+/// empty diff is not documentation-only.
+pub async fn docs_only_change(root: &Path, base: &str, tip: &str) -> Result<bool, String> {
+    let changes = changed_paths(root, base, tip).await?;
+    Ok(!changes.is_empty() && changes.iter().all(ChangedPath::is_markdown_only))
+}
+
 /// Decide the review lane for the diff `base..tip` in the repository at
 /// `root`: light when the review risk is not `high` and every changed file
 /// is a test or documentation file, or the diff carries at most 60 changed
@@ -235,36 +349,25 @@ pub async fn review_lane(
             reason: "high-risk work is never light".to_string(),
         });
     }
-    let numstat = git_value(root, &["diff", "--numstat", base, tip]).await?;
+    let changes = changed_paths(root, base, tip).await?;
     let mut files = 0u64;
     let mut test_files = 0u64;
     let mut doc_files = 0u64;
     let mut non_test_files = 0u64;
     let mut binary_files = 0u64;
     let mut changed_lines = 0u64;
-    for line in numstat.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut columns = line.splitn(3, '\t');
-        let (Some(added), Some(deleted), Some(path)) =
-            (columns.next(), columns.next(), columns.next())
-        else {
-            continue;
-        };
+    for change in &changes {
         files += 1;
-        let lower = path.to_ascii_lowercase();
-        if lane_test_file(&lower) {
-            test_files += 1;
-        } else if lower.ends_with(".md") {
-            doc_files += 1;
-        } else {
-            non_test_files += 1;
+        match change.kind {
+            ChangeKind::Test => test_files += 1,
+            ChangeKind::Doc => doc_files += 1,
+            ChangeKind::Other => non_test_files += 1,
         }
-        match (added.parse::<u64>(), deleted.parse::<u64>()) {
-            (Ok(added), Ok(deleted)) => changed_lines += added.saturating_add(deleted),
-            // `--numstat` prints `-` for binary files: they are never light.
-            _ => binary_files += 1,
+        // A binary file is never light.
+        if change.binary {
+            binary_files += 1;
+        } else {
+            changed_lines += change.lines;
         }
     }
     if files == 0 {
@@ -829,6 +932,27 @@ fn derived_finding_id(file: &str, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renames, binaries and non-Markdown files all keep a diff from being
+    /// Markdown-only; plain and case-insensitive `.md` paths are.
+    #[test]
+    fn markdown_only_classification_reads_renames_and_binaries() {
+        let only = |numstat: &str| {
+            let changes = parse_changed_paths(numstat);
+            !changes.is_empty() && changes.iter().all(ChangedPath::is_markdown_only)
+        };
+        assert!(only("1\t2\tREADME.md\n0\t3\tdocs/Notes.MD\n"));
+        assert!(only("0\t0\tdocs/{a.md => b.md}\n"));
+        assert!(!only("0\t0\tdocs/{a.md => b.rs}\n"));
+        assert!(!only("0\t0\tsrc/{a.rs => b.md}\n"));
+        assert!(!only("0\t0\ta.rs => b.md\n"));
+        assert!(!only("-\t-\timg.md\n"));
+        assert!(!only("1\t0\tREADME.md\n1\t0\tsrc/a.rs\n"));
+        assert!(!only(""));
+        let moved = parse_changed_paths("0\t0\t{old => new}/x.md\n");
+        assert_eq!(moved[0].path, "new/x.md");
+        assert_eq!(moved[0].old_path.as_deref(), Some("old/x.md"));
+    }
 
     #[test]
     fn parse_findings_normalizes_aliases_and_defaults() {

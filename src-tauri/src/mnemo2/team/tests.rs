@@ -23334,3 +23334,108 @@ async fn team_status_hides_host_offline_for_finished_workers() {
     );
     team.shutdown().await;
 }
+
+/// A team with one pool worker whose single commit writes `files`, and a
+/// `.coding/checks.toml` whose only command is a program that does not exist: a
+/// run of it fails, a skip never runs it.
+async fn docs_skip_fixture(
+    id: &str,
+    files: &[(&str, &str)],
+) -> (tempfile::TempDir, tempfile::TempDir, Arc<TeamRuntime>, String) {
+    let root = tempfile::tempdir().expect("workspace");
+    let state = tempfile::tempdir().expect("state");
+    init_git(root.path());
+    std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+    std::fs::write(
+        root.path().join(".coding/checks.toml"),
+        "commands = [\"mnemo-no-such-tool --version\"]\n",
+    )
+    .expect("checks.toml");
+    let team = Arc::new(open_test_team(root.path(), state.path(), Vec::new()).await);
+    let worker = provision_pool_worker(&team, id).await;
+    if !files.is_empty() {
+        for (rel, contents) in files {
+            let path = worker.worktree.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("change parent");
+            }
+            std::fs::write(&path, contents).expect("worker change");
+            run_git(&worker.worktree, &["add", rel]);
+        }
+        run_git(&worker.worktree, &["commit", "-m", "worker change"]);
+    }
+    team.update_worker(&worker.id, |current| {
+        current.status = WorkerStatus::Completed;
+    })
+    .await;
+    (root, state, team, worker.id)
+}
+
+/// Start the worker's check run and return its notice, recorded checks and tip.
+async fn run_worker_checks_for_test(
+    team: &TeamRuntime,
+    worker_id: &str,
+) -> (String, Vec<WorkerCheck>, String) {
+    let mut notices = team.signals.subscribe();
+    team.run_checks_tool(Some(worker_id))
+        .await
+        .expect("start the check run");
+    let notice = next_notice(&mut notices, &format!("worker_id={worker_id}")).await;
+    let record = team.worker(worker_id).await.expect("worker");
+    let tip = phase3::tip(&record.worktree).await.expect("worker tip");
+    (notice, record.checks, tip)
+}
+
+/// A worker whose diff changes Markdown files only records every command as
+/// passed without running it: the command here would fail if it ran.
+#[tokio::test]
+async fn a_docs_only_worker_records_skipped_checks_without_running_them() {
+    let (_root, _state, team, id) = docs_skip_fixture(
+        "docsSkip01",
+        &[("README.md", "changed\n"), ("docs/NOTES.MD", "new\n")],
+    )
+    .await;
+    let (notice, checks, tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].name, "mnemo-no-such-tool --version");
+    assert_eq!(checks[0].status, "passed", "{checks:?}");
+    assert_eq!(
+        checks[0].detail.as_deref(),
+        Some("skipped: documentation-only change (no code changed)")
+    );
+    assert_eq!(checks[0].tip, tip, "recorded at the worker tip");
+    assert!(notice.contains("SKIPPED"), "{notice}");
+    assert!(notice.contains("documentation-only"), "{notice}");
+    assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+    team.shutdown().await;
+}
+
+/// One code file among Markdown changes runs every command.
+#[tokio::test]
+async fn a_worker_with_one_code_file_runs_every_check() {
+    let (_root, _state, team, id) = docs_skip_fixture(
+        "docsSkip02",
+        &[("README.md", "changed\n"), ("src/lib.rs", "fn a() {}\n")],
+    )
+    .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
+    assert!(
+        !checks[0].detail.as_deref().unwrap_or("").contains("skipped"),
+        "{checks:?}"
+    );
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A worker with no change since the diff base is not documentation-only.
+#[tokio::test]
+async fn an_empty_diff_runs_the_checks() {
+    let (_root, _state, team, id) = docs_skip_fixture("docsSkip03", &[]).await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}

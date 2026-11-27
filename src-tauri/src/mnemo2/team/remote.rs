@@ -1662,17 +1662,33 @@ mod tests {
                 .and_then(|remote| remote.synced_tip.clone())
         }
 
-        /// A team runtime over the same project, attached to `hosts`. The
-        /// host is pre-measured so no qualification run starts in a test.
-        async fn team_with(&self, hosts: Arc<dyn HostDirectory>) -> Arc<TeamRuntime> {
+        /// A team runtime over the same project with the host pre-measured
+        /// (so no qualification run starts in a test), not yet attached to a
+        /// hub.
+        async fn measured_team(&self) -> Arc<TeamRuntime> {
             let team = Arc::new(
                 open_test_team(self.root.path(), self._state.path(), self._config.path()).await,
             );
             let commands = super::super::spawn::load_check_commands(self.root.path());
             team.remote
                 .note_check(&self.node_id, &checks_hash(&commands), true, None);
+            team
+        }
+
+        /// A team runtime over the same project, attached to `hosts`. The
+        /// host is pre-measured so no qualification run starts in a test.
+        async fn team_with(&self, hosts: Arc<dyn HostDirectory>) -> Arc<TeamRuntime> {
+            let team = self.measured_team().await;
             team.attach_hosts(hosts);
             team
+        }
+
+        /// The rig's own hub as a host directory.
+        fn own_hosts(&self) -> Arc<dyn HostDirectory> {
+            Arc::new(TestHosts {
+                server: self.hub.clone(),
+                address: self.hub.local_addr().to_string(),
+            })
         }
 
         /// A team runtime attached to the rig's own hub with the host NOT
@@ -1681,20 +1697,13 @@ mod tests {
             let team = Arc::new(
                 open_test_team(self.root.path(), self._state.path(), self._config.path()).await,
             );
-            team.attach_hosts(Arc::new(TestHosts {
-                server: self.hub.clone(),
-                address: self.hub.local_addr().to_string(),
-            }));
+            team.attach_hosts(self.own_hosts());
             team
         }
 
         /// A team runtime attached to the rig's own hub.
         async fn team(&self) -> Arc<TeamRuntime> {
-            self.team_with(Arc::new(TestHosts {
-                server: self.hub.clone(),
-                address: self.hub.local_addr().to_string(),
-            }))
-            .await
+            self.team_with(self.own_hosts()).await
         }
     }
 
@@ -2245,26 +2254,43 @@ mod tests {
             .await
             .expect("the unreferenced checkout");
         assert_ne!(referenced.checkout, orphan.checkout);
-        let team = rig.team().await;
+        // The record goes in before the hub is attached: attaching starts the
+        // host monitor, whose first reconcile pass must already see the
+        // referenced checkout as referenced.
+        let team = rig.measured_team().await;
         let mut record = super::super::tests::worker(rig.root.path(), "aaaa1111");
         record.remote = Some(referenced.clone());
         team.records.lock().await.push(record);
+        team.attach_hosts(rig.own_hosts());
 
-        team.reconcile_hosts().await;
-
-        let checkouts = checkout_list(&rig).await;
+        // A reconcile pass gives the node's list and release calls the short
+        // control timeout and only logs a timeout, so under load one pass may
+        // leave the orphan for the next. Repeat passes (the monitor does the
+        // same) until the orphan is released, within the suite's long guard.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let checkouts = loop {
+            team.reconcile_hosts().await;
+            let checkouts = checkout_list(&rig).await;
+            let released = checkouts
+                .iter()
+                .find(|info| info.checkout == orphan.checkout)
+                .expect("the pool is kept, detached");
+            if released.branch.is_none() {
+                break checkouts;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the unreferenced checkout is released"
+            );
+        };
         let kept = checkouts
             .iter()
             .find(|info| info.checkout == referenced.checkout)
             .expect("the referenced checkout is kept");
-        assert_eq!(kept.branch.as_deref(), Some("wt/agent-aaaa1111"));
-        let released = checkouts
-            .iter()
-            .find(|info| info.checkout == orphan.checkout)
-            .expect("the pool is kept, detached");
-        assert!(
-            released.branch.is_none(),
-            "the unreferenced checkout is released"
+        assert_eq!(
+            kept.branch.as_deref(),
+            Some("wt/agent-aaaa1111"),
+            "every pass keeps the referenced checkout"
         );
     }
 

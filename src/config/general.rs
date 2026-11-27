@@ -1331,19 +1331,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_section_defaults_when_absent() {
-        // Back-compat: a config.toml without a [memory] section loads with
-        // the compiled-in defaults (2026-11-11: a 20-day half-life, cap 10).
+    fn defaults_are_the_documented_back_compat_values() {
+        // One test for the defaults with MIGRATION meaning: a config.toml that
+        // never heard of the feature must keep behaving as it did before the
+        // feature existed. Numeric tuning knobs (memory decay/caps/budgets,
+        // trace caps, heavy-command slots) are deliberately NOT pinned here —
+        // the clamp and persistence tests prove their behaviour, and pinning
+        // them made one tuning change break several tests at once.
         let cfg: GeneralConfig = toml::from_str("").unwrap();
-        let m = &cfg.memory;
-        assert_eq!(m.decay_half_life_days, 20.0);
-        assert_eq!(m.per_query_cap, 50);
-        assert_eq!(m.derived_per_class_cap, 10);
-        assert_eq!(m.plan_budget, 400);
-        assert_eq!(m.bug_budget, 600);
-        assert_eq!(m.spec_budget, 500);
-        assert_eq!(m.decision_budget, 300);
-        assert_eq!(m.review_budget, 500);
+        // Laya is opt-in only: nothing calls the classifier from a config that
+        // never mentioned it.
+        assert!(!cfg.general.laya.enabled, "laya defaults off");
+        assert!(
+            !cfg.general.laya.auto_type_memories,
+            "laya auto-typing is a separate opt-in and defaults off"
+        );
+        assert!(
+            !cfg.general.laya.failure_triage,
+            "laya failure triage is a separate opt-in and defaults off"
+        );
+        // No vision endpoint pinned: the Settings → Vision picker stays
+        // unconfigured until the user picks one.
+        assert!(
+            cfg.general.vision_model.is_none(),
+            "vision_model should default to None"
+        );
+        // Semantic recall is the out-of-box behavior: an ABSENT key in an
+        // existing config.toml resolves to the bundled model, so users upgrade
+        // without touching the file.
+        assert_eq!(
+            cfg.general.bundled_embedding_model.as_deref(),
+            Some("all-MiniLM-L6-v2"),
+            "an absent bundled_embedding_model must resolve to the bundled MiniLM"
+        );
+        // No embedding endpoint pinned either: the bundled model is the default.
+        assert!(
+            cfg.general.embedding_model.is_none(),
+            "embedding_model should default to None"
+        );
     }
 
     #[test]
@@ -1511,15 +1536,6 @@ model = "qwen-vl"
     }
 
     #[test]
-    fn vision_model_defaults_none() {
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(
-            cfg.general.vision_model.is_none(),
-            "vision_model should default to None"
-        );
-    }
-
-    #[test]
     fn embedding_model_parsed() {
         let text = r#"
 [general]
@@ -1545,27 +1561,6 @@ model = "nomic-embed-text"
     }
 
     #[test]
-    fn embedding_model_defaults_none() {
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(
-            cfg.general.embedding_model.is_none(),
-            "embedding_model should default to None"
-        );
-    }
-
-    #[test]
-    fn bundled_embedding_model_defaults_to_minilm() {
-        // Semantic recall is the out-of-box behavior: an ABSENT key in an
-        // existing config.toml resolves to the default bundled model, so
-        // users upgrade without touching the file.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert_eq!(
-            cfg.general.bundled_embedding_model.as_deref(),
-            Some("all-MiniLM-L6-v2")
-        );
-    }
-
-    #[test]
     fn bundled_embedding_model_hash_sentinel_round_trips() {
         // "hash" is the explicit keyword-only opt-out — it must survive a
         // parse + re-serialize cycle verbatim (not silently become the
@@ -1582,54 +1577,6 @@ bundled_embedding_model = "hash"
             cfg2.general.bundled_embedding_model.as_deref(),
             Some("hash")
         );
-    }
-
-    #[test]
-    fn bundled_embedding_model_round_trips() {
-        let text = r#"
-[general]
-default_provider = "openai"
-default_model = "gpt-4o"
-safety = "autonomous"
-bundled_embedding_model = "all-MiniLM-L6-v2"
-"#;
-        let cfg: GeneralConfig = toml::from_str(text).unwrap();
-        assert_eq!(
-            cfg.general.bundled_embedding_model.as_deref(),
-            Some("all-MiniLM-L6-v2")
-        );
-        // Re-serialize + re-parse.
-        let back = toml::to_string(&cfg).unwrap();
-        let cfg2: GeneralConfig = toml::from_str(&back).unwrap();
-        assert_eq!(
-            cfg2.general.bundled_embedding_model.as_deref(),
-            Some("all-MiniLM-L6-v2")
-        );
-    }
-
-    #[test]
-    fn laya_defaults_to_disabled() {
-        // Opt-in only: an absent [general.laya] section (fresh config and
-        // existing configs alike) means the classifier is disabled — zero
-        // behavior change.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(!cfg.general.laya.enabled);
-        assert!(!cfg.general.laya.auto_type_memories);
-        assert!(!cfg.general.laya.failure_triage);
-    }
-
-    #[test]
-    fn laya_round_trips() {
-        let text = r#"
-[general.laya]
-enabled = true
-"#;
-        let cfg: GeneralConfig = toml::from_str(text).unwrap();
-        assert!(cfg.general.laya.enabled);
-        // Re-serialize + re-parse.
-        let back = toml::to_string(&cfg).unwrap();
-        let cfg2: GeneralConfig = toml::from_str(&back).unwrap();
-        assert!(cfg2.general.laya.enabled);
     }
 
     #[test]
@@ -1652,6 +1599,21 @@ enabled = true
         assert!(text.contains("general.laya"));
         let back: GeneralConfig = toml::from_str(&text).unwrap();
         assert!(back.general.laya.enabled);
+
+        // A section touched ONLY by the auto-typing flag must be written too
+        // (otherwise the opt-in is silently lost across a restart), and the
+        // untouched defaults leave no trace of either flag.
+        let only_flag = LayaConfig {
+            auto_type_memories: true,
+            ..Default::default()
+        };
+        assert!(!only_flag.is_default(), "the flag alone counts as touched");
+        let text = toml::to_string(&only_flag).unwrap();
+        assert!(text.contains("auto_type_memories"));
+        let back: LayaConfig = toml::from_str(&text).unwrap();
+        assert!(back.auto_type_memories);
+        let untouched = toml::to_string(&LayaConfig::default()).unwrap();
+        assert!(!untouched.contains("auto_type"));
     }
 
     #[test]
@@ -1860,40 +1822,6 @@ auto_type_memories = true
     }
 
     #[test]
-    fn laya_auto_typing_defaults_off_and_round_trips() {
-        // Absent section ⇒ off (zero behavior change); the flag round-trips
-        // with the section; false never leaves a serialized trace; the flag
-        // alone counts as "touched" so the section gets written.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(!cfg.general.laya.auto_type_memories);
-
-        let text = r#"
-[general.laya]
-enabled = true
-auto_type_memories = true
-"#;
-        let cfg: GeneralConfig = toml::from_str(text).unwrap();
-        assert!(cfg.general.laya.auto_type_memories);
-        let back = toml::to_string(&cfg).unwrap();
-        let cfg2: GeneralConfig = toml::from_str(&back).unwrap();
-        assert!(cfg2.general.laya.auto_type_memories);
-
-        let untouched = LayaConfig::default();
-        assert!(untouched.is_default());
-        assert!(!toml::to_string(&untouched).unwrap().contains("auto_type"));
-        let only_flag = LayaConfig {
-            auto_type_memories: true,
-            ..Default::default()
-        };
-        assert!(!only_flag.is_default());
-        let only_recall = OptimizerConfig {
-            recall_delta: false,
-            ..Default::default()
-        };
-        assert!(!only_recall.is_default());
-    }
-
-    #[test]
     fn optimizer_levers_default_on_and_round_trip() {
         // Absent section ⇒ every lever ON (saving tokens is the default); the
         // untouched section serializes away; explicit opt-outs + knobs
@@ -2064,28 +1992,6 @@ failure_triage_knn = true
     }
 
     #[test]
-    fn embedding_model_round_trips() {
-        let cfg = GeneralConfig {
-            general: GeneralSection {
-                embedding_model: Some(EmbeddingModel {
-                    endpoint: "ollama-local".into(),
-                    model: "nomic-embed-text".into(),
-                }),
-                ..GeneralSection::default()
-            },
-            ..GeneralConfig::default()
-        };
-        let text = toml::to_string(&cfg).unwrap();
-        let back: GeneralConfig = toml::from_str(&text).unwrap();
-        let em = back
-            .general
-            .embedding_model
-            .expect("embedding_model should round-trip");
-        assert_eq!(em.endpoint, "ollama-local");
-        assert_eq!(em.model, "nomic-embed-text");
-    }
-
-    #[test]
     fn removed_run_all_strict_success_key_is_tolerated() {
         // The opt-in run_all_strict_success flag was removed 2026-08-20: the
         // plan-loop gate (workflow must reach Complete before an item can be
@@ -2176,11 +2082,26 @@ sound_stopped_errors = false
                     model: "nomic-embed-text".into(),
                 }),
                 bundled_embedding_model: None,
-                laya: LayaConfig::default(),
-                routing: RoutingConfig::default(),
-                verify: VerifyConfig::default(),
+                laya: LayaConfig {
+                    enabled: true,
+                    auto_type_memories: true,
+                    ..Default::default()
+                },
+                routing: RoutingConfig {
+                    threshold: 0.9,
+                    first_prompt_min_confidence: Some(0.7),
+                    enforce: true,
+                },
+                verify: VerifyConfig {
+                    enabled: true,
+                    test_command: "cargo test -q".into(),
+                    timeout_secs: 120,
+                },
                 budget: BudgetConfig::default(),
-                optimizer: OptimizerConfig::default(),
+                optimizer: OptimizerConfig {
+                    archive_min_chars: 2_000,
+                    ..Default::default()
+                },
                 machine: MachineConfig::default(),
                 codegraph: true,
             },
@@ -2195,17 +2116,33 @@ sound_stopped_errors = false
                 sound_input_needed: true,
                 sound_stopped_errors: false,
             },
-            models: ModelsConfig::default(),
+            models: ModelsConfig {
+                planning: Some(ModelRef {
+                    endpoint: "openai".into(),
+                    model: "o3".into(),
+                    reasoning_effort: Some("high".into()),
+                }),
+                ..Default::default()
+            },
             markdown: MarkdownConfig {
                 skip_dirs: vec![".git".into(), "build".into()],
             },
-            git: GitConfig::default(),
+            git: GitConfig {
+                core_operations: vec!["merge".into(), "rebase".into()],
+            },
             trace: TraceConfig {
                 memory_budget_mb: 32,
                 request_body_cap_kb: 512,
             },
-            memory: crate::memory::MemorySearchConfig::default(),
-            shell_filter: ShellFilterConfig::default(),
+            memory: crate::memory::MemorySearchConfig {
+                per_query_cap: 25,
+                decay_half_life_days: 14.0,
+                ..Default::default()
+            },
+            shell_filter: ShellFilterConfig {
+                enabled: false,
+                overrides: Vec::new(),
+            },
         };
         cfg.save(&path).unwrap();
 
@@ -2236,30 +2173,32 @@ sound_stopped_errors = false
         );
         assert_eq!(reloaded.trace.memory_budget_mb, 32);
         assert_eq!(reloaded.trace.request_body_cap_kb, 512);
-    }
-
-    #[test]
-    fn trace_section_defaults() {
-        // No [trace] section → the 16 MiB / 256 KiB defaults, so a
-        // pre-existing config behaves exactly as before the feature existed.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert_eq!(cfg.trace.memory_budget_mb, 16);
-        assert_eq!(cfg.trace.request_body_cap_kb, 256);
-    }
-
-    #[test]
-    fn trace_section_parses_and_round_trips() {
-        let text = r#"
-[trace]
-memory_budget_mb = 64
-request_body_cap_kb = 1024
-"#;
-        let cfg: GeneralConfig = toml::from_str(text).unwrap();
-        assert_eq!(cfg.trace.memory_budget_mb, 64);
-        assert_eq!(cfg.trace.request_body_cap_kb, 1024);
-        let back = toml::to_string(&cfg).unwrap();
-        let cfg2: GeneralConfig = toml::from_str(&back).unwrap();
-        assert_eq!(cfg2.trace, cfg.trace);
+        // Every remaining section's non-default value must survive the save
+        // (this is the persistence contract the deleted per-section round-trip
+        // halves were checking one field at a time).
+        assert!(reloaded.general.laya.enabled);
+        assert!(reloaded.general.laya.auto_type_memories);
+        assert!((reloaded.general.routing.threshold - 0.9).abs() < 1e-9);
+        assert_eq!(reloaded.general.routing.first_prompt_min_confidence, Some(0.7));
+        assert!(reloaded.general.routing.enforce);
+        assert!(reloaded.general.verify.enabled);
+        assert_eq!(reloaded.general.verify.test_command, "cargo test -q");
+        assert_eq!(reloaded.general.verify.timeout_secs, 120);
+        assert_eq!(reloaded.general.optimizer.archive_min_chars, 2_000);
+        let planning = reloaded
+            .models
+            .planning
+            .expect("models.planning should round-trip");
+        assert_eq!(planning.endpoint, "openai");
+        assert_eq!(planning.model, "o3");
+        assert_eq!(planning.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            reloaded.git.core_operations,
+            vec!["merge".to_string(), "rebase".to_string()]
+        );
+        assert_eq!(reloaded.memory.per_query_cap, 25);
+        assert!((reloaded.memory.decay_half_life_days - 14.0).abs() < 1e-9);
+        assert!(!reloaded.shell_filter.enabled);
     }
 
     #[test]

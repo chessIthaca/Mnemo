@@ -17772,6 +17772,292 @@ async fn a_panicking_check_run_still_notifies() {
     team.shutdown().await;
 }
 
+// --- One full check run at a time on this machine (plan f8088ffd, step 7) ---
+
+/// A check command that marks its checkout's run in `dir` while it runs: it
+/// creates `<checkout>.running`, writes how many runs are marked running at
+/// its start to `<checkout>.seen`, appends the checkout name to `order`,
+/// sleeps two seconds and removes its mark. Writes nothing into the checkout.
+/// A check command may not chain, so the steps live in a script in `dir`.
+fn recording_check(dir: &std::path::Path) -> String {
+    let shown = dir.display();
+    if cfg!(windows) {
+        let script = dir.join("record.ps1");
+        std::fs::write(
+            &script,
+            format!(
+                "$n = Split-Path -Leaf (Get-Location)\n\
+                 New-Item -ItemType File -Force -Path \"{shown}\\$n.running\" | Out-Null\n\
+                 (Get-ChildItem -LiteralPath '{shown}' -Filter *.running).Count | Set-Content -LiteralPath \"{shown}\\$n.seen\"\n\
+                 Add-Content -LiteralPath '{shown}\\order' -Value $n\n\
+                 Start-Sleep -Seconds 2\n\
+                 Remove-Item -LiteralPath \"{shown}\\$n.running\"\n"
+            ),
+        )
+        .expect("record.ps1");
+        format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            script.display()
+        )
+    } else {
+        let script = dir.join("record.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "n=$(basename \"$PWD\")\n\
+                 touch \"{shown}/$n.running\"\n\
+                 ls \"{shown}\" | grep -c '\\.running$' > \"{shown}/$n.seen\"\n\
+                 echo \"$n\" >> \"{shown}/order\"\n\
+                 sleep 2\n\
+                 rm \"{shown}/$n.running\"\n"
+            ),
+        )
+        .expect("record.sh");
+        format!("sh \"{}\"", script.display())
+    }
+}
+
+/// The checkout folder name the recording check writes under.
+fn checkout_name(worker: &WorkerRecord) -> String {
+    worker
+        .worktree
+        .file_name()
+        .expect("a checkout folder")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Another idle pool worker on a committed change in `team`.
+async fn add_checked_worker(team: &TeamRuntime, id: &str) -> WorkerRecord {
+    let worker = provision_pool_worker(team, id).await;
+    std::fs::write(worker.worktree.join("change.txt"), "change\n").expect("worker change");
+    run_git(&worker.worktree, &["add", "change.txt"]);
+    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
+    team.update_worker(&worker.id, |current| {
+        current.status = WorkerStatus::Completed;
+    })
+    .await;
+    team.worker(&worker.id).await.expect("worker")
+}
+
+/// Set the machine's heavy-command limit in the fixture's config.
+fn set_heavy_commands(config: &std::path::Path, slots: usize) {
+    let path = config.join("config.toml");
+    let mut text = std::fs::read_to_string(&path).expect("config.toml");
+    text.push_str(&format!("\n[general.machine]\nheavy_commands = {slots}\n"));
+    std::fs::write(&path, text).expect("config.toml");
+}
+
+/// Take the machine-wide check-run lock, as another Mnemo instance's run would.
+fn hold_check_run_lock(config: &std::path::Path) -> mnemo::machine_slots::SlotGuard {
+    mnemo::machine_slots::HeavySlots::new(super::check_run::check_run_lock_dir(config), 1)
+        .try_take()
+        .guard()
+        .expect("the check-run lock is free")
+}
+
+/// Two full check runs on one machine run one after the other, even with heavy
+/// slots to spare: the second waits for the first and says it is queued.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_check_runs_run_one_after_the_other() {
+    let marks = tempfile::tempdir().expect("marks dir");
+    let command = recording_check(marks.path());
+    let (_root, _state, config, team, first) =
+        check_run_fixture("oneRun01", &[command.as_str()]).await;
+    // Plenty of heavy slots: only the check-run line keeps the runs apart.
+    set_heavy_commands(config.path(), 8);
+    let second = add_checked_worker(&team, "oneRun02").await;
+    let mut notices = team.subscribe_board();
+    let answer = team.run_checks_tool(Some(&first)).await.expect("the first run starts");
+    assert!(!answer.contains("queued behind"), "{answer}");
+    let answer = team
+        .run_checks_tool(Some(&second.id))
+        .await
+        .expect("the second run starts");
+    assert!(answer.contains(", queued behind 1 check run(s); a notice follows"), "{answer}");
+    for _ in 0..2 {
+        let notice = next_notice(&mut notices, "Mnemo ran the checks for").await;
+        assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+    }
+    let first = team.worker(&first).await.expect("worker");
+    for worker in [&first, &second] {
+        let seen = std::fs::read_to_string(
+            marks.path().join(format!("{}.seen", checkout_name(worker))),
+        )
+        .expect("the run recorded its start");
+        assert_eq!(seen.trim(), "1", "{} overlapped another run", worker.id);
+    }
+    assert!(team.check_runs.queued_for_test().is_empty());
+    team.shutdown().await;
+}
+
+/// Runs queued behind a held machine start in the order they arrived, and the
+/// first one's notice says how long it waited for the machine's check run.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_runs_start_in_arrival_order() {
+    let marks = tempfile::tempdir().expect("marks dir");
+    let command = recording_check(marks.path());
+    let (_root, _state, config, team, first) =
+        check_run_fixture("oneRun03", &[command.as_str()]).await;
+    set_heavy_commands(config.path(), 8);
+    let second = add_checked_worker(&team, "oneRun04").await;
+    let third = add_checked_worker(&team, "oneRun05").await;
+    let first = team.worker(&first).await.expect("worker");
+    // Another instance's run holds the machine.
+    let lock = hold_check_run_lock(config.path());
+    let mut notices = team.subscribe_board();
+    for (worker, ahead) in [(&first, 0), (&second, 1), (&third, 2)] {
+        let answer = team
+            .run_checks_tool(Some(&worker.id))
+            .await
+            .expect("the run starts");
+        if ahead == 0 {
+            assert!(!answer.contains("queued behind"), "{answer}");
+        } else {
+            assert!(
+                answer.contains(&format!(", queued behind {ahead} check run(s)")),
+                "{answer}"
+            );
+        }
+    }
+    assert_eq!(
+        team.check_runs.queued_for_test(),
+        vec![first.id.clone(), second.id.clone(), third.id.clone()]
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    drop(lock);
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        texts.push(next_notice(&mut notices, "Mnemo ran the checks for").await);
+    }
+    let order = std::fs::read_to_string(marks.path().join("order")).expect("order");
+    let order: Vec<&str> = order.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    assert_eq!(
+        order,
+        vec![
+            checkout_name(&first).as_str(),
+            checkout_name(&second).as_str(),
+            checkout_name(&third).as_str()
+        ]
+    );
+    let first_notice = texts
+        .iter()
+        .find(|text| text.starts_with(&format!("worker_id={}\n", first.id)))
+        .expect("the first run's notice");
+    assert!(
+        first_notice.starts_with(&format!(
+            "worker_id={}\nMnemo waited ",
+            first.id
+        )) && first_notice.contains(" for the machine's check run.\n"),
+        "{first_notice}"
+    );
+    team.shutdown().await;
+}
+
+/// A run that waits for the machine already holds its worker: team_merge
+/// refuses while it waits, and the waiting answers at once.
+#[tokio::test]
+async fn a_queued_worker_still_refuses_merge() {
+    let (_root, _state, config, team, worker_id) =
+        check_run_fixture("oneRun06", &["git --version"]).await;
+    let lock = hold_check_run_lock(config.path());
+    let mut notices = team.subscribe_board();
+    team.run_checks_tool(Some(&worker_id))
+        .await
+        .expect("the run starts while the machine is held");
+    assert_eq!(team.check_runs.queued_for_test(), vec![worker_id.clone()]);
+    let refused = team
+        .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+        .await;
+    assert!(!refused.success, "{refused:?}");
+    assert!(
+        refused.output.contains(&format!(
+            "Mnemo is running the checks for {worker_id}; wait for its notice."
+        )),
+        "{}",
+        refused.output
+    );
+    drop(lock);
+    let notice = next_notice(&mut notices, "Mnemo ran the checks for").await;
+    assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A run that panics leaves the machine's line: the next run is not queued
+/// behind it and finishes.
+#[tokio::test]
+async fn a_panicking_run_frees_the_queue() {
+    let (_root, _state, _config, team, worker_id) =
+        check_run_fixture("oneRun07", &["git --version"]).await;
+    let other = add_checked_worker(&team, "oneRun08").await;
+    team.check_runs
+        .panic_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut notices = team.subscribe_board();
+    team.run_checks_tool(Some(&worker_id))
+        .await
+        .expect("the run starts");
+    next_notice(&mut notices, "stopped unexpectedly").await;
+    eventually(|| async { team.check_runs.queued_for_test().is_empty().then_some(()) }).await;
+    let answer = team
+        .run_checks_tool(Some(&other.id))
+        .await
+        .expect("the next run starts");
+    assert!(!answer.contains("queued behind"), "{answer}");
+    let notice = next_notice(&mut notices, "Mnemo ran the checks for").await;
+    assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A full check run never takes the machine's last heavy slot: with a worker
+/// command on one of two slots, the run waits and the other slot stays free
+/// for the next worker or proof command.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_run_leaves_a_heavy_slot_for_workers() {
+    let marks = tempfile::tempdir().expect("marks dir");
+    let command = recording_check(marks.path());
+    let (_root, _state, config, team, worker_id) =
+        check_run_fixture("oneRun09", &[command.as_str()]).await;
+    let worker = team.worker(&worker_id).await.expect("worker");
+    let seen = marks.path().join(format!("{}.seen", checkout_name(&worker)));
+    // The default two slots; a worker's build holds the first one.
+    let slots = mnemo::machine_slots::HeavySlots::new(
+        mnemo::machine_slots::default_dir(config.path()),
+        2,
+    );
+    let worker_build = slots.try_take().guard().expect("a free slot");
+    let mut notices = team.subscribe_board();
+    team.run_checks_tool(Some(&worker_id))
+        .await
+        .expect("the run starts");
+    // The run has its turn on the machine once it holds the check-run lock;
+    // from then on it only needs a heavy slot to start its command. A run
+    // that may take the last slot takes it within the window below.
+    let lock = mnemo::machine_slots::HeavySlots::new(
+        super::check_run::check_run_lock_dir(config.path()),
+        1,
+    );
+    eventually(|| async {
+        matches!(lock.try_take(), mnemo::machine_slots::SlotAttempt::Busy).then_some(())
+    })
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        assert!(!seen.exists(), "the check run took the machine's last heavy slot");
+        let another = slots
+            .try_take()
+            .guard()
+            .expect("a worker command still finds a free heavy slot");
+        drop(another);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    drop(worker_build);
+    let notice = next_notice(&mut notices, "Mnemo ran the checks for").await;
+    assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+    assert!(seen.exists(), "the run ran once the slot was free");
+    team.shutdown().await;
+}
+
 
 // --- Claude Code agent workers are observable (plan ca7f2177, step 1) -------
 

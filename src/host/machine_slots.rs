@@ -261,7 +261,7 @@ pub fn wait_note(waited: Duration) -> Option<String> {
 }
 
 /// A compact human duration: `45s`, `1m20s`, `12m`.
-fn human_duration(waited: Duration) -> String {
+pub fn human_duration(waited: Duration) -> String {
     let secs = waited.as_secs();
     if secs < 60 {
         return format!("{secs}s");

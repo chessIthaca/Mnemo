@@ -18,15 +18,18 @@
 //! returns at once, like the proofs ([`super::proving`]).
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::{Duration, Instant};
 
 use mnemo::app::worktrees::current_branch;
+use mnemo::machine_slots::{human_duration, HeavySlots, SlotGuard, REPORT_WAIT_AFTER};
 use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
 use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::mnemo2::phase3;
 use crate::mnemo2::usage::ProjectUsage;
@@ -55,15 +58,79 @@ const NO_CHECKS: &str = "no checks configured: add commands to .coding/checks.to
 ///
 /// A worker whose checks run must not merge, take a message, resume or get a
 /// routed fix: each would move the checkout or record a verdict under the run.
-#[derive(Clone, Debug, Default)]
+///
+/// It also keeps the machine's line of check runs: a full check run fights
+/// every other one for the CPU, so one runs at a time, in arrival order
+/// ([`MachineTicket`]).
+#[derive(Clone, Debug)]
 pub(super) struct CheckRuns {
     ids: Arc<StdMutex<HashSet<String>>>,
+    /// One permit: the local check run that may run its commands. Tokio hands
+    /// permits out in request order, which is the arrival order because each
+    /// request registers before its run is spawned ([`CheckRuns::enqueue`]).
+    machine: Arc<Semaphore>,
+    /// The keys of the local runs in line (the running one first, then the
+    /// waiting ones), for the position a new request reports.
+    queued: Arc<StdMutex<Vec<String>>>,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl Default for CheckRuns {
+    fn default() -> Self {
+        Self {
+            ids: Arc::default(),
+            machine: Arc::new(Semaphore::new(1)),
+            queued: Arc::default(),
+            #[cfg(test)]
+            panic_next: Arc::default(),
+        }
+    }
+}
+
 impl CheckRuns {
+    /// The keys of the local runs in line, the running one first. Tests only.
+    #[cfg(test)]
+    pub(super) fn queued_for_test(&self) -> Vec<String> {
+        self.queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Put `key`'s run in the machine's line and say how many local runs are
+    /// ahead of it. Synchronous on purpose: the request registers its place
+    /// with the semaphore before it spawns the run, so the order the
+    /// background tasks happen to start in cannot reorder the line.
+    pub(super) fn enqueue(&self, key: &str) -> (MachineTicket, usize) {
+        let mut permit: PendingPermit = Box::pin(self.machine.clone().acquire_owned());
+        // One poll registers the request in the semaphore's FIFO (or takes the
+        // free permit at once); the run awaits the same future later, which
+        // replaces this no-op waker with its own.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let state = match permit.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(Ok(held)) => TicketPermit::Held { _permit: held },
+            std::task::Poll::Ready(Err(_)) => TicketPermit::Closed,
+            std::task::Poll::Pending => TicketPermit::Pending(permit),
+        };
+        let ahead = {
+            let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+            let ahead = queued.len();
+            queued.push(key.to_string());
+            ahead
+        };
+        (
+            MachineTicket {
+                runs: self.clone(),
+                key: key.to_string(),
+                permit: state,
+                slot: None,
+            },
+            ahead,
+        )
+    }
+
     /// Whether `key`'s run is in progress.
     pub(super) fn is_active(&self, key: &str) -> bool {
         self.ids
@@ -109,6 +176,105 @@ impl Drop for CheckRunGuard {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
     }
+}
+
+/// The semaphore request a queued run awaits.
+type PendingPermit =
+    std::pin::Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
+
+/// Where a ticket's local permit stands.
+enum TicketPermit {
+    /// In line behind another local run.
+    Pending(PendingPermit),
+    /// This run's turn within this process; the permit returns on drop.
+    Held { _permit: OwnedSemaphorePermit },
+    /// The semaphore closed (never in production): the run goes unqueued.
+    Closed,
+}
+
+/// One check run's place in the machine's line: the local permit, then the
+/// machine-wide one-slot lock under `<config dir>/run/check-run`, so two Mnemo
+/// instances also run one at a time. Dropping it (the run recorded its report,
+/// stopped or panicked) leaves the line and frees both.
+pub(super) struct MachineTicket {
+    runs: CheckRuns,
+    key: String,
+    permit: TicketPermit,
+    /// The machine-wide check-run lock, once taken. Never read: holding it is
+    /// the point.
+    slot: Option<SlotGuard>,
+}
+
+impl MachineTicket {
+    /// Wait for this run's turn: the local permit, then the machine-wide lock.
+    /// Returns how long it waited. A crashed holder of the machine-wide lock
+    /// releases it on exit; an unusable lock directory runs unqueued.
+    pub(super) async fn wait(&mut self, config_dir: &Path) -> Duration {
+        let started = Instant::now();
+        let granted = match &mut self.permit {
+            TicketPermit::Pending(permit) => Some(permit.await),
+            TicketPermit::Held { .. } | TicketPermit::Closed => None,
+        };
+        match granted {
+            Some(Ok(held)) => self.permit = TicketPermit::Held { _permit: held },
+            Some(Err(_)) => self.permit = TicketPermit::Closed,
+            None => {}
+        }
+        let slot = HeavySlots::new(check_run_lock_dir(config_dir), 1)
+            .acquire(|_| {})
+            .await;
+        self.slot = Some(slot);
+        started.elapsed()
+    }
+}
+
+impl Drop for MachineTicket {
+    fn drop(&mut self) {
+        let mut queued = self.runs.queued.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = queued.iter().position(|key| key == &self.key) {
+            queued.remove(index);
+        }
+    }
+}
+
+/// The machine-wide check-run lock directory: `<config dir>/run/check-run`.
+pub(super) fn check_run_lock_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("run").join("check-run")
+}
+
+/// The clause a start answer adds when local runs are ahead in line.
+fn queue_clause(ahead: usize) -> String {
+    if ahead == 0 {
+        String::new()
+    } else {
+        format!(", queued behind {ahead} check run(s)")
+    }
+}
+
+/// Add the machine wait to a finished notice when it was long enough to
+/// matter: right after the `header` line when the text has one, first
+/// otherwise.
+fn with_wait_note(text: String, header: Option<&str>, waited: Duration) -> String {
+    if waited < REPORT_WAIT_AFTER {
+        return text;
+    }
+    let note = format!(
+        "Mnemo waited {} for the machine's check run.",
+        human_duration(waited)
+    );
+    if let Some(header) = header {
+        if let Some(rest) = text.strip_prefix(header).and_then(|rest| rest.strip_prefix('\n')) {
+            return format!("{header}\n{note}\n{rest}");
+        }
+    }
+    format!("{note}\n{text}")
+}
+
+/// The heavy slots one full check run may use: every slot but one, so a
+/// worker's or a proof's own command always finds a free slot while the run
+/// goes on (a one-slot machine keeps its one slot).
+fn check_run_heavy_slots(heavy_commands: usize) -> usize {
+    heavy_commands.saturating_sub(1).max(1)
 }
 
 /// The refusal every entry point that would move or judge a worker's checkout
@@ -381,9 +547,13 @@ async fn run_all(
     // that cannot be read runs unslotted with the default list; the limit is
     // never a failure mode.
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
+        // Every slot but one: the workers' and proofs' own commands always
+        // find a free slot while the run goes on.
+        let mut machine = config.general.general.machine.clone();
+        machine.heavy_commands = check_run_heavy_slots(machine.heavy_commands);
         tool = tool
             .with_machine(
-                Arc::new(RwLock::new(config.general.general.machine.clone())),
+                Arc::new(RwLock::new(machine)),
                 mnemo::machine_slots::default_dir(config_dir),
             )
             .with_core_operations(Arc::new(RwLock::new(
@@ -553,7 +723,9 @@ fn build_report_at(
 }
 
 /// Watch a spawned run: when it panics or is cancelled, the lead still gets a
-/// notice (the claim is released as the task unwinds).
+/// notice. The claim and the run's place in the machine's line
+/// ([`MachineTicket`]) are released as the task unwinds: both are owned by the
+/// task's future, which is dropped on a panic or a cancel.
 fn supervise(
     signals: broadcast::Sender<BoardSignal>,
     key: String,
@@ -637,15 +809,23 @@ impl CheckCtx {
         tip: String,
         commands: Vec<String>,
         guard: CheckRunGuard,
+        ticket: MachineTicket,
     ) {
         #[cfg(test)]
         if self.inject_panic {
             panic!("injected check run panic");
         }
         let header = format!("worker_id={worker_id}");
+        let mut ticket = Some(ticket);
+        let mut waited = Duration::ZERO;
         let outcomes = if docs_only_worker_change(&self.workspace_root, &tip).await {
+            // Nothing runs, so the skip leaves the machine's line at once.
+            drop(ticket.take());
             Ok(skipped_report(&commands))
         } else {
+            if let Some(ticket) = ticket.as_mut() {
+                waited = ticket.wait(&self.config_dir).await;
+            }
             run_all(&worktree, &commands, &self.config_dir, false).await
         };
         let text = match outcomes {
@@ -703,15 +883,19 @@ impl CheckCtx {
                 }
             }
         };
-        // The claim goes before the notice, so the lead's next call is not
-        // refused for a run that already ended.
+        let text = with_wait_note(text, Some(&header), waited);
+        // The claim and the machine's turn go before the notice, so the lead's
+        // next call is not refused, nor the next run held, for a run that
+        // already ended.
         drop(guard);
+        drop(ticket);
         self.notice(format!("checks:{worker_id}:{}", now_key()), text);
     }
 
     /// The same run for a remote worker: the commands run in its node checkout,
     /// at the node's tip, and the hub shadow is refreshed onto that tip so the
-    /// review, diff and merge read it locally.
+    /// review, diff and merge read it locally. It takes no place in this
+    /// machine's line of check runs: the commands cost the node's CPU.
     async fn run_worker_remote(
         &self,
         worker_id: &str,
@@ -899,7 +1083,15 @@ impl CheckCtx {
     }
 
     /// The same run in the lead checkout; nothing is recorded.
-    async fn run_lead(&self, tip: String, branch: String, commands: Vec<String>, guard: CheckRunGuard) {
+    async fn run_lead(
+        &self,
+        tip: String,
+        branch: String,
+        commands: Vec<String>,
+        guard: CheckRunGuard,
+        mut ticket: MachineTicket,
+    ) {
+        let waited = ticket.wait(&self.config_dir).await;
         let outcomes = run_all(&self.workspace_root, &commands, &self.config_dir, true).await;
         let subject = format!(
             "Mnemo ran the checks in the lead checkout ({branch} at {})",
@@ -925,7 +1117,9 @@ impl CheckCtx {
                 }
             }
         };
+        let text = with_wait_note(text, None, waited);
         drop(guard);
+        drop(ticket);
         self.notice(format!("checks:lead:{}", now_key()), text);
     }
 }
@@ -958,6 +1152,22 @@ impl TeamRuntime {
         worker_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
+            self.start_checks(worker_id)
+                .await
+                .map(|(answer, _ahead)| answer)
+        })
+    }
+
+    /// Start the run and answer with the tool's text and the number of local
+    /// check runs ahead of it in the machine's line. The run waits for its
+    /// turn inside the spawned task, so this answers at once; the worker's
+    /// claim is taken before the spawn, so the worker refuses a merge while
+    /// its run waits.
+    fn start_checks<'a>(
+        &'a self,
+        worker_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(String, usize), String>> {
+        Box::pin(async move {
             let commands: Vec<String> = load_check_commands(&self.workspace_root).as_ref().clone();
             if commands.is_empty() {
                 return Err(NO_CHECKS.to_string());
@@ -972,8 +1182,9 @@ impl TeamRuntime {
                 let ctx = self.check_ctx();
                 let started = format!("{branch} at {}", short(&tip));
                 let signals = ctx.signals.clone();
+                let (ticket, ahead) = self.check_runs.enqueue(LEAD_KEY);
                 let run = tokio::spawn(async move {
-                    ctx.run_lead(tip, branch, commands, guard).await
+                    ctx.run_lead(tip, branch, commands, guard, ticket).await
                 });
                 supervise(
                     signals,
@@ -981,8 +1192,12 @@ impl TeamRuntime {
                     "Mnemo's check run in the lead checkout stopped unexpectedly; nothing was recorded. Run team_run_checks again.".to_string(),
                     run,
                 );
-                return Ok(format!(
-                    "Mnemo is running the checks in the lead checkout ({started}); a notice follows. Nothing is recorded."
+                return Ok((
+                    format!(
+                        "Mnemo is running the checks in the lead checkout ({started}){}; a notice follows. Nothing is recorded.",
+                        queue_clause(ahead)
+                    ),
+                    ahead,
                 ));
             };
             // The merge lock serializes this claim with every entry point that
@@ -1041,8 +1256,11 @@ impl TeamRuntime {
                         .await
                 });
                 supervise(signals, worker_id.to_string(), stopped, run);
-                return Ok(format!(
-                    "Mnemo is running the checks for {worker_id} at {started} on host {host}; a notice follows and records each command on that tip."
+                return Ok((
+                    format!(
+                        "Mnemo is running the checks for {worker_id} at {started} on host {host}; a notice follows and records each command on that tip."
+                    ),
+                    0,
                 ));
             }
             if phase3::require_clean(&worker.worktree, "worker").await.is_err() {
@@ -1057,12 +1275,20 @@ impl TeamRuntime {
             let stopped = format!(
                 "worker_id={worker_id}\nMnemo's check run for {worker_id} stopped unexpectedly; nothing was recorded. Run team_run_checks again."
             );
+            // Only the place in line is taken here; the wait for the turn
+            // happens in the spawned run, never under the merge lock.
+            let (ticket, ahead) = self.check_runs.enqueue(worker_id);
             let run = tokio::spawn(async move {
-                ctx.run_worker(&id, worktree, tip, commands, guard).await
+                ctx.run_worker(&id, worktree, tip, commands, guard, ticket)
+                    .await
             });
             supervise(signals, worker_id.to_string(), stopped, run);
-            Ok(format!(
-                "Mnemo is running the checks for {worker_id} at {started}; a notice follows and records each command on that tip."
+            Ok((
+                format!(
+                    "Mnemo is running the checks for {worker_id} at {started}{}; a notice follows and records each command on that tip.",
+                    queue_clause(ahead)
+                ),
+                ahead,
             ))
         })
     }
@@ -1090,10 +1316,11 @@ impl TeamRuntime {
             if !missing {
                 return None;
             }
-            match self.run_checks_tool(Some(&reviewed.id)).await {
-                Ok(_) => Some(format!(
-                    "Mnemo is running the missing checks at {}; merge after its notice.",
-                    short(&tip)
+            match self.start_checks(Some(&reviewed.id)).await {
+                Ok((_, ahead)) => Some(format!(
+                    "Mnemo is running the missing checks at {}{}; merge after its notice.",
+                    short(&tip),
+                    queue_clause(ahead)
                 )),
                 // A dirty checkout is the lead's to know: the review result says so.
                 Err(error) if is_dirty_refusal(&error, &reviewed.id) => Some(error),
@@ -1401,6 +1628,74 @@ mod tests {
             tip,
             "the node checkout stayed at its tip"
         );
+    }
+
+    /// A remote worker's checks cost its node's CPU, so its run never waits in
+    /// this machine's line of check runs, even while a local run holds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_worker_run_does_not_wait_for_the_local_lock() {
+        let rig = remote_testkit::Rig::start().await;
+        let (record, _remote, _tip) = rig.worker_on_node("abcd1235", true).await;
+        write(
+            rig.root.path(),
+            ".coding/checks.toml",
+            "commands = [\"git --version\"]\n",
+        );
+        let team = rig.team().await;
+        team.records.lock().await.push(record.clone());
+        // A local run holds the machine: the in-process permit and the
+        // machine-wide lock.
+        let (mut local, ahead) = team.check_runs.enqueue("@blocker");
+        assert_eq!(ahead, 0);
+        local.wait(&team.config_dir).await;
+        let mut signals = team.signals.subscribe();
+        let started = team
+            .run_checks_tool(Some("abcd1235"))
+            .await
+            .expect("start the remote check run");
+        assert!(!started.contains("queued behind"), "{started}");
+        assert_eq!(team.check_runs.queued_for_test(), vec!["@blocker".to_string()]);
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                match signals.recv().await {
+                    Ok(BoardSignal::Notice { key, text })
+                        if key.starts_with("checks:abcd1235:") =>
+                    {
+                        return text;
+                    }
+                    Ok(_) => continue,
+                    Err(error) => panic!("the board signal channel closed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the remote run finishes while the local machine is held");
+        assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+        assert!(!notice.contains("waited"), "{notice}");
+        drop(local);
+        assert!(team.check_runs.queued_for_test().is_empty());
+    }
+
+    /// The finished notice names a machine wait only when it lost real time,
+    /// right after the worker header.
+    #[test]
+    fn the_wait_note_follows_the_header() {
+        let text = "worker_id=w1\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed.".to_string();
+        assert_eq!(
+            with_wait_note(text.clone(), Some("worker_id=w1"), Duration::from_secs(1)),
+            text
+        );
+        assert_eq!(
+            with_wait_note(text, Some("worker_id=w1"), Duration::from_secs(80)),
+            "worker_id=w1\nMnemo waited 1m20s for the machine's check run.\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed."
+        );
+        assert_eq!(
+            with_wait_note("lead text".to_string(), None, Duration::from_secs(5)),
+            "Mnemo waited 5s for the machine's check run.\nlead text"
+        );
+        assert_eq!(check_run_heavy_slots(1), 1);
+        assert_eq!(check_run_heavy_slots(2), 1);
+        assert_eq!(check_run_heavy_slots(4), 3);
     }
 
     /// A remote worker whose node checkout is dirty: the review result carries

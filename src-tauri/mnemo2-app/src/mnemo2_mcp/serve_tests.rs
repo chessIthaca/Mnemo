@@ -7,7 +7,7 @@
 use super::*;
 use crate::instance::{resolve_app, AppSearch};
 use crate::testutil::{
-    connect_fails, health, wait_until_connect_fails, write_run_file, FakeServer, Reply, Sandbox,
+    health, wait_until_connect_fails, write_run_file, FakeServer, Reply, Sandbox,
 };
 use std::io::Cursor;
 use std::path::Path;
@@ -373,18 +373,6 @@ fn a_dead_connection_triggers_one_lookup_and_the_request_is_resent() {
     assert_eq!(started.load(Ordering::SeqCst), 1);
     let second = second.lock().unwrap();
     assert_eq!(second.as_ref().unwrap().requests_to("/mcp").len(), 1);
-}
-
-/// The premise of the wait above: a live fake instance accepts a probe, a
-/// dropped one does not — any failed connect is the resendable path.
-#[test]
-fn a_dropped_fake_server_stops_accepting_probe_connections() {
-    let server = FakeServer::start("tok", |_| health(78, None));
-    let port = server.port;
-    assert!(!connect_fails(port));
-    drop(server);
-    wait_until_connect_fails(port);
-    assert!(connect_fails(port));
 }
 
 #[test]

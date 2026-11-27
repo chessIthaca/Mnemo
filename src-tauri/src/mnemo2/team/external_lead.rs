@@ -73,6 +73,56 @@ pub(super) struct ExternalLead {
     /// Current notices dropped over [`EXTERNAL_QUEUE_CAP`] that the lead has
     /// not been told about yet ([`take_dropped_notice`]).
     dropped: usize,
+    /// What the notices pushed for this lead announced, oldest first, each
+    /// with a rising sequence number ([`announce_key`]). The waiter's
+    /// five-minute check compares worker changes against it, so a change a
+    /// real notice already carried is not announced a second time.
+    announced: VecDeque<(u64, String)>,
+    /// The sequence number of the newest `announced` entry.
+    announce_seq: u64,
+}
+
+/// The most announcements kept.
+const ANNOUNCED_CAP: usize = 512;
+
+/// What a notice announces, as `worker|kind|detail`: `finished`, `failed` or
+/// `blocked` with the turn (`generation.turns`), `checks` with the 8-character
+/// tip, `proof` with `*`. `None` for notices that announce no such change.
+fn announce_key(text: &str) -> Option<String> {
+    if let Some(tag) = TurnTag::parse(text) {
+        return Some(format!(
+            "{}|{}|{}.{}",
+            tag.worker_id,
+            tag.state.as_str(),
+            tag.generation,
+            tag.turns
+        ));
+    }
+    let word_after = |marker: &str| -> Option<String> {
+        let rest = text.split_once(marker)?.1;
+        let word: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        (!word.is_empty()).then_some(word)
+    };
+    if let Some(worker) = word_after("regression proof for ") {
+        return Some(format!("{worker}|proof|*"));
+    }
+    let worker = word_after("ran the checks for ")?;
+    let tip = word_after(&format!("checks for {worker} at "))?;
+    Some(format!("{worker}|checks|{tip}"))
+}
+
+impl ExternalLead {
+    fn record_announced(&mut self, key: Option<String>) {
+        let Some(key) = key else { return };
+        self.announce_seq += 1;
+        self.announced.push_back((self.announce_seq, key));
+        while self.announced.len() > ANNOUNCED_CAP {
+            self.announced.pop_front();
+        }
+    }
 }
 
 /// Keep the queue (`queue` true: the undelivered list, else the attached
@@ -772,15 +822,18 @@ impl TeamRuntime {
     fn push_external_notice_inner(&self, text: String, hold_for_idle: bool) -> bool {
         {
             let mut state = self.external_state();
+            let announces = announce_key(&text);
             if state.since_ms.is_none() {
                 if !hold_for_idle || state.idle_since_ms.is_none() {
                     return false;
                 }
+                state.record_announced(announces);
                 state.undelivered.push_back(text);
                 let records = self.records.try_lock().ok();
                 trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
                 return true;
             }
+            state.record_announced(announces);
             state.queue.push_back(text);
             let records = self.records.try_lock().ok();
             trim_to_cap(&mut state, false, records.as_deref().map(Vec::as_slice));
@@ -1152,6 +1205,53 @@ impl TeamRuntime {
         };
         if !self.push_external_notice(text.clone()) {
             self.restore_undelivered_notices(vec![text]);
+        }
+    }
+
+    /// What the waiter's five-minute check reads (read-only): every worker's
+    /// state (id, status, turn, review tip, merge commit, each check's name,
+    /// result and tip) and what the notices pushed so far announced.
+    pub async fn reconcile_view(&self) -> serde_json::Value {
+        let workers: Vec<serde_json::Value> = self
+            .records
+            .lock()
+            .await
+            .iter()
+            .map(|worker| {
+                serde_json::json!({
+                    "id": worker.id,
+                    "status": worker.status,
+                    "turn": format!("{}.{}", worker.generation, worker.turns),
+                    "review_tip": worker.review.as_ref().map(|review| review.tip.clone()),
+                    "merge": worker.merge.as_ref().map(|merge| merge.commit.clone()),
+                    "checks": worker
+                        .checks
+                        .iter()
+                        .map(|check| serde_json::json!({
+                            "name": check.name,
+                            "status": check.status,
+                            "tip": check.tip,
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let state = self.external_state();
+        let announced: Vec<serde_json::Value> = state
+            .announced
+            .iter()
+            .map(|(seq, key)| serde_json::json!({ "seq": seq, "key": key }))
+            .collect();
+        serde_json::json!({ "workers": workers, "announced": announced, "seq": state.announce_seq })
+    }
+
+    /// Record `keys` as announced: the waiter's five-minute check calls this
+    /// when it shows the lead a change a notice never carried, so no waiter
+    /// shows it twice.
+    pub fn acknowledge_announced(&self, keys: Vec<String>) {
+        let mut state = self.external_state();
+        for key in keys {
+            state.record_announced(Some(key));
         }
     }
 

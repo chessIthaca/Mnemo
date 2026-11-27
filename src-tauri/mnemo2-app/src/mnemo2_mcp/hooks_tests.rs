@@ -1132,3 +1132,147 @@ fn gate_agent_passes_the_isolation_on() {
     assert_eq!(sent[0].json()["isolation"], "worktree");
     assert!(sent[1].json().get("isolation").is_none(), "no isolation, no field");
 }
+
+// ---- the waiter's five-minute check ---------------------------------------
+
+/// What the fake Mnemo2's `/lead/reconcile` reports.
+#[derive(Default)]
+struct Board {
+    workers: Vec<Value>,
+    announced: Vec<(u64, String)>,
+}
+
+type SharedBoard = Arc<std::sync::Mutex<Board>>;
+
+fn board_worker(status: &str, extra: Value) -> Value {
+    let mut worker = json!({
+        "id": "w1", "status": status, "turn": "1.1",
+        "review_tip": null, "merge": null, "checks": [],
+    });
+    if let (Some(map), Some(more)) = (worker.as_object_mut(), extra.as_object()) {
+        map.extend(more.clone());
+    }
+    worker
+}
+
+fn four_passed_checks(tip: &str) -> Value {
+    json!(["fmt", "clippy", "test", "build"]
+        .iter()
+        .map(|name| json!({ "name": name, "status": "passed", "tip": tip }))
+        .collect::<Vec<_>>())
+}
+
+fn board_with(worker: Value) -> SharedBoard {
+    Arc::new(std::sync::Mutex::new(Board {
+        workers: vec![worker],
+        ..Board::default()
+    }))
+}
+
+/// A fake Mnemo2 whose `/lead/wait` always times out and whose
+/// `/lead/reconcile` answers from `board` and records `ack` keys as announced.
+fn board_server(sandbox: &Sandbox, board: &SharedBoard) -> FakeServer {
+    let project = sandbox.project_str();
+    let board = Arc::clone(board);
+    let server = FakeServer::start("tok", move |req| match req.path.as_str() {
+        "/health" => health(55, Some(&project)),
+        "/lead/wait" => json_reply(json!({ "notices": [], "status": "timeout" })),
+        "/lead/reconcile" => {
+            let mut board = board.lock().expect("board");
+            let acked: Vec<String> = req.json()["ack"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(|key| key.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            for key in acked {
+                let seq = board.announced.len() as u64 + 1;
+                board.announced.push((seq, key));
+            }
+            json_reply(json!({
+                "workers": board.workers,
+                "announced": board.announced.iter().map(|(seq, key)| json!({ "seq": seq, "key": key })).collect::<Vec<_>>(),
+                "seq": board.announced.len(),
+            }))
+        }
+        _ => Reply::Status(404, String::new()),
+    });
+    sandbox.write_run(55, server.port, "tok", Some(&sandbox.project_str()));
+    server
+}
+
+/// Change the board shortly after the waiter has taken its first snapshot.
+fn change_board_soon(board: &SharedBoard, change: impl FnOnce(&mut Board) + Send + 'static) {
+    let board = Arc::clone(board);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        change(&mut board.lock().expect("board"));
+    });
+}
+
+/// The test-only override: re-check every 300 ms.
+fn quick_env(sandbox: &Sandbox) -> Env {
+    let mut env = sandbox.env();
+    env.reconcile_every = Duration::from_millis(300);
+    env
+}
+
+const TIP: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+#[test]
+fn the_waiter_recovers_a_missed_checks_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+    });
+    let env = quick_env(&sandbox);
+    let started = Instant::now();
+    let text = wait(&env, 30, None);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(
+        text,
+        format!(
+            "{RECOVERED_PREFIX}\nworker_id=w1 Mnemo's checks for w1 at abcdef01 finished: 4 passed, 0 failed (recovered). Merge it with team_merge."
+        )
+    );
+    // It is marked announced, so it is shown once.
+    let announced = board.lock().expect("board").announced.clone();
+    assert_eq!(announced, vec![(1, "w1|checks|abcdef01".to_string())]);
+}
+
+#[test]
+fn the_waiter_does_not_repeat_a_delivered_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // The real notice reached the lead: the change and its announcement.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+        board.announced.push((1, "w1|checks|abcdef01".to_string()));
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+
+    // A change recovered once is not shown again to the next waiter.
+    let board = board_with(board_worker("working", json!({})));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| board.workers = vec![board_worker("failed", json!({}))]);
+    let first = wait(&quick_env(&sandbox), 30, None);
+    assert!(first.contains("worker_id=w1 failed (recovered)"), "{first}");
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+}
+
+#[test]
+fn the_waiter_ignores_changes_that_need_no_lead_action() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("working", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // Activity, a review tip, a merge commit and a pause are no cause to wake
+    // the lead.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker(
+            "paused",
+            json!({ "last_activity_ms": 99, "review_tip": TIP, "merge": TIP }),
+        )];
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+}

@@ -250,6 +250,7 @@ impl Sandbox {
             health_timeout: Duration::from_secs(3),
             wait_reach_timeout: Duration::from_millis(300),
             wait_poll: Duration::from_millis(20),
+            reconcile_every: crate::instance::RECONCILE_EVERY,
         }
     }
 

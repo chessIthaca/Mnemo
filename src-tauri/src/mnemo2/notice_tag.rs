@@ -25,7 +25,7 @@ pub(crate) enum NoticeState {
 
 impl NoticeState {
     /// The `state=` token written into a notice's first line.
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Finished => "finished",
             Self::Failed => "failed",

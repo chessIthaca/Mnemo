@@ -90,6 +90,99 @@ pub(super) fn load_check_commands(workspace_root: &Path) -> Arc<Vec<String>> {
     Arc::new(commands)
 }
 
+/// The `[paths]` table of `.coding/checks.toml`: for an exact check command,
+/// the repo-relative globs of the files that can affect it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckPaths {
+    entries: Vec<(String, Vec<glob::Pattern>)>,
+    /// Why the table was ignored, when it is malformed.
+    pub(super) malformed: Option<String>,
+}
+
+impl CheckPaths {
+    /// Whether no command has an entry (nothing can be skipped by path).
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The command's globs; `None` for a command without an entry, which
+    /// always runs.
+    pub(super) fn globs_for(&self, command: &str) -> Option<&[glob::Pattern]> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == command)
+            .map(|(_, globs)| globs.as_slice())
+    }
+
+    /// Whether any command's glob matches `path`.
+    pub(super) fn any_matches(&self, path: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, globs)| globs.iter().any(|glob| glob_matches(glob, path)))
+    }
+}
+
+/// Whether `glob` matches the `/`-separated repo-relative `path`; `*` never
+/// crosses a `/`, `**` does.
+pub(super) fn glob_matches(glob: &glob::Pattern, path: &str) -> bool {
+    glob.matches_with(
+        path,
+        glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        },
+    )
+}
+
+fn parse_check_paths(table: &toml::Value) -> Result<Vec<(String, Vec<glob::Pattern>)>, String> {
+    let table = table
+        .as_table()
+        .ok_or_else(|| "[paths] is not a table".to_string())?;
+    let mut entries = Vec::new();
+    for (command, value) in table {
+        let list = value
+            .as_array()
+            .ok_or_else(|| format!("[paths] entry {command:?} is not a list of globs"))?;
+        let mut globs = Vec::new();
+        for item in list {
+            let text = item
+                .as_str()
+                .ok_or_else(|| format!("[paths] entry {command:?} has a non-string glob"))?;
+            globs.push(
+                glob::Pattern::new(text)
+                    .map_err(|error| format!("[paths] glob {text:?} is invalid: {error}"))?,
+            );
+        }
+        entries.push((command.clone(), globs));
+    }
+    Ok(entries)
+}
+
+/// Load `[paths]` from the lead's `.coding/checks.toml`. A missing table means
+/// every command always runs; a malformed one is ignored whole and says why.
+pub(super) fn load_check_paths(workspace_root: &Path) -> CheckPaths {
+    let Some(value) = std::fs::read_to_string(workspace_root.join(".coding/checks.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+    else {
+        return CheckPaths::default();
+    };
+    let Some(table) = value.get("paths") else {
+        return CheckPaths::default();
+    };
+    match parse_check_paths(table) {
+        Ok(entries) => CheckPaths {
+            entries,
+            malformed: None,
+        },
+        Err(reason) => CheckPaths {
+            entries: Vec::new(),
+            malformed: Some(reason),
+        },
+    }
+}
+
 impl TeamRuntime {
     /// Stamp the resolved tier for a lead's explicit tier choice. An empty
     /// requested tier folds down exactly as it did for model selection.

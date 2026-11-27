@@ -24563,15 +24563,20 @@ async fn docs_skip_fixture(
     id: &str,
     files: &[(&str, &str)],
 ) -> (tempfile::TempDir, tempfile::TempDir, Arc<TeamRuntime>, String) {
+    paths_skip_fixture(id, "commands = [\"mnemo-no-such-tool --version\"]\n", files).await
+}
+
+/// [`docs_skip_fixture`] with the given `.coding/checks.toml`.
+async fn paths_skip_fixture(
+    id: &str,
+    checks_toml: &str,
+    files: &[(&str, &str)],
+) -> (tempfile::TempDir, tempfile::TempDir, Arc<TeamRuntime>, String) {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     init_git(root.path());
     std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
-    std::fs::write(
-        root.path().join(".coding/checks.toml"),
-        "commands = [\"mnemo-no-such-tool --version\"]\n",
-    )
-    .expect("checks.toml");
+    std::fs::write(root.path().join(".coding/checks.toml"), checks_toml).expect("checks.toml");
     let team = Arc::new(open_test_team(root.path(), state.path(), Vec::new()).await);
     let worker = provision_pool_worker(&team, id).await;
     if !files.is_empty() {
@@ -24647,6 +24652,129 @@ async fn a_worker_with_one_code_file_runs_every_check() {
         "{checks:?}"
     );
     assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}
+
+const CARGO_CMD: &str = "mnemo-no-such-cargo --version";
+const NPM_CMD: &str = "mnemo-no-such-npm --version";
+const SKIPPED_NO_PATH_DETAIL: &str = "skipped: no changed file matches its paths";
+
+/// A `.coding/checks.toml` with a cargo-like and an npm-like command (neither
+/// program exists, so a run fails and a skip is visible), each with its paths.
+fn two_command_checks() -> String {
+    format!(
+        "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\"]\n[paths]\n\"{CARGO_CMD}\" = [\"src/**\", \"Cargo.toml\"]\n\"{NPM_CMD}\" = [\"mnemo2/**\", \"package.json\"]\n"
+    )
+}
+
+fn check_named<'a>(checks: &'a [WorkerCheck], name: &str) -> &'a WorkerCheck {
+    checks.iter().find(|check| check.name == name).expect("the check")
+}
+
+/// A change under mnemo2/ only skips the cargo command and still runs npm.
+#[tokio::test]
+async fn a_frontend_only_change_skips_the_cargo_commands() {
+    let (_root, _state, team, id) = paths_skip_fixture(
+        "pathSkip01",
+        &two_command_checks(),
+        &[("mnemo2/src/app.ts", "export {};\n")],
+    )
+    .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    let cargo = check_named(&checks, CARGO_CMD);
+    assert_eq!(cargo.status, "passed", "{checks:?}");
+    assert_eq!(cargo.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL));
+    let npm = check_named(&checks, NPM_CMD);
+    assert_eq!(npm.status, "failed", "the npm command really ran: {checks:?}");
+    assert!(notice.contains("SKIPPED"), "{notice}");
+    assert!(notice.contains(&format!("{CARGO_CMD}: {SKIPPED_NO_PATH_DETAIL}")), "{notice}");
+    team.shutdown().await;
+}
+
+/// A change under src/ only skips the npm command and still runs cargo.
+#[tokio::test]
+async fn a_rust_only_change_skips_the_npm_commands() {
+    let (_root, _state, team, id) = paths_skip_fixture(
+        "pathSkip02",
+        &two_command_checks(),
+        &[("src/lib.rs", "fn a() {}\n")],
+    )
+    .await;
+    let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    let npm = check_named(&checks, NPM_CMD);
+    assert_eq!(npm.status, "passed", "{checks:?}");
+    assert_eq!(npm.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL));
+    assert_eq!(check_named(&checks, CARGO_CMD).status, "failed", "{checks:?}");
+    team.shutdown().await;
+}
+
+/// A changed file no command lists (and that is not Markdown) runs everything.
+#[tokio::test]
+async fn an_unknown_file_runs_every_command() {
+    let (_root, _state, team, id) = paths_skip_fixture(
+        "pathSkip03",
+        &two_command_checks(),
+        &[("mnemo2/src/app.ts", "export {};\n"), ("tools/odd.bin", "x\n")],
+    )
+    .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert!(
+        checks.iter().all(|check| check.status == "failed"),
+        "both commands really ran: {checks:?}"
+    );
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A command with no [paths] entry runs whatever changed.
+#[tokio::test]
+async fn a_command_without_paths_always_runs() {
+    const THIRD: &str = "mnemo-no-such-third --version";
+    let toml = format!(
+        "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\", \"{THIRD}\"]\n[paths]\n\"{CARGO_CMD}\" = [\"src/**\"]\n\"{THIRD}\" = [\"web/**\"]\n"
+    );
+    let (_root, _state, team, id) =
+        paths_skip_fixture("pathSkip05", &toml, &[("web/a.js", "export {};\n")]).await;
+    let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    let cargo = check_named(&checks, CARGO_CMD);
+    assert_eq!(cargo.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL), "{checks:?}");
+    assert_eq!(check_named(&checks, THIRD).status, "failed", "it matched: {checks:?}");
+    assert_eq!(check_named(&checks, NPM_CMD).status, "failed", "no entry: it ran: {checks:?}");
+    team.shutdown().await;
+}
+
+/// The lead checkout's own run ignores [paths]: every command runs.
+#[tokio::test]
+async fn a_lead_run_ignores_paths() {
+    let (_root, _state, team, _id) =
+        paths_skip_fixture("pathSkip06", &two_command_checks(), &[]).await;
+    let mut notices = team.signals.subscribe();
+    team.run_checks_tool(None).await.expect("the lead run starts");
+    let notice = next_notice(&mut notices, "in the lead checkout").await;
+    assert!(notice.contains(&format!("FAIL {CARGO_CMD}")), "{notice}");
+    assert!(notice.contains(&format!("FAIL {NPM_CMD}")), "{notice}");
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
+}
+
+/// A malformed [paths] table is ignored, every command runs, and the notice
+/// says so.
+#[tokio::test]
+async fn a_malformed_paths_table_runs_everything_and_says_so() {
+    let toml = format!(
+        "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\"]\n[paths]\n\"{CARGO_CMD}\" = \"src/**\"\n\"{NPM_CMD}\" = [\"mnemo2/**\"]\n"
+    );
+    let (_root, _state, team, id) =
+        paths_skip_fixture("pathSkip07", &toml, &[("src/lib.rs", "fn a() {}\n")]).await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert!(
+        checks.iter().all(|check| check.status == "failed"),
+        "every command really ran: {checks:?}"
+    );
+    assert_eq!(notice.matches("malformed").count(), 1, "{notice}");
+    assert!(notice.contains("[paths]"), "{notice}");
     team.shutdown().await;
 }
 

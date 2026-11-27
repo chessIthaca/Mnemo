@@ -2,6 +2,20 @@
 # Nothing else may appear on the line — no chaining, piping, or redirection.
 commands = ["cargo test --workspace", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2"]
 
+[paths]
+# A worker's run skips a command when no changed file matches its globs
+# (repo-relative, '/' separators, ** allowed). A command without an entry always
+# runs; a changed file no entry lists (that is not Markdown) runs everything, as
+# does a change to this file. The lead's own run and the merge train run every
+# command. The npm workspace mnemo2 reads mnemo2/ and the root package files,
+# and its vitest config imports scripts/test-tmp.mjs. The Rust crates embed
+# files from mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills and
+# tests/, and the app's frontendDist (target/mnemo2-dist) is built from mnemo2/.
+"npm test --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
+"npm run check --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
+"cargo test --workspace" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
+"cargo clippy --workspace --all-targets" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
+
 [regression]
 # Runs one test by name; {name} is the plan's regression_test.
 command = "cargo test --workspace -- {name}"

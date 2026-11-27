@@ -410,6 +410,20 @@ pub struct RemoteWorkers {
     /// The record that names them is stored only after `prepare_checkout`
     /// returns, so the reconciler must leave them alone until then.
     reservations: StdMutex<HashSet<(String, String)>>,
+    /// A test's pause point inside one reconcile pass (see
+    /// [`ReconcileGate`]).
+    #[cfg(test)]
+    reconcile_gate: StdMutex<Option<ReconcileGate>>,
+}
+
+/// A test's hold on the next reconcile pass: the pass that takes it signals
+/// `reached` just before it lists a node's checkouts, waits for `proceed`,
+/// and signals `finished` (by dropping the gate) when the pass ends.
+#[cfg(test)]
+pub(crate) struct ReconcileGate {
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) proceed: tokio::sync::oneshot::Receiver<()>,
+    pub(crate) finished: tokio::sync::oneshot::Sender<()>,
 }
 
 impl RemoteWorkers {
@@ -439,7 +453,27 @@ impl RemoteWorkers {
             outage_budget: StdMutex::new(mnemo::remote::HUB_OUTAGE_BUDGET),
             seen_orphans: StdMutex::new(HashSet::new()),
             reservations: StdMutex::new(HashSet::new()),
+            #[cfg(test)]
+            reconcile_gate: StdMutex::new(None),
         }
+    }
+
+    /// Hold the next reconcile pass at its checkout listing (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_reconcile_gate(&self, gate: ReconcileGate) {
+        *self
+            .reconcile_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(gate);
+    }
+
+    /// Take the reconcile gate a test set, if any (tests only).
+    #[cfg(test)]
+    pub(crate) fn take_reconcile_gate(&self) -> Option<ReconcileGate> {
+        self.reconcile_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
     }
 
     /// Attach the app's host directory: from here on the team may place
@@ -1141,8 +1175,9 @@ impl RemoteWorkers {
             .map_err(|error| host_error(&remote.node_name, error))
     }
 
-    /// Hand `remote`'s checkout back to the node's pool.
-    pub async fn release(&self, remote: &RemoteCheckout) {
+    /// Hand `remote`'s checkout back to the node's pool, if it is still on
+    /// `branch`: a pool that changed hands since stays with its new worker.
+    pub async fn release(&self, remote: &RemoteCheckout, branch: &str) {
         let Some(server) = self.server() else {
             return;
         };
@@ -1152,6 +1187,7 @@ impl RemoteWorkers {
                 mnemo::remote::repo::CHECKOUT_RELEASE,
                 json!(CheckoutRelease {
                     checkout: remote.checkout.clone(),
+                    branch: Some(branch.to_string()),
                 }),
                 node_call_timeout(mnemo::remote::repo::CHECKOUT_RELEASE),
             )
@@ -1217,7 +1253,7 @@ impl RemoteWorkers {
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(node_id.to_string(), remote.checkout.clone());
         let outcome = self.run_checks(&remote, &commands, &base).await;
-        self.release(&remote).await;
+        self.release(&remote, QUALIFY_BRANCH).await;
         match outcome {
             Ok(answer) => {
                 let (any_passed, environmental) = summarize_checks(&answer);

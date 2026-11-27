@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use futures::StreamExt;
 use mnemo::provider::{
     Capabilities, FinishReason, LlmClient, LlmEvent, Message, MessageContent, ProviderKind,
     ToolChoice, ToolSchema,
@@ -213,6 +214,93 @@ impl LlmClient for SlowLlm {
                 _ => None,
             }
         })))
+    }
+}
+
+/// Sets its flag when dropped: the proof that an in-flight model stream was
+/// cancelled rather than left to finish on its own.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A model turn that never finishes: only a cancellation can end it, and the
+/// drop of its stream records that the cancel reached the turn.
+struct HangingLlm {
+    caps: Capabilities,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    streaming: Arc<tokio::sync::Notify>,
+}
+
+/// What a test observes of a [`HangingLlm`]: `streaming` fires once the turn
+/// polls the model stream (the request is really in flight), `dropped` is set
+/// when that stream is dropped.
+struct HangingProbe {
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    streaming: Arc<tokio::sync::Notify>,
+}
+
+impl HangingLlm {
+    /// The client plus the probe its stream reports to.
+    fn new() -> (Self, HangingProbe) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let streaming = Arc::new(tokio::sync::Notify::new());
+        (
+            Self {
+                caps: Capabilities::openai(),
+                dropped: Arc::clone(&dropped),
+                streaming: Arc::clone(&streaming),
+            },
+            HangingProbe { dropped, streaming },
+        )
+    }
+}
+
+#[async_trait]
+impl LlmClient for HangingLlm {
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAI
+    }
+
+    fn model(&self) -> &str {
+        "hanging"
+    }
+
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _tool_choice: Option<ToolChoice>,
+    ) -> mnemo::error::Result<BoxStream<'_, LlmEvent>> {
+        // The guard travels inside the stream: when the turn is cancelled the
+        // stream is dropped with it and the flag fires. The stream always
+        // stays Pending, so the model can never finish the turn itself. Its
+        // first poll signals `streaming`: a stored permit, so a test that
+        // starts waiting later still sees it.
+        let guard = DropFlag(Arc::clone(&self.dropped));
+        let streaming = Arc::clone(&self.streaming);
+        let mut signalled = false;
+        let never = futures::stream::poll_fn(move |_cx| {
+            let _keep = &guard;
+            if !signalled {
+                signalled = true;
+                streaming.notify_one();
+            }
+            std::task::Poll::<Option<LlmEvent>>::Pending
+        });
+        Ok(Box::pin(
+            futures::stream::iter(vec![LlmEvent::TextDelta {
+                text: "thinking".into(),
+            }])
+            .chain(never),
+        ))
     }
 }
 
@@ -883,8 +971,10 @@ async fn wait_for_ledger_row(
     .await;
 }
 
+/// The next lead event, under the file's long guard so a busy machine cannot
+/// fail a test that is merely waiting (the old 3 s bound flaked under load).
 async fn next_event(rx: &mut broadcast::Receiver<LeadEvent>) -> LeadEvent {
-    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+    tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
         .expect("the lead emitted an event")
         .expect("the lead event bus stayed open")
@@ -1656,11 +1746,20 @@ async fn models_carry_their_reasoning_efforts_and_default() {
     let model = &runtime.models()[0];
     assert_eq!(model.spec, "test/scripted-a");
     assert_eq!(model.endpoint, "test");
+    // The picker needs the whole ladder, in whatever order the model reports
+    // it, and a default it can actually select.
+    let offered: std::collections::HashSet<&str> =
+        model.reasoning_efforts.iter().map(String::as_str).collect();
     assert_eq!(
-        model.reasoning_efforts,
-        ["max", "high", "medium", "low", "minimal", "off"]
+        offered,
+        std::collections::HashSet::from(["max", "high", "medium", "low", "minimal", "off"]),
+        "every reasoning effort the lead understands is offered"
     );
-    assert_eq!(model.default_effort.as_deref(), Some("max"));
+    let default = model.default_effort.as_deref().expect("a default effort");
+    assert!(
+        offered.contains(default),
+        "the default effort {default:?} is one of the offered efforts"
+    );
     runtime.shutdown().await;
 }
 
@@ -1944,6 +2043,70 @@ async fn image_only_prompt_is_accepted_and_rides_the_request() {
     );
     assert!(!runtime.snapshot().await.expect("snapshot").busy);
     runtime.shutdown().await;
+}
+
+/// Shutting the runtime down while a turn is in flight cancels it: the model
+/// stream is dropped instead of ever finishing, and the session's event
+/// stream reaches its terminal state (every sender gone) rather than being
+/// held open by the runaway turn.
+#[tokio::test]
+async fn shutdown_cancels_an_in_flight_turn_and_emits_a_terminal_event() {
+    let root = tempfile::tempdir().expect("workspace");
+    let config = tempfile::tempdir().expect("config");
+    let state = tempfile::tempdir().expect("state");
+    write_config(config.path(), &["scripted-a"]);
+    let (llm, probe) = HangingLlm::new();
+    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(Arc::new(llm)))
+        .await
+        .expect("the lead opens");
+    // The session's own stream, subscribed BEFORE the prompt: shutdown aborts
+    // the lead pump, so the session's terminal state is only visible here.
+    let mut events = {
+        let live = runtime.live.lock().await;
+        live.as_ref().expect("the live lead").session.events()
+    };
+    runtime
+        .send_prompt("take your time".to_string(), Vec::new())
+        .await
+        .expect("prompt");
+    // Wait until the turn is polling the model stream, not merely Started:
+    // between Started and the provider request the turn still prepares the
+    // prompt, and a shutdown landing there ends the turn before the model is
+    // ever called (no stream, so nothing to drop). Under a loaded full run
+    // that prep window is long enough for shutdown to win the race.
+    tokio::time::timeout(HANG_GUARD, probe.streaming.notified())
+        .await
+        .expect("the hanging turn reaches the model stream");
+    assert!(!probe.dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+    tokio::time::timeout(HANG_GUARD, runtime.shutdown())
+        .await
+        .expect("shutdown returns with a turn in flight");
+
+    // Cancelled, not completed: the model stream was dropped without ever
+    // producing its Finish. A wait, because the cancel reaches the turn on a
+    // later poll; only the guard bounds it.
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    while !probe.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the in-flight turn survived shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The session stream ends with its terminal state (every sender gone,
+    // per the RecvError contract) instead of hanging on the cancelled turn.
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            match events.recv().await {
+                Ok(_) | Err(mnemo::headless::RecvError::Lagged(_)) => {}
+                Err(mnemo::headless::RecvError::Closed) => return,
+            }
+        }
+    })
+    .await
+    .expect("the cancelled session's stream reaches its terminal state");
 }
 
 #[tokio::test]

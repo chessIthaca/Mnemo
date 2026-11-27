@@ -149,9 +149,11 @@ pub(crate) struct ProveRequest {
     pub(super) base: String,
     /// The worker commit under proof.
     pub(super) tip: String,
-    /// The `[regression]` command and its proof-of-run text.
-    pub(super) cfg: RegressionCfg,
-    /// The plan's regression test name.
+    /// The `[regression]` command (cargo) and its proof-of-run text.
+    pub(super) cfg: Option<RegressionCfg>,
+    /// The `[regression_js]` command (vitest) and its proof-of-run text.
+    pub(super) js: Option<RegressionCfg>,
+    /// The plan's regression test name or vitest title.
     pub(super) test: String,
 }
 
@@ -220,6 +222,7 @@ impl ProofRunner for RealProofs {
             request.base,
             request.tip,
             request.cfg,
+            request.js,
             request.test,
             slots.as_ref(),
         )
@@ -264,6 +267,7 @@ impl ProofRunner for RemoteProofRunner {
             "base": request.base,
             "tip": request.tip,
             "cfg": request.cfg,
+            "js": request.js,
             "test": request.test,
         });
         let answer = self
@@ -808,12 +812,11 @@ impl ProofCtx {
                 ));
             }
         };
-        let Some(cfg) = proof::load_proof_config(&self.workspace_root).regression else {
-            return Ok(format!(
-                "regression proof for {worker_id} skipped: add a [regression] table to \
-                 .coding/checks.toml"
-            ));
-        };
+        let config = proof::load_proof_config(&self.workspace_root);
+        // A cargo workspace always has `[regression]`; a JavaScript project may
+        // only have the built-in vitest runner, so an absent `[regression]` is
+        // not a skip: the proof itself decides whether the plan's test is a
+        // vitest title, a Rust test, or neither.
         // A remote worker's commits live on its node: bring the hub shadow onto
         // the node tip first, refuse a node checkout the worker still edits, and
         // give the node the base commit its diff needs. A local worker keeps the
@@ -844,7 +847,8 @@ impl ProofCtx {
             checkout: worker.worktree.clone(),
             base: base.clone(),
             tip: tip.clone(),
-            cfg,
+            cfg: config.regression,
+            js: config.regression_js,
             test: test.clone(),
         };
         let outcome = if !self.still_claimable(worker_id).await {

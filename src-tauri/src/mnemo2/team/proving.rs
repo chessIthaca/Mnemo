@@ -1714,4 +1714,192 @@ mod tests {
         );
         drop(held);
     }
+
+    /// A fresh scratch folder inside the build tree's `target/` — never
+    /// `%TEMP%`: this step's fixtures stay inside the dev tree.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let target = std::env::current_exe()
+            .expect("the test binary's path")
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("the test binary runs from <target>/debug/deps")
+            .to_path_buf();
+        let dir = target
+            .join("mnemo2-proving-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Run Git in `dir`, returning its trimmed stdout and panicking with Git's
+    /// own stderr when it fails.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git process");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A checkout with one commit, so the proof can resolve a tip and a base.
+    fn init_repo(root: &Path) {
+        std::fs::create_dir_all(root).expect("repo dir");
+        git_in(root, &["init", "--quiet"]);
+        git_in(root, &["config", "user.email", "mnemo2@example.invalid"]);
+        git_in(root, &["config", "user.name", "Mnemo2 test"]);
+        std::fs::write(root.join("src.txt"), "bug\n").expect("source");
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "--quiet", "-m", "seed"]);
+    }
+
+    /// A proof runner whose red check could not run at all: the restore the
+    /// real runner performs when the checkout moved failed.
+    struct FailingProofs;
+
+    #[async_trait]
+    impl ProofRunner for FailingProofs {
+        async fn prove(&self, _request: ProveRequest) -> Result<RedOutcome, String> {
+            Err("the checkout could not be restored".to_string())
+        }
+
+        async fn mutate(&self, _request: MutateRequest) -> Result<Vec<Mutant>, String> {
+            unreachable!("this test runs only the red check")
+        }
+    }
+
+    /// The proof context over a scratch project and its own state dir: the
+    /// ledger handles, the board, and a scripted runner. The proof's own reads
+    /// and writes are all it needs — no engine or session runs here.
+    fn proof_ctx(
+        root: &Path,
+        state: &Path,
+        worker: WorkerRecord,
+        runner: Arc<dyn ProofRunner>,
+    ) -> ProofCtx {
+        let records = Arc::new(Mutex::new(vec![worker]));
+        let live = Arc::new(Mutex::new(HashMap::new()));
+        ProofCtx {
+            workspace_root: root.to_path_buf(),
+            records: Arc::clone(&records),
+            usage: Arc::new(Mutex::new(ProjectUsage::default())),
+            save_lock: Arc::new(Mutex::new(())),
+            persistence: TeamPersistence::new(state),
+            signals: broadcast::channel(8).0,
+            proving: Proving::default(),
+            check_runs: super::super::check_run::CheckRuns::default(),
+            board: Some(Arc::new(PlanBoard::new(
+                root.join(".coding/plans"),
+                root.join(".coding/reviews"),
+            ))),
+            runner,
+            mutation_memory: Arc::new(StdMutex::new(MutationMemory::default())),
+            merge_lock: Arc::new(Mutex::new(())),
+            live: Arc::clone(&live),
+            remote: Arc::new(RemoteWorkers::new(
+                root.to_path_buf(),
+                state.to_path_buf(),
+                records,
+                live,
+            )),
+        }
+    }
+
+    /// Plan 35da667e step 4 (review A row 14): a proof run whose check could
+    /// not run records the error on the worker and leaves its open proof
+    /// finding alone — only a red run closes one, so a failed run can never
+    /// look like a resolution.
+    #[tokio::test]
+    async fn a_proof_run_that_fails_its_check_leaves_the_finding_open() {
+        let scratch = scratch_dir("proof-failure");
+        let root = scratch.join("workspace");
+        init_repo(&root);
+        std::fs::create_dir_all(root.join(".coding")).expect("coding dir");
+        std::fs::write(
+            root.join(".coding/checks.toml"),
+            "[regression]\ncommand = \"cargo test -- {name}\"\nran = \"{name} ... \"\n",
+        )
+        .expect("checks.toml");
+        let board = PlanBoard::new(root.join(".coding/plans"), root.join(".coding/reviews"));
+        let plan = board
+            .create(mnemo::app::plan_board::PlanDraft {
+                title: "Prove the fix".to_string(),
+                goal: "The regression test fails without the fix".to_string(),
+                context: "verified: the proof wiring lives in src-tauri/src/mnemo2/team/proving.rs; verify with cargo test.".to_string(),
+                kind: PlanKind::BugFixing,
+                bug: Some("a filter accepts everything".to_string()),
+                steps: vec![
+                    "**Wire** the proof in src-tauri/src/mnemo2/team/proving.rs".to_string(),
+                ],
+                ..Default::default()
+            })
+            .expect("create the plan");
+        board
+            .update(
+                &plan.id,
+                mnemo::app::plan_board::PlanEdit {
+                    regression_test: Some("regression_proves_red".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("record the regression test");
+        let tip = git_in(&root, &["rev-parse", "HEAD"]);
+        let mut worker = super::super::tests::worker(&root, "proofFail01");
+        worker.worktree = root.clone();
+        worker.plan_id = Some(plan.id.clone());
+        worker.status = WorkerStatus::Completed;
+        worker.findings = vec![Finding {
+            id: NOT_RED_ID.to_string(),
+            severity: "high".to_string(),
+            title: "The regression test passes without the fix".to_string(),
+            detail: format!("tip {tip}\nthe test does not reproduce the defect"),
+            file: "src/import.rs".to_string(),
+            line: 0,
+            status: "open".to_string(),
+            fix_commit: None,
+            evidence: None,
+            justification: None,
+            category: None,
+            enforce: None,
+        }];
+        let state = scratch.join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let ctx = proof_ctx(&root, &state, worker, Arc::new(FailingProofs));
+        let notice = ctx.run_regression("proofFail01").await;
+        assert!(
+            notice.contains("regression proof for proofFail01 failed"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("the checkout could not be restored"),
+            "{notice}"
+        );
+        let worker = ctx.worker("proofFail01").await.expect("the worker record");
+        assert_eq!(
+            worker.error.as_deref(),
+            Some("the checkout could not be restored"),
+            "the worker records why the run failed"
+        );
+        let finding = worker
+            .findings
+            .iter()
+            .find(|finding| finding.id == NOT_RED_ID)
+            .expect("the open finding is kept");
+        assert_eq!(
+            finding.status, "open",
+            "a failed run must not close the finding"
+        );
+        assert_eq!(
+            finding.detail,
+            format!("tip {tip}\nthe test does not reproduce the defect"),
+            "the finding still records why it is open"
+        );
+    }
 }

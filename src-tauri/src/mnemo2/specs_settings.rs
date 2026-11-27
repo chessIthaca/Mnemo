@@ -1506,6 +1506,55 @@ mod tests {
         dir
     }
 
+    /// A fresh scratch folder inside the build tree's `target/`, never
+    /// `%TEMP%`: this module's git and CLI fixtures stay inside the dev tree.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let target = std::env::current_exe()
+            .expect("the test binary's path")
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("the test binary runs from <target>/debug/deps")
+            .to_path_buf();
+        let dir = target
+            .join("mnemo2-specs-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Run git in `dir`, returning its trimmed stdout and panicking with git's
+    /// own stderr when it fails.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git process");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A local bare git repository holding the `custom` schema. It is reached
+    /// only through a `file://` URL, so only the clone branch of
+    /// [`add_schema_from`] can copy these files.
+    fn bare_schema_repo(scratch: &Path) -> PathBuf {
+        let work = scratch.join("schema-source");
+        write_schema(&work);
+        git_in(scratch, &["init", "--quiet", "schema-source"]);
+        git_in(&work, &["config", "user.email", "mnemo2@example.invalid"]);
+        git_in(&work, &["config", "user.name", "Mnemo2 test"]);
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "--quiet", "-m", "the schema"]);
+        git_in(scratch, &["clone", "--quiet", "--bare", "schema-source", "schema.git"]);
+        scratch.join("schema.git")
+    }
+
     /// A minimal valid schema folder named `custom`, with one research
     /// artifact and its template on disk.
     fn write_schema(dir: &Path) {
@@ -1623,6 +1672,44 @@ mod tests {
         assert!(added.error.is_none());
         assert!(dir.join("schemas").join("custom").join("templates").join("research.md").is_file());
         // The added schema resolves under its new key.
+        let resolved = Schema::resolve(&dir, Some("custom")).expect("resolve");
+        assert_eq!(resolved.schema.name, "custom");
+    }
+
+    /// Plan 35da667e step 4 (review A row 9): a git source — a `file://` URL
+    /// naming a bare repository — is cloned, and the schema the clone carries
+    /// is added and resolves. The URL is not a folder on disk, so only the
+    /// clone branch can produce the schema.
+    #[test]
+    fn add_schema_from_clones_a_git_source_and_resolves_its_template() {
+        let project = project();
+        let dir = openspec_dir(project.path());
+        let scratch = scratch_dir("clone");
+        let bare = bare_schema_repo(&scratch);
+        let url = format!("file:///{}", bare.display().to_string().replace('\\', "/"));
+        let list = add_schema_from(&dir, &url).expect("clone and add");
+        let added = list
+            .schemas
+            .iter()
+            .find(|schema| schema.name == "custom")
+            .expect("custom listed");
+        assert_eq!(added.origin, "project");
+        assert_eq!(added.artifacts, vec!["research".to_string()]);
+        assert!(added.error.is_none());
+        // The template's bytes are the bare repository's, carried by the
+        // clone (the clone's checkout may turn LF into this machine's CRLF —
+        // that is git's conversion, so compare the lines).
+        let template = dir
+            .join("schemas")
+            .join("custom")
+            .join("templates")
+            .join("research.md");
+        assert_eq!(
+            fs::read_to_string(&template)
+                .expect("cloned template")
+                .replace("\r\n", "\n"),
+            "# Research\n\nReplace with findings.\n"
+        );
         let resolved = Schema::resolve(&dir, Some("custom")).expect("resolve");
         assert_eq!(resolved.schema.name, "custom");
     }

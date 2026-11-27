@@ -266,6 +266,8 @@ async fn summary(client: &reqwest::Client, port: u16, token: &str) -> Option<Ins
 mod tests {
     use super::*;
 
+    use std::sync::{Arc, Mutex};
+
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -286,16 +288,64 @@ mod tests {
         .expect("run file");
     }
 
+    /// One request the fake instance server received: what a test needs to
+    /// prove the client really sent it (the method, the route and the token it
+    /// carried).
+    #[derive(Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+    }
+
+    impl RecordedRequest {
+        /// Parse one request's header block; the body is never read.
+        fn from_head(head: &str) -> Self {
+            let mut lines = head.lines();
+            let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+            let method = request_line.next().unwrap_or_default().to_string();
+            let path = request_line.next().unwrap_or_default().to_string();
+            let authorization = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.trim().to_string());
+            Self {
+                method,
+                path,
+                authorization,
+            }
+        }
+
+        /// Whether the request carried `Bearer <token>`: the scheme's case is
+        /// irrelevant, the token is compared exactly.
+        fn has_bearer(&self, token: &str) -> bool {
+            self.authorization.as_deref().is_some_and(|header| {
+                header
+                    .split_once(' ')
+                    .is_some_and(|(scheme, credentials)| {
+                        scheme.eq_ignore_ascii_case("bearer") && credentials == token
+                    })
+            })
+        }
+    }
+
     /// A loopback HTTP server that answers every `POST` carrying `token` with
-    /// `200` and `body`, and refuses every other request.
-    async fn serve(token: &'static str, body: &'static str) -> (u16, JoinHandle<()>) {
+    /// `200` and `body`, refuses every other request, and records what it
+    /// received so a test can prove the call happened.
+    async fn serve_recording(
+        token: &'static str,
+        body: &'static str,
+    ) -> (u16, JoinHandle<()>, Arc<Mutex<Vec<RecordedRequest>>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::default();
+        let recorded = Arc::clone(&requests);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
+                let recorded = Arc::clone(&recorded);
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut chunk = [0u8; 1024];
@@ -310,12 +360,21 @@ mod tests {
                             }
                         }
                     }
-                    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-                    let (status, body) = if head.contains(&format!("authorization: bearer {token}")) {
+                    let request = RecordedRequest::from_head(&String::from_utf8_lossy(&head));
+                    let (status, body) = if request.has_bearer(token) {
                         ("200 OK", body.to_string())
                     } else {
-                        ("401 Unauthorized", r#"{"error":"missing or wrong bearer token"}"#.to_string())
+                        (
+                            "401 Unauthorized",
+                            r#"{"error":"missing or wrong bearer token"}"#.to_string(),
+                        )
                     };
+                    // Recorded before the answer is written, so a caller that
+                    // saw the response can rely on the record being there.
+                    recorded
+                        .lock()
+                        .expect("recorded requests")
+                        .push(request);
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -325,6 +384,12 @@ mod tests {
                 });
             }
         });
+        (port, task, requests)
+    }
+
+    /// [`serve_recording`] for the tests that only need the answer.
+    async fn serve(token: &'static str, body: &'static str) -> (u16, JoinHandle<()>) {
+        let (port, task, _requests) = serve_recording(token, body).await;
         (port, task)
     }
 
@@ -428,11 +493,22 @@ mod tests {
     #[tokio::test]
     async fn show_asks_the_instance_to_show_its_window() {
         let config = tempfile::tempdir().expect("config dir");
-        let (port, server) = serve("token-f", r#"{"shown":true}"#).await;
+        let (port, server, requests) = serve_recording("token-f", r#"{"shown":true}"#).await;
         let me = std::process::id();
         run_file_for(config.path(), me, port, "token-f", Some("C:/work/self"));
 
         show(config.path(), me).await.expect("shown");
+
+        let requests = requests.lock().expect("recorded requests");
+        assert_eq!(requests.len(), 1, "one request, not a silent no-op: {requests:?}");
+        assert_eq!(requests[0].method, "POST", "{}", requests[0].path);
+        assert_eq!(requests[0].path, SHOW_PATH, "the show route, not the summary one");
+        assert!(
+            requests[0].has_bearer("token-f"),
+            "the run file's token authenticates the show: {:?}",
+            requests[0].authorization
+        );
+        drop(requests);
         server.abort();
     }
 

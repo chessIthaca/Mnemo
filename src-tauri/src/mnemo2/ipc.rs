@@ -1702,10 +1702,66 @@ mod tests {
             crate::mnemo2::run_file::read(&path).expect("read").project.as_deref(),
             Some("/work/app")
         );
-        state.sync_run_file(None);
-        assert!(crate::mnemo2::run_file::read(&path).expect("read").project.is_none());
         state.shutdown_endpoint();
         assert!(!path.exists(), "the file goes with the endpoint");
+    }
+
+    /// Closing the project (a `None` sync) clears the published project, so the
+    /// instances overview never shows a window that has let its project go.
+    #[test]
+    fn the_run_file_is_cleared_when_the_project_closes() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let state = Mnemo2State::default();
+        let handle = Arc::new(
+            RunFileHandle::create(dir.path(), 1234, "tok".into()).expect("run file"),
+        );
+        let path = crate::mnemo2::run_file::run_path(dir.path(), std::process::id());
+        *state.run_file.lock().expect("slot") = Some(handle);
+        state.sync_run_file(Some(std::path::Path::new("/work/app")));
+        assert_eq!(
+            crate::mnemo2::run_file::read(&path).expect("read").project.as_deref(),
+            Some("/work/app")
+        );
+
+        state.sync_run_file(None);
+
+        assert!(
+            crate::mnemo2::run_file::read(&path)
+                .expect("read")
+                .project
+                .is_none(),
+            "the closed project is no longer published"
+        );
+    }
+
+    /// The skip `spawn_learnings_check` makes per source: a project without
+    /// `.coding/laya` has no bundle to read, so `check_source` reports nothing
+    /// to do and no offer reaches the window.
+    ///
+    /// The spawn itself takes an `AppHandle`, which a headless test cannot
+    /// build (no Tauri mock in this crate); the positive case — a bundle that
+    /// conflicts becomes an offer — is covered by `laya_learnings`'s own tests.
+    #[test]
+    fn spawn_learnings_check_skips_a_project_without_the_laya_folder() {
+        let dir = tempfile::tempdir().expect("project root");
+        std::fs::create_dir_all(dir.path().join(".coding").join("plans")).expect(".coding");
+        let sources = laya_learnings::learnings_sources(None, dir.path());
+        assert_eq!(sources.len(), 1, "the open project's own copy: {sources:?}");
+        let log = dir.path().join("machine").join("dispatch_routing.jsonl");
+        let record = dir
+            .path()
+            .join("machine")
+            .join(laya_learnings::IMPORT_RECORD_FILE);
+
+        for source in &sources {
+            assert!(!source.path.exists(), "{} exists", source.path.display());
+            match laya_learnings::check_source(source, &log, &record).expect("check") {
+                laya_learnings::CheckResult::Nothing => {}
+                other => panic!("a project without .coding/laya offers nothing, got {other:?}"),
+            }
+        }
+        assert!(!log.exists(), "the skip happens before the log is read");
+        assert!(!record.exists(), "the skip writes no decision");
     }
 
     #[test]

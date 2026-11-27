@@ -824,6 +824,13 @@ impl TeamRuntime {
             // giving up.
             let mut links: Option<tokio::sync::watch::Receiver<u64>> = None;
             let mut last_reconcile = std::time::Instant::now();
+            // The last pass left a connected node's checkouts unreconciled (a
+            // listing or a release failed or timed out): retry on the next
+            // poll tick instead of waiting HOST_RECONCILE.
+            let mut incomplete = false;
+            // The nodes connected at the previous tick, so a node that
+            // (re)connects has its checkouts reconciled at once.
+            let mut connected: HashSet<String> = HashSet::new();
             loop {
                 // A dropped team ends the monitor, also while it is still
                 // waiting for the hub to appear.
@@ -836,10 +843,11 @@ impl TeamRuntime {
                         continue;
                     };
                     links = Some(server.link_changes());
+                    connected = server.connected().into_iter().collect();
                     let Some(runtime) = team.upgrade() else {
                         return;
                     };
-                    runtime.reconcile_hosts().await;
+                    incomplete = !runtime.reconcile_hosts().await;
                     last_reconcile = std::time::Instant::now();
                     continue;
                 }
@@ -858,9 +866,20 @@ impl TeamRuntime {
                     return;
                 };
                 runtime.poll_hosts().await;
+                // The monitor holds no hub of its own (a replaced hub must be
+                // free to go), so it asks for the current one each tick.
+                let now_connected: HashSet<String> = runtime
+                    .remote
+                    .server()
+                    .map(|server| server.connected().into_iter().collect())
+                    .unwrap_or_default();
+                let newcomer = now_connected.iter().any(|node| !connected.contains(node));
+                connected = now_connected;
                 if last_reconcile.elapsed() >= HOST_RECONCILE {
-                    runtime.reconcile_hosts().await;
+                    incomplete = !runtime.reconcile_hosts().await;
                     last_reconcile = std::time::Instant::now();
+                } else if incomplete || newcomer {
+                    incomplete = !runtime.reconcile_host_checkouts().await;
                 }
             }
         });
@@ -1232,12 +1251,38 @@ impl TeamRuntime {
     /// that still works (a non-empty `worktree`) names its checkout, so that
     /// checkout counts as referenced and is kept. A merged or deleted worker
     /// keeps `remote` for history and display but lets its checkout go.
-    async fn reconcile_hosts(&self) {
+    ///
+    /// Answers whether every connected node's checkouts were reconciled: false
+    /// when the node list could not be read or a checkout listing or release
+    /// failed (a timeout under load included), so the monitor retries soon.
+    async fn reconcile_hosts(&self) -> bool {
+        self.reconcile_pass(true).await
+    }
+
+    /// The checkout half of [`Self::reconcile_hosts`] (plus starting due
+    /// qualifications), for the monitor's quick retry of an incomplete pass
+    /// and for a node that just connected.
+    ///
+    /// It leaves sessions alone: an untracked session is closed only when two
+    /// full passes, HOST_RECONCILE apart, saw it, so a dispatch still spawning
+    /// one is never cut off by a retry a few seconds later.
+    async fn reconcile_host_checkouts(&self) -> bool {
+        self.reconcile_pass(false).await
+    }
+
+    /// One reconcile pass; `sessions` adds the session and ref clean-up.
+    async fn reconcile_pass(&self, sessions: bool) -> bool {
         let Some(server) = self.remote.server() else {
-            return;
+            return false;
         };
         let project = self.remote.project().to_string();
-        let nodes = server.nodes().list().unwrap_or_default();
+        let (nodes, mut complete) = match server.nodes().list() {
+            Ok(nodes) => (nodes, true),
+            Err(error) => {
+                eprintln!("team: could not read the paired hosts: {error}");
+                (Vec::new(), false)
+            }
+        };
         // One lock at a time (see `poll_hosts`): copy the live sessions, drop
         // `live`, then read the records.
         let live_ids: Vec<(String, mnemo::headless::SessionId)> = {
@@ -1268,8 +1313,13 @@ impl TeamRuntime {
             .filter(|node| server.is_connected(&node.node_id))
         {
             let node = server.node(&node_record.node_id);
-            if let Ok(sessions) = node.list_sessions().await {
-                for info in sessions {
+            let listed_sessions = if sessions {
+                node.list_sessions().await.ok()
+            } else {
+                None
+            };
+            if let Some(listed_sessions) = listed_sessions {
+                for info in listed_sessions {
                     let known = live_sessions
                         .iter()
                         .any(|(node_id, session)| node_id == &node_record.node_id && *session == info.session);
@@ -1294,15 +1344,23 @@ impl TeamRuntime {
                 let _ = held.proceed.await;
                 finished = Some(held.finished);
             }
-            let listed = node
-                .call(
+            // A test fails this listing as if the node timed out.
+            #[cfg(test)]
+            let faulted = self.remote.checkout_list_fault();
+            #[cfg(not(test))]
+            let faulted = false;
+            let listed = if faulted {
+                Err(mnemo::remote::RemoteError::timeout("injected checkout list fault"))
+            } else {
+                node.call(
                     mnemo::remote::repo::CHECKOUT_LIST,
                     serde_json::json!(mnemo::remote::repo::CheckoutList {
                         project: project.clone(),
                     }),
                     mnemo::remote::hub::CALL_TIMEOUT,
                 )
-                .await;
+                .await
+            };
             match listed {
                 Ok(value) => match serde_json::from_value::<
                     mnemo::remote::repo::CheckoutListAnswer,
@@ -1368,6 +1426,7 @@ impl TeamRuntime {
                                 )
                                 .await;
                             if let Err(error) = released {
+                                complete = false;
                                 eprintln!(
                                     "team: could not release checkout {} on host '{}': {error}",
                                     info.checkout, node_record.name
@@ -1375,19 +1434,27 @@ impl TeamRuntime {
                             }
                         }
                     }
-                    Err(error) => eprintln!(
-                        "team: bad checkout list from host '{}': {error}",
-                        node_record.name
-                    ),
+                    Err(error) => {
+                        complete = false;
+                        eprintln!(
+                            "team: bad checkout list from host '{}': {error}",
+                            node_record.name
+                        );
+                    }
                 },
-                Err(error) => eprintln!(
-                    "team: could not list checkouts on host '{}': {error}",
-                    node_record.name
-                ),
+                Err(error) => {
+                    complete = false;
+                    eprintln!(
+                        "team: could not list checkouts on host '{}': {error}",
+                        node_record.name
+                    );
+                }
             }
         }
-        self.remote.replace_orphans(orphans_now);
-        self.drop_stale_remote_refs().await;
+        if sessions {
+            self.remote.replace_orphans(orphans_now);
+            self.drop_stale_remote_refs().await;
+        }
         let commands = spawn::load_check_commands(&self.workspace_root);
         let hash = remote::checks_hash(&commands);
         for node_record in nodes
@@ -1402,6 +1469,7 @@ impl TeamRuntime {
         }
         #[cfg(test)]
         drop(finished);
+        complete
     }
 
     /// Whether a live record holds `checkout` (or `branch`) on `node_id`.

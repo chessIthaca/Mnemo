@@ -414,6 +414,13 @@ pub struct RemoteWorkers {
     /// [`ReconcileGate`]).
     #[cfg(test)]
     reconcile_gate: StdMutex<Option<ReconcileGate>>,
+    /// How many of the next reconcile checkout listings fail as if the node
+    /// timed out (tests only).
+    #[cfg(test)]
+    checkout_list_faults: std::sync::atomic::AtomicUsize,
+    /// How many checkout listings reconcile passes have attempted (tests only).
+    #[cfg(test)]
+    checkout_list_attempts: std::sync::atomic::AtomicUsize,
 }
 
 /// A test's hold on the next reconcile pass: the pass that takes it signals
@@ -455,7 +462,36 @@ impl RemoteWorkers {
             reservations: StdMutex::new(HashSet::new()),
             #[cfg(test)]
             reconcile_gate: StdMutex::new(None),
+            #[cfg(test)]
+            checkout_list_faults: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            checkout_list_attempts: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Make the next `count` reconcile checkout listings fail (tests only).
+    #[cfg(test)]
+    pub(crate) fn fail_checkout_lists(&self, count: usize) {
+        self.checkout_list_faults
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many checkout listings reconcile passes have attempted (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_attempts(&self) -> usize {
+        self.checkout_list_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count one reconcile checkout listing; true when a test asked it to
+    /// fail (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_fault(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.checkout_list_attempts.fetch_add(1, Ordering::SeqCst);
+        self.checkout_list_faults
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
     }
 
     /// Hold the next reconcile pass at its checkout listing (tests only).
@@ -2445,6 +2481,9 @@ mod tests {
             .server
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(rig.hub.clone());
+        // Under load the first pass's listing or release may time out; the
+        // monitor retries an incomplete pass on the next poll tick (not only
+        // after HOST_RECONCILE), so the release lands well inside the guard.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let released = checkout_list(&rig)
@@ -2458,6 +2497,51 @@ mod tests {
                 Instant::now() < deadline,
                 "the monitor reconciles once the hub appears"
             );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_incomplete_reconcile_is_retried_on_the_next_poll() {
+        let rig = Rig::start().await;
+        let base = rig.base().await;
+        let orphan = rig
+            .workers
+            .prepare_checkout(&rig.node_id, "wt/agent-eeee5555", &base, false)
+            .await
+            .expect("the unreferenced checkout");
+        let team = rig.measured_team().await;
+        // The monitor's first pass fails to list the node's checkouts, the way
+        // a listing that times out under load does.
+        team.remote.fail_checkout_lists(1);
+        team.attach_hosts(rig.own_hosts());
+        let guard = Duration::from_secs(120);
+        let deadline = Instant::now() + guard;
+        while team.remote.checkout_list_attempts() < 1 {
+            assert!(Instant::now() < deadline, "the monitor's first pass runs");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The failed pass is retried on a following poll tick, not only after
+        // HOST_RECONCILE. Counting the attempt, not the release, keeps this
+        // independent of how slow the node's git is.
+        let retry_by = Instant::now() + super::super::HOST_RECONCILE / 2;
+        while team.remote.checkout_list_attempts() < 2 {
+            assert!(
+                Instant::now() < retry_by,
+                "an incomplete reconcile is retried well before HOST_RECONCILE"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let deadline = Instant::now() + guard;
+        loop {
+            let released = checkout_list(&rig)
+                .await
+                .iter()
+                .any(|info| info.checkout == orphan.checkout && info.branch.is_none());
+            if released {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the retried pass releases the orphan");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }

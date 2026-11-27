@@ -1088,14 +1088,10 @@ mod tests {
     fn a_broken_log_path_never_panics_nor_fails_the_caller() {
         // Best-effort contract: the parent is a FILE, so create_dir_all and the
         // append both fail — the write is swallowed and the caller continues.
-        let blocker = std::env::temp_dir().join(format!(
-            "mnemo-reflex-blocker-{}",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "not a directory").expect("blocker file");
-        let gate = handle(None, true).with_log_path(blocker.join("reflex.jsonl"));
-        gate.log_decision(&ReflexDecisionRow::new("turn-1", "main", "state", &decision()));
-        gate.log_outcome(&ReflexOutcomeRow {
+        let outcome = ReflexOutcomeRow {
             ts: 1,
             turn_id: "turn-1".to_string(),
             agent_id: "main".to_string(),
@@ -1103,8 +1099,27 @@ mod tests {
             iterations: 1,
             tool_calls: 0,
             tool_errors: 0,
-        });
-        let _ = std::fs::remove_file(&blocker);
+        };
+        let broken = blocker.join("reflex.jsonl");
+        let gate = handle(None, true).with_log_path(broken.clone());
+        gate.log_decision(&ReflexDecisionRow::new("turn-1", "main", "state", &decision()));
+        gate.log_outcome(&outcome);
+        // Nothing was written: the blocker file is untouched and no row file
+        // (nor directory) appeared beneath it.
+        assert_eq!(
+            std::fs::read_to_string(&blocker).expect("blocker still a file"),
+            "not a directory"
+        );
+        assert!(!broken.exists(), "no row file may appear under a file");
+
+        // Control: the same two calls on a usable path DO log, so the silence
+        // above is the broken path and not a dead logger.
+        let good = dir.path().join("logs").join("reflex.jsonl");
+        let gate = handle(None, true).with_log_path(good.clone());
+        gate.log_decision(&ReflexDecisionRow::new("turn-1", "main", "state", &decision()));
+        gate.log_outcome(&outcome);
+        let lines = std::fs::read_to_string(&good).expect("rows were logged");
+        assert_eq!(lines.lines().count(), 2, "one decision row + one outcome row");
     }
 
     #[test]

@@ -2417,7 +2417,10 @@ mod tests {
         // mutex.
         let _entered = pause.entered.acquire().await.expect("the gate is open");
 
-        let patch_setup = setup.clone();
+        // The save carries its OWN checkpoint: it announces itself there only
+        // once it is inside apply_live, i.e. after it got the apply mutex.
+        let save_pause = Arc::new(ApplyPause::new());
+        let patch_setup = setup.clone().with_apply_pause(Arc::clone(&save_pause));
         let patch = tokio::spawn(async move {
             patch_setup
                 .patch_settings(SettingsSaveDto {
@@ -2426,15 +2429,20 @@ mod tests {
                 })
                 .await
         });
-        // The save must WAIT for the reload's apply to finish.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The save must WAIT for the reload's apply to finish: run it until it
+        // can make no more progress, then it must be neither done nor inside
+        // apply_live.
+        settle().await;
         assert!(
-            !patch.is_finished(),
+            !patch.is_finished() && save_pause.entered.available_permits() == 0,
             "the save must wait for the in-flight reload"
         );
         pause.release.add_permits(1);
         let outcome = reload.await.expect("reload task");
         assert!(outcome.reloaded(), "{outcome:?}");
+        // Positive proof the save ran only AFTER the reload: it now enters.
+        let _save_entered = save_pause.entered.acquire().await.expect("the save enters");
+        save_pause.release.add_permits(1);
         patch.await.expect("patch task").expect("the save applies");
 
         // The final live config equals what is on disk: the save (loaded from
@@ -2491,8 +2499,13 @@ mod tests {
         // apply lock.
         let _entered = pause.entered.acquire().await.expect("the gate is open");
 
+        // The save has its own checkpoint: it fires only once the save is
+        // inside apply_live, i.e. holds the apply lock. (An upsert re-publishes
+        // through `refresh_live`, which has no checkpoint; it runs to the lock
+        // wait below, and `settle` lets it make all the progress it can.)
+        let save_pause = Arc::new(ApplyPause::new());
         let patch = {
-            let saving = saving.clone();
+            let saving = saving.clone().with_apply_pause(Arc::clone(&save_pause));
             tokio::spawn(async move {
                 saving
                     .patch_settings(SettingsSaveDto {
@@ -2512,9 +2525,9 @@ mod tests {
         };
         // Neither a save nor an upsert on ANOTHER Setup may interleave with
         // the in-flight reload: both must wait for the apply lock.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        settle().await;
         assert!(
-            !patch.is_finished(),
+            !patch.is_finished() && save_pause.entered.available_permits() == 0,
             "a patch_settings on a fresh Setup must wait for the in-flight reload"
         );
         assert!(
@@ -2523,6 +2536,9 @@ mod tests {
         );
         pause.release.add_permits(1);
         assert!(reload.await.expect("reload task").reloaded());
+        // Positive proof the save ran only after the reload: it now enters.
+        let _save_entered = save_pause.entered.acquire().await.expect("the save enters");
+        save_pause.release.add_permits(1);
         patch.await.expect("patch task").expect("the save applies");
         upsert.await.expect("upsert task").expect("the upsert applies");
 
@@ -2634,12 +2650,13 @@ mod tests {
         // emptied list plus the unfinished task proves the save is past its
         // guarded unit and parked in the blocked drop_connections, not
         // before it.
-        for _ in 0..50 {
-            if manager.servers().is_empty() {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !manager.servers().is_empty() {
+                tokio::task::yield_now().await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        })
+        .await
+        .expect("the save never reached the manager swap");
         assert!(
             manager.servers().is_empty(),
             "the save is parked inside the blocked manager swap"
@@ -2659,7 +2676,7 @@ mod tests {
                     .await
             })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), patch)
+        tokio::time::timeout(std::time::Duration::from_secs(120), patch)
             .await
             .expect("a Settings save completes while the MCP swap is blocked")
             .expect("patch task")
@@ -2667,7 +2684,7 @@ mod tests {
         // And a brain-config reader is not stalled either — the
         // shared-config guard was released before the swap too.
         let _guard = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(120),
             engine.brain().config.lock(),
         )
         .await
@@ -2677,7 +2694,7 @@ mod tests {
         // Release the gate: the save completes with its message.
         release.add_permits(1);
         holder.await.expect("the holder task ends");
-        let message = tokio::time::timeout(std::time::Duration::from_secs(5), save)
+        let message = tokio::time::timeout(std::time::Duration::from_secs(120), save)
             .await
             .expect("the MCP save completes once the gate opens")
             .expect("save task")
@@ -2970,6 +2987,15 @@ mod tests {
     /// A ready engine over fresh temp dirs: the config fixture answers
     /// [`Setup::open`] and the engine starts offline (the `"hash"` embedder).
     /// The caller keeps both `TempDir`s alive for the engine's lifetime.
+    /// Run every other task on this (current-thread) test runtime until each
+    /// has made all the progress it can: a bounded number of scheduler turns,
+    /// not a wall-clock wait. A task parked on a lock stays parked.
+    async fn settle() {
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     async fn ready_engine() -> (tempfile::TempDir, tempfile::TempDir, Engine) {
         let root = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();

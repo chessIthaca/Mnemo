@@ -19,7 +19,8 @@ use crate::mnemo2::phase3::ReviewEvidence;
 
 use super::placement::{Placement, PlacementRequest};
 use super::record::{
-    audit_finished, validate_worker_id, MessageSender, WorkerRecord, WorkerStatus,
+    audit_finished, audit_finished_error, validate_worker_id, MessageSender, WorkerRecord,
+    WorkerStatus,
 };
 use super::routing::{tier_ids, ClaudeAgentDispatch};
 use super::TeamRuntime;
@@ -28,7 +29,8 @@ use super::TeamRuntime;
 /// WorktreeCreate claim hand that launch the audit's checkout: the claim
 /// follows the approval within the same Agent call, so a few seconds cover
 /// it, and an approval whose launch never started cannot be used later.
-pub(super) const AUDIT_LAUNCH_APPROVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// The agent gate's refusal while an approval is pending names this window.
+pub(super) const AUDIT_LAUNCH_APPROVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The WorktreeCreate claim's refusal for a waiting audit without a fresh
 /// launch approval (plan c0387e12).
@@ -36,6 +38,16 @@ pub(super) fn unapproved_audit_claim(audit_id: &str) -> String {
     format!(
         "Audit {audit_id} waits for its read-only agent, and this worktree was not created by its approved launch (or the approval expired, or Mnemo restarted since). Relaunch the audit agent with its claude_agent block unchanged (subagent_type \"{}\", isolation \"worktree\", the prompt with its launch token line), or team_stop {audit_id} to cancel the audit.",
         super::record::AUDIT_SUBAGENT_TYPE
+    )
+}
+
+/// The WorktreeCreate claim's refusal while an audit launch approval is
+/// pending for an audit that no longer waits for its agent: the approved
+/// launch must not fall back to an ordinary worktree, nor take another
+/// worker's checkout.
+pub(super) fn stale_audit_approval_claim(audit_id: &str) -> String {
+    format!(
+        "Mnemo approved audit {audit_id}'s launch, but the audit no longer waits for its agent (its agent already has the checkout, or the audit stopped), so this agent gets no worktree. team_status shows the audit."
     )
 }
 
@@ -358,6 +370,12 @@ impl TeamRuntime {
                     return Err(format!(
                         "audit worker '{reviewer_id}' inspected an older tip of worker '{worker_id}'; the fix commit moved the tip — dispatch a fresh audit with a new reviewer_id"
                     ));
+                }
+                // An audit that has ended (reported, failed or broke its
+                // read-only checkout) is never restarted or handed back
+                // under its id: a fresh audit needs a new reviewer_id.
+                if audit_finished(&existing) {
+                    return Err(audit_finished_error(&existing));
                 }
                 self.validate_model(&existing.model, &existing.reasoning_effort)?;
                 if !existing.brief_sent
@@ -687,6 +705,22 @@ impl TeamRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(audit_id.to_string(), std::time::Instant::now());
+    }
+
+    /// [`Self::arm_audit_launch`], only while `audit_id` still waits for its
+    /// agent: decided under the records lock, which the WorktreeCreate claim
+    /// holds while it registers the agent and spends the launch token, so a
+    /// second launch with the same prompt cannot be approved after the
+    /// first one's claim. Whether it armed.
+    pub async fn arm_audit_launch_if_waiting(&self, audit_id: &str) -> bool {
+        let records = self.records.lock().await;
+        let waiting = records
+            .iter()
+            .any(|worker| worker.id == audit_id && super::agent_watch::waits_for_local_agent(worker));
+        if waiting {
+            self.arm_audit_launch(audit_id);
+        }
+        waiting
     }
 
     /// Drop `audit_id`'s launch approval: the audit no longer waits for its

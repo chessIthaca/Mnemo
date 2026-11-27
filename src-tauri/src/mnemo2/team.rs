@@ -577,17 +577,17 @@ impl TeamRuntime {
                         && worker.status == WorkerStatus::Failed)
                     || (worker.kind == "audit"
                         && worker.audit_violation.is_some()
-                        && worker.status == WorkerStatus::Stopped)
+                        && matches!(worker.status, WorkerStatus::Failed | WorkerStatus::Stopped))
                     || (matches!(worker.status, WorkerStatus::Stopped | WorkerStatus::Failed)
                         && step_done(worker))
             })
             .map(|worker| {
-                // A stopped audit whose agent broke its read-only checkout
-                // holds nothing worth keeping: the reason stays on the
-                // record, and its changes are discarded with the pool.
+                // A failed or stopped audit whose agent broke its read-only
+                // checkout holds nothing worth keeping: the reason stays on
+                // the record, and its changes are discarded with the pool.
                 let discard = worker.kind == "audit"
                     && worker.audit_violation.is_some()
-                    && worker.status == WorkerStatus::Stopped;
+                    && matches!(worker.status, WorkerStatus::Failed | WorkerStatus::Stopped);
                 (worker.id.clone(), worker.worktree.clone(), worker.branch.clone(), discard)
             })
             .collect();
@@ -862,6 +862,14 @@ impl TeamRuntime {
 
     /// Send a lead notice the way the team's own producers do (checks,
     /// nudges, plan steps). Tests only.
+    /// Put a launch token back on a worker record, as a gate call that read
+    /// it before the claim spent it still holds it.
+    #[cfg(test)]
+    pub(crate) async fn set_launch_token_for_test(&self, worker_id: &str, token: &str) {
+        self.update_worker(worker_id, |worker| worker.launch_token = Some(token.to_string()))
+            .await;
+    }
+
     #[cfg(test)]
     pub(crate) fn notify_lead_for_test(&self, key: &str, text: &str) {
         self.notify_lead(key.to_string(), text.to_string());

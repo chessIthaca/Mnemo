@@ -767,6 +767,63 @@ pub fn stale_edit_gate(read_hash: &str) -> bool { !read_hash.is_empty() }
     }
 
     #[tokio::test]
+    async fn find_code_rank_ignores_a_cross_model_vector() {
+        // Review B8: `cosine_term`'s width guard is what keeps a vector from
+        // another dimension out of the ranking. Prove it through `rank` — not
+        // the ignored bench. The query matches neither name nor content, so
+        // ONLY the meaning term can put a symbol in the answer.
+        const QUERY: &str = "zzz";
+        let files: &[(&str, &str)] = &[
+            ("src/a.rs", "pub fn alpha_thing() -> u32 { 1 }\n"),
+            ("src/b.rs", "pub fn beta_thing() -> u32 { 2 }\n"),
+        ];
+
+        // alpha carries a 2-wide vector while the query embedder is 4-wide
+        // (a vector stored for the same model id by another dimension): it
+        // must score 0, not be zip-compared against the query's first two
+        // dimensions.
+        let (_dir, mut graph) = graph_with(files);
+        graph.arm_symbol_embedder_stub(FixedEmbedder::new(vec![1.0, 0.0, 0.0, 0.0]));
+        let beta = symbol_id(&graph, "beta_thing");
+        graph
+            .store_symbol_vector_for_test(CODE_EMBEDDING_MODEL, &beta, &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        let alpha = symbol_id(&graph, "alpha_thing");
+        graph
+            .store_symbol_vector_for_test(CODE_EMBEDDING_MODEL, &alpha, &[1.0, 0.0])
+            .unwrap();
+        let tool = FindCodeTool::new(Some(Arc::new(graph)));
+        let result = tool.execute(json!({"query": QUERY})).await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("beta_thing"),
+            "the aligned vector ranks: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("alpha_thing"),
+            "a mismatched-width vector scored instead of being ignored: {}",
+            result.output
+        );
+
+        // The same symbol with the query's width does rank: the absence above
+        // was the width guard, not a missing candidate.
+        let (_dir, mut graph) = graph_with(files);
+        graph.arm_symbol_embedder_stub(FixedEmbedder::new(vec![1.0, 0.0, 0.0, 0.0]));
+        let alpha = symbol_id(&graph, "alpha_thing");
+        graph
+            .store_symbol_vector_for_test(CODE_EMBEDDING_MODEL, &alpha, &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        let tool = FindCodeTool::new(Some(Arc::new(graph)));
+        let result = tool.execute(json!({"query": QUERY})).await;
+        assert!(
+            result.output.contains("alpha_thing"),
+            "an aligned vector still ranks: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
     async fn a_name_hit_without_a_vector_still_ranks() {
         let (_dir, mut graph) = graph_with(&[("src/lib.rs", LIB)]);
         graph.arm_symbol_embedder_stub(FixedEmbedder::new(vec![1.0, 0.0, 0.0, 0.0]));
@@ -974,6 +1031,34 @@ mod eval {
         let _kind = parts.next()?;
         let name = parts.next()?;
         Some((file.to_string(), name.to_string()))
+    }
+
+    /// Review B8: `parse_output_line` is how the eval reads a ranking answer
+    /// back into (file, symbol); a result line parses, its range stays out of
+    /// both, and the non-result shapes (an indented doc line, a line without
+    /// a location/kind/name) are rejected instead of misread.
+    #[test]
+    fn find_code_parse_output_line_keeps_symbol_and_line_range() {
+        // A real contract line: `<file>:<start>-<end> <kind> <name> — <sig>`.
+        assert_eq!(
+            parse_output_line(
+                "src/tool/agent/find_code.rs:409-520 function execute — async fn execute(&self, args: serde_json::Value) -> ToolResult"
+            ),
+            Some((
+                "src/tool/agent/find_code.rs".to_string(),
+                "execute".to_string()
+            ))
+        );
+        // The indented doc line under a result is not a result line.
+        assert_eq!(
+            parse_output_line("    Parses one output line into (file, symbol)."),
+            None
+        );
+        // No space, no location range, and no symbol name are all rejected.
+        assert_eq!(parse_output_line("src/lib.rs"), None);
+        assert_eq!(parse_output_line("src/lib.rs function execute"), None);
+        assert_eq!(parse_output_line("src/lib.rs:1-2 function"), None);
+        assert_eq!(parse_output_line(""), None);
     }
 
     /// The manual eval (plan d3336a8a steps 11 and 15): symbol and file

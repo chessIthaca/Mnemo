@@ -223,6 +223,108 @@ mod tests {
         assert_eq!(cache.charge_outline(Path::new("/never"), 10), None);
     }
 
+    /// Review B9: `is_signature_line` decides per language what the outline
+    /// keeps. Each language arm gets its definition forms (they all keep the
+    /// header, never the body) and a body/comment line stays out.
+    #[test]
+    fn read_cache_signature_line_recognises_each_definition_form() {
+        let signatures: &[(Lang, &[&str])] = &[
+            (
+                Lang::Go,
+                &[
+                    "func main() {",
+                    "type Greeter struct {",
+                    "package main",
+                    "import \"fmt\"",
+                    "var x = 1",
+                    "const N = 2",
+                ],
+            ),
+            (
+                Lang::Java,
+                &[
+                    "public class Main {",
+                    "private void run() {",
+                    "import java.util.List;",
+                    "record Point(int x) {}",
+                ],
+            ),
+            (
+                Lang::CSharp,
+                &[
+                    "namespace App {",
+                    "using System;",
+                    "internal sealed class A {",
+                    "public void Run() {",
+                ],
+            ),
+            (
+                Lang::C,
+                &[
+                    "#include <stdio.h>",
+                    "typedef int Id;",
+                    "struct Point {",
+                    "union Value {",
+                    "extern int helper(void);",
+                ],
+            ),
+            (
+                Lang::Cpp,
+                &[
+                    "#include <vector>",
+                    "template <class T>",
+                    "class Greeter {",
+                    "namespace app {",
+                    "using std::string;",
+                ],
+            ),
+            (
+                Lang::Ruby,
+                &["def run", "class Greeter", "module Util", "require 'json'"],
+            ),
+            (
+                Lang::Php,
+                &[
+                    "function main() {",
+                    "class Greeter {",
+                    "interface Speaker {",
+                    "trait Loggable {",
+                    "enum Mode {",
+                    "use App\\Util\\helper;",
+                    "namespace App;",
+                ],
+            ),
+        ];
+        for (lang, lines) in signatures {
+            for line in *lines {
+                assert!(
+                    is_signature_line(*lang, line),
+                    "{line:?} must be a {lang:?} signature line"
+                );
+            }
+        }
+        let bodies: &[(Lang, &[&str])] = &[
+            (Lang::Go, &["\treturn x", "// a comment"]),
+            (Lang::Java, &["int x = 1;", "// a comment"]),
+            (Lang::CSharp, &["int x = 1;", "// a comment"]),
+            (Lang::C, &["int x = 1;", "return helper(p.x);"]),
+            (Lang::Cpp, &["int x = 1;", "return helper(p.x);"]),
+            (Lang::Ruby, &["puts \"hi\"", "end"]),
+            (Lang::Php, &["echo \"hi\";", "return 1;"]),
+        ];
+        for (lang, lines) in bodies {
+            for line in *lines {
+                assert!(
+                    !is_signature_line(*lang, line),
+                    "{line:?} must not be a {lang:?} signature line"
+                );
+            }
+        }
+        // HTML carries no line-level signatures, so it is never outlined.
+        assert!(!is_signature_line(Lang::Html, "<div>"));
+        assert!(skeleton_for("<div>\n</div>\n", Lang::Html).body.is_empty());
+    }
+
     #[test]
     fn outline_debt_resets_at_cap() {
         let cache = ReadCache::new();

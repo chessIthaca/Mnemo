@@ -745,6 +745,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_read_reports_an_unreadable_file_without_dropping_the_hits() {
+        // Review B11: one unreadable file in the walk is skipped, never a
+        // reason to fail the whole search — the readable hits must still come
+        // back and the unreadable file still counts as searched.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\n").unwrap();
+        // Invalid UTF-8 cannot be read as a string, on any platform.
+        std::fs::write(dir.path().join("bad.rs"), b"fn hello() {}\n\xff\xfe").unwrap();
+        let tool = make_tool(dir.path());
+        let result = tool.execute(json!({"pattern": "hello"})).await;
+        assert!(
+            result.success,
+            "an unreadable file must not fail the search: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("=== a.rs"),
+            "the readable hit is served: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("1 matches in 1 files (searched 2,"),
+            "the unreadable file was still searched: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("=== bad.rs"),
+            "the unreadable file was not served: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
     async fn stale_index_reindexes_and_reads_fresh_content() {
         // F10 inline re-index (user request 2026-12-30): a small staleness
         // is repaired inside the tool call — the match set comes from the

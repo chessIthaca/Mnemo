@@ -927,8 +927,16 @@ mod tests {
     #[cfg(feature = "embeddings")]
     #[test]
     fn model_for_id_rejects_unknown() {
-        assert!(model_for_id("not-a-real-model").is_err());
-        assert!(model_for_id("all-MiniLM-L6-v2").is_ok());
+        let error = model_for_id("not-a-real-model").expect_err("unknown id");
+        assert!(error.contains("not-a-real-model"), "{error}");
+        // Positive control: every catalog id resolves, and a known id lands on
+        // its own model (384 dims for MiniLM), so a mapping that rejects
+        // everything or maps ids to the wrong model fails here.
+        for info in BundledEmbedder::available_models() {
+            assert!(model_for_id(&info.id).is_ok(), "{} must resolve", info.id);
+        }
+        let minilm = model_for_id("all-MiniLM-L6-v2").expect("known id");
+        assert_eq!(dim_for_model(&minilm), 384);
     }
 
     #[tokio::test]

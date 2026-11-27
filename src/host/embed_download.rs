@@ -181,6 +181,42 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
+
+    /// A copy that cannot write its destination fails loudly and must not
+    /// leave the cache looking like a finished install — the poller would
+    /// flip the status to Ready and the app would try to load a broken tree.
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn copy_model_from_reports_a_blocked_destination_and_leaves_no_installed_model() {
+        let source = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        // A source tree that would copy fine on its own.
+        let rev = source
+            .path()
+            .join("models--Qdrant--all-MiniLM-L6-v2-onnx")
+            .join("snapshots")
+            .join("deadbeef");
+        std::fs::create_dir_all(&rev).unwrap();
+        std::fs::write(rev.join("model_quantized.onnx"), b"onnx-bytes").unwrap();
+        // Block the destination: a FILE where the model's cache dir must go.
+        let blocked = cache
+            .path()
+            .join("models")
+            .join("models--Qdrant--all-MiniLM-L6-v2-onnx");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"not a directory").unwrap();
+
+        copy_model_from(
+            source.path(),
+            "all-MiniLM-L6-v2",
+            cache.path().join("models").as_path(),
+        )
+        .expect_err("a blocked destination must be reported, not silently skipped");
+        assert!(
+            !crate::memory::embedder::is_model_installed(cache.path(), "all-MiniLM-L6-v2"),
+            "a failed copy must not look like an installed model"
+        );
+    }
 }// ---------------------------------------------------------------------------
 // The download/load core (needs the ONNX runtime — every item gated)
 // ---------------------------------------------------------------------------
@@ -420,7 +456,7 @@ pub fn spawn_download(
 #[cfg(test)]
 mod download_core_tests {
     #[cfg(feature = "embeddings")]
-    use super::{install_allowed, install_embedder};
+    use super::{cache_dir_progress, install_allowed, install_embedder};
     #[cfg(feature = "embeddings")]
     use crate::memory::embedder::HashEmbedder;
     #[cfg(feature = "embeddings")]
@@ -505,5 +541,76 @@ mod download_core_tests {
             }),
             "the install path publishes Done: {events:?}"
         );
+    }
+
+    /// The late-arrival guard at the install path itself: when a newer model
+    /// selection already won, a late-arriving load is a no-op — no re-embed
+    /// pass, no embedder swap. The pure guard is covered above; this pins
+    /// that `install_embedder` honours it before touching the store.
+    #[cfg(feature = "embeddings")]
+    #[tokio::test]
+    async fn install_embedder_keeps_a_newer_model_in_place() {
+        let store = Arc::new(
+            MemoryStore::open_in_memory(Arc::new(OtherEmbedder)).expect("in-memory store"),
+        );
+        store
+            .write(Memory::new(MemoryTier::Semantic, "fact", "content", 1000))
+            .await
+            .expect("write");
+
+        // The startup load of the interim hash embedder arrives late.
+        install_embedder(store.clone(), Arc::new(HashEmbedder::new())).await;
+
+        assert_eq!(
+            store.embedder_handle().model_id(),
+            "test-other",
+            "a late-arriving different model must not replace the live one"
+        );
+        assert!(
+            store.reembed_history().is_empty(),
+            "a skipped install must not start a re-embed pass: {:?}",
+            store.reembed_history()
+        );
+        assert_eq!(
+            store.stored_model_fingerprints().await.unwrap(),
+            vec![("test-other".to_string(), 768)],
+            "the row keeps the newer model's fingerprint"
+        );
+    }
+
+    /// The download poller's progress fraction: bytes on disk over the
+    /// catalogue size, clamped short of 1.0 until the install completes.
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn cache_dir_progress_reports_bytes_out_of_total() {
+        use crate::memory::embedder::hf_cache_subdir;
+
+        let cache = tempfile::tempdir().unwrap();
+        let model_dir = cache
+            .path()
+            .join(hf_cache_subdir("all-MiniLM-L6-v2").expect("known model id"));
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("model.onnx"), vec![0u8; 1024 * 1024]).unwrap();
+        assert!(
+            (cache_dir_progress(cache.path(), "all-MiniLM-L6-v2", 2) - 0.5).abs() < 1e-9,
+            "half of a 2 MiB model is half way: {}",
+            cache_dir_progress(cache.path(), "all-MiniLM-L6-v2", 2)
+        );
+
+        // An over-full dir (partial + resumed files) clamps just short of done.
+        std::fs::write(
+            model_dir.join("model_quantized.onnx"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        assert_eq!(
+            cache_dir_progress(cache.path(), "all-MiniLM-L6-v2", 2),
+            0.99,
+            "the fraction stays below 1.0 until the install completes"
+        );
+
+        // Unknown model id and a zero catalogue size report no progress.
+        assert_eq!(cache_dir_progress(cache.path(), "no-such-model", 2), 0.0);
+        assert_eq!(cache_dir_progress(cache.path(), "all-MiniLM-L6-v2", 0), 0.0);
     }
 }

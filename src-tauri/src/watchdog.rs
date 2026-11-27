@@ -1382,4 +1382,132 @@ mod tests {
         let content = std::fs::read_to_string(&written).unwrap();
         assert!(content.contains("(none recorded)"));
     }
+
+    /// The report file name and its correlation with WER timestamps ride on
+    /// `unix_millis`; it must read the wall clock (a constant or a boot-clock
+    /// value would make reports impossible to line up with an event log).
+    #[test]
+    fn unix_millis_tracks_the_system_clock() {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after 1970")
+            .as_millis() as u64;
+        let got = unix_millis();
+        assert!(
+            got.abs_diff(wall) < 60_000,
+            "unix_millis must read the wall clock: got {got}, wall {wall}"
+        );
+    }
+
+    /// The CPU-enrichment conversion: FILETIME is 100 ns units since 1601
+    /// split over two words, and a live thread sample must advance under CPU.
+    #[cfg(windows)]
+    #[test]
+    fn filetime_and_thread_times_map_known_samples() {
+        use windows_sys::Win32::Foundation::FILETIME;
+
+        // 10_000_000 * 100 ns units = one second.
+        let one_second = FILETIME {
+            dwLowDateTime: 10_000_000,
+            dwHighDateTime: 0,
+        };
+        assert_eq!(filetime_to_ms(one_second), 1_000);
+        // The high word carries the upper 32 bits of the 100 ns count:
+        // 1<<32 * 100 ns = 429.4967296 s, plus the 1 s in the low word.
+        let split = FILETIME {
+            dwLowDateTime: 10_000_000,
+            dwHighDateTime: 1,
+        };
+        assert_eq!(filetime_to_ms(split), 430_496);
+
+        // A live sample of THIS thread is readable and advances while the
+        // thread burns CPU (a conversion that drops a word or the divisor
+        // would not track).
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let (kernel0, user0) =
+            thread_times_ms(tid).expect("the current thread's CPU times are readable");
+        let spin_until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while std::time::Instant::now() < spin_until {
+            std::hint::spin_loop();
+        }
+        let (kernel1, user1) =
+            thread_times_ms(tid).expect("the current thread's CPU times are readable");
+        assert!(
+            kernel1 + user1 > kernel0 + user0,
+            "CPU time must advance under a busy loop: before {}, after {}",
+            kernel0 + user0,
+            kernel1 + user1
+        );
+    }
+
+    /// The detector's two halves composed the way `detector_loop` composes
+    /// them (that loop itself needs a live `AppHandle` to ping the main
+    /// thread): a synthetic heartbeat with an injected threshold fires once
+    /// per stall episode and writes exactly one evidence report per fire; a
+    /// healthy tick rearms, and the next episode writes a second report.
+    #[test]
+    fn a_stall_episode_writes_exactly_one_report_and_a_new_episode_writes_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let report_dir = dir.path().join("hang-reports");
+        let mut tracker = StallTracker::new(Duration::from_millis(1_000));
+        let mut reports = Vec::new();
+        // Synthetic heartbeat: healthy, first stall (3 stale ticks), a
+        // healthy tick, then a second stall (2 stale ticks).
+        let timeline = [
+            Duration::from_millis(100),
+            Duration::from_millis(1_100),
+            Duration::from_millis(2_500),
+            Duration::from_millis(3_000),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(1_400),
+            Duration::from_millis(5_000),
+        ];
+        for (tick, stall) in timeline.iter().enumerate() {
+            if tracker.observe(*stall) {
+                let fired_ms = 1_000 + tick as u64; // synthetic clock, distinct names
+                let data = ReportData {
+                    fired_ms,
+                    stall_ms: stall.as_millis() as u64,
+                    threshold_ms: 1_000,
+                    last_heartbeat_ms: stall.as_millis() as u64,
+                    pid: std::process::id(),
+                    main_thread_rust_id: format!("{:?}", std::thread::current().id()),
+                    main_thread_os_id: None,
+                    episode: reports.len() as u64 + 1,
+                    cpu_line: "main thread cpu: unavailable on this platform".to_string(),
+                    stack_lines: Vec::new(),
+                    wait_chain_lines: Vec::new(),
+                    activity: vec!["watchdog: started".to_string()],
+                };
+                reports.push(write_report(&report_dir, &data).expect("the report is written"));
+            }
+        }
+
+        assert_eq!(
+            reports.len(),
+            2,
+            "one report per stall episode, not one per stale tick: {reports:?}"
+        );
+        let mut files: Vec<String> = std::fs::read_dir(&report_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec!["hang-1001.txt".to_string(), "hang-1006.txt".to_string()],
+            "exactly one file per fire, named by its fire time"
+        );
+        // The report carries the fire-time evidence, not the episode peak.
+        let body = std::fs::read_to_string(&reports[0]).unwrap();
+        assert!(body.contains("episode: 1"), "{body}");
+        assert!(
+            body.contains("stall at fire: 1100 ms (threshold 1000 ms)"),
+            "{body}"
+        );
+        let body = std::fs::read_to_string(&reports[1]).unwrap();
+        assert!(body.contains("episode: 2"), "{body}");
+    }
 }

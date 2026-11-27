@@ -2783,6 +2783,104 @@ mod tests {
         assert!(verify_sha256(&f, "sha256:00000000000000000000000000000000").is_err());
     }
 
+    /// With the binary already in place the install step is a successful
+    /// no-op: no download, no status churn, nothing staged. (The download
+    /// branch needs GitHub, so only this offline branch is testable here.)
+    #[tokio::test]
+    async fn install_uv_is_skipped_when_the_binary_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LayaManager::with_base(
+            dir.path().to_path_buf(),
+            Arc::new(RwLock::new(ClassifierStatus::Disabled)),
+        );
+        let uv = manager.uv_path();
+        std::fs::create_dir_all(uv.parent().unwrap()).unwrap();
+        std::fs::write(&uv, b"pre-installed-uv").unwrap();
+        let status = manager.status_arc().clone();
+
+        ensure_uv(&None, &status, &manager)
+            .await
+            .expect("an existing uv binary must short-circuit successfully");
+
+        assert_eq!(
+            std::fs::read(&uv).unwrap(),
+            b"pre-installed-uv".to_vec(),
+            "the existing binary must not be replaced"
+        );
+        let state = status.read().unwrap();
+        assert!(
+            matches!(*state, ClassifierStatus::Disabled),
+            "no download phase may start, got {state:?}"
+        );
+        let staged: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("uv-download-"))
+            .collect();
+        assert!(
+            staged.is_empty(),
+            "an existing uv must not stage a download archive: {staged:?}"
+        );
+    }
+
+    /// A setup that fails before the checkpoint step leaves no marker behind,
+    /// and the next call runs the pipeline again instead of trusting a
+    /// half-written state. The failure is driven offline: an existing but
+    /// unusable `uv` makes the venv step fail deterministically.
+    #[tokio::test]
+    async fn a_failed_install_leaves_the_markers_unset_and_the_next_call_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = LayaManager::with_base(
+            dir.path().to_path_buf(),
+            Arc::new(RwLock::new(ClassifierStatus::Disabled)),
+        );
+        let uv = manager.uv_path();
+        std::fs::create_dir_all(uv.parent().unwrap()).unwrap();
+        // Passes the "uv is installed" check, cannot actually run: the venv
+        // step fails without touching the network.
+        std::fs::write(&uv, b"not an executable").unwrap();
+        let status = manager.status_arc().clone();
+        let checkpoint = english_checkpoint();
+
+        let first = run_setup(&None, &status, &manager, checkpoint).await;
+        assert!(
+            first.is_err(),
+            "the unusable uv must fail the venv step, got {first:?}"
+        );
+        {
+            let state = status.read().unwrap();
+            assert!(
+                matches!(*state, ClassifierStatus::Installing),
+                "the pipeline must have started before it failed, got {state:?}"
+            );
+        }
+        assert!(
+            !manager.is_checkpoint_installed(checkpoint.id),
+            "a failed install must not report the checkpoint installed"
+        );
+        assert!(
+            !manager
+                .base_dir()
+                .join("markers")
+                .join(checkpoint.id)
+                .exists(),
+            "a failed install must not write the checkpoint marker"
+        );
+
+        // The next call must start over (and fail the same way), not take a
+        // cached-success shortcut.
+        let second = run_setup(&None, &status, &manager, checkpoint).await;
+        assert!(
+            second.is_err(),
+            "the retry must run the pipeline again, got {second:?}"
+        );
+        assert!(
+            !manager.is_checkpoint_installed(checkpoint.id),
+            "the retry still leaves the checkpoint uninstalled"
+        );
+    }
+
     #[test]
     fn setup_autostart_decision_follows_the_live_config() {
         let mut cfg = LayaConfig::default();

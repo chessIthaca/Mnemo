@@ -19,7 +19,7 @@ use crate::mnemo2::phase3::ReviewEvidence;
 
 use super::placement::{Placement, PlacementRequest};
 use super::record::{
-    audit_finished, audit_finished_error, validate_worker_id, MessageSender, WorkerRecord,
+    audit_ended_unusable, audit_finished, audit_finished_error, validate_worker_id, MessageSender, WorkerRecord,
     WorkerStatus,
 };
 use super::routing::{tier_ids, ClaudeAgentDispatch};
@@ -371,10 +371,11 @@ impl TeamRuntime {
                         "audit worker '{reviewer_id}' inspected an older tip of worker '{worker_id}'; the fix commit moved the tip — dispatch a fresh audit with a new reviewer_id"
                     ));
                 }
-                // An audit that has ended (reported, failed or broke its
-                // read-only checkout) is never restarted or handed back
-                // under its id: a fresh audit needs a new reviewer_id.
-                if audit_finished(&existing) {
+                // An audit that ended without a usable report (failed, or
+                // broke its read-only checkout) is never restarted under its
+                // id: a fresh audit needs a new reviewer_id. A delivered one
+                // is returned as it is, so a timed-out dispatch may retry.
+                if audit_ended_unusable(&existing) {
                     return Err(audit_finished_error(&existing));
                 }
                 self.validate_model(&existing.model, &existing.reasoning_effort)?;

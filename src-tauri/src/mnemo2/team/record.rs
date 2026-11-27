@@ -823,14 +823,21 @@ impl WorkerRecord {
     }
 }
 
+/// Whether an audit ended without a report the lead can use: it broke its
+/// read-only checkout, or it failed before delivering one. Such an audit is
+/// never reused by its reviewer_id; a delivered one is (an idempotent retry).
+pub(super) fn audit_ended_unusable(record: &WorkerRecord) -> bool {
+    record.kind == "audit"
+        && (record.audit_violation.is_some()
+            || (!record.report_delivered && record.status == WorkerStatus::Failed))
+}
+
 /// The refusal every finished-audit gate carries: an audit that delivered
 /// its report says so; one that failed, or broke its read-only checkout,
 /// ended without a report the lead can use, so it says that instead.
 pub(super) fn audit_finished_error(record: &WorkerRecord) -> String {
     let worker_id = &record.id;
-    let unusable = record.audit_violation.is_some()
-        || (!record.report_delivered && record.status == WorkerStatus::Failed);
-    if unusable {
+    if audit_ended_unusable(record) {
         return format!(
             "Audit {worker_id} ended without a usable report; dispatch a fresh audit with a new reviewer_id."
         );

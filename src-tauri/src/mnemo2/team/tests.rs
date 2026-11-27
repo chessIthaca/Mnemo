@@ -24521,6 +24521,47 @@ async fn a_failed_audit_is_not_reused_by_its_reviewer_id() {
 }
 
 #[tokio::test]
+async fn a_delivered_audit_retry_returns_the_existing_record() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let audit = claude_audit_in(&fixture, "retrytgt011", "retryaudit11").await;
+    let delivered = fixture
+        .team
+        .agent_done(&audit.id, "No findings.".into(), false)
+        .await
+        .expect("the clean run closes");
+    assert_eq!(delivered.status, WorkerStatus::Completed, "{delivered:?}");
+
+    // A timed-out dispatch retried with the same reviewer_id for the same
+    // target and tip: an idempotent reuse of the delivered audit.
+    let target = delivered.audit_target.clone().expect("the target");
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target, "reviewer_id": audit.id }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let receipt: Value =
+        serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
+            .expect("the receipt JSON");
+    assert_eq!(receipt.pointer("/result/reused"), Some(&json!(true)), "{receipt}");
+    let after = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(after.status, WorkerStatus::Completed);
+    assert_eq!(after.report.as_deref(), Some("No findings."));
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_failed_claude_audit_stays_unlinkable_after_team_stop() {
     let fixture = agent_fixture(
         RoutingMode::Off,

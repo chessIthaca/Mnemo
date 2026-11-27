@@ -213,6 +213,11 @@ pub struct CheckoutListAnswer {
 pub struct CheckoutRelease {
     /// The checkout name.
     pub checkout: String,
+    /// The branch the hub saw the checkout on. When set, a checkout that is
+    /// on another branch by now (released and prepared for another worker in
+    /// between) is left alone; `None` releases whatever the checkout holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// `repo.tip`: what one checkout currently holds.
@@ -570,6 +575,14 @@ impl RepoHost {
         let checkout_lock = self.lock(request.checkout.clone());
         let checkout_guard = checkout_lock.lock().await;
         let branch = self.branch(&path).await?;
+        // A stale release (the hub listed the pool on one worker's branch, the
+        // pool changed hands since) must not detach the new worker's checkout
+        // or delete its branch.
+        if let Some(expected) = request.branch.as_deref() {
+            if branch.as_deref() != Some(expected) {
+                return Ok(json!({}));
+            }
+        }
         self.checkout(&path, &["checkout", "--detach"]).await?;
         self.checkout(&path, &["reset", "--hard"]).await?;
         self.checkout(&path, &["clean", "-fd"]).await?;
@@ -1620,6 +1633,61 @@ mod tests {
             !Path::new(&second.path).exists(),
             "the trimmed pool's folder is gone"
         );
+    }
+
+    /// A release that names the branch the hub listed is a no-op once the
+    /// pool changed hands: the new worker keeps its checkout and its branch.
+    #[tokio::test]
+    async fn a_stale_release_leaves_the_pools_new_worker_alone() {
+        let root = scratch("release-stale");
+        let source = root.join("source");
+        let base = source_repo(&source);
+        let host = RepoHost::new(root.join("home"), 2);
+        let project = "0123456789ab";
+        push_branch(&host, project, &source, "main").await;
+
+        let first = host
+            .prepare(json!({
+                "project": project,
+                "branch": "wt/agent-a",
+                "base": base,
+            }))
+            .await
+            .expect("first");
+        let first: CheckoutAnswer = serde_json::from_value(first).expect("answer");
+        // Worker a's pool is released and handed to worker b.
+        host.release(json!({ "checkout": first.checkout, "branch": "wt/agent-a" }))
+            .await
+            .expect("release a");
+        let second = host
+            .prepare(json!({
+                "project": project,
+                "branch": "wt/agent-b",
+                "base": base,
+            }))
+            .await
+            .expect("second");
+        let second: CheckoutAnswer = serde_json::from_value(second).expect("answer");
+        assert_eq!(first.checkout, second.checkout, "b reuses a's pool");
+
+        // A release the hub decided on when the pool was still a's arrives late.
+        host.release(json!({ "checkout": first.checkout, "branch": "wt/agent-a" }))
+            .await
+            .expect("a stale release is not an error");
+
+        let tip = host
+            .tip(json!({ "checkout": second.checkout }))
+            .await
+            .expect("tip");
+        let tip: TipAnswer = serde_json::from_value(tip).expect("answer");
+        assert_eq!(tip.branch.as_deref(), Some("wt/agent-b"));
+        let repo = host.repo_dir(project);
+        let exists = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/wt/agent-b"])
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(exists.status.success(), "worker b's branch survives");
     }
 
     #[tokio::test]

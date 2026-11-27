@@ -12,7 +12,9 @@ use super::*;
 use super::sse::*;
 use crate::provider::Role;
 use crate::provider::sse_util::SseOutcome;
-use crate::provider::stream::{bound_repetition_buffer, detect_repetition};
+use crate::provider::stream::{
+    bound_repetition_buffer, detect_repetition, REPETITION_THRESHOLD, REPETITION_WINDOW,
+};
 use crate::provider::{ContentPart, ImageUrl, MessageContent, ToolCall};
 
 #[test]
@@ -5430,5 +5432,466 @@ async fn a_request_queued_behind_a_429_waits_out_the_cooldown() {
     assert!(
         gap >= std::time::Duration::from_millis(900),
         "the queued send must wait out the cooldown, but it arrived {gap:?} after the 429ing one"
+    );
+}
+
+// ---- pump_sse_stream arms (review D, section 3) ----------------------------
+//
+// The four tests below drive the real parse loop end to end (complete() →
+// open_stream → spawn_stream → pump_sse_stream) against a 127.0.0.1 stub, so
+// the read timeout, repetition guard, fallback Finish and usage overlay are
+// asserted on the real wiring — never a real provider host.
+
+/// One chat-completions SSE data frame.
+fn sse_frame(value: serde_json::Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+/// A one-shot SSE server: writes `body` as the response and closes, so the
+/// pump sees an EOF right after the last frame.
+struct CannedSseServer {
+    addr: std::net::SocketAddr,
+}
+
+impl CannedSseServer {
+    /// Bind on loopback, read the request head, send `body`, close.
+    async fn start(body: String) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind canned sse server");
+        let addr = listener.local_addr().expect("canned sse server addr");
+        tokio::spawn(async move {
+            let (mut socket, _peer) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(body.as_bytes()).await.expect("write body");
+            socket.shutdown().await.expect("shutdown");
+        });
+        Self { addr }
+    }
+}
+
+/// A one-shot SSE server that writes one frame, then holds the connection open
+/// with no further bytes — the dead-connection scenario the read timeout
+/// exists for.
+struct HeldOpenSseServer {
+    addr: std::net::SocketAddr,
+}
+
+impl HeldOpenSseServer {
+    /// Bind on loopback, send `body`, then keep the socket open and silent.
+    async fn start(body: String) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind held-open sse server");
+        let addr = listener.local_addr().expect("held-open sse server addr");
+        tokio::spawn(async move {
+            let (mut socket, _peer) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            // No content-length: the body is delimited by the connection
+            // close, which this server delays — so the client keeps reading
+            // (and its per-chunk read timeout is the only way out).
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(body.as_bytes()).await.expect("write body");
+            // No more bytes and no close: the client's per-chunk read timeout
+            // is the only way out. The duration is a hold, not an assertion.
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            let _ = socket.shutdown().await;
+        });
+        Self { addr }
+    }
+}
+
+/// A one-shot SSE server whose response bytes the test drives frame by frame,
+/// so a test can observe the trace record between two chunks.
+struct ScriptedSseServer {
+    addr: std::net::SocketAddr,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl ScriptedSseServer {
+    /// Bind on loopback, send the SSE head, then write each string the test
+    /// sends; the socket closes when the test drops the server.
+    async fn start() -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted sse server");
+        let addr = listener.local_addr().expect("scripted sse server addr");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _peer) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write sse head");
+            while let Some(bytes) = rx.recv().await {
+                socket
+                    .write_all(bytes.as_bytes())
+                    .await
+                    .expect("write scripted bytes");
+            }
+            let _ = socket.shutdown().await;
+        });
+        Self { addr, tx }
+    }
+
+    /// Queue the next response bytes for the client.
+    fn send(&self, bytes: impl Into<String>) {
+        self.tx.send(bytes.into()).expect("the server is alive");
+    }
+}
+
+/// The id of the record the client's last request created.
+fn last_record_id(client: &OpenAiClient) -> u64 {
+    client
+        .last_record_id
+        .lock()
+        .expect("last_record_id lock")
+        .expect("the request created a trace record")
+}
+
+#[tokio::test]
+async fn pump_missing_finish_falls_back_to_a_synthetic_finish() {
+    use futures::StreamExt;
+
+    // A well-formed delta with no finish_reason and no `[DONE]`: the server
+    // just closes. The consumer must still see a terminal Finish.
+    let body = sse_frame(serde_json::json!({
+        "choices": [{"delta": {"content": "hi"}, "finish_reason": null}]
+    }));
+    let server = CannedSseServer::start(body).await;
+    let log = Arc::new(LlmRequestLog::new());
+    let client = OpenAiClient::new_with_trace(
+        OpenAiClientConfig {
+            base_url: format!("http://{}/v1", server.addr),
+            ..OpenAiClientConfig::test_default()
+        },
+        Some(Arc::clone(&log)),
+    );
+
+    let events: Vec<LlmEvent> = client
+        .complete(&[Message::user_text("hi")], &[], None)
+        .await
+        .expect("the stream must open")
+        .collect()
+        .await;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LlmEvent::TextDelta { text } if text == "hi")),
+        "the delta before the EOF must arrive: {events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(LlmEvent::Finish {
+                reason: crate::provider::FinishReason::Stop
+            })
+        ),
+        "a stream that ends without a finish must end with a synthetic Stop: {events:?}"
+    );
+
+    let record = log
+        .get(last_record_id(&client))
+        .expect("the request's trace record");
+    assert_eq!(
+        record.finish_reason.as_deref(),
+        Some("stop"),
+        "the fallback must be mirrored into the trace log"
+    );
+    assert!(record.is_complete, "the fallback Finish is terminal");
+}
+
+#[tokio::test]
+async fn pump_repetition_guard_stops_a_looping_stream_and_sets_the_guard_flag() {
+    use futures::StreamExt;
+
+    // One frame carrying enough repeated text to trip the guard
+    // (REPETITION_WINDOW × REPETITION_THRESHOLD bytes of one unit).
+    let repeated = "a".repeat(REPETITION_WINDOW * (REPETITION_THRESHOLD + 1));
+    let body = sse_frame(serde_json::json!({
+        "choices": [{"delta": {"content": repeated}, "finish_reason": null}]
+    }));
+    let server = CannedSseServer::start(body).await;
+    let log = Arc::new(LlmRequestLog::new());
+    let client = OpenAiClient::new_with_trace(
+        OpenAiClientConfig {
+            base_url: format!("http://{}/v1", server.addr),
+            ..OpenAiClientConfig::test_default()
+        },
+        Some(Arc::clone(&log)),
+    );
+
+    let events: Vec<LlmEvent> = client
+        .complete(&[Message::user_text("hi")], &[], None)
+        .await
+        .expect("the stream must open")
+        .collect()
+        .await;
+
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            LlmEvent::Error { error } => Some(error.as_str()),
+            _ => None,
+        })
+        .expect("the repetition guard must abort the stream with an error");
+    assert!(
+        error.contains("repetition detected"),
+        "the abort must name the repetition guard: {error}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(event, LlmEvent::Finish { .. })),
+        "a guard abort is terminal — no synthetic finish may follow: {events:?}"
+    );
+
+    let record = log
+        .get(last_record_id(&client))
+        .expect("the request's trace record");
+    assert!(
+        record
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("repetition detected"),
+        "the guard abort must be recorded as the row's error: {record:?}"
+    );
+    assert!(
+        record.is_complete,
+        "the aborted row must be terminal in the trace log"
+    );
+}
+
+#[tokio::test]
+async fn pump_usage_overlay_pushes_once_after_the_first_chunk_and_not_after_final_usage() {
+    use futures::StreamExt;
+
+    // Scripted chunks so the record can be read BETWEEN them:
+    // chunk 1: content (pushes the overlay with the pre-chunk estimate)
+    // chunk 2: the authoritative usage, no finish
+    // chunk 3: more content AFTER the usage — must not overwrite it
+    // chunk 4: the real finish
+    let server = ScriptedSseServer::start().await;
+    let log = Arc::new(LlmRequestLog::new());
+    let client = OpenAiClient::new_with_trace(
+        OpenAiClientConfig {
+            base_url: format!("http://{}/v1", server.addr),
+            ..OpenAiClientConfig::test_default()
+        },
+        Some(Arc::clone(&log)),
+    );
+
+    let mut stream = client
+        .complete(&[Message::user_text("hi")], &[], None)
+        .await
+        .expect("the stream must open");
+
+    // Chunk 1: the first delta proves the chunk was processed — and the
+    // overlay is pushed BEFORE the chunk's text is counted, so it carries 0.
+    server.send(sse_frame(serde_json::json!({
+        "choices": [{"delta": {"content": "abcdefgh"}, "finish_reason": null}]
+    })));
+    let first = stream.next().await.expect("the first event");
+    assert!(
+        matches!(first, LlmEvent::TextDelta { .. }),
+        "expected the first chunk's delta, got {first:?}"
+    );
+    let id = last_record_id(&client);
+    let overlay = log
+        .get(id)
+        .expect("the request's trace record")
+        .usage
+        .expect("the first chunk must push the live usage overlay");
+    assert_eq!(
+        overlay.completion, 0,
+        "the overlay lands before the chunk's own text is counted"
+    );
+    assert!(
+        !log.get(id).expect("the request's trace record").is_complete,
+        "the overlay must land on an in-flight record"
+    );
+
+    // Chunk 2: the authoritative usage.
+    server.send(sse_frame(serde_json::json!({
+        "choices": [{"delta": {}, "finish_reason": null}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 42, "total_tokens": 53}
+    })));
+    loop {
+        match stream.next().await.expect("the usage event") {
+            LlmEvent::Usage { .. } => break,
+            _ => continue,
+        }
+    }
+    let usage = log
+        .get(id)
+        .expect("the request's trace record")
+        .usage
+        .expect("the usage event must set the record's usage");
+    assert_eq!(
+        (usage.prompt, usage.completion),
+        (11, 42),
+        "the authoritative usage must overwrite the overlay"
+    );
+
+    // Chunk 3: content after the final usage must not push another overlay.
+    server.send(sse_frame(serde_json::json!({
+        "choices": [{"delta": {"content": "ijklmnop"}, "finish_reason": null}]
+    })));
+    loop {
+        match stream.next().await.expect("the post-usage delta") {
+            LlmEvent::TextDelta { .. } => break,
+            _ => continue,
+        }
+    }
+    let usage = log
+        .get(id)
+        .expect("the request's trace record")
+        .usage
+        .expect("usage present");
+    assert_eq!(
+        usage.completion, 42,
+        "content after the authoritative usage must not overwrite it with an overlay estimate"
+    );
+
+    // Chunk 4: the real finish, then the terminal frame. Dropping the server
+    // closes the socket so the pump sees EOF after the final frame.
+    server.send(sse_frame(serde_json::json!({
+        "choices": [{"delta": {}, "finish_reason": "stop"}]
+    })));
+    server.send("data: [DONE]\n\n");
+    drop(server);
+    while stream.next().await.is_some() {}
+
+    let record = log.get(id).expect("the request's trace record");
+    assert!(record.is_complete, "the real finish must complete the row");
+    assert_eq!(
+        record.usage.expect("the authoritative usage").completion,
+        42,
+        "the final row must keep the authoritative completion count"
+    );
+}
+
+#[tokio::test]
+async fn pump_read_timeout_emits_a_terminal_error_and_releases_the_slot() {
+    use futures::StreamExt;
+
+    // Dev-tree run folder (never %TEMP%) with a unique endpoint name, so the
+    // slot folder is this test's alone.
+    let run_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-run")
+        .join(format!("read-timeout-{}", std::process::id()));
+    std::fs::create_dir_all(&run_dir).expect("create the test run folder");
+    let endpoint = "test-read-timeout";
+
+    let server = HeldOpenSseServer::start(sse_frame(serde_json::json!({
+        "choices": [{"delta": {"content": "hel"}, "finish_reason": null}]
+    })))
+    .await;
+    let log = Arc::new(LlmRequestLog::new());
+    let client = OpenAiClient::new_with_trace(
+        OpenAiClientConfig {
+            base_url: format!("http://{}/v1", server.addr),
+            api_key: "sk-timeout-secret".into(),
+            provider: endpoint.into(),
+            run_dir: Some(run_dir.clone()),
+            max_concurrent: Some(1),
+            ..OpenAiClientConfig::test_default()
+        },
+        Some(Arc::clone(&log)),
+    );
+
+    let mut stream = client
+        .complete(&[Message::user_text("hi")], &[], None)
+        .await
+        .expect("the stream must open");
+    let first = stream.next().await.expect("the first event");
+    assert!(
+        matches!(first, LlmEvent::TextDelta { .. }),
+        "the request must be streaming (and holding the slot) before the timeout: {first:?}"
+    );
+
+    // The read timeout is 90 s. Inject a short one through the runtime's own
+    // clock instead of waiting it out: the pump is parked on the next read and
+    // its timeout is the earliest pending timer.
+    tokio::time::pause();
+    tokio::time::advance(OpenAiClient::READ_TIMEOUT + std::time::Duration::from_secs(5)).await;
+
+    let error = {
+        let mut error = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                LlmEvent::Error { error: text } => error = Some(text),
+                LlmEvent::Finish { .. } => {
+                    panic!("a read timeout must not be followed by a finish")
+                }
+                _ => {}
+            }
+        }
+        error.expect("the read-timeout error must be emitted before the stream ends")
+    };
+    assert!(
+        error.contains("no data for 90s"),
+        "the error must name the read timeout: {error}"
+    );
+    assert!(
+        !error.contains("sk-timeout-secret"),
+        "the API key must never appear in an error: {error}"
+    );
+
+    let record = log.get(last_record_id(&client)).expect("the trace record");
+    assert!(
+        record
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("stream stalled"),
+        "the timeout must be recorded as the row's error: {record:?}"
+    );
+    assert!(record.is_complete, "the timeout row must be terminal");
+
+    // The slot must be free again: a fresh acquire cannot wait.
+    let limits = super::limits::EndpointLimits::new(&run_dir, endpoint, Some(1));
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(10), limits.acquire())
+        .await
+        .expect("the read timeout must release the endpoint slot (acquire hung)");
+    assert_eq!(
+        guard.waited(),
+        std::time::Duration::ZERO,
+        "the pump must drop its slot guard when the read timeout ends the stream"
     );
 }

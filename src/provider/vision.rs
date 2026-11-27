@@ -377,4 +377,285 @@ mod tests {
         let vc = make_vision_client();
         assert_eq!(vc.base_url, "http://localhost:11434/v1");
     }
+
+    // ── describe_image / describe_images over a loopback stub server ────────
+    //
+    // The four tests below exercise the real HTTP path (POST, auth header,
+    // status mapping, JSON parse and error text) against a one-shot
+    // 127.0.0.1 stub — never a real provider host (review D, section 3).
+
+    /// One request as the stub server saw it (method, path, lowercased
+    /// headers, parsed JSON body).
+    #[derive(Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: serde_json::Value,
+    }
+
+    impl RecordedRequest {
+        /// The value of a header, matched case-insensitively.
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// A one-shot HTTP/1.1 server: serves one canned response and records the
+    /// request, so the vision POST contract can be asserted end to end.
+    struct VisionStubServer {
+        addr: std::net::SocketAddr,
+        request: Arc<std::sync::Mutex<Option<RecordedRequest>>>,
+    }
+
+    impl VisionStubServer {
+        /// Bind on loopback and serve `body` with `status` to the first
+        /// connection, then close.
+        async fn start(status: u16, content_type: &'static str, body: &'static str) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind vision stub server");
+            let addr = listener.local_addr().expect("vision stub server addr");
+            let recorded = Arc::new(std::sync::Mutex::new(None));
+            let slot = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let (mut socket, _peer) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.expect("read head");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .expect("request head terminator");
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.lines();
+                let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+                let method = request_line.next().unwrap_or_default().to_string();
+                let path = request_line.next().unwrap_or_default().to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    .collect();
+                let content_length: usize = headers
+                    .iter()
+                    .find(|(key, _)| key == "content-length")
+                    .and_then(|(_, value)| value.parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_length {
+                    let n = socket.read(&mut chunk).await.expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body_bytes = &buf[head_end..(head_end + content_length).min(buf.len())];
+                let request_json =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                *slot.lock().expect("recorded request lock") = Some(RecordedRequest {
+                    method,
+                    path,
+                    headers,
+                    body: request_json,
+                });
+
+                let reason = if (200..300).contains(&status) {
+                    "OK"
+                } else {
+                    "Error"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len(),
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(body.as_bytes()).await.expect("write body");
+                socket.shutdown().await.expect("shutdown");
+            });
+            Self {
+                addr,
+                request: recorded,
+            }
+        }
+
+        /// The request the server received (the response has been served
+        /// before the client call returns).
+        fn request(&self) -> RecordedRequest {
+            self.request
+                .lock()
+                .expect("recorded request lock")
+                .clone()
+                .expect("server recorded a request")
+        }
+    }
+
+    /// A vision client pointed at `addr` with a distinctive API key.
+    fn vision_client_at(addr: std::net::SocketAddr, api_key: &str) -> VisionClient {
+        VisionClient::new(OpenAiClientConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: api_key.into(),
+            model: "qwen-vl".into(),
+            kind: ProviderKind::Local,
+            multimodal: true,
+            ..OpenAiClientConfig::test_default()
+        })
+    }
+
+    #[tokio::test]
+    async fn describe_image_posts_chat_completions_and_returns_the_message_content() {
+        let server = VisionStubServer::start(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"a red car on a road"}}]}"#,
+        )
+        .await;
+        let vc = vision_client_at(server.addr, "sk-vision-secret");
+
+        let text = vc
+            .describe_image("data:image/png;base64,AAA", "What is this?")
+            .await
+            .expect("describe_image must succeed");
+        assert_eq!(text, "a red car on a road");
+
+        let request = server.request();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer sk-vision-secret"),
+            "the vision POST must authenticate with the configured key"
+        );
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/json")
+        );
+        assert_eq!(request.body["model"], "qwen-vl");
+        assert_eq!(request.body["stream"], false);
+        let content = request.body["messages"][0]["content"]
+            .as_array()
+            .expect("multipart content array");
+        assert_eq!(
+            content[0],
+            json!({"type": "text", "text": "What is this?"})
+        );
+        assert_eq!(
+            content[1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_image_maps_a_non_2xx_status_to_an_error_without_the_api_key() {
+        // A proxy or gateway can echo the request headers into its 401 body.
+        // The error must name the status + the auth hint, and never repeat the
+        // Bearer key.
+        let server = VisionStubServer::start(
+            401,
+            "application/json",
+            r#"{"error":"invalid key sk-vision-secret"}"#,
+        )
+        .await;
+        let vc = vision_client_at(server.addr, "sk-vision-secret");
+
+        let err = vc
+            .describe_image("data:image/png;base64,AAA", "describe")
+            .await
+            .expect_err("a 401 must be an error");
+        let message = err.to_string();
+        assert!(
+            message.contains("HTTP 401"),
+            "the error must name the status: {message}"
+        );
+        assert!(
+            message.contains("check the API key"),
+            "the 401 must carry the auth hint: {message}"
+        );
+        assert!(
+            !message.contains("sk-vision-secret"),
+            "the API key must never appear in an error: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_images_keeps_input_order_and_sends_one_image_block_each() {
+        let server = VisionStubServer::start(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"left, middle, right"}}]}"#,
+        )
+        .await;
+        let vc = vision_client_at(server.addr, "sk-vision");
+        let urls = vec![
+            "data:image/png;base64,ONE".to_string(),
+            "data:image/png;base64,TWO".to_string(),
+            "data:image/png;base64,THREE".to_string(),
+        ];
+
+        let text = vc
+            .describe_images(&urls, "compare these")
+            .await
+            .expect("describe_images must succeed");
+        assert_eq!(text, "left, middle, right");
+
+        let request = server.request();
+        let content = request.body["messages"][0]["content"]
+            .as_array()
+            .expect("multipart content array");
+        assert_eq!(
+            content.len(),
+            urls.len() + 1,
+            "one text block plus one image block per URL"
+        );
+        assert_eq!(content[0]["type"], "text");
+        for (index, url) in urls.iter().enumerate() {
+            assert_eq!(
+                content[index + 1]["type"], "image_url",
+                "block {} must be an image block",
+                index + 1
+            );
+            assert_eq!(
+                content[index + 1]["image_url"]["url"],
+                json!(url),
+                "image {} must keep its input position",
+                index
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn describe_image_malformed_json_is_a_readable_error() {
+        // (a) The body is not JSON at all.
+        let not_json = VisionStubServer::start(200, "application/json", "not json at all").await;
+        let err = vision_client_at(not_json.addr, "sk-vision")
+            .describe_image("data:image/png;base64,AAA", "describe")
+            .await
+            .expect_err("a non-JSON body must be an error");
+        assert!(
+            err.to_string()
+                .contains("failed to parse vision response"),
+            "the error must name the parse step: {err}"
+        );
+
+        // (b) Valid JSON without the expected content path.
+        let missing = VisionStubServer::start(200, "application/json", r#"{"choices":[]}"#).await;
+        let err = vision_client_at(missing.addr, "sk-vision")
+            .describe_image("data:image/png;base64,AAA", "describe")
+            .await
+            .expect_err("a response without content must be an error");
+        assert!(
+            err.to_string()
+                .contains("missing choices[0].message.content"),
+            "the error must name the missing path: {err}"
+        );
+    }
 }

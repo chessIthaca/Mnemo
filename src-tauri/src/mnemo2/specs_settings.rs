@@ -1338,13 +1338,21 @@ fn run_cli(cli: &Path, cwd: &Path, args: &[&str]) -> Result<ValidateOutput, Stri
 
 /// Spawn the resolved CLI. On Windows the npm shim is a `.cmd` script,
 /// which `Command` alone can neither resolve nor execute, so `cmd /S /C`
-/// runs it with the CLI's full path quoted and the args appended.
+/// runs it. With `/S`, cmd strips the command line's first quote and the
+/// last quote character before parsing it, so the script's quoted path is
+/// wrapped in one more pair of quotes and reaches cmd as `"<cli>"
+/// <args>`. `raw_arg` appends that text to the command line unescaped —
+/// a normal argument would be wrapped in quotes and its own quotes
+/// backslash-escaped by Rust's Windows quoting, leaving cmd to run
+/// `\"<cli>\"`. The args are this page's fixed words, never user input,
+/// so only the path needs quoting.
 fn cli_command(cli: &Path, cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     #[cfg(windows)]
     let mut run = {
-        let script = format!("\"{}\" {}", cli.display(), args.join(" "));
+        use std::os::windows::process::CommandExt;
         let mut run = Command::new("cmd");
-        run.args(["/S", "/C"]).arg(script);
+        run.args(["/S", "/C"])
+            .raw_arg(format!("\"\"{}\" {}\"", cli.display(), args.join(" ")));
         run
     };
     #[cfg(not(windows))]
@@ -1538,6 +1546,45 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A fake `openspec` CLI at `<dir>/<name>` that prints `stdout`, then
+    /// `stderr`, and exits with `code`: on Windows a `.cmd` shim of the shape
+    /// the npm installer lays down — the file `Command` alone cannot run —
+    /// and a `#!/bin/sh` script elsewhere.
+    #[cfg(any(unix, windows))]
+    fn fake_cli(dir: &Path, name: &str, code: i32, stdout: &str, stderr: &str) -> PathBuf {
+        fs::create_dir_all(dir).expect("fake CLI dir");
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            let mut script = String::from("@echo off\r\n");
+            for line in stdout.lines() {
+                script.push_str(&format!("echo {line}\r\n"));
+            }
+            for line in stderr.lines() {
+                script.push_str(&format!("echo {line} 1>&2\r\n"));
+            }
+            script.push_str(&format!("exit /b {code}\r\n"));
+            fs::write(&path, script).expect("fake .cmd CLI");
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(name);
+            let mut script = String::from("#!/bin/sh\n");
+            for line in stdout.lines() {
+                script.push_str(&format!("printf '%s\\n' '{line}'\n"));
+            }
+            for line in stderr.lines() {
+                script.push_str(&format!("printf '%s\\n' '{line}' >&2\n"));
+            }
+            script.push_str(&format!("exit {code}\n"));
+            fs::write(&path, script).expect("fake shell CLI");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("executable CLI");
+            path
+        }
     }
 
     /// A local bare git repository holding the `custom` schema. It is reached
@@ -2051,6 +2098,51 @@ mod tests {
         let project = project();
         let error = validate_with(project.path(), None).unwrap_err();
         assert!(error.contains("not on PATH"), "{error}");
+    }
+
+    // The Specs page's validate button must report the CLI's own result.
+    // Windows used to hand the pre-quoted script to `cmd` through Rust's
+    // Windows argument quoting, which wrapped and backslash-escaped it, so
+    // cmd saw `\"<cli>\" validate` and every run failed with "is not
+    // recognized" (exit 1) instead of the CLI's exit code and output.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn validate_parses_the_cli_result_and_reports_a_failure() {
+        let project = project();
+
+        // A clean run: the CLI's success line on stdout, nothing on stderr.
+        let scratch = scratch_dir("validate-success");
+        let cli = fake_cli(&scratch, "openspec", 0, "3 specs validated", "");
+        let output = validate_with(project.path(), Some(cli)).expect("a clean validate run");
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.stdout.trim(), "3 specs validated");
+        assert_eq!(output.stderr.trim(), "");
+
+        // An invalid spec: the CLI's non-zero exit and report both survive.
+        let scratch = scratch_dir("validate-invalid");
+        let cli = fake_cli(&scratch, "openspec", 1, "1 spec is invalid: auth", "");
+        let output = validate_with(project.path(), Some(cli)).expect("an invalid-spec run");
+        assert_eq!(output.exit_code, Some(1));
+        assert_eq!(output.stdout.trim(), "1 spec is invalid: auth");
+        assert_eq!(output.stderr.trim(), "");
+
+        // A run that broke before validating: its exit code and stderr reach
+        // the page.
+        let scratch = scratch_dir("validate-broken");
+        let cli = fake_cli(&scratch, "openspec", 3, "", "error: no such spec");
+        let output = validate_with(project.path(), Some(cli)).expect("a broken run");
+        assert_eq!(output.exit_code, Some(3));
+        assert_eq!(output.stdout.trim(), "");
+        assert_eq!(output.stderr.trim(), "error: no such spec");
+
+        // A CLI under a path with a space ("D:\My Projects\...") still runs.
+        let scratch = scratch_dir("validate-space").join("program files").join("openspec");
+        let cli = fake_cli(&scratch, "openspec", 0, "1 spec validated", "");
+        assert!(cli.to_string_lossy().contains(' '), "{}", cli.display());
+        let output = validate_with(project.path(), Some(cli)).expect("a run from a path with a space");
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.stdout.trim(), "1 spec validated");
+        assert_eq!(output.stderr.trim(), "");
     }
 
     #[test]

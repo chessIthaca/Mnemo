@@ -2723,39 +2723,59 @@ mod default_tier_text_tests {
     use super::*;
 
     #[test]
-    fn default_names_and_definitions_match_the_design_verbatim() {
-        let expected = [
-            (
-                "trivial",
-                "Trivial",
-                "Rename, typo, version bump, config value, copy change, a log line, dead code, doc comment, a single-file mechanical edit, a lookup or a check.",
-            ),
-            (
-                "routine",
-                "Routine",
-                "Work with a complete spec, even across several files: implement a specified function, add tests for existing code, wire an existing API into a new caller, a UI component from a spec, a schema or DTO field, follow an existing pattern, refactor inside one module.",
-            ),
-            (
-                "medium",
-                "Medium",
-                "A multi-file change where the spec leaves choices to the worker: a feature across a few modules, an endpoint with its tests and UI, a migration of call sites, a non-trivial refactor.",
-            ),
+    fn default_names_and_definitions_carry_the_discriminating_rules() {
+        // Key phrases only, never the whole text: these strings are prompt
+        // text the lead model reads to classify risk, so a copy-edit must not
+        // fail the test. What must hold is that every rung still states the
+        // rules that tell it apart from its neighbours, keeps its display name,
+        // and stays ordered cheapest-first. The full wording lives in the
+        // design document these defaults were copied from.
+        let expected: [(&str, &str, &[&str]); 5] = [
+            ("trivial", "Trivial", &["rename", "single-file"]),
+            ("routine", "Routine", &["spec", "tests"]),
+            ("medium", "Medium", &["multi-file", "leaves"]),
             (
                 "high",
                 "High",
-                "Subtle bugs, races, flaky tests, data loss, performance regressions, security, persistence formats, cross-module or shared-contract changes, concurrency, design decisions the spec leaves open, bug_fixing plans.",
+                &["races", "shared-contract", "concurrency", "persistence"],
             ),
-            (
-                "escalate",
-                "Escalate",
-                "Work a lower tier visibly failed at: repeated review failures, a stuck worker, an audit that keeps finding real problems. Not chosen for fresh work.",
-            ),
+            ("escalate", "Escalate", &["not chosen for fresh work"]),
         ];
         let ladder = TierLadder::default();
-        for (id, name, definition) in expected {
-            let tier = ladder.get(id).unwrap();
-            assert_eq!(tier.name, name);
-            assert_eq!(tier.definition, definition);
+        assert_eq!(
+            ladder
+                .tiers
+                .iter()
+                .map(|tier| tier.id.as_str())
+                .collect::<Vec<_>>(),
+            TIER_IDS.to_vec(),
+            "the default ladder must be ordered cheapest-first"
+        );
+        for (id, name, phrases) in expected {
+            let tier = ladder.get(id).expect("every default tier id must exist");
+            assert_eq!(tier.name, name, "tier '{id}' keeps its display name");
+            let definition = tier.definition.to_lowercase();
+            for phrase in phrases {
+                assert!(
+                    definition.contains(phrase),
+                    "tier '{id}' must still state {phrase:?}: {}",
+                    tier.definition
+                );
+            }
+        }
+        // Only the escalate rung is escalation-only; the classifier keys off
+        // this role, and a stray role on an ordinary rung would make fresh
+        // work eligible for a tier that must never be picked.
+        assert_eq!(
+            ladder.get("escalate").unwrap().role.as_deref(),
+            Some("escalate")
+        );
+        for id in ["trivial", "routine", "medium", "high"] {
+            assert_eq!(
+                ladder.get(id).unwrap().role,
+                None,
+                "tier '{id}' must not be marked escalation-only"
+            );
         }
     }
 }

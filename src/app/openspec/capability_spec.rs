@@ -127,6 +127,32 @@ mod tests {
             .is_none());
     }
 
+    /// A non-`NotFound` IO error must surface as an error naming the path, not
+    /// as "no spec": the caller has to tell "this capability has no spec yet"
+    /// from "the disk refused to answer".
+    #[test]
+    fn read_capability_spec_reports_a_non_notfound_io_error_with_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let specs = temp.path().join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        // A DIRECTORY where the spec file belongs (a user-made folder of that
+        // name): the metadata probes pass and the read fails with
+        // IsADirectory/PermissionDenied — an IO error, never NotFound.
+        let spec_path = specs.join("tier-ladder").join("spec.md");
+        std::fs::create_dir_all(&spec_path).unwrap();
+
+        let error = read_capability_spec(temp.path(), "tier-ladder").unwrap_err();
+
+        assert!(
+            error.contains("could not read capability spec"),
+            "reports the IO failure instead of 'no spec': {error}"
+        );
+        assert!(
+            error.contains(&spec_path.display().to_string()),
+            "names the path that failed: {error}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_linked_capability_folders_and_spec_files() {

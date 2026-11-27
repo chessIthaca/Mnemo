@@ -179,16 +179,26 @@ pub(super) fn deliver_nudge(
 /// The text the drift check classifies: the worker's plan step, a blank line,
 /// then the new lead or user message, capped at [`TEXT_MAX_CHARS`] chars like
 /// the dispatch routing text. The step comes from the plan board, which stores
-/// it without a checkbox prefix. [`routing_text`](crate::mnemo2::dispatch_routing::routing_text)'s
+/// it without a checkbox prefix.
+///
+/// The whole message always survives the cap — it is the new signal, and it is
+/// already capped on its own — so an over-long step is cut to the room left
+/// beside it; with no room left, the message alone is classified. Cutting the
+/// combined text from the front instead would drop the message of a long plan
+/// step and silence every message that adds scope.
+/// [`routing_text`](crate::mnemo2::dispatch_routing::routing_text)'s
 /// minimum-word gate is deliberately absent: the message alone already passed
 /// the drift `min_words` check, and a short step must not silence the check.
 pub(super) fn drift_text(step_text: &str, message: &str) -> String {
-    let text = format!("{}\n\n{message}", step_text.trim());
-    if text.chars().count() > TEXT_MAX_CHARS {
-        text.chars().take(TEXT_MAX_CHARS).collect()
-    } else {
-        text
+    let message: String = message.chars().take(TEXT_MAX_CHARS).collect();
+    let step = step_text.trim();
+    // The two newlines between the step and the message.
+    let step_budget = TEXT_MAX_CHARS.saturating_sub(message.chars().count() + 2);
+    if step.is_empty() || step_budget == 0 {
+        return message;
     }
+    let step: String = step.chars().take(step_budget).collect();
+    format!("{step}\n\n{message}")
 }
 
 /// Whether a delivered message can show that a worker's task got harder, and

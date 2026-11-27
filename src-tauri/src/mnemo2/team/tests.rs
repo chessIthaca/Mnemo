@@ -6716,6 +6716,7 @@ async fn nudge_fixture_with(
 ) -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
     nudge_fixture_with_classifier(
         settings,
+        NUDGE_STEP_TEXT,
         StubDispatchClassifier::slow(answer, delay),
         responses,
     )
@@ -6731,6 +6732,7 @@ async fn nudge_fixture_with(
 /// The caller builds the classifier (a gated one, say).
 async fn nudge_fixture_with_classifier(
     settings: crate::mnemo2::dispatch_routing::RoutingSettings,
+    step_text: &str,
     classifier: StubDispatchClassifier,
     responses: Vec<Vec<mnemo::provider::LlmEvent>>,
 ) -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
@@ -6811,7 +6813,7 @@ async fn nudge_fixture_with_classifier(
             title: "Nudge test".into(),
             goal: "Exercise the nudge paths through the real worker lifecycle".into(),
             context: "A persisted board step supplies the exact implementation text and worker brief.".into(),
-            steps: vec![NUDGE_STEP_TEXT.into()],
+            steps: vec![step_text.into()],
             ..PlanDraft::default()
         })
         .expect("create the nudge plan");
@@ -7066,17 +7068,34 @@ const SCOPE_MARKER: &str = "This change turned out to touch the shared routing c
 
 /// A drift-check test fixture, shadow mode with a live scripted worker, whose
 /// classifier runs `classifier`.
-fn drift_fixture_with(
+async fn drift_fixture_with(
     classifier: StubDispatchClassifier,
-) -> impl std::future::Future<Output = (RoutingFixture, broadcast::Receiver<BoardSignal>)> {
+) -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
+    drift_fixture_with_step(NUDGE_STEP_TEXT, classifier).await
+}
+
+/// [`drift_fixture_with`] over a custom plan step text: a step longer than the
+/// classification cap must still leave the whole message in the drift text.
+async fn drift_fixture_with_step(
+    step_text: &str,
+    classifier: StubDispatchClassifier,
+) -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
     nudge_fixture_with_classifier(
         crate::mnemo2::dispatch_routing::RoutingSettings {
             mode: crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
             ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
         },
+        step_text,
         classifier,
         Vec::new(),
     )
+    .await
+}
+
+/// A plan step longer than [`TEXT_MAX_CHARS`](crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS):
+/// the drift text must cut it and keep the whole message.
+fn long_step_text() -> String {
+    format!("{NUDGE_STEP_TEXT} The spec keeps going well past the classification cap, because real plan steps describe interfaces and acceptance scenarios at length. ").repeat(12)
 }
 
 /// A nudge fixture whose Laya reads every text as hard: the step was given the
@@ -8149,11 +8168,21 @@ async fn a_narrowing_message_does_not_nudge() {
 /// given at dispatch — here routine and medium, so the nudge goes to high.
 #[tokio::test]
 async fn a_message_that_adds_scope_still_nudges() {
-    let (fixture, mut notices) = drift_fixture_with(StubDispatchClassifier::by_text(
-        SCOPE_MARKER,
-        routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
-        routing_answer(mnemo::agent::route_question::LABEL_INVOLVED, 0.71),
-    ))
+    // A plan step longer than the classification cap: the drift text must cut
+    // the step and keep the whole message, or the scope reading would be lost.
+    let long_step = long_step_text();
+    assert!(
+        long_step.chars().count() > crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS,
+        "the step alone is longer than the cap"
+    );
+    let (fixture, mut notices) = drift_fixture_with_step(
+        &long_step,
+        StubDispatchClassifier::by_text(
+            SCOPE_MARKER,
+            routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+            routing_answer(mnemo::agent::route_question::LABEL_INVOLVED, 0.71),
+        ),
+    )
     .await;
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
@@ -8291,9 +8320,36 @@ fn drift_text_is_step_then_message_capped() {
     assert_eq!(
         capped.chars().count(),
         crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS,
-        "the combined text is capped like the dispatch text"
+        "the text is capped like the dispatch text"
     );
-    assert!(capped.starts_with(step), "the step comes first: {capped}");
+    assert_eq!(
+        capped,
+        "x".repeat(crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS),
+        "a message at the cap leaves no room for the step, so it is kept alone"
+    );
+}
+
+/// A plan step longer than the classification cap must not push the message
+/// out of the drift text: the message is the new signal and stays whole, the
+/// step is cut to the room beside it, and the text stays within the cap.
+#[test]
+fn a_long_step_keeps_the_whole_message_in_the_drift_text() {
+    let step = long_step_text();
+    assert!(
+        step.chars().count() > crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS,
+        "the step alone is longer than the cap"
+    );
+    let message = "Change nothing else";
+    let text = drift_text(&step, message);
+    assert!(
+        text.ends_with(message),
+        "the whole message survives a long step: {text}"
+    );
+    assert!(
+        text.chars().count() <= crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS,
+        "the drift text stays within the cap: {}",
+        text.chars().count()
+    );
 }
 
 /// What reaches the drift check, including the order seen on real read-back

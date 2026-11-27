@@ -343,7 +343,7 @@ fn plan_this_item(path: &Path, id: &str) -> Result<PlanThisHandoff, String> {
 
 /// Deliver the "Plan this" handoff to whichever lead is active: the
 /// external lead's queue when one is attached
-/// ([`TeamRuntime::push_external_notice`], the same queue every lead notice
+/// ([`TeamRuntime::push_attached_external_notice`], the same queue every lead notice
 /// rides) receives the marked `external_notice`, else the in-app lead
 /// receives `in_app_message` as a user message — the composer's
 /// [`send_prompt`](crate::mnemo2::runtime::LeadRuntime::send_prompt) path,
@@ -359,7 +359,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    if team.push_external_notice(external_notice) {
+    if team.push_attached_external_notice(external_notice) {
         return Ok(true);
     }
     prompt_lead(in_app_message).await?;
@@ -903,6 +903,41 @@ mod tests {
             "the ask names the user: {text}"
         );
         assert!(text.contains("\n> Fix the importer"), "the idea is quoted: {text}");
+    }
+
+    /// "Plan this" is the user asking for a plan now: an idle-released
+    /// external lead counts as absent, so the in-app lead gets it and
+    /// nothing is held for the idle lead.
+    #[tokio::test]
+    async fn plan_this_prompts_the_in_app_lead_while_the_external_lead_is_idle() {
+        let live = live_team().await;
+        let path = backlog_file(live.root.path());
+        add_item(&path, "Fix the importer").expect("add the idea");
+        let id = id_of(&path, "Fix the importer");
+        let handoff = plan_this_item(&path, &id).expect("hand the idea to the lead");
+
+        assert!(live.team.attach_external_lead_as(Some("sess-A")));
+        assert!(live.team.idle_release_external_lead(1).await);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&sent);
+        let queued = deliver_plan_this_notice(
+            &live.team,
+            handoff.external.clone(),
+            handoff.in_app.clone(),
+            move |text| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().expect("sink").push(text);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("the notice is delivered");
+
+        assert!(!queued, "an idle lead is absent for Plan this");
+        assert_eq!(sent.lock().expect("sent").clone(), vec![handoff.in_app.clone()]);
+        assert!(live.team.take_undelivered_notices().is_empty(), "nothing is held");
     }
 
     #[tokio::test]

@@ -55,6 +55,24 @@ struct NoticesReply {
     waiter_alive: bool,
     #[serde(default)]
     summary: String,
+    /// Notices left queued because they did not fit [`HOOK_NOTICE_CHARS`].
+    #[serde(default)]
+    held: u32,
+}
+
+/// The most notice text one hook hands over. Claude Code shows a hook's
+/// `additionalContext` over about 10,000 characters only as a file path and a
+/// short preview, so a drained notice could reach the lead cut off (seen with
+/// a 16 KB agent-launch notice). The server drains only whole notices that fit
+/// and keeps the rest queued for a waiter or a Mnemo tool result, which show
+/// them in full.
+pub const HOOK_NOTICE_CHARS: usize = 8_000;
+
+/// The line a hook adds when notices stayed queued because they were too long.
+fn held_line(held: u32) -> String {
+    format!(
+        "{held} more Mnemo notice(s) are queued and too long to show here: call team_status, whose result carries them in full."
+    )
 }
 
 /// The directory a hook reports: stdin `cwd`, else `CLAUDE_PROJECT_DIR`, else
@@ -142,7 +160,18 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
         return None;
     }
     // A subagent's tool calls are not the lead's: leave its notices queued.
+    // A PostToolUse one in the lead's own session only says the lead is
+    // still there (it sits in a foreground Agent call), so it does not idle
+    // out; the server counts it only for the session that staked the lead.
     if mode != NoticesMode::SessionStart && from_subagent(&input) {
+        if mode == NoticesMode::Drain {
+            if let Some(session) = hook_session(&input) {
+                if let Some(instance) = find_instance_for_hook(env, &hook_cwd(env, &input)) {
+                    let body = json!({ "root": instance.root, "mode": "presence", "session": session });
+                    let _ = call(&instance, "/lead/notices", &body, HOOK_TIMEOUT);
+                }
+            }
+        }
         return None;
     }
     let instance = find_instance_for_hook(env, &hook_cwd(env, &input))?;
@@ -154,6 +183,9 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
     // Name the session when Claude Code does: the server re-attaches an
     // idle-released lead only for the session that staked it.
     let mut body = json!({ "root": instance.root, "mode": wire_mode });
+    if mode != NoticesMode::StopCheck {
+        body["max_chars"] = json!(HOOK_NOTICE_CHARS);
+    }
     if mode == NoticesMode::SessionStart {
         // Only a real SessionStart pays for the knowledge map (plan 373dec00
         // step 6); a PostToolUse drain carries the same "drain" mode.
@@ -166,10 +198,16 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
     let reply: NoticesReply = serde_json::from_value(reply).ok()?;
     match mode {
         NoticesMode::Drain => {
-            if reply.notices.is_empty() {
+            if reply.notices.is_empty() && reply.held == 0 {
                 return None;
             }
-            let mut context = notice_lines(&reply.notices);
+            let mut context = if reply.notices.is_empty() {
+                held_line(reply.held)
+            } else if reply.held > 0 {
+                format!("{}\n\n{}", notice_lines(&reply.notices), held_line(reply.held))
+            } else {
+                notice_lines(&reply.notices)
+            };
             // Workers are running and no waiter: the session may have
             // compacted away the waiter command it was taught — repeat it, so
             // a waiter named for this session keeps the claim re-attachable.
@@ -193,6 +231,12 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
                     context.push_str("\n\n");
                 }
                 context.push_str(&notice_lines(&reply.notices));
+            }
+            if reply.held > 0 {
+                if !context.is_empty() {
+                    context.push_str("\n\n");
+                }
+                context.push_str(&held_line(reply.held));
             }
             // Teach the session its own waiter command up front: the MCP
             // instructions and the skill cannot name the session, and an

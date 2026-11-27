@@ -19061,6 +19061,38 @@ async fn agent_worker_is_not_handed_back_before_the_grace_period() {
     team.shutdown().await;
 }
 
+/// An idle-released lead counts as present until its hold ends: the release
+/// starts no hand-back clock and hands nothing back, however long the agent
+/// watch runs. At the ceiling (`agent_hand_back_minutes`) the hold becomes a
+/// real release and the hand-back runs then, at once (the grace has passed).
+#[tokio::test]
+async fn an_idle_hold_turns_into_a_release_after_the_grace() {
+    let (fixture, _projects, _transcript) = agent_watch_fixture("idleHold01").await;
+    let team = &fixture.team;
+    assert_eq!(team.routing_settings_for_test().agent_hand_back_minutes, 30);
+    let still_an_agent_worker = || async {
+        let worker = team.worker("idleHold01").await.expect("worker");
+        worker.status == WorkerStatus::Working && worker.claude_agent.is_some()
+    };
+    let released_at = crate::mnemo2::run_file::now_ms() - 31 * 60_000;
+    assert!(team.idle_release_external_lead(released_at).await, "the lead was attached");
+    assert_eq!(team.lead_away_since_for_test(), None, "an idle lead is not away");
+    team.agent_watch_tick().await;
+    assert!(still_an_agent_worker().await, "handed back during the idle hold");
+    assert!(handed_back_notices(team, "idleHold01").is_empty());
+
+    assert!(!team.idle_hold_expired(released_at + 29 * 60_000));
+    assert!(team.idle_hold_expired(released_at + 30 * 60_000));
+    assert!(team.end_idle_hold().await, "the lead was idle");
+    assert_eq!(team.external_lead_idle_since_ms(), None);
+    assert_eq!(team.lead_away_since_for_test(), Some(released_at));
+    let worker = team.worker("idleHold01").await.expect("worker");
+    assert_eq!(worker.status, WorkerStatus::Interrupted, "handed back at the ceiling");
+    assert_eq!(handed_back_notices(team, "idleHold01").len(), 1, "once");
+    assert!(!team.end_idle_hold().await, "the hold ends once");
+    team.shutdown().await;
+}
+
 /// One transcript line: the user message an agent starts with.
 fn first_user_line(text: &str) -> String {
     format!(

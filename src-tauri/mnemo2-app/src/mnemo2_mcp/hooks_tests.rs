@@ -87,7 +87,41 @@ fn drain_prints_the_queued_notices_as_post_tool_use_context() {
     );
     let sent = server.requests_to("/lead/notices");
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].json(), json!({ "root": sandbox.project_str(), "mode": "drain", "session": "s-1" }));
+    assert_eq!(
+        sent[0].json(),
+        json!({
+            "root": sandbox.project_str(),
+            "mode": "drain",
+            "session": "s-1",
+            "max_chars": HOOK_NOTICE_CHARS,
+        })
+    );
+}
+
+/// Claude Code shows long hook context only as a file preview, so the server
+/// keeps notices that do not fit queued; the hook says so instead of showing a
+/// cut-off notice.
+#[test]
+fn drain_names_the_notices_too_long_for_a_hook() {
+    let sandbox = Sandbox::new();
+    let mut reply = notices_reply(true, &["short one"], 0, false, "");
+    reply["held"] = json!(1);
+    let _server = server_with(&sandbox, "/lead/notices", reply);
+    let output = notices(&sandbox.env(), NoticesMode::Drain, &hook_stdin(&sandbox.deep, json!({})));
+    assert_eq!(
+        parsed(output)["hookSpecificOutput"]["additionalContext"],
+        "Mnemo notices:\n- short one\n\n1 more Mnemo notice(s) are queued and too long to show here: call team_status, whose result carries them in full."
+    );
+
+    let only_held = Sandbox::new();
+    let mut reply = notices_reply(true, &[], 0, false, "");
+    reply["held"] = json!(2);
+    let _server = server_with(&only_held, "/lead/notices", reply);
+    let output = notices(&only_held.env(), NoticesMode::Drain, &hook_stdin(&only_held.deep, json!({})));
+    assert_eq!(
+        parsed(output)["hookSpecificOutput"]["additionalContext"],
+        "2 more Mnemo notice(s) are queued and too long to show here: call team_status, whose result carries them in full."
+    );
 }
 
 #[test]
@@ -306,14 +340,32 @@ fn a_subagents_tool_calls_leave_the_leads_notices_alone() {
     let subagent = hook_stdin(&sandbox.deep, json!({ "agent_id": "agent-7f3a", "agent_type": "Explore" }));
     assert!(notices(&env, NoticesMode::Drain, &subagent).is_none());
     assert!(notices(&env, NoticesMode::StopCheck, &subagent).is_none());
-    assert!(server.requests().is_empty(), "a subagent hook must not even ask the server");
+    // Only the PostToolUse one says the lead's session is still there:
+    // presence, never a drain, a re-attach or a stop check.
+    let sent = server.requests_to("/lead/notices");
+    assert_eq!(sent.len(), 1, "one presence ping and nothing else");
+    assert_eq!(
+        sent[0].json(),
+        json!({ "root": sandbox.project_str(), "mode": "presence", "session": "s-1" })
+    );
 
     // The same hook for the lead itself (no agent_id, or an empty one) drains.
     for extra in [json!({}), json!({ "agent_id": "" }), json!({ "agent_id": "  " }), json!({ "agent_id": null })] {
         let output = notices(&env, NoticesMode::Drain, &hook_stdin(&sandbox.deep, extra.clone()));
         assert!(output.is_some(), "{extra}");
     }
-    assert_eq!(server.requests_to("/lead/notices").len(), 4);
+    assert_eq!(server.requests_to("/lead/notices").len(), 5);
+}
+
+/// A subagent hook that names no session cannot prove it is the lead's: it
+/// sends nothing at all.
+#[test]
+fn a_subagent_hook_without_a_session_sends_no_presence() {
+    let sandbox = Sandbox::new();
+    let server = server_with(&sandbox, "/lead/notices", notices_reply(true, &["n"], 2, false, ""));
+    let stdin = json!({ "cwd": sandbox.deep.to_string_lossy(), "agent_id": "agent-1" }).to_string();
+    assert!(notices(&sandbox.env(), NoticesMode::Drain, &stdin).is_none());
+    assert!(server.requests().is_empty());
 }
 
 #[test]
@@ -895,7 +947,7 @@ fn a_hook_without_a_session_id_sends_none() {
     assert!(notices(&sandbox.env(), NoticesMode::Drain, &stdin).is_none());
     assert_eq!(
         server.requests_to("/lead/notices")[0].json(),
-        json!({ "root": sandbox.project_str(), "mode": "drain" })
+        json!({ "root": sandbox.project_str(), "mode": "drain", "max_chars": HOOK_NOTICE_CHARS })
     );
 }
 

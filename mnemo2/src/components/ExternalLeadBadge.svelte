@@ -13,7 +13,7 @@
 {:else if idle}
   <span
     class="external-lead-badge idle"
-    title="Claude Code has made no Mnemo call for 10 minutes. Until its next call, worker notices go to the built-in lead."
+    title="Claude Code has made no Mnemo call for 10 minutes. Worker notices wait for its next call; after 30 minutes without one they go to the built-in lead."
   ><span class="dot" aria-hidden="true"></span><span>Lead: Claude Code (idle)</span></span>
 {/if}
 

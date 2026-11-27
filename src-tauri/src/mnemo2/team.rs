@@ -766,6 +766,13 @@ impl TeamRuntime {
         let _ = self.signals.send(BoardSignal::Notice { key, text });
     }
 
+    /// Send a lead notice the way the team's own producers do (checks,
+    /// nudges, plan steps). Tests only.
+    #[cfg(test)]
+    pub(crate) fn notify_lead_for_test(&self, key: &str, text: &str) {
+        self.notify_lead(key.to_string(), text.to_string());
+    }
+
     /// Attach the app's host directory: from here on a dispatch may place a
     /// Mnemo-model worker on a paired node, and the host monitor runs.
     ///

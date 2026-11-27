@@ -232,18 +232,29 @@ impl Drop for DropFlag {
 struct HangingLlm {
     caps: Capabilities,
     dropped: Arc<std::sync::atomic::AtomicBool>,
+    streaming: Arc<tokio::sync::Notify>,
+}
+
+/// What a test observes of a [`HangingLlm`]: `streaming` fires once the turn
+/// polls the model stream (the request is really in flight), `dropped` is set
+/// when that stream is dropped.
+struct HangingProbe {
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    streaming: Arc<tokio::sync::Notify>,
 }
 
 impl HangingLlm {
-    /// The client plus the flag its stream sets when the turn is cancelled.
-    fn new() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+    /// The client plus the probe its stream reports to.
+    fn new() -> (Self, HangingProbe) {
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let streaming = Arc::new(tokio::sync::Notify::new());
         (
             Self {
                 caps: Capabilities::openai(),
                 dropped: Arc::clone(&dropped),
+                streaming: Arc::clone(&streaming),
             },
-            dropped,
+            HangingProbe { dropped, streaming },
         )
     }
 }
@@ -270,10 +281,18 @@ impl LlmClient for HangingLlm {
     ) -> mnemo::error::Result<BoxStream<'_, LlmEvent>> {
         // The guard travels inside the stream: when the turn is cancelled the
         // stream is dropped with it and the flag fires. The stream always
-        // stays Pending, so the model can never finish the turn itself.
+        // stays Pending, so the model can never finish the turn itself. Its
+        // first poll signals `streaming`: a stored permit, so a test that
+        // starts waiting later still sees it.
         let guard = DropFlag(Arc::clone(&self.dropped));
+        let streaming = Arc::clone(&self.streaming);
+        let mut signalled = false;
         let never = futures::stream::poll_fn(move |_cx| {
             let _keep = &guard;
+            if !signalled {
+                signalled = true;
+                streaming.notify_one();
+            }
             std::task::Poll::<Option<LlmEvent>>::Pending
         });
         Ok(Box::pin(
@@ -2036,38 +2055,29 @@ async fn shutdown_cancels_an_in_flight_turn_and_emits_a_terminal_event() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
-    let (llm, dropped) = HangingLlm::new();
+    let (llm, probe) = HangingLlm::new();
     let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(Arc::new(llm)))
         .await
         .expect("the lead opens");
     // The session's own stream, subscribed BEFORE the prompt: shutdown aborts
     // the lead pump, so the session's terminal state is only visible here.
-    let (session, mut events) = {
+    let mut events = {
         let live = runtime.live.lock().await;
-        let live = live.as_ref().expect("the live lead");
-        (live.session.id(), live.session.events())
+        live.as_ref().expect("the live lead").session.events()
     };
     runtime
         .send_prompt("take your time".to_string(), Vec::new())
         .await
         .expect("prompt");
-    tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            match events.recv().await {
-                Ok(event) if event.is_from(session) => {
-                    if matches!(event.event, SerializableAgentEvent::Started) {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(mnemo::headless::RecvError::Lagged(_)) => {}
-                Err(err) => panic!("the session ended before the turn started: {err:?}"),
-            }
-        }
-    })
-    .await
-    .expect("the hanging turn starts");
-    assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    // Wait until the turn is polling the model stream, not merely Started:
+    // between Started and the provider request the turn still prepares the
+    // prompt, and a shutdown landing there ends the turn before the model is
+    // ever called (no stream, so nothing to drop). Under a loaded full run
+    // that prep window is long enough for shutdown to win the race.
+    tokio::time::timeout(HANG_GUARD, probe.streaming.notified())
+        .await
+        .expect("the hanging turn reaches the model stream");
+    assert!(!probe.dropped.load(std::sync::atomic::Ordering::SeqCst));
 
     tokio::time::timeout(HANG_GUARD, runtime.shutdown())
         .await
@@ -2077,7 +2087,7 @@ async fn shutdown_cancels_an_in_flight_turn_and_emits_a_terminal_event() {
     // producing its Finish. A wait, because the cancel reaches the turn on a
     // later poll; only the guard bounds it.
     let deadline = std::time::Instant::now() + HANG_GUARD;
-    while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+    while !probe.dropped.load(std::sync::atomic::Ordering::SeqCst) {
         assert!(
             std::time::Instant::now() < deadline,
             "the in-flight turn survived shutdown"

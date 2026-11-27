@@ -45,8 +45,9 @@ pub(super) struct ExternalLead {
     /// in-app lead would have been sent.
     queue: VecDeque<String>,
     /// Notices an external lead never read and the in-app lead could not take
-    /// (no session to receive them). They wait here, oldest first, for the
-    /// in-app lead's next notice or the next external lead.
+    /// (no session to receive them), and every notice for a lead released for
+    /// silence. They wait here, oldest first, for the next external lead (or,
+    /// unless a lead is idle, the in-app lead's next notice).
     undelivered: VecDeque<String>,
     /// Helper process ids that made a tool call while the lead was attached.
     /// A named close releases the lead only after the last id has left.
@@ -262,6 +263,14 @@ impl TeamRuntime {
     /// ([`TeamRuntime::reattach_idle_external_lead`]); a fresh claim or a
     /// forgotten idle lead clears it.
     pub fn detach_external_lead(&self) -> bool {
+        self.detach_external_lead_at(None)
+    }
+
+    /// [`TeamRuntime::detach_external_lead`], or with `idle_at` the idle
+    /// release: the lead is marked released for silence at that time under
+    /// the same lock, so no notice can slip to the in-app lead between the
+    /// detach and the mark.
+    fn detach_external_lead_at(&self, idle_at: Option<u64>) -> bool {
         let was_attached = {
             let mut state = self.external_state();
             let was_attached = state.since_ms.take().is_some();
@@ -269,7 +278,7 @@ impl TeamRuntime {
                 // The hand-back clock starts (plan ee73bd2f decision 1).
                 state.lead_away_since_ms = Some(unix_ms());
             }
-            state.idle_since_ms = None;
+            state.idle_since_ms = idle_at.filter(|_| was_attached);
             state.bridges.clear();
             // They are newer than anything already held back.
             let unread = std::mem::take(&mut state.queue);
@@ -297,7 +306,23 @@ impl TeamRuntime {
     /// check runs right away, so a grace of 0 hands back at once. Returns
     /// `true` when an external lead was attached.
     pub async fn leave_external_lead(&self) -> bool {
-        let was_attached = self.detach_external_lead();
+        self.leave_external_lead_at(None).await
+    }
+
+    /// Release an external lead that has been silent too long (the idle
+    /// sweep), marking it idle at `at_ms`. It has not left: the notices it
+    /// has not read, and every notice produced until it attaches again, are
+    /// held for it ([`TeamRuntime::push_external_notice`]) instead of going
+    /// to the in-app lead, and its next attach (its waiter, a tool call, or
+    /// its own hook) hands them over in order. Otherwise as
+    /// [`TeamRuntime::leave_external_lead`]. Returns `true` when an external
+    /// lead was attached.
+    pub async fn idle_release_external_lead(&self, at_ms: u64) -> bool {
+        self.leave_external_lead_at(Some(at_ms)).await
+    }
+
+    async fn leave_external_lead_at(&self, idle_at: Option<u64>) -> bool {
+        let was_attached = self.detach_external_lead_at(idle_at);
         if was_attached {
             self.ensure_agent_watch().await;
             if let Err(error) = self.hand_back_agent_workers().await {
@@ -625,11 +650,23 @@ impl TeamRuntime {
     /// attached nothing is queued and this returns `false`, so the caller
     /// gives the notice to the in-app lead instead (a detach can never
     /// strand a notice in a queue nobody reads).
+    ///
+    /// A lead released for silence has not left: its notices are held for
+    /// it, after the ones it never read, and this returns `true`. Its next
+    /// attach hands them over in order; a real detach forgets the idle lead
+    /// and gives them to the in-app lead (`LeadRuntime::release_external_lead`).
     pub fn push_external_notice(&self, text: String) -> bool {
         {
             let mut state = self.external_state();
             if state.since_ms.is_none() {
-                return false;
+                if state.idle_since_ms.is_none() {
+                    return false;
+                }
+                state.undelivered.push_back(text);
+                while state.undelivered.len() > EXTERNAL_QUEUE_CAP {
+                    state.undelivered.pop_front();
+                }
+                return true;
             }
             if state.queue.len() >= EXTERNAL_QUEUE_CAP {
                 state.queue.pop_front();
@@ -643,6 +680,28 @@ impl TeamRuntime {
     /// Take every queued notice, oldest first.
     pub fn drain_external_notices(&self) -> Vec<String> {
         self.external_state().queue.drain(..).collect()
+    }
+
+    /// Take queued notices, oldest first, while their text (with a `- `
+    /// bullet and a line break each) fits in `max_chars`; stop at the first
+    /// one that does not, so the order holds. Returns the taken notices and
+    /// how many stay queued. A hook's context is shown cut off past a size,
+    /// so a notice too long for it waits for a waiter or a tool result.
+    pub fn drain_external_notices_within(&self, max_chars: usize) -> (Vec<String>, usize) {
+        let mut state = self.external_state();
+        let mut used = 0usize;
+        let mut taken = Vec::new();
+        while let Some(front) = state.queue.front() {
+            let cost = front.chars().count() + 3;
+            if used + cost > max_chars {
+                break;
+            }
+            used += cost;
+            if let Some(notice) = state.queue.pop_front() {
+                taken.push(notice);
+            }
+        }
+        (taken, state.queue.len())
     }
 
     /// Keep the notices that still describe their worker: a tagged notice
@@ -687,6 +746,13 @@ impl TeamRuntime {
             }
         }
         self.external_wake.notify_waiters();
+    }
+
+    /// The notices held for a lead that is not attached, left in place.
+    /// Tests only.
+    #[cfg(test)]
+    pub(crate) fn held_notices_for_test(&self) -> Vec<String> {
+        self.external_state().undelivered.iter().cloned().collect()
     }
 
     /// Take the notices an external lead never read and the in-app lead has

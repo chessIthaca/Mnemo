@@ -156,7 +156,7 @@ pub trait LeadHost: Send + Sync + 'static {
     /// An external lead attached to or detached from the project at `root`.
     fn lead_changed(&self, attached: bool, root: Option<&Path>);
     /// Tell the UI the external lead of `root` was released for silence:
-    /// it no longer gets notices but has not left.
+    /// it has not left, and its notices wait for its next attach.
     fn lead_idle(&self, root: &Path) {
         self.lead_changed(false, Some(root));
     }
@@ -1032,10 +1032,20 @@ impl Shared {
         } else {
             String::new()
         };
-        let notices = if peek {
-            team.current_notices(team.peek_external_notices()).await
+        // A hook's context is shown cut off past a size: with `max_chars`
+        // only whole notices that fit are drained, and the rest stay queued
+        // for a waiter or a tool result ("held" says how many).
+        let max_chars = body
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .and_then(|max| usize::try_from(max).ok());
+        let (notices, held) = if peek {
+            (team.current_notices(team.peek_external_notices()).await, 0)
+        } else if let Some(max_chars) = max_chars {
+            let (taken, held) = team.drain_external_notices_within(max_chars);
+            (team.current_notices(taken).await, held)
         } else {
-            team.current_notices(team.drain_external_notices()).await
+            (team.current_notices(team.drain_external_notices()).await, 0)
         };
         let reply = Response::json(
             200,
@@ -1045,6 +1055,7 @@ impl Shared {
                 "active_workers": active_workers,
                 "waiter_alive": waiter_alive,
                 "summary": summary,
+                "held": held,
             }),
         );
         if peek {
@@ -1246,10 +1257,11 @@ impl Shared {
         let Ok(team) = lead.team_handle().await else {
             return false;
         };
+        // Released, not gone: its notices wait for its next attach instead of
+        // going to the in-app lead.
         if team.external_idle_expired(now_ms, self.options.idle_detach_ms)
-            && lead.release_external_lead().await
+            && lead.idle_release_external_lead(now_ms).await
         {
-            team.mark_external_lead_idle(now_ms);
             self.host.lead_idle(lead.workspace_root());
             return true;
         }
@@ -5264,20 +5276,197 @@ mod tests {
         fixture.shutdown().await;
     }
 
+    /// The idle release holds the unread notices for the lead (see
+    /// `notices_reach_the_lead_after_an_idle_release_and_reattach`); once the
+    /// idle lead really leaves, they go to the in-app lead, not lost.
     #[tokio::test]
-    async fn the_idle_detach_gives_the_unread_notices_to_the_in_app_lead() {
+    async fn detaching_an_idle_lead_gives_its_held_notices_to_the_in_app_lead() {
         use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
 
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
         let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
         fixture.attach().await;
         assert!(team.push_external_notice(format!(
             "{TEAM_NOTICE_PREFIX} worker_id=idle000001\nidle-notice finished"
         )));
         assert!(fixture.server.sweep_idle(run_file::now_ms() + 11 * 60 * 1000).await);
         assert!(
-            in_app_lead_saw(&fixture, &["idle-notice finished"]).await,
-            "the idle detach does not drop unread notices"
+            team.push_external_notice(format!(
+                "{TEAM_NOTICE_PREFIX} worker_id=idle000002\nidle-notice two"
+            )),
+            "a notice for the idle lead is held for it"
+        );
+        assert_eq!(team.held_notices_for_test().len(), 2);
+        fixture.lead_post("/lead/detach", json!({ "root": root })).await;
+        assert!(
+            in_app_lead_saw(&fixture, &["idle-notice finished", "idle-notice two"]).await,
+            "the held notices reach the in-app lead once the lead has left"
+        );
+        assert!(team.take_undelivered_notices().is_empty());
+        assert!(
+            !team.push_external_notice("after the detach".into()),
+            "with no lead, attached or idle, notices go to the in-app lead again"
+        );
+        fixture.shutdown().await;
+    }
+
+    /// A hook drain with `max_chars` takes only whole notices that fit, in
+    /// order, and says how many stay queued; the waiter then gets the rest.
+    #[tokio::test]
+    async fn a_hook_drain_leaves_notices_too_long_for_it_queued() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture.attach().await;
+        let long = format!("agent launch {}", "x".repeat(16_000));
+        assert!(team.push_external_notice("short-one".into()));
+        assert!(team.push_external_notice(long.clone()));
+        assert!(team.push_external_notice("short-two".into()));
+        let hook = fixture
+            .lead_post(
+                "/lead/notices",
+                json!({ "root": root, "mode": "drain", "max_chars": 8000 }),
+            )
+            .await;
+        assert_eq!(hook["notices"], json!(["short-one"]), "the order holds");
+        assert_eq!(hook["held"], 2);
+        let waited = fixture
+            .lead_post("/lead/wait", json!({ "root": root, "timeout_s": 1 }))
+            .await;
+        assert_eq!(waited["notices"], json!([long, "short-two"]));
+        // Without a budget (a tool result) everything is drained as before.
+        assert!(team.push_external_notice("plain".into()));
+        let hook = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain" }))
+            .await;
+        assert_eq!(hook["notices"], json!(["plain"]));
+        assert_eq!(hook["held"], 0);
+        fixture.shutdown().await;
+    }
+
+    /// Regression (2026-11-27, lead session 3ee3c3d0): the lead's waiter
+    /// returned while the lead sat in a long foreground turn (an Agent call,
+    /// whose subagent tool calls never touch the lead), so nothing called in
+    /// for ten minutes and the idle sweep released it. The notice it had not
+    /// read and every notice produced while it was released went to the
+    /// in-app lead; when the lead's own hook or waiter re-attached it, it got
+    /// none of them. They must wait for it and reach it once, in order.
+    #[tokio::test]
+    async fn notices_reach_the_lead_after_an_idle_release_and_reattach() {
+        use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
+
+        let options = ServerOptions {
+            idle_detach_ms: 10 * 60 * 1000,
+            ..ServerOptions::default()
+        };
+        let fixture = Fixture::new(true, true, options).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+
+        // The lead's named waiter runs and returns with nothing.
+        let waited = fixture
+            .lead_post("/lead/wait", json!({ "root": root, "session": "sess-A", "timeout_s": 1 }))
+            .await;
+        assert_eq!(waited["status"], "timeout", "{waited}");
+        // A notice arrives that the lead does not read before it idles out.
+        let unread = format!("{TEAM_NOTICE_PREFIX} worker_id=unread0001\nunread-before-release");
+        assert!(team.push_external_notice(unread.clone()));
+        let now = run_file::now_ms();
+        assert!(fixture.server.sweep_idle(now + 11 * 60 * 1000).await, "the lead idles out");
+        assert!(!team.external_lead_attached());
+
+        // Workers report while it is released: a checks notice and a finish.
+        team.notify_lead_for_test("checks:w1:1", "checks-passed-while-released");
+        team.notify_lead_for_test("finished:w2:1", "finished-while-released");
+        wait_until("the in-app pump to route both notices", || async {
+            team.held_notices_for_test()
+                .iter()
+                .any(|notice| notice.contains("finished-while-released"))
+                || in_app_lead_saw(&fixture, &["finished-while-released"]).await
+        })
+        .await;
+
+        // The lead comes back through its next waiter.
+        let back = fixture
+            .lead_post("/lead/wait", json!({ "root": root, "session": "sess-A", "timeout_s": 1 }))
+            .await;
+        assert!(team.external_lead_attached());
+        let got: Vec<String> = back["notices"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            got,
+            vec![
+                unread,
+                format!("{TEAM_NOTICE_PREFIX}\nchecks-passed-while-released"),
+                format!("{TEAM_NOTICE_PREFIX}\nfinished-while-released"),
+            ],
+            "every notice reaches the re-attached lead, in order: {back}"
+        );
+        // Exactly once: neither its hook nor the in-app lead gets them again.
+        let hook = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "session": "sess-A" }))
+            .await;
+        assert_eq!(hook["notices"], json!([]), "{hook}");
+        assert!(team.take_undelivered_notices().is_empty());
+        assert!(
+            !in_app_lead_saw(&fixture, &["while-released"]).await,
+            "the in-app lead must not act on the external lead's notices"
+        );
+        fixture.shutdown().await;
+    }
+
+    /// A blocked waiter is presence: the idle sweep leaves the lead attached
+    /// however long the waiter has run, and a notice wakes that waiter.
+    #[tokio::test]
+    async fn a_running_waiter_keeps_the_lead_attached() {
+        let options = ServerOptions {
+            idle_detach_ms: 10 * 60 * 1000,
+            ..ServerOptions::default()
+        };
+        let fixture = Fixture::new(true, true, options).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        let port = fixture.server.port();
+        let waiter = tokio::spawn({
+            let root = root.clone();
+            async move {
+                http_post(
+                    port,
+                    "/lead/wait",
+                    Some("tok-123"),
+                    &[],
+                    &json!({ "root": root, "session": "sess-A", "timeout_s": 60 }).to_string(),
+                )
+                .await
+            }
+        });
+        wait_until("the blocked waiter to register", || async {
+            team.external_waiter_alive()
+        })
+        .await;
+        let now = run_file::now_ms();
+        for minutes in [11, 30, 59] {
+            assert!(
+                !fixture.server.sweep_idle(now + minutes * 60 * 1000).await,
+                "a lead with a running waiter is not idle after {minutes} minutes"
+            );
+            assert!(team.external_lead_attached());
+            assert_eq!(team.external_lead_idle_since_ms(), None);
+        }
+        team.notify_lead_for_test("checks:w1:1", "checks-passed-while-waiting");
+        let (status, body) = waiter.await.expect("waiter");
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(reply["status"], "notices", "{reply}");
+        assert_eq!(
+            reply["notices"],
+            json!([format!(
+                "{}\nchecks-passed-while-waiting",
+                crate::mnemo2::runtime::TEAM_NOTICE_PREFIX
+            )])
         );
         fixture.shutdown().await;
     }

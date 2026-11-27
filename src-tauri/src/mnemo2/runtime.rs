@@ -1152,6 +1152,19 @@ impl LeadRuntime {
         was_attached
     }
 
+    /// Release an external lead that has been silent too long, marking it
+    /// idle at `at_ms`. Unlike [`LeadRuntime::release_external_lead`] its
+    /// unread notices stay held for it, with every notice produced until it
+    /// attaches again (`TeamRuntime::idle_release_external_lead`): the
+    /// in-app lead must not act on them while the external lead may come
+    /// back. Returns `true` when an external lead was attached.
+    pub(crate) async fn idle_release_external_lead(&self, at_ms: u64) -> bool {
+        let Ok(team) = self.team_handle().await else {
+            return false;
+        };
+        team.idle_release_external_lead(at_ms).await
+    }
+
     /// Stop the session and discard the engine handles.
     pub async fn shutdown(&self) {
         // Stop the live-settings watcher with the project: a closed project's

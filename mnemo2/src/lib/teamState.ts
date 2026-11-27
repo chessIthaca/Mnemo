@@ -266,6 +266,16 @@ export function deletionDiscardsWork(preview: WorkerDeletionPreview): boolean {
 }
 
 /**
+ * Whether deleting this worker loses work: it discards commits or changes
+ * that no other worker landed. A preview whose step another worker already
+ * merged (`superseded_by`) counts as old work — what its delete discards is
+ * this worker's own copy of a landed step, not work lost forever.
+ */
+export function deletionLosesWork(preview: WorkerDeletionPreview): boolean {
+  return deletionDiscardsWork(preview) && preview.superseded_by === null;
+}
+
+/**
  * Map one deletion preview from the host's wire shape to the UI shape.
  *
  * `superseded_by` is newer than the preview itself: a host that predates the

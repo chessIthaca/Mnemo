@@ -10,8 +10,12 @@
 //! Claude Code writes under `~/.claude/projects/<slug>/<session>/subagents/`,
 //! for the three facts a worker's session would give it: when it last did
 //! something, how many tool calls it made and how many tokens it used. The
-//! `finished` flag of the `agent-<id>.meta.json` beside it says the agent has
-//! ended. A watcher task turns silence and the end into one notice each.
+//! agent's `SubagentHandback` call in the current run says it has ended, and
+//! its message is the run's report. The `finished` flag of the
+//! `agent-<id>.meta.json` beside it is also set while the agent only waits on
+//! its own background work, so it ends a run without a hand-back only after
+//! the stall window of silence. A watcher task turns silence and the end into
+//! one notice each.
 //!
 //! The transcript is read incrementally: each worker keeps the byte offset
 //! after its last complete line, so a long transcript is never parsed twice.
@@ -39,6 +43,7 @@ use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
 use crate::mnemo2::phase3;
 use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
 
+use super::agent_log;
 use super::claude_node::{ClaudeWatch, ClaudeWatchAnswer, CLAUDE_WATCH};
 use super::dispatch::BoxFuture;
 use super::pump::save_workers;
@@ -131,6 +136,9 @@ pub(super) struct Observed {
     /// When the current run was started by a continuation or fix round: the
     /// silence clock starts there, not at the old transcript's last write.
     run_start_ms: u128,
+    /// The byte offset just past the last line that handed the agent's report
+    /// back (a `SubagentHandback` call): the run it lies in has ended.
+    handback_at: Option<u64>,
 }
 
 /// An agent run Mnemo finished itself, as the completed record shows it:
@@ -155,8 +163,9 @@ pub(super) struct FinishedRun {
     /// The agent's transcript, for its last message; `None` for a remote
     /// worker, whose transcript lives on its host.
     pub(super) transcript: Option<String>,
-    /// The run's report as the host already read it (a remote worker's last
-    /// assistant text); preferred over reading `transcript`.
+    /// The run's report as already read: a remote worker's last assistant
+    /// text from its host, or a local agent's hand-back message; preferred
+    /// over reading `transcript`.
     pub(super) report: Option<String>,
 }
 
@@ -500,14 +509,17 @@ fn epoch_ms(time: std::time::SystemTime) -> u128 {
         .unwrap_or(0)
 }
 
-/// Count one transcript line into `observed`; anything malformed adds
-/// nothing.
-fn read_line(observed: &mut Observed, line: &[u8]) {
+/// Count one transcript line, which ends at byte offset `end`, into
+/// `observed`; anything malformed adds nothing.
+fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
     // A CRLF line ends in `\r`, which JSON treats as whitespace like `\n`.
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return;
     };
+    if agent_log::handback_message(&value).is_some() {
+        observed.handback_at = Some(end);
+    }
     let Some(message) = value.get("message") else {
         return;
     };
@@ -606,6 +618,14 @@ impl Observed {
         self.tail.clear();
         self.skipping = false;
         self.fingerprint = None;
+        self.handback_at = None;
+    }
+
+    /// Whether the agent handed its report back in the current run: after
+    /// the transcript length the run started at, if a continuation started it.
+    fn handed_back(&self) -> bool {
+        self.handback_at
+            .is_some_and(|at| self.run_floor.is_none_or(|floor| at > floor))
     }
 
     /// The longest line that is parsed.
@@ -620,6 +640,8 @@ impl Observed {
     /// Count the complete lines in `tail`, keeping the unfinished rest.
     fn drain_lines(&mut self) {
         let cap = self.line_cap();
+        // The file offset of the tail's first byte.
+        let base = self.offset.saturating_sub(self.tail.len() as u64);
         let mut start = 0;
         while let Some(found) = self.tail[start..].iter().position(|byte| *byte == 10) {
             let end = start + found;
@@ -629,7 +651,7 @@ impl Observed {
                 // A line over the cap is skipped, though it is complete.
             } else if end > start {
                 let line = self.tail[start..end].to_vec();
-                read_line(self, &line);
+                read_line(self, &line, base + end as u64 + 1);
             }
             start = end + 1;
         }
@@ -739,13 +761,13 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
         observed.reset_reading();
     }
     let mut last_activity = None;
-    let mut finished = false;
+    let mut meta_done = false;
     if let Some(path) = &path {
         if let Ok(meta) = std::fs::metadata(path) {
             last_activity = meta.modified().ok().map(epoch_ms);
             read_new(observed, path, meta.len());
         }
-        finished = meta_finished(path);
+        meta_done = meta_finished(path);
     }
     // With a transcript, its last write (or the current run's start, when
     // later); without one, the record's last activity, which survives a
@@ -756,7 +778,14 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
         None => observed.registered_ms.max(observed.run_start_ms),
     };
     let running = matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing);
-    let stalled = running && !finished && now.saturating_sub(last) >= STALL_MS;
+    let silent = now.saturating_sub(last) >= STALL_MS;
+    // The agent's hand-back in the current run ends it. Claude Code also
+    // flags an agent finished while it only waits on its own background
+    // work, so the flag alone ends a run only once the transcript grew in
+    // this run and then stayed silent for the stall window.
+    let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
+    let finished = observed.handed_back() || (meta_done && grown && silent);
+    let stalled = running && !finished && silent;
     Some(Looked {
         view: AgentView {
             id: agent_id,
@@ -1053,6 +1082,8 @@ async fn tick(
         };
         let now = phase3::now_ms();
         let mut notice = None;
+        // A local agent's hand-back to read its report from, outside the lock.
+        let mut handback_from = None;
         {
             let mut inner = watch.lock();
             // A remote worker's host already read the report.
@@ -1083,6 +1114,9 @@ async fn tick(
                     let (transcript, report) = if worker.remote.is_some() {
                         (None, remote_report)
                     } else {
+                        if observed.handed_back() {
+                            handback_from = view.transcript.clone();
+                        }
                         (view.transcript.clone(), None)
                     };
                     finished.push(FinishedRun {
@@ -1110,6 +1144,13 @@ async fn tick(
             } else {
                 // Activity resumed: the next silence is a new episode.
                 observed.stall_noticed = false;
+            }
+        }
+        if let Some(path) = handback_from {
+            // The hand-back's message is the run's report; without one in the
+            // file's tail the agent's last message stands in.
+            if let Some(run) = finished.last_mut() {
+                run.report = agent_log::last_handback_message_of(Path::new(&path));
             }
         }
         if let Some((key, text)) = notice {

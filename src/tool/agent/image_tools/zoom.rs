@@ -737,6 +737,53 @@ mod tests {
         assert_eq!(result.regions.len(), 1);
     }
 
+    #[tokio::test]
+    async fn zoom_loop_stops_at_the_crop_budget() {
+        // Review B8: a model that always votes zoom can never finish on its
+        // own, so the loop's stop condition and its crop budget are what
+        // end it. With max_rounds 3: overview + one crop (rounds=2), then a
+        // third call and a second crop (rounds=3) — and there it must stop,
+        // not crop again.
+        let mock = Arc::new(MockDescriber::new(
+            "{\"action\":\"zoom\",\"box\":[0.5,0.0,0.5,0.5],\"region\":\"top-right\"}",
+        ));
+        let vision: Arc<dyn ImageDescriber> = mock.clone();
+        let bytes = tiny_png_bytes();
+        let result = analyze_with_zoom(
+            vision.as_ref(),
+            ZoomRequest {
+                data_url: &tiny_png_data_url(),
+                bytes: &bytes,
+                region: None,
+                detail_level: DetailLevel::Fine,
+                max_rounds: 3,
+            },
+            ImageTool::ImageAnalysis,
+            &PromptArgs::default(),
+        )
+        .await
+        .unwrap();
+        // The budget, not the model, ended the loop: exactly max_rounds
+        // model calls with one crop after each call beyond the overview.
+        assert_eq!(
+            mock.calls.lock().unwrap().len(),
+            3,
+            "the loop stopped at max_rounds"
+        );
+        assert_eq!(result.rounds, 3);
+        assert_eq!(result.regions.len(), 2, "one crop per post-overview call");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("max zoom rounds reached")),
+            "the cap is reported: {:?}",
+            result.warnings
+        );
+        // The zoom votes carry no answer, so the last crop's detail stands in.
+        assert!(!result.markdown.is_empty());
+    }
+
     /// A mock that returns a zoom vote on the first call and a done vote on the
     /// second — exercises the zoom→crop→done path (C1 + C2).
     struct CountingDescriber {

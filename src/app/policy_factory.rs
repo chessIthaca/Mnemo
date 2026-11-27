@@ -354,3 +354,147 @@ impl AgentPolicyFactory for WorkflowPolicyFactory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::policy::{AgentPolicyFactory, GateVerdict, PolicyFactoryCtx};
+    use crate::tool::agent::sandbox::Sandbox;
+
+    /// Build one agent's registry through the factory, plus the temp root it is
+    /// scoped to. The workflow is the real app workflow, so a tool recovers the
+    /// same handle production hands it.
+    fn built(
+        factory: &WorkflowPolicyFactory,
+    ) -> (ToolRegistry, std::sync::Arc<Mutex<Workflow>>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let plans_dir = dir.path().join("plans");
+        let workflow = std::sync::Arc::new(Mutex::new(Workflow::new(&plans_dir)));
+        let ctx = PolicyBuildCtx {
+            agent_id: None,
+            project_root: dir.path().to_path_buf(),
+            plans_dir,
+            root: None,
+            sandbox: Sandbox::new(dir.path()).unwrap(),
+            step_verify: crate::agent::step_verify::StepVerifyHandle::new(
+                std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
+                std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
+            ),
+            workflow: crate::app::workflow::as_handle(std::sync::Arc::clone(&workflow)),
+        };
+        let mut registry = ToolRegistry::new();
+        factory.register_tools(&mut registry, &ctx);
+        factory.finalize_tools(&mut registry);
+        (registry, workflow, dir)
+    }
+
+    fn classic_factory() -> WorkflowPolicyFactory {
+        WorkflowPolicyFactory::new(None, None, None, std::path::PathBuf::new(), None)
+    }
+
+    #[test]
+    fn policy_factory_registers_create_and_complete_step_tools() {
+        let (registry, _, _dir) = built(&classic_factory());
+        for name in [
+            "create_plan",
+            "complete_step",
+            "update_plan",
+            "abandon_plan",
+            "finish",
+            "current_plan",
+            "ask_user",
+        ] {
+            assert!(
+                registry.get(name).is_some(),
+                "{name} must be registered by the factory"
+            );
+        }
+        // Without a board wiring the classic plan tools are the surface: the
+        // board's own tools are the TeamLead's, not the classic agent's.
+        assert!(registry.get("plan_create").is_none());
+    }
+
+    #[test]
+    fn policy_factory_without_a_backlog_store_omits_backlog_add() {
+        // Console mode / NeedsProject: no store is wired, so no backlog tool is
+        // registered at all — the agent cannot mutate a backlog nobody holds.
+        let (registry, _, _dir) = built(&classic_factory());
+        for name in ["backlog_add", "backlog_status", "backlog_list"] {
+            assert!(
+                registry.get(name).is_none(),
+                "{name} must be absent without a backlog store"
+            );
+        }
+
+        // With a store the same three appear: the gate is the wiring, not a
+        // blanket veto.
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Mutex::new(BacklogStore::open(
+            dir.path().join("backlog.jsonl"),
+        )));
+        let factory = classic_factory();
+        factory.set_backlog(store);
+        let (registry, _, _dir) = built(&factory);
+        for name in ["backlog_add", "backlog_status", "backlog_list"] {
+            assert!(
+                registry.get(name).is_some(),
+                "{name} must be registered once a store is wired"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn team_lead_policy_blocks_spawn_agent_and_the_classic_plan_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = std::sync::Arc::new(PlanBoard::new(
+            dir.path().join("plans"),
+            dir.path().join("reviews"),
+        ));
+        let ledger = std::sync::Arc::new(crate::app::team_ledger::fake::FakeLedger::passing());
+        let factory = classic_factory()
+            .with_team_lead(ledger, board)
+            .with_blocked_tools(vec!["spawn_agent".to_string()]);
+
+        let workflow = std::sync::Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
+        let ctx = PolicyFactoryCtx {
+            agent_id: None,
+            project_root: dir.path().to_path_buf(),
+            plans_dir: dir.path().join("plans"),
+            workflow: crate::app::workflow::as_handle(workflow),
+            prompt: None,
+        };
+        let policy = factory.build_policy(&ctx).expect("team-lead policy builds").policy;
+
+        // spawn_agent and every classic single-plan tool is refused, each with
+        // the message that points at the board — the lead cannot run an
+        // untracked worker or bypass the plan board.
+        for name in [
+            "spawn_agent",
+            "create_plan",
+            "update_plan",
+            "complete_step",
+            "finish",
+            "abandon_plan",
+            "current_plan",
+        ] {
+            match policy.gate_call(name, &serde_json::json!({})).await {
+                GateVerdict::Deny { message } => assert!(
+                    message.contains("plan_create") || message.contains("team_dispatch"),
+                    "{name} denial must point at the supported path: {message}"
+                ),
+                GateVerdict::Allow => panic!("{name} must be refused for the TeamLead"),
+                _ => panic!("{name} must be refused for the TeamLead"),
+            }
+        }
+        // The board tools the lead is meant to use stay allowed.
+        for name in ["plan_create", "plan_step_done", "team_dispatch"] {
+            assert!(
+                matches!(
+                    policy.gate_call(name, &serde_json::json!({})).await,
+                    GateVerdict::Allow
+                ),
+                "{name} must be allowed for the TeamLead"
+            );
+        }
+    }
+}

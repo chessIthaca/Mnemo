@@ -24,6 +24,30 @@ use super::record::{
 use super::routing::{tier_ids, ClaudeAgentDispatch};
 use super::TeamRuntime;
 
+/// How long the agent gate's auto-approval of an audit launch lets the
+/// WorktreeCreate claim hand that launch the audit's checkout: the claim
+/// follows the approval within the same Agent call, so a few seconds cover
+/// it, and an approval whose launch never started cannot be used later.
+pub(super) const AUDIT_LAUNCH_APPROVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The WorktreeCreate claim's refusal for a waiting audit without a fresh
+/// launch approval (plan c0387e12).
+pub(super) fn unapproved_audit_claim(audit_id: &str) -> String {
+    format!(
+        "Audit {audit_id} waits for its read-only agent, and this worktree was not created by its approved launch (or the approval expired, or Mnemo restarted since). Relaunch the audit agent with its claude_agent block unchanged (subagent_type \"{}\", isolation \"worktree\", the prompt with its launch token line), or team_stop {audit_id} to cancel the audit.",
+        super::record::AUDIT_SUBAGENT_TYPE
+    )
+}
+
+/// What `team_agent_started` answers for an audit (plan c0387e12): its agent
+/// registers itself when Mnemo hands it the audit's checkout at launch, so
+/// no other registration is accepted.
+pub(super) fn audit_agent_started_refusal(audit_id: &str) -> String {
+    format!(
+        "Not registered, and nothing is wrong: audit {audit_id} registers its read-only agent itself when Mnemo hands that agent the audit's checkout at launch, so team_agent_started does not apply to audits. team_status shows whether its agent is running. If it still shows awaiting_launch, launch it with its claude_agent block."
+    )
+}
+
 /// Cap one brief section, keeping the cut visible to the reviewer.
 fn truncate_for_brief(text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -633,45 +657,40 @@ impl TeamRuntime {
             .map(|worker| (worker.id.clone(), worker.kind == "audit"))
     }
 
-    /// Record that the agent gate approved `audit_id`'s launch as the
-    /// read-only audit agent, so the WorktreeCreate claim may hand it the
-    /// audit's checkout ([`Self::claim_checkout_for_launch`]).
+    /// Record that the agent gate auto-approved `audit_id`'s launch as the
+    /// read-only audit agent, now: for [`AUDIT_LAUNCH_APPROVAL`] the
+    /// WorktreeCreate claim may hand that launch the audit's checkout.
     pub fn arm_audit_launch(&self, audit_id: &str) {
         self.audit_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(audit_id.to_string());
+            .insert(audit_id.to_string(), std::time::Instant::now());
     }
 
-    /// The WorktreeCreate claim with the audit rule (plan c0387e12): a
-    /// waiting audit's checkout goes only to a launch the agent gate
-    /// approved as the read-only audit agent; any other launch is refused
-    /// with an error, so it never runs in that checkout. Everything else is
-    /// [`Self::claim_agent_checkout`] unchanged.
-    pub async fn claim_checkout_for_launch(
-        &self,
-        name: &str,
-        transcript_path: Option<&str>,
-    ) -> Result<Option<(PathBuf, String)>, String> {
-        let waiting = self.agent_gate_view().await.waiting.map(|waiting| waiting.id);
-        let waiting_audit = match waiting {
-            Some(id) if self.is_audit_worker(&id).await => Some(id),
-            _ => None,
-        };
-        if let Some(audit_id) = waiting_audit {
-            let armed = self
-                .audit_launches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&audit_id);
-            if !armed {
-                return Err(format!(
-                    "audit {audit_id} waits for its read-only agent, and this launch is not it: launch the audit with its claude_agent block (subagent_type \"{}\"), or team_stop {audit_id} to cancel it",
-                    super::record::AUDIT_SUBAGENT_TYPE
-                ));
-            }
-        }
-        self.claim_agent_checkout(name, transcript_path).await
+    /// Drop `audit_id`'s launch approval: the audit no longer waits for its
+    /// agent (stopped, registered, finished or resumed).
+    pub(super) fn disarm_audit_launch(&self, audit_id: &str) {
+        self.audit_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(audit_id);
+    }
+
+    /// The audit whose launch approval is still fresh, if any; expired
+    /// approvals are dropped on the way.
+    pub fn armed_audit_launch(&self) -> Option<String> {
+        let mut armed = self.audit_launches.lock().unwrap_or_else(|e| e.into_inner());
+        armed.retain(|_, at| at.elapsed() < AUDIT_LAUNCH_APPROVAL);
+        armed.keys().next().cloned()
+    }
+
+    /// Use up `audit_id`'s launch approval: whether a fresh one was there.
+    pub(super) fn take_audit_launch(&self, audit_id: &str) -> bool {
+        self.audit_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(audit_id)
+            .is_some_and(|at| at.elapsed() < AUDIT_LAUNCH_APPROVAL)
     }
 
     /// Whether `worker_id` is an audit worker.

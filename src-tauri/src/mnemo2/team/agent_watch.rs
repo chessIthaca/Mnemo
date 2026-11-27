@@ -1818,7 +1818,23 @@ impl TeamRuntime {
     /// `team_agent_started`: register the Claude Code agent the lead
     /// launched for a worker, so Mnemo can follow its transcript. Returns
     /// the worker and the sentence the lead reads.
+    ///
+    /// An audit's agent is refused here (plan c0387e12): only the gated
+    /// WorktreeCreate claim registers it ([`Self::claim_agent_checkout`]).
     pub(super) async fn agent_started(
+        &self,
+        worker_id: &str,
+        agent_id: &str,
+        transcript_path: Option<&str>,
+    ) -> Result<(WorkerRecord, String), String> {
+        if self.is_audit_worker(worker_id).await {
+            return Err(super::audit::audit_agent_started_refusal(worker_id));
+        }
+        self.register_agent(worker_id, agent_id, transcript_path).await
+    }
+
+    /// The registration behind [`Self::agent_started`], for any agent worker.
+    async fn register_agent(
         &self,
         worker_id: &str,
         agent_id: &str,
@@ -2043,8 +2059,21 @@ impl TeamRuntime {
             )
         });
         let guess = guess.map(|path| path.to_string_lossy().into_owned());
-        self.agent_started(&worker_id, agent_id, guess.as_deref())
+        // A waiting audit's checkout goes only to the launch the agent gate
+        // auto-approved as the read-only audit agent moments ago (plan
+        // c0387e12): decided under the merge lock, for the worker chosen.
+        let audit = self.is_audit_worker(&worker_id).await;
+        if audit && !self.take_audit_launch(&worker_id) {
+            return Err(super::audit::unapproved_audit_claim(&worker_id));
+        }
+        self.register_agent(&worker_id, agent_id, guess.as_deref())
             .await?;
+        if audit {
+            // The audit's launch prompt is spent with its first claim.
+            self.update_worker(&worker_id, |worker| worker.launch_token = None)
+                .await;
+            self.persist().await?;
+        }
         let worker = self.worker(&worker_id).await?;
         Ok(Some((worker.worktree, worker_id)))
     }

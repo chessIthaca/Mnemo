@@ -506,6 +506,8 @@ impl TeamRuntime {
     }
 
     pub(super) async fn stop_inner(&self, worker_id: &str) -> Result<WorkerRecord, String> {
+        // A stopped audit no longer waits for its agent.
+        self.disarm_audit_launch(worker_id);
         let record = self.worker(worker_id).await?;
         if record.status == WorkerStatus::Cancelled {
             return Err("a cleaned worker has no checkout to stop".to_string());
@@ -938,6 +940,8 @@ impl TeamRuntime {
         })
         .await;
         self.persist().await?;
+        // A fresh launch prompt: no earlier approval carries over.
+        self.disarm_audit_launch(worker_id);
         // Audit switches are not training labels.
         if record.kind != "audit" {
             self.append_reroute_row(&row, source, None);

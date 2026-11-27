@@ -437,10 +437,11 @@ pub struct TeamRuntime {
     /// The registered Claude Code agents' transcript readings and their
     /// watcher task.
     agent_watch: agent_watch::AgentWatch,
-    /// The waiting audits whose launch the agent gate approved as the
-    /// read-only audit agent: the WorktreeCreate claim hands an audit's
-    /// checkout only to such a launch (plan c0387e12). In memory only.
-    audit_launches: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The waiting audits whose launch the agent gate auto-approved as the
+    /// read-only audit agent, with when: the WorktreeCreate claim hands an
+    /// audit's checkout only to such a launch, within a few seconds of its
+    /// approval (plan c0387e12). In memory only.
+    audit_launches: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// The two proof commands, behind a seam a test can answer without a
     /// twenty-minute build.
     proofs: std::sync::RwLock<Arc<dyn proving::ProofRunner>>,
@@ -499,7 +500,7 @@ impl TeamRuntime {
                 .and_then(|plan| plan.steps.get(step).map(|board_step| board_step.done))
                 .unwrap_or(false)
         };
-        let candidates: Vec<(String, PathBuf, String)> = self
+        let candidates: Vec<(String, PathBuf, String, bool)> = self
             .records
             .lock()
             .await
@@ -512,23 +513,43 @@ impl TeamRuntime {
                     || (worker.kind == "audit"
                         && worker.claude_agent.is_some()
                         && worker.status == WorkerStatus::Failed)
+                    || (worker.kind == "audit"
+                        && worker.audit_violation.is_some()
+                        && worker.status == WorkerStatus::Stopped)
                     || (matches!(worker.status, WorkerStatus::Stopped | WorkerStatus::Failed)
                         && step_done(worker))
             })
-            .map(|worker| (worker.id.clone(), worker.worktree.clone(), worker.branch.clone()))
+            .map(|worker| {
+                // A stopped audit whose agent broke its read-only checkout
+                // holds nothing worth keeping: the reason stays on the
+                // record, and its changes are discarded with the pool.
+                let discard = worker.kind == "audit"
+                    && worker.audit_violation.is_some()
+                    && worker.status == WorkerStatus::Stopped;
+                (worker.id.clone(), worker.worktree.clone(), worker.branch.clone(), discard)
+            })
             .collect();
         let mut released = false;
-        for (worker_id, checkout, branch) in candidates {
+        for (worker_id, checkout, branch, discard) in candidates {
             if self.live.lock().await.contains_key(&worker_id) {
                 continue;
             }
-            match mnemo::app::worktrees::release_pool_checkout(
-                self.workspace_root.clone(),
-                checkout.clone(),
-                branch,
-            )
-            .await
-            {
+            let outcome = if discard {
+                mnemo::app::worktrees::discard_and_release_pool_checkout(
+                    self.workspace_root.clone(),
+                    checkout.clone(),
+                    branch,
+                )
+                .await
+            } else {
+                mnemo::app::worktrees::release_pool_checkout(
+                    self.workspace_root.clone(),
+                    checkout.clone(),
+                    branch,
+                )
+                .await
+            };
+            match outcome {
                 Ok(()) => {
                     self.update_worker(&worker_id, |worker| worker.worktree = PathBuf::new())
                         .await;

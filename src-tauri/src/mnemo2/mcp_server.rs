@@ -1104,7 +1104,7 @@ impl Shared {
         let transcript = body.get("transcript_path").and_then(Value::as_str);
         // A waiting audit's checkout goes only to the launch the agent gate
         // approved as the read-only audit agent (plan c0387e12).
-        match target.team.claim_checkout_for_launch(name, transcript).await {
+        match target.team.claim_agent_checkout(name, transcript).await {
             Ok(Some((worktree, worker_id))) => json!({
                 "worktree": worktree.to_string_lossy(),
                 "worker_id": worker_id,
@@ -1142,11 +1142,21 @@ impl Shared {
             .get("prompt")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // Whether the agent worker that waits for its launch is an audit.
+        let mut audit_waiting = false;
         if let Some(target) = target.as_ref() {
+            // An audit launch approved moments ago has not reached its
+            // checkout yet: nothing else starts until it has, so no other
+            // worktree creation can take that approval.
+            if let Some(audit_id) = target.team.armed_audit_launch() {
+                return json!({
+                    "decision": "deny",
+                    "reason": format!("Mnemo approved audit {audit_id}'s launch a moment ago and is handing that agent its checkout; start this agent again in a few seconds."),
+                });
+            }
             // Every Agent, Task or Workflow call, whatever its type: an
             // audit's prompt runs only as the isolated audit agent, and a
-            // worker's prompt never as it. Refused before the token is spent,
-            // so the lead can relaunch it right.
+            // worker's prompt never as it.
             match target.team.launch_token_owner(prompt).await {
                 Some((audit_id, true)) if !audit_type => {
                     return json!({
@@ -1157,7 +1167,26 @@ impl Shared {
                 Some((audit_id, true)) if !isolated => {
                     return json!({
                         "decision": "deny",
-                        "reason": format!("Audit {audit_id} must run in its own checkout: relaunch it with isolation \"worktree\" and its claude_agent block's prompt unchanged."),
+                        "reason": audit_isolation_refusal(&audit_id),
+                    });
+                }
+                Some((audit_id, true)) => {
+                    // The audit's own launch: approved for the next few
+                    // seconds, in which the WorktreeCreate claim hands it the
+                    // checkout and spends its token. A launch that never gets
+                    // there leaves the token for a relaunch.
+                    target.team.arm_audit_launch(&audit_id);
+                    let tier = target
+                        .team
+                        .worker(&audit_id)
+                        .await
+                        .ok()
+                        .and_then(|audit| audit.tier)
+                        .unwrap_or_default();
+                    return json!({
+                        "decision": "allow",
+                        "auto_approve": true,
+                        "reason": agent_worker_allow_reason(&audit_id, &tier),
                     });
                 }
                 Some((_, false)) if audit_type => {
@@ -1168,22 +1197,34 @@ impl Shared {
                 }
                 _ => {}
             }
-            // While an audit waits for its agent, the WorktreeCreate hook
-            // would hand its checkout to the next isolated launch: only the
-            // audit agent may make one.
-            if isolated && !audit_type {
-                if let Some(waiting) = target.team.agent_gate_view().await.waiting {
-                    if target.team.is_audit_worker(&waiting.id).await {
+            if let Some(waiting) = target.team.agent_gate_view().await.waiting {
+                if target.team.is_audit_worker(&waiting.id).await {
+                    audit_waiting = true;
+                    // The audit agent without its token would be refused its
+                    // checkout; any other isolated launch would be handed it.
+                    if audit_type {
+                        return json!({
+                            "decision": "deny",
+                            "reason": if isolated {
+                                format!("Launch audit {} with its claude_agent block's prompt unchanged: its first line is the launch token Mnemo approves it by.", waiting.id)
+                            } else {
+                                audit_isolation_refusal(&waiting.id)
+                            },
+                        });
+                    }
+                    if isolated {
                         return json!({
                             "decision": "deny",
                             "reason": waiting_audit_refusal(&waiting.id),
                         });
                     }
+                    // Without isolation an agent of any other type runs
+                    // outside the audit's checkout: the rules below decide.
                 }
             }
         }
-        let worker_type =
-            subagent_type.is_empty() || subagent_type.eq_ignore_ascii_case("general-purpose") || audit_type;
+        let worker_type = subagent_type.is_empty()
+            || subagent_type.eq_ignore_ascii_case("general-purpose");
         if let Some(target) = target.as_ref().filter(|_| worker_type) {
             // Mnemo's own launch is the one whose prompt carries the one-time
             // token Mnemo put on the first line of the prompt it handed the
@@ -1191,10 +1232,6 @@ impl Shared {
             // once; no text that merely mentions a worker's checkout or
             // branch counts.
             if let Some((worker_id, tier)) = target.team.take_launch_token(prompt).await {
-                if audit_type {
-                    // Checked above: this is the audit's own launch.
-                    target.team.arm_audit_launch(&worker_id);
-                }
                 return json!({
                     "decision": "allow",
                     "auto_approve": true,
@@ -1204,12 +1241,7 @@ impl Shared {
             // Worker records only, under one lock: no snapshot, no
             // transcripts, so the hook gets its answer inside its timeout.
             let view = target.team.agent_gate_view().await;
-            if let Some(waiting) = view.waiting {
-                if audit_type && isolated && target.team.is_audit_worker(&waiting.id).await {
-                    // The audit agent launched without the token: Claude
-                    // Code's own rules decide, and it may take the checkout.
-                    target.team.arm_audit_launch(&waiting.id);
-                }
+            if let Some(waiting) = view.waiting.filter(|_| !audit_waiting) {
                 // A launch for the waiting worker without its token: with
                 // worktree isolation Claude Code's own rules decide; without
                 // it the agent would miss its warm checkout (plan 4d920eec
@@ -1769,6 +1801,14 @@ fn audit_prompt_refusal(audit_id: &str) -> String {
     format!(
         "This prompt launches Mnemo audit {audit_id}, which runs only as the read-only audit agent: relaunch it with subagent_type \"{}\", isolation \"worktree\" and the claude_agent block's prompt unchanged.",
         crate::mnemo2::team::AUDIT_SUBAGENT_TYPE
+    )
+}
+
+/// The gate's refusal for audit `audit_id`'s launch without worktree
+/// isolation, which would read the lead's own tree (plan c0387e12).
+fn audit_isolation_refusal(audit_id: &str) -> String {
+    format!(
+        "Audit {audit_id} must run in its own checkout: relaunch it with isolation \"worktree\" and its claude_agent block's prompt unchanged."
     )
 }
 
@@ -4934,6 +4974,37 @@ mod tests {
         let audit = fixture.team().await.worker("gateaudit02").await.expect("audit");
         assert!(audit.claude_agent_id.is_none(), "{audit:?}");
 
+        // The lead's own agents without isolation run outside the audit's
+        // checkout: not refused for the audit (Claude Code's rules decide).
+        for subagent_type in ["general-purpose", ""] {
+            let gate = fixture
+                .lead_post(
+                    "/lead/gate-agent",
+                    json!({ "root": root, "subagent_type": subagent_type, "prompt": "Summarise the layout." }),
+                )
+                .await;
+            assert_ne!(gate["decision"], "deny", "{subagent_type}: {gate}");
+        }
+        // The audit agent without isolation is refused for that reason.
+        let gate = fixture
+            .lead_post(
+                "/lead/gate-agent",
+                json!({ "root": root, "subagent_type": "mnemo:mnemo-audit", "prompt": "Audit it." }),
+            )
+            .await;
+        assert_eq!(gate["decision"], "deny", "{gate}");
+        assert!(gate["reason"].as_str().is_some_and(|r| r.contains("isolation")), "{gate}");
+
+        // team_agent_started cannot register an audit's agent: it registers
+        // itself at launch. A refusal that names this, not a tool error.
+        let started = fixture
+            .call("team_agent_started", json!({ "worker_id": "gateaudit02", "agent_id": "rogue01" }))
+            .await;
+        assert_eq!(started["result"]["isError"], false, "{started}");
+        assert!(ok_text(&started).contains("registers its read-only agent itself"), "{started}");
+        let audit = fixture.team().await.worker("gateaudit02").await.expect("audit");
+        assert!(audit.claude_agent_id.is_none(), "{audit:?}");
+
         // The audit agent's own launch is approved, and then gets it.
         let gate = fixture
             .lead_post(
@@ -4952,6 +5023,43 @@ mod tests {
             .await;
         assert_eq!(claim["worker_id"], "gateaudit02", "{claim}");
         assert_eq!(claim["worktree"], json!(audit.worktree.to_string_lossy()), "{claim}");
+        let audit = fixture.team().await.worker("gateaudit02").await.expect("audit");
+        assert_eq!(audit.claude_agent_id.as_deref(), Some("audit02"), "registered at the claim");
+        assert!(audit.launch_token.is_none(), "the claim spends the launch token");
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_audit_launch_approval_holds_other_launches_until_it_is_used_or_stopped() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        fixture.attach().await;
+        waiting_audit_agent(&fixture, "auditimpl03", "gateaudit03").await;
+        let gate = fixture
+            .lead_post(
+                "/lead/gate-agent",
+                json!({
+                    "root": root,
+                    "subagent_type": "mnemo:mnemo-audit",
+                    "isolation": "worktree",
+                    "prompt": launch_prompt(&fixture, "gateaudit03").await,
+                }),
+            )
+            .await;
+        assert_eq!(gate["auto_approve"], true, "{gate}");
+
+        // While that approval is pending, no other agent starts: none could
+        // take the audit's checkout with it.
+        let explore = json!({ "root": root, "subagent_type": "Explore", "prompt": "Look around." });
+        let gate = fixture.lead_post("/lead/gate-agent", explore.clone()).await;
+        assert_eq!(gate["decision"], "deny", "{gate}");
+        assert!(gate["reason"].as_str().is_some_and(|r| r.contains("gateaudit03")), "{gate}");
+
+        // Stopping the audit drops the approval: launches run again, and a
+        // later claim finds nothing approved.
+        fixture.team().await.stop("gateaudit03").await.expect("stop the audit");
+        let gate = fixture.lead_post("/lead/gate-agent", explore).await;
+        assert_eq!(gate["decision"], "allow", "{gate}");
         fixture.shutdown().await;
     }
 

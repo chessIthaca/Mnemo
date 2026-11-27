@@ -23518,7 +23518,7 @@ async fn a_dirty_claude_audit_checkout_fails_the_audit() {
     let report = finished.report.clone().unwrap_or_default();
     assert!(report.starts_with("Audit failed:"), "{report}");
     assert!(report.contains("sneaky.txt"), "{report}");
-    assert!(!audit_finished(&finished), "a failed audit has not reported");
+    assert!(audit_finished(&finished), "a failed agent audit has ended for good");
 
     // A failed audit can never be linked as the independent review.
     let records = fixture.team.records.lock().await.clone();

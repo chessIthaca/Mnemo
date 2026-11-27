@@ -771,8 +771,14 @@ fn default_worker_kind() -> String {
 /// `Completed`. A finished audit is never resumed, compacted, messaged or
 /// model-changed — dispatch a fresh audit instead.
 pub(super) fn audit_finished(record: &WorkerRecord) -> bool {
+    // A Claude Code audit that failed, or broke its read-only checkout, has
+    // ended for good too (plan c0387e12): its agent cannot be continued and
+    // its findings are never used.
     record.kind == "audit"
-        && (record.report_delivered || record.status == WorkerStatus::Completed)
+        && (record.report_delivered
+            || record.status == WorkerStatus::Completed
+            || record.audit_violation.is_some()
+            || (record.claude_agent.is_some() && record.status == WorkerStatus::Failed))
 }
 
 impl WorkerRecord {

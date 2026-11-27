@@ -22,6 +22,7 @@ use crate::mnemo2::dispatch_routing::RoutingMode;
 use crate::mnemo2::phase3::{self, ReviewEvidence};
 
 use super::agent_watch;
+use super::audit::audit_agent_started_refusal;
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
 use super::findings_ledger;
@@ -839,6 +840,12 @@ impl TeamRuntime {
                 return team_tool_error("team_agent_started requires an 'agent_id' string".to_string());
             };
             let transcript = args.get("transcript_path").and_then(Value::as_str);
+            // An audit's agent registers itself when Mnemo hands it the
+            // audit's checkout at launch (plan c0387e12); nothing else may
+            // register one, so this is a refusal, not a failure.
+            if self.is_audit_worker(worker_id).await {
+                return ToolResult::success(audit_agent_started_refusal(worker_id));
+            }
             return match Box::pin(self.agent_started(worker_id, agent_id, transcript)).await {
                 Ok((worker, text)) => ToolResult::success(text)
                     .with_data(serde_json::to_value(&worker).unwrap_or(Value::Null)),

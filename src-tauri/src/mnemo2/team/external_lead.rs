@@ -497,6 +497,12 @@ impl TeamRuntime {
     /// and register it as `team_agent_started` would. Returns whether one
     /// was registered. The caller holds the merge lock.
     async fn register_launched_agent(&self, worker: &WorkerRecord) -> bool {
+        // An audit's agent registers only through the gated WorktreeCreate
+        // claim (plan c0387e12): a transcript that names its branch proves
+        // nothing about which agent type ran.
+        if worker.kind == "audit" {
+            return false;
+        }
         // Newer than the dispatch, or than the last reroute onto the agent
         // tier when the worker moved there later.
         let since_ms = agent_watch::agent_since_ms(worker);
@@ -898,6 +904,7 @@ impl TeamRuntime {
         snapshot_override: Option<WorkerRecord>,
     ) -> Result<WorkerRecord, String> {
         let worker_id = previous.id.as_str();
+        self.disarm_audit_launch(worker_id);
         // Serialize the whole mutation/write/rollback section. Other savers
         // take this guard before cloning records, so none can observe or
         // persist the transient Completed state.

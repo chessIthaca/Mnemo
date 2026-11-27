@@ -7,123 +7,36 @@ function box(overrides: Partial<Pick<Worker, "name" | "status" | "kind" | "repor
   return workerBox({ name: "Kai", status: "idle", kind: "implementation", ...overrides });
 }
 
+type Overrides = Parameters<typeof box>[0];
+type Want = { mode: string; canSend: boolean; placeholder?: string; sendLabel?: string; canPause?: boolean };
+
 describe("workerBox", () => {
-  it("closes the box for a merged worker", () => {
-    const result = box({ status: "merged" });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai is done");
-  });
+  const rows: Array<[string, Overrides, Want]> = [
+    ["merged", { status: "merged" }, { mode: "done", canSend: false, placeholder: "Kai is done" }],
+    ["merging", { status: "merging" }, { mode: "done", canSend: false, placeholder: "Kai is done" }],
+    ["cancelled", { status: "cancelled" }, { mode: "done", canSend: false, placeholder: "Kai is done" }],
+    ["completed implementation", { status: "completed" }, { mode: "done", canSend: false, placeholder: "Kai is done" }],
+    ["in review", { status: "in_review" }, { mode: "done", canSend: false, placeholder: "Kai is done" }],
+    ["audit that delivered its report", { kind: "audit", status: "working", reportDelivered: true }, { mode: "done", canSend: false, placeholder: "Kai finished its audit" }],
+    ["completed audit", { kind: "audit", status: "completed" }, { mode: "done", canSend: false, placeholder: "Kai finished its audit" }],
+    ["stopped", { status: "stopped" }, { mode: "blocked", canSend: false, placeholder: "Resume Kai to message it" }],
+    ["interrupted", { status: "interrupted" }, { mode: "blocked", canSend: false, placeholder: "Resume Kai to message it" }],
+    ["idle and compacting", { status: "idle", compacting: true }, { mode: "blocked", canSend: false, placeholder: "Kai is compacting" }],
+    ["working", { status: "working" }, { mode: "steer", canSend: true, placeholder: "Steer Kai…", sendLabel: "Steer Kai", canPause: true }],
+    ["dispatching", { status: "dispatching" }, { mode: "steer", canSend: true, canPause: true }],
+    ["fixing", { status: "fixing" }, { mode: "steer", canSend: true, canPause: false }],
+    ["idle", { status: "idle" }, { mode: "message", canSend: true, placeholder: "Message Kai", sendLabel: "Send message to Kai", canPause: false }],
+    ["conflict", { status: "conflict" }, { mode: "message", canSend: true, canPause: false }],
+    ["failed", { status: "failed" }, { mode: "message", canSend: true, canPause: false }],
+    ["paused", { status: "paused" }, { mode: "message", canSend: true, canPause: false }],
+  ];
 
-  it("closes the box while a worker is merging", () => {
-    const result = box({ status: "merging" });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai is done");
-  });
-
-  it("closes the box for a cancelled worker", () => {
-    const result = box({ status: "cancelled" });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai is done");
-  });
-
-  it("closes the box for an audit that delivered its report", () => {
-    const result = box({ kind: "audit", status: "working", reportDelivered: true });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai finished its audit");
-  });
-
-  it("closes the box for an audit that completed", () => {
-    const result = box({ kind: "audit", status: "completed" });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai finished its audit");
-  });
-
-  it("points at Resume for a stopped worker", () => {
-    const result = box({ status: "stopped" });
-    expect(result.mode).toBe("blocked");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Resume Kai to message it");
-  });
-
-  it("points at Resume for an interrupted worker", () => {
-    const result = box({ status: "interrupted" });
-    expect(result.mode).toBe("blocked");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Resume Kai to message it");
-  });
-
-  it("blocks the box while an idle worker compacts", () => {
-    const result = box({ status: "idle", compacting: true });
-    expect(result.mode).toBe("blocked");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai is compacting");
-  });
-
-  it("steers a working worker and offers Pause", () => {
-    const result = box({ status: "working" });
-    expect(result.mode).toBe("steer");
-    expect(result.canSend).toBe(true);
-    expect(result.placeholder).toBe("Steer Kai…");
-    expect(result.sendLabel).toBe("Steer Kai");
-    expect(result.canPause).toBe(true);
-  });
-
-  it("steers a dispatching worker and offers Pause", () => {
-    const result = box({ status: "dispatching" });
-    expect(result.mode).toBe("steer");
-    expect(result.canPause).toBe(true);
-  });
-
-  it("steers a fixing worker without offering Pause", () => {
-    const result = box({ status: "fixing" });
-    expect(result.mode).toBe("steer");
-    expect(result.canSend).toBe(true);
-    expect(result.canPause).toBe(false);
-  });
-
-  it("messages an idle worker", () => {
-    const result = box({ status: "idle" });
-    expect(result.mode).toBe("message");
-    expect(result.canSend).toBe(true);
-    expect(result.placeholder).toBe("Message Kai");
-    expect(result.sendLabel).toBe("Send message to Kai");
-  });
-
-  it("closes the box for a completed implementation worker", () => {
-    const result = box({ status: "completed" });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai is done");
-  });
-
-  it("closes the box for an in-review worker", () => {
-    const result = box({ status: "in_review" });
-    expect(result.mode).toBe("done");
-    expect(result.canSend).toBe(false);
-    expect(result.placeholder).toBe("Kai is done");
-  });
-
-  it("keeps the box open for a conflicted worker", () => {
-    expect(box({ status: "conflict" }).mode).toBe("message");
-  });
-
-  it("keeps the box open for a failed worker", () => {
-    expect(box({ status: "failed" }).mode).toBe("message");
-  });
-
-  it("keeps the box open for a paused worker", () => {
-    expect(box({ status: "paused" }).mode).toBe("message");
-  });
-
-  it("never offers Pause outside the running statuses", () => {
-    for (const status of ["idle", "conflict", "failed", "paused"] as const) {
-      expect(box({ status }).canPause).toBe(false);
-    }
+  it.each(rows)("%s: mode, send, placeholder and pause", (_name, overrides, want) => {
+    const result = box(overrides);
+    expect(result.mode).toBe(want.mode);
+    expect(result.canSend).toBe(want.canSend);
+    if (want.placeholder !== undefined) expect(result.placeholder).toBe(want.placeholder);
+    if (want.sendLabel !== undefined) expect(result.sendLabel).toBe(want.sendLabel);
+    if (want.canPause !== undefined) expect(result.canPause).toBe(want.canPause);
   });
 });
-

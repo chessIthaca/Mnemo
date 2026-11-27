@@ -845,8 +845,7 @@ describe("Composer", () => {
       // The question now owns the turn, so the prompt waits; the draft is
       // neither sent as the answer nor lost.
       await fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(answer).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(answer).not.toHaveBeenCalled());
       expect(send).not.toHaveBeenCalled();
       expect(draft().text).toBe("redirect the team");
     });

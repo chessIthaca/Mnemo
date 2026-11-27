@@ -911,9 +911,10 @@ impl CodeGraph {
         // The pass's recording clock (plan f56d7f6a): every row this pass
         // writes gets this timestamp, and the mtime fast path may only trust
         // an mtime that is safely OLDER than it. Taken before the walk, so
-        // it precedes every stat and read the pass performs — any write the
-        // pass could race with happens after this instant and therefore
-        // carries a later mtime tick (see [`RACY_MARGIN_MS`]).
+        // it precedes every stat and read the pass performs — a write that
+        // races the pass happens after this instant, and the margin covers
+        // the filesystem's timestamp step, so such a write cannot keep an
+        // mtime this pass trusted (see [`RACY_MARGIN_MS`]).
         let pass_started_ms = now_millis();
         // Walk EVERY searchable file (any extension), not just parseable
         // source: the FTS content index must cover exactly what the search
@@ -1718,13 +1719,18 @@ fn worker_count() -> usize {
 
 /// How many milliseconds of slack the mtime fast path requires between a
 /// file's recorded mtime and the clock of the pass that recorded it
-/// (plan f56d7f6a). An mtime is trusted only when it is safely OLDER than
-/// the recording pass: a write after the pass started must land in a later
-/// mtime tick, which holds even on coarse-grained filesystems because the
-/// comparison is against the pass's own wall clock, not the filesystem's
-/// resolution. 2 ms absorbs the millisecond truncation of both clocks while
-/// staying far below any human- or tool-paced write interval.
-const RACY_MARGIN_MS: i64 = 2;
+/// (plans f56d7f6a, 44a51d0c). An mtime is trusted only when it is safely
+/// OLDER than the recording pass — by at least one full filesystem
+/// timestamp step. The pass clock is precise, but a file's mtime is not:
+/// the filesystem rounds it DOWN to the start of its timestamp tick (FAT:
+/// 2 s; NTFS's cached write time: ~15.6 ms), so a write that happens after
+/// the pass started can still land in the SAME tick as the recorded mtime.
+/// Only an mtime at least one step older than the pass start proves that an
+/// edit would land in a later tick and change the mtime. 3000 ms covers
+/// FAT's 2 s step — the coarsest filesystem we support — with slack; the
+/// cost is that a file edited within 3 s of a pass is hashed (not
+/// re-parsed unless changed) once more, then trusted.
+const RACY_MARGIN_MS: i64 = 3000;
 
 /// What one file's parallel-extract job produced (backlog 5a85e36c + the
 /// racy-mtime fix, plan f56d7f6a): the store work the file needs, if any.
@@ -2799,28 +2805,46 @@ mod tests {
     #[test]
     fn mtime_fast_path_skips_unchanged_files() {
         // M2: the indexer records each file's mtime and uses it as a skip
-        // fast-path on steady-state passes. After the first index, the stored
-        // mtime must match the on-disk mtime, and a second pass must reindex
-        // nothing. (Whether the second pass takes the stat-only path or
-        // hashes a just-written fixture whose mtime is not yet safely older
-        // than the recording pass is covered by the racy-mtime tests below.)
+        // fast-path on steady-state passes. A fresh fixture's mtime falls
+        // INSIDE the racy margin (one filesystem timestamp step, plan
+        // 44a51d0c), so pin the mtimes well before the pass — otherwise the
+        // second pass hashes instead of skipping. After the first index the
+        // stored mtime must match the on-disk mtime, and a second pass must
+        // take the stat-only path: no re-parse AND no meta re-stamp (a
+        // hash fallback would rewrite `indexed_at_ms`).
         let dir = tempfile::tempdir().unwrap();
         fixture(dir.path());
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        for rel in ["src/lib.rs", "src/main.rs", "app.ts"] {
+            set_mtime(&dir.path().join(rel), long_ago);
+        }
         let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
         graph.index(None).unwrap();
 
         let lib = dir.path().join("src/lib.rs");
         let disk_mtime = mtime_of(&lib);
+        assert_eq!(disk_mtime, 1_000_000, "the pinned mtime was recorded");
         // The store recorded the mtime at index time.
         assert_eq!(
             graph.store().file_mtime("src/lib.rs").unwrap(),
             Some(disk_mtime),
             "stored mtime must match disk mtime after index"
         );
+        let clock_before = graph.store().stored_file_meta().unwrap()["src/lib.rs"]
+            .indexed_at_ms
+            .expect("the first pass records its clock");
 
-        // Second pass: mtime unchanged → fast-path skips read+hash+reparse.
+        // Second pass: mtime safely older than the recording clock →
+        // fast-path skips read+hash+reparse and leaves the meta untouched.
         let stats = graph.index(None).unwrap();
         assert_eq!(stats.files_reindexed, 0, "mtime fast-path skipped all");
+        let clock_after = graph.store().stored_file_meta().unwrap()["src/lib.rs"]
+            .indexed_at_ms
+            .expect("the fast path keeps the recorded clock");
+        assert_eq!(
+            clock_after, clock_before,
+            "stat-only skip: a hash fallback would have re-stamped the clock"
+        );
     }
 
     #[test]
@@ -2947,6 +2971,44 @@ mod tests {
         assert_eq!(
             stats.files_reindexed, 1,
             "edited file not skipped by fast-path"
+        );
+    }
+
+    #[test]
+    fn an_edit_in_the_same_filesystem_tick_is_reindexed() {
+        // Racy mtime across a coarse filesystem timestamp step (plan
+        // 44a51d0c): the fast path may trust an mtime only when it is safely
+        // older than the recording pass, and "safely" means one full
+        // filesystem timestamp step — the filesystem rounds a file's mtime
+        // DOWN to the start of its tick (FAT: 2 s, NTFS's cached write
+        // time: ~15.6 ms), so a write made just after the pass can still
+        // keep the recorded mtime. Deterministic setup: record the file's
+        // mtime 10 ms before the pass, index it, edit the content and put
+        // the edit's mtime back on that same tick. A 2 ms margin trusted
+        // that mtime and skipped the edit (red); a margin of one filesystem
+        // timestamp step (3000 ms) hashes it and re-indexes the change.
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
+        let lib = dir.path().join("src/lib.rs");
+        let tick = std::time::SystemTime::now() - Duration::from_millis(10);
+        set_mtime(&lib, tick);
+        graph.index(None).unwrap();
+        let recorded = graph.store().file_mtime("src/lib.rs").unwrap();
+        assert_eq!(recorded, Some(mtime_of(&lib)), "the pass records the mtime");
+
+        std::fs::write(&lib, "pub fn helper() -> u32 { 42 }\n").unwrap();
+        set_mtime(&lib, tick);
+        assert_eq!(
+            mtime_of(&lib),
+            recorded.unwrap(),
+            "the edit lands on the same filesystem tick as the index"
+        );
+
+        let stats = graph.index(None).unwrap();
+        assert_eq!(
+            stats.files_reindexed, 1,
+            "an edit one filesystem timestamp step from the pass is re-indexed"
         );
     }
 

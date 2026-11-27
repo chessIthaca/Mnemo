@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
 use crate::mnemo2::dispatch_routing::{
-    DispatchRoutingRow, EnabledTiers, RoutingMode, RoutingSettings,
+    DispatchRoutingRow, EnabledTiers, RoutingMode, RoutingSettings, TEXT_MAX_CHARS,
 };
 use crate::mnemo2::phase3::Finding;
 
@@ -173,6 +173,21 @@ pub(super) fn deliver_nudge(
                 detail: detail.to_string(),
             },
         );
+    }
+}
+
+/// The text the drift check classifies: the worker's plan step, a blank line,
+/// then the new lead or user message, capped at [`TEXT_MAX_CHARS`] chars like
+/// the dispatch routing text. The step comes from the plan board, which stores
+/// it without a checkbox prefix. [`routing_text`](crate::mnemo2::dispatch_routing::routing_text)'s
+/// minimum-word gate is deliberately absent: the message alone already passed
+/// the drift `min_words` check, and a short step must not silence the check.
+pub(super) fn drift_text(step_text: &str, message: &str) -> String {
+    let text = format!("{}\n\n{message}", step_text.trim());
+    if text.chars().count() > TEXT_MAX_CHARS {
+        text.chars().take(TEXT_MAX_CHARS).collect()
+    } else {
+        text
     }
 }
 

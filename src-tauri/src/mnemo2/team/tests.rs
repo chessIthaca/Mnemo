@@ -28,7 +28,10 @@ use super::lead_tools::worker_status_view;
 use super::merge::{
     delete_merged_branch, merge_outcome_line, merge_tip, validate_merge, WORKTREE_CLEANUP_ERROR,
 };
-use super::nudge::{message_can_show_drift, note_tool_outcome, route_fix_brief, TOOL_ERROR_CHARS, NUDGE_STRIKE_LIMIT};
+use super::nudge::{
+    drift_text, message_can_show_drift, note_tool_outcome, route_fix_brief, TOOL_ERROR_CHARS,
+    NUDGE_STRIKE_LIMIT,
+};
 use super::persistence::{
     PersistedTeam, TEAM_PRE_TIERS_BACKUP, TEAM_STATE_FILE, TRANSCRIPTS_DIR,
 };
@@ -5876,6 +5879,11 @@ async fn model_switch_appends_models_used() {
 
 struct StubDispatchClassifier {
     answer: Option<mnemo::memory::Answer>,
+    /// Per-text overrides, first match wins: a classified text that contains
+    /// the marker gets that answer instead of `answer`. It lets one stub read
+    /// the dispatch text (step plus brief) on one tier and the drift text
+    /// (step plus message) on another.
+    rules: Vec<(String, Option<mnemo::memory::Answer>)>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     delay: std::time::Duration,
     /// `Some((first_gated_call, open))`: calls numbered `first_gated_call`
@@ -5890,6 +5898,7 @@ impl StubDispatchClassifier {
     fn new(answer: Option<mnemo::memory::Answer>) -> Self {
         Self {
             answer,
+            rules: Vec::new(),
             calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             delay: std::time::Duration::ZERO,
             gate: None,
@@ -5897,21 +5906,40 @@ impl StubDispatchClassifier {
         }
     }
 
-    fn slow(answer: Option<mnemo::memory::Answer>, delay: std::time::Duration) -> Self {
-        Self { delay, ..Self::new(answer) }
+    /// A classifier that answers `answer` when the classified text contains
+    /// `marker` and `fallback` otherwise.
+    fn by_text(
+        marker: &str,
+        answer: Option<mnemo::memory::Answer>,
+        fallback: Option<mnemo::memory::Answer>,
+    ) -> Self {
+        Self {
+            rules: vec![(marker.to_string(), answer)],
+            ..Self::new(fallback)
+        }
     }
 
-    /// A classifier whose calls from `first_gated_call` (1-based) on block
-    /// until the returned sender sends `true`; earlier calls answer at once.
-    fn gated(
+    /// [`Self::by_text`] whose calls from `first_gated_call` (1-based) on
+    /// block until the returned sender sends `true`; earlier calls answer at
+    /// once.
+    fn gated_by_text(
+        marker: &str,
         answer: Option<mnemo::memory::Answer>,
+        fallback: Option<mnemo::memory::Answer>,
         first_gated_call: usize,
     ) -> (Self, tokio::sync::watch::Sender<bool>) {
         let (open, gate) = tokio::sync::watch::channel(false);
         (
-            Self { gate: Some((first_gated_call, gate)), ..Self::new(answer) },
+            Self {
+                gate: Some((first_gated_call, gate)),
+                ..Self::by_text(marker, answer, fallback)
+            },
             open,
         )
+    }
+
+    fn slow(answer: Option<mnemo::memory::Answer>, delay: std::time::Duration) -> Self {
+        Self { delay, ..Self::new(answer) }
     }
 
     fn calls(&self) -> usize {
@@ -5946,7 +5974,10 @@ impl mnemo::memory::Classifier for StubDispatchClassifier {
             }
         }
         tokio::time::sleep(self.delay).await;
-        self.answer.clone()
+        self.rules
+            .iter()
+            .find(|(marker, _)| state.contains(marker.as_str()))
+            .map_or_else(|| self.answer.clone(), |(_, answer)| answer.clone())
     }
 }
 
@@ -6780,7 +6811,7 @@ async fn nudge_fixture_with_classifier(
             title: "Nudge test".into(),
             goal: "Exercise the nudge paths through the real worker lifecycle".into(),
             context: "A persisted board step supplies the exact implementation text and worker brief.".into(),
-            steps: vec!["Implement the requested nudge behavior in src-tauri/src/mnemo2/team.rs and verify it with focused regression tests".into()],
+            steps: vec![NUDGE_STEP_TEXT.into()],
             ..PlanDraft::default()
         })
         .expect("create the nudge plan");
@@ -7024,18 +7055,50 @@ fn drift_message() -> String {
 /// enough for the drift check, and it adds no work.
 const READ_BACK_ANSWER: &str = "Answers are in the plan's Decisions as the step's read-back answers: your proposals stand on all four questions, so proceed with the step as specified, implement it, run the verification commands and commit on your branch.";
 
-/// A nudge fixture whose Laya reads every text as hard, so any message that
-/// reaches the drift check nudges a routine worker.
-async fn hard_reading_nudge_fixture() -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
-    nudge_fixture_with(
+/// The nudge fixture plan's one step: the step text the drift check compares
+/// every message against.
+const NUDGE_STEP_TEXT: &str = "Implement the requested nudge behavior in src-tauri/src/mnemo2/team.rs and verify it with focused regression tests";
+
+/// A marker only [`drift_message`] carries, so one classifier stub can read
+/// the dispatch text (step plus brief) and the drift text (step plus that
+/// message) on different tiers.
+const SCOPE_MARKER: &str = "This change turned out to touch the shared routing contract";
+
+/// A drift-check test fixture, shadow mode with a live scripted worker, whose
+/// classifier runs `classifier`.
+fn drift_fixture_with(
+    classifier: StubDispatchClassifier,
+) -> impl std::future::Future<Output = (RoutingFixture, broadcast::Receiver<BoardSignal>)> {
+    nudge_fixture_with_classifier(
         crate::mnemo2::dispatch_routing::RoutingSettings {
             mode: crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
             ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
         },
-        routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
-        std::time::Duration::ZERO,
+        classifier,
         Vec::new(),
     )
+}
+
+/// A nudge fixture whose Laya reads every text as hard: the step was given the
+/// top enabled tier at dispatch, so a message that reads hard too adds no
+/// work and must not nudge.
+async fn hard_step_nudge_fixture() -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
+    drift_fixture_with(StubDispatchClassifier::new(routing_answer(
+        mnemo::agent::route_question::LABEL_HARD,
+        0.91,
+    )))
+    .await
+}
+
+/// A nudge fixture whose Laya reads the dispatch text (step plus brief) as
+/// routine but the step plus the scope message as hard, so the scope message
+/// is above both the routine worker and the routine step it extends.
+async fn scope_reading_nudge_fixture() -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
+    drift_fixture_with(StubDispatchClassifier::by_text(
+        SCOPE_MARKER,
+        routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+        routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.62),
+    ))
     .await
 }
 
@@ -7786,26 +7849,21 @@ async fn no_nudge_on_the_top_tier() {
     fixture.team.shutdown().await;
 }
 
-/// A lead message Laya reads a tier above the worker's nudges with
+/// A lead message Laya reads, with the worker's step, a tier above both the
+/// worker's own and the tier the step was given at dispatch nudges with
 /// reason `drift` (design §4.6).
 #[tokio::test]
 async fn drift_message_nudges_when_laya_reads_it_harder() {
-    let (fixture, mut notices) = nudge_fixture_with(
-        crate::mnemo2::dispatch_routing::RoutingSettings {
-            mode: crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
-            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
-        },
-        routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
-        std::time::Duration::ZERO,
-        vec![vec![
-            mnemo::provider::LlmEvent::TextDelta { text: "done".to_string() },
-            mnemo::provider::LlmEvent::Finish { reason: mnemo::provider::FinishReason::Stop },
-        ]],
-    )
-    .await;
+    let (fixture, mut notices) = scope_reading_nudge_fixture().await;
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     wait_worker_settled(&fixture.team, "routingworker").await;
+    let routing = wait_laya_label(&fixture.team, "routingworker").await;
+    assert_eq!(
+        routing.laya_tier.as_deref(),
+        Some("routine"),
+        "the dispatch read step plus brief as routine: {routing:?}"
+    );
     let record = fixture
         .team
         .message("routingworker", drift_message(), MessageSender::Lead)
@@ -7830,7 +7888,7 @@ async fn drift_message_nudges_when_laya_reads_it_harder() {
     let notice = wait_nudge_notice(&mut notices, "routingworker").await;
     assert_eq!(
         notice,
-        "worker_id=routingworker Laya nudge: routingworker this got harder (Laya reads the message as hard, 0.91); consider team_resume with tier high."
+        "worker_id=routingworker Laya nudge: routingworker this got harder (step plus message reads as hard, 0.91, above the step's routine); consider team_resume with tier high."
     );
     assert_eq!(
         fixture.classifier.calls(),
@@ -7846,31 +7904,24 @@ async fn drift_message_nudges_when_laya_reads_it_harder() {
 /// cannot fail the test.
 #[tokio::test]
 async fn drift_never_blocks_the_message() {
-    // Call 1 is the dispatch's deferred classification and answers at
-    // once; call 2 is the drift check and waits for the gate.
-    let (classifier, open_gate) = StubDispatchClassifier::gated(
+    // Call 1 is the dispatch's deferred classification (step plus brief,
+    // routine) and answers at once; call 2 is the drift check (step plus
+    // message, hard) and waits for the gate.
+    let (classifier, open_gate) = StubDispatchClassifier::gated_by_text(
+        SCOPE_MARKER,
         routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+        routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.62),
         2,
     );
-    let (fixture, _notices) = nudge_fixture_with_classifier(
-        crate::mnemo2::dispatch_routing::RoutingSettings {
-            mode: crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
-            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
-        },
-        classifier,
-        vec![vec![
-            mnemo::provider::LlmEvent::TextDelta { text: "done".to_string() },
-            mnemo::provider::LlmEvent::Finish { reason: mnemo::provider::FinishReason::Stop },
-        ]],
-    )
-    .await;
+    let (fixture, _notices) =
+        drift_fixture_with(classifier).await;
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     wait_worker_settled(&fixture.team, "routingworker").await;
-    // The dispatch's own classification has answered (its Route row is
-    // written after Laya replies), so the next classifier call is the
-    // drift check.
-    wait_route_row(&fixture).await;
+    // The dispatch's own classification has landed on the record, so the
+    // next classifier call is the drift check.
+    let routing = wait_laya_label(&fixture.team, "routingworker").await;
+    assert_eq!(routing.laya_tier.as_deref(), Some("routine"), "{routing:?}");
     assert_eq!(
         fixture.classifier.calls(),
         1,
@@ -7927,7 +7978,7 @@ async fn read_back_answer_draws_no_drift_nudge() {
             >= crate::mnemo2::dispatch_routing::MIN_WORDS,
         "long enough for the drift check"
     );
-    let (fixture, _notices) = hard_reading_nudge_fixture().await;
+    let (fixture, _notices) = scope_reading_nudge_fixture().await;
     let result = fixture
         .team
         .handle_lead_host_tool(
@@ -7944,7 +7995,8 @@ async fn read_back_answer_draws_no_drift_nudge() {
         .await;
     assert!(result.success, "{}", result.output);
     wait_worker_settled(&fixture.team, "routingworker").await;
-    wait_route_row(&fixture).await;
+    let routing = wait_laya_label(&fixture.team, "routingworker").await;
+    assert_eq!(routing.laya_tier.as_deref(), Some("routine"), "{routing:?}");
     assert_eq!(
         fixture.classifier.calls(),
         1,
@@ -7962,11 +8014,13 @@ async fn read_back_answer_draws_no_drift_nudge() {
     wait_worker_settled(&fixture.team, "routingworker").await;
     let classified = classified_when_scope_nudges(&fixture).await;
     assert!(
-        !classified.iter().any(|text| text == READ_BACK_ANSWER),
+        !classified
+            .iter()
+            .any(|text| text.contains(READ_BACK_ANSWER)),
         "the read-back answer reached the drift check: {classified:#?}"
     );
     assert!(
-        classified.contains(&drift_message()),
+        classified.iter().any(|text| text.contains(&drift_message())),
         "the scope message after the answer is still read: {classified:#?}"
     );
     assert_eq!(
@@ -7981,11 +8035,12 @@ async fn read_back_answer_draws_no_drift_nudge() {
 /// it, and the worker's one nudge stays available (design §4.6).
 #[tokio::test]
 async fn route_fix_prompt_draws_no_drift_nudge() {
-    let (fixture, _notices) = hard_reading_nudge_fixture().await;
+    let (fixture, _notices) = scope_reading_nudge_fixture().await;
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     wait_worker_settled(&fixture.team, "routingworker").await;
-    wait_route_row(&fixture).await;
+    let routing = wait_laya_label(&fixture.team, "routingworker").await;
+    assert_eq!(routing.laya_tier.as_deref(), Some("routine"), "{routing:?}");
     assert_eq!(
         fixture.classifier.calls(),
         1,
@@ -8019,11 +8074,11 @@ async fn route_fix_prompt_draws_no_drift_nudge() {
     assert!(
         !classified
             .iter()
-            .any(|text| text.starts_with("Fix review finding")),
+            .any(|text| text.contains("Fix review finding")),
         "the fix prompt reached the drift check: {classified:#?}"
     );
     assert!(
-        classified.contains(&drift_message()),
+        classified.iter().any(|text| text.contains(&drift_message())),
         "the scope message after the fix is still read: {classified:#?}"
     );
     assert_eq!(
@@ -8032,6 +8087,213 @@ async fn route_fix_prompt_draws_no_drift_nudge() {
         "the dispatch and the scope message each asked Laya once"
     );
     fixture.team.shutdown().await;
+}
+
+/// A lead message that narrows the worker's step — it removes work — reads
+/// hard on its own, but no harder than the step it narrows was already read at
+/// dispatch: it adds no work, so no nudge is claimed (and so no auto
+/// escalation follows), and the worker's one nudge stays available.
+#[tokio::test]
+async fn a_narrowing_message_does_not_nudge() {
+    let (fixture, _notices) = hard_step_nudge_fixture().await;
+    let result = fixture.dispatch(Some("routine"), None).await;
+    assert!(result.success, "{}", result.output);
+    wait_worker_settled(&fixture.team, "routingworker").await;
+    let routing = wait_laya_label(&fixture.team, "routingworker").await;
+    assert_eq!(
+        routing.laya_tier.as_deref(),
+        Some("high"),
+        "Laya read the step as hard at dispatch: {routing:?}"
+    );
+    let narrowing = "Run only the last test row and commit both files; skip the other \
+         rows in that test file, change nothing else in the module, and do not touch \
+         the documentation or the plan.";
+    assert!(
+        narrowing.split_whitespace().count()
+            >= crate::mnemo2::dispatch_routing::MIN_WORDS,
+        "long enough for the drift check"
+    );
+    fixture
+        .team
+        .message("routingworker", narrowing.to_string(), MessageSender::Lead)
+        .await
+        .expect("deliver the narrowing message");
+    // The dispatch classified (call 1) before the message; the drift check is
+    // call 2. Once it has been asked, the decision that follows has no await
+    // left that could hide a claim, so a short window is enough to prove the
+    // negative against the row and the claim.
+    eventually(|| async { (fixture.classifier.calls() >= 2).then_some(()) }).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        assert!(
+            !fixture
+                .rows()
+                .iter()
+                .any(|row| matches!(row, DispatchRoutingRow::Nudge { .. })),
+            "a narrowing message nudged: {:#?}",
+            fixture.rows()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let settled = fixture.team.worker("routingworker").await.expect("worker");
+    assert_eq!(
+        settled.routing.expect("routed").nudged,
+        None,
+        "a narrowing message claimed the worker's one nudge"
+    );
+    fixture.team.shutdown().await;
+}
+
+/// A lead message that adds scope still nudges when Laya reads the step plus
+/// the message a tier above *both* the worker's tier and the tier the step was
+/// given at dispatch — here routine and medium, so the nudge goes to high.
+#[tokio::test]
+async fn a_message_that_adds_scope_still_nudges() {
+    let (fixture, mut notices) = drift_fixture_with(StubDispatchClassifier::by_text(
+        SCOPE_MARKER,
+        routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+        routing_answer(mnemo::agent::route_question::LABEL_INVOLVED, 0.71),
+    ))
+    .await;
+    let result = fixture.dispatch(Some("routine"), None).await;
+    assert!(result.success, "{}", result.output);
+    wait_worker_settled(&fixture.team, "routingworker").await;
+    let routing = wait_laya_label(&fixture.team, "routingworker").await;
+    assert_eq!(
+        routing.laya_tier.as_deref(),
+        Some("medium"),
+        "the dispatch read step plus brief as involved: {routing:?}"
+    );
+    fixture
+        .team
+        .message("routingworker", drift_message(), MessageSender::Lead)
+        .await
+        .expect("deliver the scope message");
+    let row = eventually(|| async {
+        fixture
+            .rows()
+            .into_iter()
+            .find(|row| matches!(row, DispatchRoutingRow::Nudge { .. }))
+    })
+    .await;
+    assert!(
+        matches!(
+            &row,
+            DispatchRoutingRow::Nudge { reason, from_tier, to_tier, detail, .. }
+                if reason == "drift"
+                    && from_tier == "routine"
+                    && to_tier == "high"
+                    && detail == "this got harder (step plus message reads as hard, 0.91, above the step's medium)"
+        ),
+        "the drift nudge row names what was compared: {row:?}"
+    );
+    let notice = wait_nudge_notice(&mut notices, "routingworker").await;
+    assert!(
+        notice.contains("this got harder (step plus message reads as hard, 0.91, above the step's medium)"),
+        "{notice}"
+    );
+    assert_eq!(
+        fixture.classifier.calls(),
+        2,
+        "dispatch and the scope message each asked Laya once"
+    );
+    fixture.team.shutdown().await;
+}
+
+/// A record with no dispatch label classifies the step alone once, then the
+/// step plus the message: the step's own tier is what the nudge must clear, so
+/// the step is read exactly once and the message still nudges when it clears
+/// both tiers.
+#[tokio::test]
+async fn a_step_without_a_recorded_laya_tier_is_classified_once() {
+    let (fixture, _notices) = drift_fixture_with(StubDispatchClassifier::by_text(
+        SCOPE_MARKER,
+        routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+        routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.62),
+    ))
+    .await;
+    // A brief under MIN_WORDS keeps the dispatch text unclassified, so the
+    // record carries no laya_tier when the message arrives.
+    let result = fixture
+        .team
+        .handle_lead_host_tool(
+            "team_dispatch",
+            json!({
+                "worker_id": "routingworker",
+                "plan_id": fixture.plan_id,
+                "step": 1,
+                "tier": "routine",
+                "brief": "Do it.",
+            }),
+        )
+        .await;
+    assert!(result.success, "{}", result.output);
+    wait_worker_settled(&fixture.team, "routingworker").await;
+    let routing = fixture
+        .team
+        .worker("routingworker")
+        .await
+        .expect("worker")
+        .routing
+        .expect("routed");
+    assert_eq!(routing.laya_tier, None, "no dispatch label: {routing:?}");
+    assert_eq!(
+        fixture.classifier.calls(),
+        0,
+        "the short dispatch text was never classified"
+    );
+    fixture
+        .team
+        .message("routingworker", drift_message(), MessageSender::Lead)
+        .await
+        .expect("deliver the message");
+    let row = eventually(|| async {
+        fixture
+            .rows()
+            .into_iter()
+            .find(|row| matches!(row, DispatchRoutingRow::Nudge { .. }))
+    })
+    .await;
+    assert!(
+        matches!(
+            &row,
+            DispatchRoutingRow::Nudge { reason, from_tier, to_tier, .. }
+                if reason == "drift" && from_tier == "routine" && to_tier == "high"
+        ),
+        "the drift nudge row: {row:?}"
+    );
+    let texts = fixture.classifier.texts();
+    assert_eq!(
+        texts.len(),
+        2,
+        "the step alone once, then the step plus the message: {texts:#?}"
+    );
+    assert!(
+        texts[0].contains(NUDGE_STEP_TEXT) && !texts[0].contains(&drift_message()),
+        "the first call read the step alone: {texts:#?}"
+    );
+    assert!(
+        texts[1].contains(NUDGE_STEP_TEXT) && texts[1].contains(&drift_message()),
+        "the second call read the step plus the message: {texts:#?}"
+    );
+    fixture.team.shutdown().await;
+}
+
+/// The drift text is the step, a blank line, then the message — capped at the
+/// same [`TEXT_MAX_CHARS`] as the dispatch routing text.
+#[test]
+fn drift_text_is_step_then_message_capped() {
+    let step = "Implement the requested nudge behavior in the worker control module";
+    let message = "Change nothing else";
+    assert_eq!(drift_text(step, message), format!("{step}\n\n{message}"));
+    let long = "x".repeat(crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS + 500);
+    let capped = drift_text(step, &long);
+    assert_eq!(
+        capped.chars().count(),
+        crate::mnemo2::dispatch_routing::TEXT_MAX_CHARS,
+        "the combined text is capped like the dispatch text"
+    );
+    assert!(capped.starts_with(step), "the step comes first: {capped}");
 }
 
 /// What reaches the drift check, including the order seen on real read-back

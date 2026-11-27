@@ -1045,7 +1045,9 @@ impl Shared {
         // The summary and the knowledge map ride only a real SessionStart
         // (plan 373dec00 step 6): a PostToolUse drain sends the same "drain"
         // mode without the flag and ignores the summary, so it never pays for
-        // the records lock, the board read or the knowledge file read. A
+        // the summary's records read, the board read or the knowledge file
+        // read (a budgeted drain still locks the records to drop stale
+        // notices and to filter what it took). A
         // missing INDEX.md (a project without a corpus, or before the first
         // pass) adds nothing.
         let session_start = body
@@ -5554,6 +5556,31 @@ mod tests {
         fixture.shutdown().await;
     }
 
+    /// The staking session re-attaches between the sweep's expiry check and
+    /// the hold's end: the end finds no hold and keeps the fresh stake, so
+    /// presence and the next idle re-attach still work for that session.
+    #[tokio::test]
+    async fn an_attach_before_the_hold_ends_keeps_the_stake() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let root = fixture.root.to_string_lossy().into_owned();
+        let released = idle_lead_holding(&fixture, "held").await;
+        assert!(team.idle_hold_expired(released + 30 * 60 * 1000), "the sweep's check");
+        // The lead comes back before the sweep ends the hold.
+        fixture
+            .lead_post("/lead/wait", json!({ "root": root, "session": "sess-A", "timeout_s": 1 }))
+            .await;
+        assert!(!team.end_idle_hold().await, "no hold is left to end");
+        assert!(team.external_lead_attached());
+        assert!(team.note_external_presence(Some("sess-A")), "the stake is kept");
+        assert!(fixture.server.sweep_idle(run_file::now_ms() + 11 * 60 * 1000).await);
+        let back = fixture
+            .lead_post("/lead/notices", json!({ "root": root, "mode": "drain", "session": "sess-A" }))
+            .await;
+        assert_eq!(back["attached"], true, "its own hook re-attaches it: {back}");
+        fixture.shutdown().await;
+    }
+
     /// A subagent's tool call in the staking session keeps the attached lead
     /// from idling out; one from any other session, or none, does nothing,
     /// and presence never re-attaches an idle lead.
@@ -5611,13 +5638,18 @@ mod tests {
         fixture.attach().await;
         // A tagged notice for a worker that does not exist is stale.
         let stale = format!("{TEAM_NOTICE_PREFIX} worker_id=gone0001 turn=1.1 state=finished\nstale");
+        // Mid-batch, so dropping the oldest would take "n0" instead.
+        for index in 0..128 {
+            assert!(team.push_external_notice(format!("n{index}")));
+        }
         assert!(team.push_external_notice(stale));
-        for index in 0..256 {
+        for index in 128..256 {
             assert!(team.push_external_notice(format!("n{index}")));
         }
         let drained = team.drain_external_notices();
         assert_eq!(drained.len(), 256, "only the stale one went");
-        assert_eq!(drained[0], "n0");
+        assert_eq!(drained[0], "n0", "the oldest current notice stays");
+        assert!(!drained.iter().any(|notice| notice.contains("gone0001")));
         for index in 0..258 {
             assert!(team.push_external_notice(format!("m{index}")));
         }
@@ -5647,8 +5679,10 @@ mod tests {
         fixture.attach().await;
         let stale = format!(
             "{TEAM_NOTICE_PREFIX} worker_id=gone0001 turn=1.1 state=finished\n{}",
-            "s".repeat(7_900)
+            "s".repeat(9_000)
         );
+        // Larger than the budget: unpruned it would stop the drain at the
+        // front and hold the fresh notice behind it.
         assert!(team.push_external_notice(stale));
         assert!(team.push_external_notice("fresh".into()));
         let hook = fixture

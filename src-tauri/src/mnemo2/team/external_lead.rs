@@ -432,7 +432,11 @@ impl TeamRuntime {
         let was_idle = {
             let mut state = self.external_state();
             let idle_since = state.idle_since_ms.take();
-            state.session_id = None;
+            // Only an idle lead's claim goes: a lead that re-attached since
+            // the expiry check keeps its fresh stake.
+            if idle_since.is_some() {
+                state.session_id = None;
+            }
             // The lead has been away since its idle release: at the hold's
             // ceiling the hand-back grace has already passed.
             if let Some(since) = idle_since.filter(|_| state.since_ms.is_none()) {
@@ -694,8 +698,10 @@ impl TeamRuntime {
     }
 
     /// Remember that the external lead was released for silence at `at_ms`
-    /// rather than leaving. No-op while it is attached.
-    pub fn mark_external_lead_idle(&self, at_ms: u64) {
+    /// rather than leaving. No-op while it is attached. Tests only: the idle
+    /// sweep marks it through [`TeamRuntime::idle_release_external_lead`].
+    #[cfg(test)]
+    pub(crate) fn mark_external_lead_idle(&self, at_ms: u64) {
         let mut state = self.external_state();
         if state.since_ms.is_none() {
             state.idle_since_ms = Some(at_ms);
@@ -725,16 +731,6 @@ impl TeamRuntime {
             since_ms,
             idle_since_ms,
         }
-    }
-
-    /// Forget an idle external lead, together with the Claude Code session
-    /// that staked it (after a real detach even that session's hooks must not
-    /// bring it back). Returns `true` when one was idle.
-    pub fn clear_external_lead_idle(&self) -> bool {
-        let mut state = self.external_state();
-        let was_idle = state.idle_since_ms.take().is_some();
-        state.session_id = None;
-        was_idle
     }
 
     /// Record a call from the external lead (keeps it from idling out).

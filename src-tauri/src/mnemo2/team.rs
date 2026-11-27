@@ -437,6 +437,10 @@ pub struct TeamRuntime {
     /// The registered Claude Code agents' transcript readings and their
     /// watcher task.
     agent_watch: agent_watch::AgentWatch,
+    /// The waiting audits whose launch the agent gate approved as the
+    /// read-only audit agent: the WorktreeCreate claim hands an audit's
+    /// checkout only to such a launch (plan c0387e12). In memory only.
+    audit_launches: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The two proof commands, behind a seam a test can answer without a
     /// twenty-minute build.
     proofs: std::sync::RwLock<Arc<dyn proving::ProofRunner>>,
@@ -503,6 +507,11 @@ impl TeamRuntime {
             .filter(|worker| mnemo::app::worktrees::is_pool_checkout(&worker.worktree))
             .filter(|worker| {
                 (worker.kind == "audit" && worker.report_delivered)
+                    // A Claude Code audit that failed has ended for good: its
+                    // agent cannot be continued and it never reports.
+                    || (worker.kind == "audit"
+                        && worker.claude_agent.is_some()
+                        && worker.status == WorkerStatus::Failed)
                     || (matches!(worker.status, WorkerStatus::Stopped | WorkerStatus::Failed)
                         && step_done(worker))
             })
@@ -708,6 +717,7 @@ impl TeamRuntime {
             proving: proving::Proving::default(),
             check_runs: check_run::CheckRuns::default(),
             agent_watch,
+            audit_launches: std::sync::Mutex::default(),
             proofs: std::sync::RwLock::new(Arc::new(proving::RealProofs::new(config_dir.clone()))),
             mutation_memory: Arc::new(std::sync::Mutex::new(proving::MutationMemory::default())),
             signals,

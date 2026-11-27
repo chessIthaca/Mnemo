@@ -369,6 +369,11 @@ pub struct WorkerRecord {
     /// An audit worker delivered its read-only report; its job is over.
     #[serde(default)]
     pub report_delivered: bool,
+    /// Why a Claude Code audit failed its unchanged-checkout check when its
+    /// agent ended (plan c0387e12). Kept for good: such an audit is never
+    /// linked as an independent review, whatever its status becomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_violation: Option<String>,
     /// The final report of a Claude Code agent worker, recorded by
     /// `team_agent_done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,12 +574,11 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
 /// `mnemo:mnemo-audit`.
 pub(crate) const AUDIT_SUBAGENT_TYPE: &str = "mnemo:mnemo-audit";
 
-/// Whether an Agent call's `subagent_type` names [`AUDIT_SUBAGENT_TYPE`],
-/// with or without the plugin's namespace.
+/// Whether an Agent call's `subagent_type` names [`AUDIT_SUBAGENT_TYPE`]. Only
+/// the namespaced name counts: a bare `mnemo-audit` could be a project or
+/// user agent with full tools that shadows the plugin's.
 pub(crate) fn is_audit_subagent_type(subagent_type: &str) -> bool {
-    let subagent_type = subagent_type.trim();
-    subagent_type.eq_ignore_ascii_case(AUDIT_SUBAGENT_TYPE)
-        || subagent_type.eq_ignore_ascii_case("mnemo-audit")
+    subagent_type.trim() == AUDIT_SUBAGENT_TYPE
 }
 
 /// The full task text for an audit that runs as a Claude Code agent: the
@@ -587,8 +591,9 @@ pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
         "in your final message, which ends your turn",
     );
     format!(
-        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is on branch {branch} at the audited tip; read the code there.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
         branch = record.branch,
+        checkout = record.worktree.display(),
     )
 }
 

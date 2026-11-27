@@ -159,7 +159,20 @@ pub(super) fn validate_audit_linkage(
             audit.audit_tip.as_deref().unwrap_or("(none)")
         ));
     }
-    if !matches!(audit.status, WorkerStatus::Completed | WorkerStatus::Stopped) {
+    if let Some(violation) = audit.audit_violation.as_deref() {
+        return Err(format!(
+            "the audit worker '{reviewer_id}' failed its unchanged-checkout check and can never be linked ({violation}); dispatch a fresh audit with team_audit_dispatch and a new reviewer_id"
+        ));
+    }
+    // An audit is linkable once it finished with its report; a stop
+    // afterwards (the close after use) keeps that. A stop of one that never
+    // reported — failed, or still running — does not make it a review.
+    let finished = match audit.status {
+        WorkerStatus::Completed => true,
+        WorkerStatus::Stopped => audit.report_delivered,
+        _ => false,
+    };
+    if !finished {
         return Err(format!(
             "the audit worker '{reviewer_id}' is {:?}, not completed; let it finish before linking it",
             audit.status
@@ -433,6 +446,24 @@ impl TeamRuntime {
         .await
         .map_err(|err| format!("could not provision the audit worktree: {err}"))?;
         let base_tip = phase3::tip(&worktree).await?;
+        // The audit must read exactly the tip it is recorded against: the
+        // unchanged-checkout check at its end compares HEAD with that tip.
+        if base_tip != tip {
+            let rollback = rollback_agent_checkout(
+                self.workspace_root.clone(),
+                reviewer_id.to_string(),
+                worktree.clone(),
+                base_tip.clone(),
+            )
+            .await;
+            let kept = match rollback {
+                Ok(()) => String::new(),
+                Err(error) => format!("; its checkout {} is kept: {error}", worktree.display()),
+            };
+            return Err(format!(
+                "the audit checkout came up at {base_tip}, not at worker '{worker_id}''s tip {tip}; retry the audit dispatch{kept}"
+            ));
+        }
         let millis = phase3::now_ms();
         let mut record = WorkerRecord {
             id: reviewer_id.to_string(),
@@ -500,6 +531,7 @@ impl TeamRuntime {
             tier: resolved_tier,
             routing: None,
             reroutes: Vec::new(),
+            audit_violation: None,
         };
         // The checkout stays reserved until the audit record is stored, which
         // is what names it to the reconciler.
@@ -565,14 +597,14 @@ impl TeamRuntime {
         if !status.trim().is_empty() {
             let listed: Vec<&str> = status.lines().take(5).collect();
             return Some(format!(
-                "the audit agent changed its read-only checkout {checkout} ({}); a read-only audit must leave it unchanged, so its findings are not used — dispatch a fresh audit",
+                "the audit agent changed its read-only checkout {checkout} ({}); a read-only audit must leave it unchanged, so its findings are not used",
                 listed.join("; ")
             ));
         }
         match phase3::tip(&record.worktree).await {
             Ok(head) if head == tip => None,
             Ok(head) => Some(format!(
-                "the audit agent moved its read-only checkout {checkout} from the audited tip {tip} to {head}; a read-only audit must leave it unchanged, so its findings are not used — dispatch a fresh audit"
+                "the audit agent moved its read-only checkout {checkout} from the audited tip {tip} to {head}; a read-only audit must leave it unchanged, so its findings are not used"
             )),
             Err(error) => Some(format!(
                 "the audit agent's checkout {checkout} could not be verified as unchanged ({error}); its findings are not used"
@@ -580,11 +612,10 @@ impl TeamRuntime {
         }
     }
 
-    /// Whether `prompt` carries the live launch token of an audit that runs
-    /// as a Claude Code agent: `Some(true)` for an audit's token,
-    /// `Some(false)` for another agent worker's, `None` for no live token.
-    /// It only looks; the agent gate spends the token afterwards.
-    pub async fn launch_token_is_audit(&self, prompt: &str) -> Option<bool> {
+    /// The agent worker whose live launch token `prompt` carries, and whether
+    /// it is an audit: `None` for no live token. It only looks; the agent
+    /// gate spends the token afterwards.
+    pub async fn launch_token_owner(&self, prompt: &str) -> Option<(String, bool)> {
         self.records
             .lock()
             .await
@@ -599,7 +630,48 @@ impl TeamRuntime {
                     .as_deref()
                     .is_some_and(|token| !token.is_empty() && prompt.contains(token))
             })
-            .map(|worker| worker.kind == "audit")
+            .map(|worker| (worker.id.clone(), worker.kind == "audit"))
+    }
+
+    /// Record that the agent gate approved `audit_id`'s launch as the
+    /// read-only audit agent, so the WorktreeCreate claim may hand it the
+    /// audit's checkout ([`Self::claim_checkout_for_launch`]).
+    pub fn arm_audit_launch(&self, audit_id: &str) {
+        self.audit_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(audit_id.to_string());
+    }
+
+    /// The WorktreeCreate claim with the audit rule (plan c0387e12): a
+    /// waiting audit's checkout goes only to a launch the agent gate
+    /// approved as the read-only audit agent; any other launch is refused
+    /// with an error, so it never runs in that checkout. Everything else is
+    /// [`Self::claim_agent_checkout`] unchanged.
+    pub async fn claim_checkout_for_launch(
+        &self,
+        name: &str,
+        transcript_path: Option<&str>,
+    ) -> Result<Option<(PathBuf, String)>, String> {
+        let waiting = self.agent_gate_view().await.waiting.map(|waiting| waiting.id);
+        let waiting_audit = match waiting {
+            Some(id) if self.is_audit_worker(&id).await => Some(id),
+            _ => None,
+        };
+        if let Some(audit_id) = waiting_audit {
+            let armed = self
+                .audit_launches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&audit_id);
+            if !armed {
+                return Err(format!(
+                    "audit {audit_id} waits for its read-only agent, and this launch is not it: launch the audit with its claude_agent block (subagent_type \"{}\"), or team_stop {audit_id} to cancel it",
+                    super::record::AUDIT_SUBAGENT_TYPE
+                ));
+            }
+        }
+        self.claim_agent_checkout(name, transcript_path).await
     }
 
     /// Whether `worker_id` is an audit worker.

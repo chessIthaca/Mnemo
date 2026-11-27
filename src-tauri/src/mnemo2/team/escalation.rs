@@ -198,7 +198,10 @@ impl TeamRuntime {
             // While another agent waits for its launch, the agent cap is
             // reached, or the worker's host has no linked SSH connection, the
             // worker folds onto the tier's Mnemo model instead.
-            let agent_blocked = self.agent_handoff_blocked(&record).await.is_some();
+            // An audit stays on Mnemo models here: only the lead's own
+            // team_resume moves one onto an agent (plan c0387e12).
+            let agent_blocked =
+                record.kind == "audit" || self.agent_handoff_blocked(&record).await.is_some();
             if let (Some((tier, _)), false) = (&tier, agent_blocked) {
                 let lead_in = format!(
                     "Mnemo marked {failed_spec} unavailable until {} after a usage limit.",

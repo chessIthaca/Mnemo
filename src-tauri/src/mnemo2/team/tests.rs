@@ -1915,6 +1915,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         tier: None,
         routing: None,
         reroutes: Vec::new(),
+        audit_violation: None,
     }
 }
 
@@ -23406,9 +23407,12 @@ async fn a_high_tier_audit_runs_as_a_claude_agent_when_claude_code_leads() {
     assert!(!prompt.contains("IMPLEMENTER SUMMARY"), "never the worker's summary: {prompt}");
     assert!(!prompt.contains("commit your work"), "an audit commits nothing: {prompt}");
     // The agent gate tells the audit's launch apart, without spending it.
-    assert_eq!(fixture.team.launch_token_is_audit(prompt).await, Some(true));
-    assert_eq!(fixture.team.launch_token_is_audit(prompt).await, Some(true));
-    assert_eq!(fixture.team.launch_token_is_audit("no token").await, None);
+    let owner = Some(("agentaudit01".to_string(), true));
+    assert_eq!(fixture.team.launch_token_owner(prompt).await, owner);
+    assert_eq!(fixture.team.launch_token_owner(prompt).await, owner);
+    assert_eq!(fixture.team.launch_token_owner("no token").await, None);
+    let checkout = fixture.team.worker("agentaudit01").await.expect("audit").worktree;
+    assert!(prompt.contains(&checkout.display().to_string()), "the prompt names the checkout: {prompt}");
     assert!(fixture.team.is_audit_worker("agentaudit01").await);
     assert!(!fixture.team.is_audit_worker(&target.id).await);
 
@@ -23526,7 +23530,7 @@ async fn a_dirty_claude_audit_checkout_fails_the_audit() {
     let tip = finished.audit_tip.clone().expect("the audited tip");
     let refused = super::audit::validate_audit_linkage(&records, &evidence, &target.id, &tip)
         .expect_err("a failed audit is not linked");
-    assert!(refused.contains("not completed"), "{refused}");
+    assert!(refused.contains("can never be linked"), "{refused}");
 
     // A clean checkout at the audited tip finishes as usual.
     let target = audit_target_in(&fixture, "tgtfive0005").await;
@@ -23591,5 +23595,128 @@ async fn an_unreported_audit_resumed_onto_an_agent_tier_gets_the_audit_agent_blo
     assert_eq!(resumed.claude_agent.as_deref(), Some("opus"));
     assert_eq!(resumed.status, WorkerStatus::Working);
     assert!(fixture.rows().is_empty(), "audit switches are not training labels");
+    fixture.team.shutdown().await;
+}
+
+/// A Claude Code audit dispatched from the external lead on the fixture's
+/// agent tier, for a fresh target `target_id`.
+async fn claude_audit_in(fixture: &RoutingFixture, target_id: &str, audit_id: &str) -> WorkerRecord {
+    let target = audit_target_in(fixture, target_id).await;
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({ "worker_id": target.id, "reviewer_id": audit_id }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    let audit = fixture.team.worker(audit_id).await.expect("the audit record");
+    assert!(audit.claude_agent.is_some(), "{audit:?}");
+    audit
+}
+
+#[tokio::test]
+async fn a_failed_claude_audit_stays_unlinkable_after_team_stop() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let audit = claude_audit_in(&fixture, "stopone0007", "stopaudit07").await;
+    std::fs::write(audit.worktree.join("sneaky.txt"), "written by the audit").expect("write");
+    let failed = fixture
+        .team
+        .agent_done(&audit.id, "No findings.".into(), false)
+        .await
+        .expect("the run closes");
+    assert_eq!(failed.status, WorkerStatus::Failed);
+    // The failed notice's own advice used to be: team_stop it.
+    fixture.team.stop(&audit.id).await.expect("stop the failed audit");
+    let stopped = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(stopped.status, WorkerStatus::Stopped);
+
+    let records = fixture.team.records.lock().await.clone();
+    let linked = ReviewEvidence {
+        independent_reviewer_id: Some(audit.id.clone()),
+        audit_adjudication: Some("Read the audit.".into()),
+        ..evidence()
+    };
+    let tip = stopped.audit_tip.clone().expect("the audited tip");
+    let target = stopped.audit_target.clone().expect("the target");
+    super::audit::validate_audit_linkage(&records, &linked, &target, &tip)
+        .expect_err("a failed audit is never linked, stopped or not");
+
+    // A clean, completed audit that is stopped afterwards is still linkable.
+    let clean = claude_audit_in(&fixture, "stoptwo0008", "cleanstop08").await;
+    fixture
+        .team
+        .agent_done(&clean.id, "No findings.".into(), false)
+        .await
+        .expect("the clean run closes");
+    fixture.team.stop(&clean.id).await.expect("stop the used audit");
+    let records = fixture.team.records.lock().await.clone();
+    let linked = ReviewEvidence {
+        independent_reviewer_id: Some(clean.id.clone()),
+        ..linked
+    };
+    super::audit::validate_audit_linkage(
+        &records,
+        &linked,
+        clean.audit_target.as_deref().expect("target"),
+        clean.audit_tip.as_deref().expect("tip"),
+    )
+    .expect("a clean audit stays linkable after its stop");
+    fixture.team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_dirty_claude_audit_fails_when_mnemo_finishes_it() {
+    let fixture = agent_fixture(
+        RoutingMode::Off,
+        None,
+        false,
+        "opus",
+        vec!["test/scripted-difficult".into()],
+    )
+    .await;
+    assert!(fixture.team.attach_external_lead());
+    let audit = claude_audit_in(&fixture, "autotgt0009", "autoaudit09").await;
+    fixture
+        .team
+        .update_worker(&audit.id, |worker| worker.claude_agent_id = Some("a9b8c7".into()))
+        .await;
+    std::fs::write(audit.worktree.join("sneaky.txt"), "written by the audit").expect("write");
+    fixture.team.drain_external_notices();
+    let run = super::agent_watch::FinishedRun {
+        worker_id: audit.id.clone(),
+        agent_id: "a9b8c7".into(),
+        turns: 0,
+        transcript: None,
+        report: Some("No findings.".into()),
+    };
+    assert!(fixture.team.auto_finish_agent(&run).await.expect("no error"));
+    let failed = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(failed.status, WorkerStatus::Failed, "{failed:?}");
+    let report = failed.report.clone().unwrap_or_default();
+    assert!(report.starts_with("Audit failed:"), "{report}");
+    let notices = fixture.team.drain_external_notices().join("\n");
+    assert!(notices.contains("team_audit_dispatch"), "{notices}");
+    assert!(notices.contains("new reviewer_id"), "{notices}");
+
+    // A later team_agent_done from the lead never replaces the failure's
+    // reason, whether it is refused or accepted.
+    let _ = fixture
+        .team
+        .agent_done(&audit.id, "All good, no findings.".into(), false)
+        .await;
+    let after = fixture.team.worker(&audit.id).await.expect("the audit");
+    let report = after.report.clone().unwrap_or_default();
+    assert!(report.starts_with("Audit failed:"), "{report}");
+    assert_eq!(after.status, WorkerStatus::Failed);
     fixture.team.shutdown().await;
 }

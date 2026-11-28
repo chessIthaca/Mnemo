@@ -2475,7 +2475,7 @@ async fn a_lead_check_with_the_same_name_still_replaces_it() {
 /// to the committed tip.
 #[tokio::test]
 async fn a_real_shell_check_run_records_a_check_at_turn_end() {
-    let (root, _state, _config, team, mut events, _git) = report_streak_team(vec![tool_call_batch(
+    let (root, _state, _config, team, mut events, _git) = report_streak_team_on(TestGit::Real, vec![tool_call_batch(
         "check-1",
         "shell",
         r#"{"command":"git status","purpose":"verify the checkout"}"#,
@@ -2612,7 +2612,7 @@ fn run_checks_tree_change_is_not_counted() {
 /// and the finished turn records each passing one against the committed tip.
 #[tokio::test]
 async fn a_real_run_checks_run_records_every_passing_check_at_turn_end() {
-    let (root, _state, _config, team, mut events, _git) = report_streak_team(vec![tool_call_batch(
+    let (root, _state, _config, team, mut events, _git) = report_streak_team_on(TestGit::Real, vec![tool_call_batch(
         "check-1",
         "run_checks",
         r#"{"purpose":"run the checks"}"#,
@@ -5403,7 +5403,7 @@ async fn finished_audit_releases_its_slot() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5478,7 +5478,7 @@ async fn an_audit_ending_with_plain_text_delivers_it_as_its_report() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5572,7 +5572,7 @@ async fn an_audit_ending_silently_is_asked_for_its_report_once() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5711,7 +5711,7 @@ async fn audit_that_failed_before_reporting_can_still_be_resumed() {
     audit.status = WorkerStatus::Failed;
     audit.error = Some("the audit's turn failed before any report".to_string());
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         audit.id.clone(),
         "main".to_string(),
@@ -6099,7 +6099,7 @@ async fn routing_fixture_with(
     install_classifier: bool,
     delay: std::time::Duration,
 ) -> RoutingFixture {
-    routing_fixture_on(TestGit::Real, settings, answer, install_classifier, delay).await
+    routing_fixture_on(TestGit::fake(), settings, answer, install_classifier, delay).await
 }
 
 /// [`routing_fixture_with`] on the given git.
@@ -6323,17 +6323,24 @@ fn tool_call_batch(call_id: &str, name: &str, args: &str) -> Vec<mnemo::provider
 /// turn, so a turn the host does not cut short ends naturally. Returns
 /// the team plus a `TeamEvent` subscription taken before any dispatch,
 /// so a test sees exactly what the pump forwards.
-async fn report_streak_team(
-    responses: Vec<Vec<mnemo::provider::LlmEvent>>,
-) -> (
+async fn report_streak_team(responses: Vec<Vec<mnemo::provider::LlmEvent>>) -> StreakTeam {
+    report_streak_team_on(TestGit::fake(), responses).await
+}
+
+type StreakTeam = (
     tempfile::TempDir,
     tempfile::TempDir,
     tempfile::TempDir,
     TeamRuntime,
     broadcast::Receiver<TeamEvent>,
     TestGit,
-) {
-    let git = TestGit::Real;
+);
+
+/// [`report_streak_team`] on the given git.
+async fn report_streak_team_on(
+    git: TestGit,
+    responses: Vec<Vec<mnemo::provider::LlmEvent>>,
+) -> StreakTeam {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
@@ -6815,7 +6822,27 @@ async fn nudge_fixture_with_classifier(
     classifier: StubDispatchClassifier,
     responses: Vec<Vec<mnemo::provider::LlmEvent>>,
 ) -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
-    nudge_fixture_on(TestGit::Real, settings, step_text, classifier, responses).await
+    nudge_fixture_on(TestGit::fake(), settings, step_text, classifier, responses).await
+}
+
+/// [`nudge_fixture`] on real git, for the real-git tier.
+async fn nudge_fixture_real(
+    responses: Vec<Vec<mnemo::provider::LlmEvent>>,
+) -> (RoutingFixture, broadcast::Receiver<BoardSignal>) {
+    nudge_fixture_on(
+        TestGit::Real,
+        crate::mnemo2::dispatch_routing::RoutingSettings {
+            mode: crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
+            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
+        },
+        NUDGE_STEP_TEXT,
+        StubDispatchClassifier::slow(
+            routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.62),
+            std::time::Duration::ZERO,
+        ),
+        responses,
+    )
+    .await
 }
 
 /// [`nudge_fixture_with_classifier`] on the given git.
@@ -8755,7 +8782,7 @@ async fn nudges_off_disables_all_three() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
-    init_git(&TestGit::Real, root.path());
+    init_git(&fixture.git, root.path());
     save_routing_settings(config.path(), &settings).expect("save routing settings");
     let mut record = worker(root.path(), "nudgesoff0001");
     record.tier = Some("routine".into());
@@ -8769,7 +8796,7 @@ async fn nudges_off_disables_all_three() {
         nudged: None,
     });
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -8777,7 +8804,7 @@ async fn nudges_off_disables_all_three() {
     .await
     .expect("provision the worker checkout");
     let team = open_test_team_with_config(
-        &TestGit::Real,
+        &fixture.git,
         root.path(),
         state.path(),
         vec![record.clone()],
@@ -10659,9 +10686,17 @@ async fn provisioning_failure_writes_no_route_row() {
         true,
     )
     .await;
-    let git = fixture._root.path().join(".git");
-    let parked = fixture._root.path().join(".git-parked");
-    std::fs::rename(&git, &parked).expect("park git metadata");
+    // The lead checkout stops being a repository for the next branch lookup.
+    fixture.git.as_fake().fail_next(
+        "current_branch",
+        fixture._root.path(),
+        mnemo::project::git_seam::GitError::Failed {
+            args: vec!["symbolic-ref".into(), "--short".into(), "HEAD".into()],
+            code: Some(128),
+            stderr: "fatal: not a git repository".into(),
+            stdout: String::new(),
+        },
+    );
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(!result.success);
     assert!(result.output.contains("not a usable Git checkout"));
@@ -10669,7 +10704,6 @@ async fn provisioning_failure_writes_no_route_row() {
     // nothing classifies and no row is written.
     assert_eq!(fixture.classifier.calls(), 0);
     assert!(!fixture.log_path().exists());
-    std::fs::rename(parked, git).expect("restore git metadata");
     fixture.team.shutdown().await;
 }
 
@@ -11037,7 +11071,7 @@ async fn audit_defaults_to_high_and_unreported_audits_switch_tiers() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(1);
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -17193,7 +17227,7 @@ const FAST_FORWARD_NOTE: &str =
 async fn dispatch_records_and_names_the_base_commit() {
     let (fixture, _notices) = nudge_fixture(Vec::new()).await;
     let root = fixture._root.path();
-    let lead_tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    let lead_tip = fixture.git.tip(root);
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     let record = fixture.team.worker("routingworker").await.expect("record");
@@ -17267,7 +17301,7 @@ async fn idle_worker_without_commits_follows_the_lead() {
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     let settled = wait_worker_settled(&fixture.team, "routingworker").await;
-    let lead_tip = lead_commit(&TestGit::Real, root, "lead.txt", "lead moves on");
+    let lead_tip = lead_commit(&fixture.git, root, "lead.txt", "lead moves on");
     assert_ne!(settled.base_commit.as_deref(), Some(lead_tip.as_str()));
 
     fixture
@@ -17275,7 +17309,7 @@ async fn idle_worker_without_commits_follows_the_lead() {
         .message("routingworker", "carry on".to_string(), MessageSender::Lead)
         .await
         .expect("message the idle worker");
-    assert_eq!(git_stdout(&settled.worktree, &["rev-parse", "HEAD"]), lead_tip);
+    assert_eq!(fixture.git.tip(&settled.worktree), lead_tip);
     let record = fixture.team.worker("routingworker").await.expect("record");
     assert_eq!(record.base_commit.as_deref(), Some(lead_tip.as_str()));
     let expected = format!("{FAST_FORWARD_NOTE} {} (lead moves on).", &lead_tip[..8]);
@@ -17297,17 +17331,16 @@ async fn worker_with_commits_is_flagged_stale_not_rewritten() {
     assert!(result.success, "{}", result.output);
     let settled = wait_worker_settled(&fixture.team, "routingworker").await;
     std::fs::write(settled.worktree.join("work.txt"), "work\n").expect("worker file");
-    run_git(&settled.worktree, &["add", "work.txt"]);
-    run_git(&settled.worktree, &["commit", "-m", "worker commit"]);
-    let worker_tip = git_stdout(&settled.worktree, &["rev-parse", "HEAD"]);
-    lead_commit(&TestGit::Real, root, "lead.txt", "lead moves on");
+    fixture.git.commit_paths(&settled.worktree, "worker commit", &["work.txt"]);
+    let worker_tip = fixture.git.tip(&settled.worktree);
+    lead_commit(&fixture.git, root, "lead.txt", "lead moves on");
 
     fixture
         .team
         .message("routingworker", "carry on".to_string(), MessageSender::Lead)
         .await
         .expect("message the worker");
-    assert_eq!(git_stdout(&settled.worktree, &["rev-parse", "HEAD"]), worker_tip);
+    assert_eq!(fixture.git.tip(&settled.worktree), worker_tip);
     assert!(!transcript_text(&fixture.team, "routingworker")
         .await
         .contains(FAST_FORWARD_NOTE));
@@ -17344,17 +17377,17 @@ async fn dirty_worker_is_not_fast_forwarded() {
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     let settled = wait_worker_settled(&fixture.team, "routingworker").await;
-    let base = git_stdout(&settled.worktree, &["rev-parse", "HEAD"]);
+    let base = fixture.git.tip(&settled.worktree);
     std::fs::write(settled.worktree.join("README.md"), "edited by the worker\n")
         .expect("uncommitted change");
-    lead_commit(&TestGit::Real, root, "lead.txt", "lead moves on");
+    lead_commit(&fixture.git, root, "lead.txt", "lead moves on");
 
     fixture
         .team
         .message("routingworker", "carry on".to_string(), MessageSender::Lead)
         .await
         .expect("message the dirty worker");
-    assert_eq!(git_stdout(&settled.worktree, &["rev-parse", "HEAD"]), base);
+    assert_eq!(fixture.git.tip(&settled.worktree), base);
     let record = fixture.team.worker("routingworker").await.expect("record");
     assert_eq!(record.base_commit.as_deref(), Some(base.as_str()));
     assert!(!transcript_text(&fixture.team, "routingworker")
@@ -17369,8 +17402,7 @@ async fn dispatch_warns_about_uncommitted_coding_files() {
     let root = fixture._root.path();
     // Track `.coding/` for this test: the fixture ignores it.
     std::fs::write(root.join(".gitignore"), ".worktrees/\n").expect("gitignore");
-    run_git(root, &["add", ".gitignore"]);
-    run_git(root, &["commit", "-m", "track .coding"]);
+    fixture.git.commit_paths(root, "track .coding", &[".gitignore"]);
     std::fs::create_dir_all(root.join(".coding/plans")).expect("plans dir");
     std::fs::write(root.join(".coding/plans/x.md"), "dirty plan\n").expect("plan file");
 
@@ -22005,7 +22037,7 @@ async fn integrate(fixture: &RoutingFixture, branch: &str) -> ToolResult {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn team_integrate_merges_a_branch_into_the_worker() {
-    let (fixture, _notices) = nudge_fixture(Vec::new()).await;
+    let (fixture, _notices) = nudge_fixture_real(Vec::new()).await;
     let root = fixture._root.path();
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
@@ -22047,7 +22079,7 @@ async fn team_integrate_merges_a_branch_into_the_worker() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn team_integrate_reports_conflicts_and_changes_nothing() {
-    let (fixture, _notices) = nudge_fixture(Vec::new()).await;
+    let (fixture, _notices) = nudge_fixture_real(Vec::new()).await;
     let root = fixture._root.path();
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
@@ -22078,7 +22110,7 @@ async fn team_integrate_reports_conflicts_and_changes_nothing() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn team_integrate_refuses_a_busy_or_dirty_worker() {
-    let (fixture, _notices) = nudge_fixture(Vec::new()).await;
+    let (fixture, _notices) = nudge_fixture_real(Vec::new()).await;
     let root = fixture._root.path();
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
@@ -22124,7 +22156,7 @@ async fn team_integrate_refuses_a_busy_or_dirty_worker() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn the_next_prompt_names_the_integration() {
-    let (fixture, _notices) = nudge_fixture(Vec::new()).await;
+    let (fixture, _notices) = nudge_fixture_real(Vec::new()).await;
     let root = fixture._root.path();
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
@@ -22158,7 +22190,7 @@ async fn the_next_prompt_names_the_integration() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn integrating_the_lead_branch_clears_stale_base() {
-    let (fixture, _notices) = nudge_fixture(Vec::new()).await;
+    let (fixture, _notices) = nudge_fixture_real(Vec::new()).await;
     let root = fixture._root.path();
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
@@ -26133,7 +26165,7 @@ fn finished_events(events: &[SerializableAgentEvent]) -> usize {
 /// in its next turn, and only that turn's end reaches the lead.
 #[tokio::test]
 async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
-    let (_root, _state, _config, team, mut events, _git) = report_streak_team(vec![
+    let (_root, _state, _config, team, mut events, git) = report_streak_team_on(TestGit::Real, vec![
         tool_call_batch("c1", "file_write", r#"{"path":"dirty.txt","content":"x\n"}"#),
         text_stop_batch("done with the step"),
         tool_call_batch("c2", "shell", r#"{"command":"git add -A","purpose":"stage"}"#),
@@ -26156,7 +26188,7 @@ async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
     assert!(prompts[0].contains("git checkout -- <path>"), "{}", prompts[0]);
     assert_eq!(finished_events(&forwarded), 1);
     // Clean after the commit: the lead's notice carries no dirty line.
-    let paths = finished_dirty_paths(&CliGit, &record).await;
+    let paths = finished_dirty_paths(git.as_git(), &record).await;
     assert!(paths.is_empty(), "{paths:?}");
     assert!(!finished_notice(&record, &paths).contains("uncommitted"));
     team.shutdown().await;
@@ -26166,7 +26198,7 @@ async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
 /// that finish reaches the lead, and its notice names the paths.
 #[tokio::test]
 async fn a_second_dirty_finish_reaches_the_lead_with_the_paths() {
-    let (_root, _state, _config, team, mut events, _git) = report_streak_team(vec![
+    let (_root, _state, _config, team, mut events, git) = report_streak_team(vec![
         tool_call_batch("c1", "file_write", r#"{"path":"dirty.txt","content":"x\n"}"#),
         text_stop_batch("done with the step"),
     ])
@@ -26179,7 +26211,7 @@ async fn a_second_dirty_finish_reaches_the_lead_with_the_paths() {
     let record = team.worker(&worker.id).await.expect("worker");
     assert_eq!(record.turns, 1, "{forwarded:?}");
     assert_eq!(dirty_prompts(&record).len(), 1, "sent back once only");
-    let paths = finished_dirty_paths(&CliGit, &record).await;
+    let paths = finished_dirty_paths(git.as_git(), &record).await;
     assert_eq!(paths, vec!["dirty.txt".to_string()]);
     let notice = finished_notice(&record, &paths);
     assert!(
@@ -26223,7 +26255,7 @@ async fn a_dirty_agent_finish_names_the_paths_in_the_notice() {
 /// message to the worker, no dirty line.
 #[tokio::test]
 async fn a_clean_finish_is_unchanged() {
-    let (_root, _state, _config, team, mut events, _git) = report_streak_team(Vec::new()).await;
+    let (_root, _state, _config, team, mut events, git) = report_streak_team(Vec::new()).await;
     let worker = team
         .dispatch("do the work".to_string(), None)
         .await
@@ -26234,7 +26266,7 @@ async fn a_clean_finish_is_unchanged() {
     assert_eq!(record.turns, 1);
     assert_eq!(record.status, WorkerStatus::Completed);
     assert!(dirty_prompts(&record).is_empty());
-    let paths = finished_dirty_paths(&CliGit, &record).await;
+    let paths = finished_dirty_paths(git.as_git(), &record).await;
     assert!(paths.is_empty());
     assert!(!finished_notice(&record, &paths).contains("uncommitted"));
     team.shutdown().await;

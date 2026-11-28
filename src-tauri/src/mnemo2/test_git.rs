@@ -114,6 +114,34 @@ impl TestGit {
         }
     }
 
+    /// `add -- <paths>` without committing.
+    pub(crate) fn stage(&self, root: &Path, paths: &[&str]) {
+        match self {
+            TestGit::Real => {
+                let mut add = vec!["add", "--"];
+                add.extend_from_slice(paths);
+                run_real(root, &add);
+            }
+            TestGit::Fake(fake) => {
+                futures::executor::block_on(fake.stage(root, paths)).expect("fake stage")
+            }
+        }
+    }
+
+    /// `reset -- <paths>`: unstage them.
+    pub(crate) fn unstage(&self, root: &Path, paths: &[&str]) {
+        match self {
+            TestGit::Real => {
+                let mut reset = vec!["reset", "-q", "--"];
+                reset.extend_from_slice(paths);
+                run_real(root, &reset);
+            }
+            TestGit::Fake(fake) => {
+                futures::executor::block_on(fake.unstage(root, paths)).expect("fake unstage")
+            }
+        }
+    }
+
     /// Stage and commit the files already written at `paths`; returns the
     /// new tip.
     pub(crate) fn commit_paths(&self, checkout: &Path, message: &str, paths: &[&str]) -> String {

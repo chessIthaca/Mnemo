@@ -19260,6 +19260,68 @@ async fn stopping_a_running_worker_cancels_its_check_run() {
     .await;
 }
 
+/// The worker ids in the Checks view's queue, in line order.
+fn activity_queue(team: &TeamRuntime) -> Vec<String> {
+    team.check_runs
+        .activity
+        .snapshot()
+        .queue
+        .into_iter()
+        .filter_map(|queued| queued.worker_id)
+        .collect()
+}
+
+/// The Checks view follows a stop: a dropped queued run leaves its queue, and
+/// a cancelled running run ends in its recent runs as cancelled, naming the
+/// stopped worker, not as stopped unexpectedly.
+#[tokio::test]
+async fn a_cancelled_check_run_leaves_the_activity_queue_and_ends_as_cancelled() {
+    crate::mnemo2::test_budget::within_budget("a_cancelled_check_run_leaves_the_activity_queue_and_ends_as_cancelled", async move {
+        let (_root, _state, config, team, first, _git) =
+            check_run_fixture("actStop1", &["git --version"]).await;
+        let second = add_checked_worker(&team, "actStop2").await.id;
+        // The first run gets its turn, then waits for a heavy slot.
+        let _slots = hold_all_slots(config.path());
+        team.run_checks_tool(Some(&first)).await.expect("the first run starts");
+        eventually(|| async {
+            let snapshot = team.check_runs.activity.snapshot();
+            snapshot
+                .running
+                .is_some_and(|running| running.worker_ids == vec![first.clone()])
+                .then_some(())
+        })
+        .await;
+        team.run_checks_tool(Some(&second)).await.expect("the second run queues");
+        assert_eq!(activity_queue(&team), vec![second.clone()]);
+
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": second}))
+            .await;
+        assert!(stopped.output.contains("dropped its queued check run"), "{}", stopped.output);
+        eventually(|| async { activity_queue(&team).is_empty().then_some(()) }).await;
+        assert!(team.check_runs.activity.snapshot().running.is_some());
+
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": first}))
+            .await;
+        assert!(stopped.output.contains("cancelled its running check run"), "{}", stopped.output);
+        let recent = eventually(|| async {
+            let snapshot = team.check_runs.activity.snapshot();
+            (snapshot.running.is_none()).then(|| snapshot.recent)
+        })
+        .await;
+        assert_eq!(recent.len(), 1, "{recent:?}");
+        assert_eq!(recent[0].result, "cancelled");
+        assert_eq!(recent[0].worker_ids, vec![first.clone()]);
+        assert_eq!(
+            recent[0].note.as_deref(),
+            Some(format!("cancelled: {first} was stopped").as_str())
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
 // --- The check queue survives a restart (plan f8088ffd, step 22) ---
 
 /// The saved line of check runs: (worker id, train, running) per run.
@@ -19317,6 +19379,11 @@ async fn a_restart_requeues_the_check_queue_in_order() {
             vec![first.clone(), second.clone(), third.clone()]
         );
         assert_eq!(restarted.check_runs.train.waiting_for_test(), vec![second.clone()]);
+        assert_eq!(
+            activity_queue(&restarted),
+            vec![first.clone(), second.clone(), third.clone()],
+            "the Checks view shows the restored line in order"
+        );
         assert!(restarted.check_runs.was_restarted(&first));
         assert!(!restarted.check_runs.was_restarted(&second));
         assert_eq!(

@@ -31,6 +31,9 @@ use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
 
+use mnemo::app::backlog::BacklogStatus;
+
+use crate::mnemo2::backlog;
 use crate::mnemo2::phase3::{self, ChangedPath};
 use crate::mnemo2::usage::ProjectUsage;
 
@@ -320,6 +323,14 @@ struct CommandOutcome {
     /// The command was not run: the change is documentation-only. It is
     /// recorded as passed, with [`SKIPPED_DOCS_ONLY`] as its detail.
     skipped: bool,
+    /// The tests this `cargo test` command failed on that then passed on one
+    /// rerun of just those tests ([`rerun_failed_tests`]); empty when none did.
+    /// Such a command is recorded as passed, with [`flake_phrase`] as its
+    /// detail, and every name gets a `Flaky test: <name>` backlog item.
+    flaky: Vec<String>,
+    /// The rerun's own `run_checks` block, appended to the detail of a flaked
+    /// command so the pass carries the evidence it stood on.
+    rerun_output: String,
 }
 
 /// The detail of a command skipped for a documentation-only change.
@@ -337,6 +348,8 @@ fn skipped_outcome(command: &str, reason: &str) -> CommandOutcome {
         failing: String::new(),
         changed_files: false,
         skipped: true,
+        flaky: Vec::new(),
+        rerun_output: String::new(),
     }
 }
 
@@ -460,28 +473,222 @@ fn with_skipped(
     report
 }
 
+/// Whether `command` is a `cargo test` command: the only kind whose named
+/// failing tests a rerun can re-address with libtest's `-- --exact` filters.
+fn is_cargo_test(command: &str) -> bool {
+    let command = command.trim();
+    command == "cargo test" || command.starts_with("cargo test ")
+}
+
+/// Whether `command` is one a rerun may vouch for: a `cargo test` command with
+/// `--no-fail-fast`. Without it cargo stops at the first failing test binary, so
+/// tests of later binaries never ran and a passing filtered rerun would hide
+/// them.
+fn is_rerunnable_command(command: &str) -> bool {
+    is_cargo_test(command) && command.split_whitespace().any(|word| word == "--no-fail-fast")
+}
+
+/// Whether `name` is a plain Rust test path (`a_test`, `module::a_test`): the
+/// only shape that may be typed into a rerun command.
+fn is_valid_test_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split("::").all(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// The sum of the `N failed` counts of the `test result: FAILED` lines in
+/// `text`; `None` when it has no such line.
+fn failed_count_sum(text: &str) -> Option<usize> {
+    let mut sum: Option<usize> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("test result: FAILED") {
+            continue;
+        }
+        let count = line.split(';').find_map(|part| {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            match words.as_slice() {
+                [.., count, "failed"] => count.parse::<usize>().ok(),
+                _ => None,
+            }
+        });
+        sum = Some(sum.unwrap_or(0) + count.unwrap_or(0));
+    }
+    sum
+}
+
+/// Whether the rerun's `tests` summary shows exactly `names` ran, all ok.
+fn rerun_ran_exactly(tests: Option<&Value>, names: &[String]) -> bool {
+    let Some(tests) = tests else {
+        return false;
+    };
+    let count = |key: &str| tests.get(key).and_then(Value::as_u64);
+    let ok: Vec<&str> = tests
+        .get("ok")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    count("passed") == Some(names.len() as u64)
+        && count("failed") == Some(0)
+        && ok.len() == names.len()
+        && names.iter().all(|name| ok.contains(&name.as_str()))
+}
+
+/// The failing test names a `cargo test` block names: its `test <path> ...
+/// FAILED` lines and the indented names under its `failures:` list, in the
+/// order they appear, each name once.
+fn failing_test_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut in_failures = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed == "failures:" {
+            in_failures = true;
+            continue;
+        }
+        let candidate = if in_failures {
+            if trimmed.is_empty() || !line.starts_with(char::is_whitespace) {
+                in_failures = false;
+                None
+            } else {
+                Some(trimmed)
+            }
+        } else {
+            trimmed
+                .strip_prefix("test ")
+                .and_then(|rest| rest.strip_suffix("... FAILED"))
+                .map(str::trim_end)
+        };
+        let Some(candidate) = candidate else {
+            continue;
+        };
+        // A libtest test name never carries whitespace; that also keeps the
+        // `failures:` list's own footer lines out.
+        if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+            continue;
+        }
+        if !names.iter().any(|name| name == candidate) {
+            names.push(candidate.to_string());
+        }
+    }
+    names
+}
+
+/// Whether a `cargo test` block shows a build or harness failure rather than
+/// failing tests: a rustc diagnostic, a failed build, or a harness-level error.
+/// Such a block names no test a rerun could address, and the check fails as it
+/// does today.
+fn is_build_or_harness_error(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error[E")
+            || line.starts_with("error: could not compile")
+            || line.starts_with("error: linking with")
+            || line.starts_with("error: failed to run custom build command")
+            || line.starts_with("error: Unrecognized option")
+            || line.starts_with("error: unexpected argument")
+            || line.starts_with("error: Couldn't parse")
+    })
+}
+
+/// The headline of a command whose named tests all passed on a rerun.
+fn flake_phrase(names: &[String]) -> String {
+    format!(
+        "flaky: {} failed, then passed on a rerun",
+        names.join(", ")
+    )
+}
+
+/// The longest first-failure excerpt a `Flaky test` backlog idea carries.
+const MAX_FLAKE_EXCERPT_CHARS: usize = 1000;
+
+/// Record one `Flaky test: <name>` backlog idea per test that flaked, skipping a
+/// name that already has an open idea (plan f8088ffd step 2).
+///
+/// Each idea carries the worker id and the first failure's excerpt, so the lead
+/// can see what flaked without the run's notice. A backlog that cannot be read
+/// or written never fails the check: the detail and the notice still name the
+/// tests.
+fn record_flaky_backlog_entries(
+    workspace_root: &Path,
+    worker_id: &str,
+    command: &str,
+    excerpt: &str,
+    names: &[String],
+) {
+    let path = backlog::backlog_file(workspace_root);
+    // The titles of the ideas still waiting or being worked: a done, failed or
+    // dead-end idea no longer blocks a new report of the same flake.
+    let open: Vec<String> = backlog::read_items(&path)
+        .into_iter()
+        .filter(|item| {
+            matches!(
+                item.status,
+                BacklogStatus::Pending | BacklogStatus::InFlight
+            )
+        })
+        .filter_map(|item| item.text.lines().next().map(|title| title.trim().to_string()))
+        .collect();
+    let excerpt: String = excerpt
+        .trim()
+        .chars()
+        .take(MAX_FLAKE_EXCERPT_CHARS)
+        .collect();
+    for name in names {
+        let title = format!("Flaky test: {name}");
+        if open.contains(&title) {
+            continue;
+        }
+        let text = format!(
+            "{title}\n\nworker: {worker_id}\ncommand: {command}\nThe first failure:\n{excerpt}"
+        );
+        let _ = backlog::add_item(&path, &text);
+    }
+}
+
 impl CommandOutcome {
     /// The check detail: `run by Mnemo:`, the exit code and run time, then the
-    /// failing lines.
+    /// failing lines — then, for a command a rerun touched, that rerun's own
+    /// block.
     fn detail(&self) -> String {
         if self.skipped {
             return self.headline.clone();
         }
-        let mut detail = format!("run by Mnemo: {}", self.headline);
-        if self.changed_files {
-            detail.push_str(CHANGED_FILES);
-        }
-        if !self.failing.is_empty() {
-            detail.push('\n');
-            detail.push_str(&self.failing);
+        let mut detail = if self.flaky.is_empty() {
+            let mut detail = format!("run by Mnemo: {}", self.headline);
+            if self.changed_files {
+                detail.push_str(CHANGED_FILES);
+            }
+            if !self.failing.is_empty() {
+                detail.push('\n');
+                detail.push_str(&self.failing);
+            }
+            detail
+        } else {
+            flake_phrase(&self.flaky)
+        };
+        if !self.rerun_output.is_empty() {
+            detail.push_str("\nrerun:\n");
+            detail.push_str(self.rerun_output.trim());
         }
         detail
     }
 
-    /// The notice line(s) for this command.
+    /// The notice line(s) for this command. A flaked command's parentheses
+    /// carry the flake phrase, so the notice itself says which tests flaked.
     fn notice_block(&self) -> String {
         let word = if self.passed { "PASS" } else { "FAIL" };
-        let mut block = format!("{word} {} ({})", self.command, self.headline);
+        let headline = if self.flaky.is_empty() {
+            self.headline.clone()
+        } else {
+            flake_phrase(&self.flaky)
+        };
+        let mut block = format!("{word} {} ({headline})", self.command);
         if self.changed_files {
             block.push_str(CHANGED_FILES);
         }
@@ -634,25 +841,22 @@ fn environmental_reason(result: &ToolResult, report: &RunReport) -> Option<Strin
     })
 }
 
-/// Run every command with the `run_checks` tool in `checkout`.
+/// A `run_checks` tool for `checkout` that runs exactly `commands`, wired the
+/// way the worker sessions' own tool is (`agent/factory.rs`): the saved
+/// `[general.machine]` limit, the slot files under the config dir, and
+/// `[git] core_operations`. A config that cannot be read runs unslotted with
+/// the default list; the limit is never a failure mode.
 ///
-/// `lead` marks the lead checkout's run: there a tree change confined to the
-/// lead's own bookkeeping still counts as a pass ([`forgive_lead_bookkeeping`]).
-/// A worker's run stays strict.
-async fn run_all(
+/// The rerun of a failed test set ([`rerun_flakes`]) builds its tool here too,
+/// so it waits for the same machine slot the run that failed held.
+fn check_tool(
     checkout: &Path,
     commands: &[String],
     config_dir: &Path,
-    lead: bool,
-) -> Result<RunReport, String> {
+) -> Result<RunChecksTool, String> {
     let sandbox = Sandbox::new(checkout.to_path_buf())
         .map_err(|error| format!("cannot open the checkout {}: {error}", checkout.display()))?;
     let mut tool = RunChecksTool::new(sandbox).with_check_commands(commands.to_vec());
-    // The same slots and the same core-operation list the worker sessions'
-    // tool gets (`agent/factory.rs`): the saved `[general.machine]` limit, the
-    // slot files under the config dir, and `[git] core_operations`. A config
-    // that cannot be read runs unslotted with the default list; the limit is
-    // never a failure mode.
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
         // find a free slot while the run goes on.
@@ -670,12 +874,119 @@ async fn run_all(
     if !tool.has_checks() {
         return Err(NO_CHECKS.to_string());
     }
+    Ok(tool)
+}
+
+/// Run every command with the `run_checks` tool in `checkout`.
+///
+/// `lead` marks the lead checkout's run: there a tree change confined to the
+/// lead's own bookkeeping still counts as a pass ([`forgive_lead_bookkeeping`]).
+/// A worker's run stays strict.
+async fn run_all(
+    checkout: &Path,
+    commands: &[String],
+    config_dir: &Path,
+    lead: bool,
+) -> Result<RunReport, String> {
+    let tool = check_tool(checkout, commands, config_dir)?;
     let args = json!({"purpose": "Mnemo running the project checks"});
     let result = tool.execute(args.clone()).await;
     if !result.success {
         return Err(result.output);
     }
     report_with_lead_guard(checkout, commands, &args, &result, lead).await
+}
+
+/// The suffix libtest needs to run exactly `names`, and nothing else.
+fn exact_filter(names: &[String]) -> String {
+    format!("-- --exact {}", names.join(" "))
+}
+
+/// Rerun a failed `cargo test` command's failing tests once, and turn the
+/// command into a recorded flake when they all pass (plan f8088ffd step 2).
+///
+/// At most ONE rerun happens per check run. It runs only when a command that
+/// actually ran (never a skipped one) starts with `cargo test`, failed, named at
+/// least one failing test in its extracted output, and shows no build or harness
+/// error — a compile error names no test a filter could re-address. The rerun is
+/// the same allow-listed command with [`exact_filter`] appended, run through the
+/// same tool (so it waits for a machine heavy slot), while the run still holds
+/// the machine's check-run ticket.
+///
+/// When every named test passes on the rerun, the command's outcome becomes a
+/// pass whose detail is [`flake_phrase`] plus the rerun's own output, and each
+/// name gets a `Flaky test: <name>` backlog idea. When a named test fails again,
+/// or the rerun changed the checkout's files, the outcome is left exactly as the
+/// failing run recorded it.
+async fn rerun_flakes(
+    checkout: &Path,
+    workspace_root: &Path,
+    worker_id: &str,
+    config_dir: &Path,
+    report: &mut RunReport,
+) {
+    let Some(index) = report.outcomes.iter().position(|outcome| {
+        // Never a skipped command (it did not run), and never a failure the
+        // counting rule raised for a changed tree: that is a dirty run, not a
+        // flaky test.
+        !outcome.passed
+            && !outcome.skipped
+            && !outcome.changed_files
+            && is_rerunnable_command(&outcome.command)
+    }) else {
+        return;
+    };
+    let failing = report.outcomes[index].failing.clone();
+    let names = failing_test_names(&failing);
+    // A diagnostics block cut at its line cap may have lost failing names: a
+    // rerun of the visible ones could not vouch for the rest.
+    // The rerun must cover every failure: the `test result: FAILED` lines count
+    // them (a doctest's name has whitespace and was not parsed), and a name
+    // that is not a plain test path never goes into a command.
+    if names.is_empty()
+        || !names.iter().all(|name| is_valid_test_name(name))
+        || failed_count_sum(&failing) != Some(names.len())
+        || is_build_or_harness_error(&failing)
+        || failing.contains("more diagnostic lines)")
+    {
+        return;
+    }
+    let command = report.outcomes[index].command.clone();
+    let rerun_commands = vec![format!("{command} {}", exact_filter(&names))];
+    let Ok(tool) = check_tool(checkout, &rerun_commands, config_dir) else {
+        return;
+    };
+    let args = json!({"purpose": "Mnemo rerunning the failing tests once"});
+    let result = tool.execute(args.clone()).await;
+    if !result.success {
+        return;
+    }
+    let Ok(rerun) = build_report(checkout, &rerun_commands, &args, &result) else {
+        return;
+    };
+    // The rerun's own block is part of the check detail either way: a pass
+    // carries the evidence it stood on, a failure says what failed again.
+    let outcome = &mut report.outcomes[index];
+    outcome.rerun_output = result.output.clone();
+    // The rerun's pass is the pump's counting rule again: exit 0 AND an
+    // unchanged content tree. A rerun that changed files fails the check, as the
+    // failing run does today.
+    let tests = result
+        .data
+        .as_ref()
+        .and_then(|data| data.get("checks"))
+        .and_then(Value::as_array)
+        .and_then(|checks| checks.first())
+        .and_then(|entry| entry.get("tests"));
+    if rerun.outcomes.len() != 1
+        || !rerun.outcomes[0].passed
+        || !rerun_ran_exactly(tests, &names)
+    {
+        return;
+    }
+    outcome.passed = true;
+    outcome.flaky = names.clone();
+    record_flaky_backlog_entries(workspace_root, worker_id, &command, &failing, &names);
 }
 
 /// One `run_checks` result as the run reports it: an outcome per entry, with the
@@ -819,6 +1130,8 @@ fn build_report_at(
             failing: if is_counted { String::new() } else { failing },
             changed_files: exit == Some(0) && !is_counted,
             skipped: false,
+            flaky: Vec::new(),
+            rerun_output: String::new(),
         });
     }
     let missing = commands
@@ -944,7 +1257,7 @@ impl CheckCtx {
         let notes = path_notes(&paths);
         let changes = worker_changes(&self.workspace_root, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
-        let outcomes = if reasons.iter().all(Option::is_some) {
+        let mut outcomes = if reasons.iter().all(Option::is_some) {
             // Nothing runs, so the skip leaves the machine's line at once.
             drop(ticket.take());
             Ok(skipped_report(&commands, &reasons, notes))
@@ -956,6 +1269,18 @@ impl CheckCtx {
                 .await
                 .map(|report| with_skipped(&commands, &reasons, report, notes))
         };
+        // The one flake rerun (plan f8088ffd step 2): still inside this run's
+        // machine turn, and only for a command that actually ran.
+        if let Ok(report) = outcomes.as_mut() {
+            rerun_flakes(
+                &worktree,
+                &self.workspace_root,
+                worker_id,
+                &self.config_dir,
+                report,
+            )
+            .await;
+        }
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
@@ -1914,5 +2239,279 @@ mod tests {
             .and_then(|state| state.reason.clone())
             .expect("a failed host carries a reason");
         assert!(reason.contains("mnemo-no-such-tool"), "{reason}");
+    }
+
+    /// The folder the flake tests keep every fixture in: the workspace's own
+    /// `target/`, never the system temp folder.
+    fn flake_target_dir() -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join("flake-tests");
+        std::fs::create_dir_all(&dir).expect("flake test folder");
+        dir.canonicalize().expect("flake test folder path")
+    }
+
+    /// A folder's path without Windows' verbatim prefix, which a shell command
+    /// cannot take.
+    fn plain_path(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().canonicalize().expect("folder path");
+        PathBuf::from(path.to_string_lossy().trim_start_matches(r"\\?\"))
+    }
+
+    /// One flake scenario's folders under `target/`: a tiny test crate (outside
+    /// the checkout, so its build never changes the checkout's tree), a git
+    /// checkout to run its `cargo test` in, a project root for the backlog, and
+    /// a config dir.
+    struct FlakeRig {
+        _folders: Vec<tempfile::TempDir>,
+        fixture: PathBuf,
+        checkout: PathBuf,
+        root: PathBuf,
+        config: PathBuf,
+    }
+
+    impl FlakeRig {
+        /// A rig whose crate has `lib_rs` as its library.
+        fn new(lib_rs: &str) -> Self {
+            let parent = flake_target_dir();
+            let make = || tempfile::tempdir_in(&parent).expect("fixture folder");
+            let (fixture, checkout, root, config) = (make(), make(), make(), make());
+            let rig = Self {
+                fixture: plain_path(&fixture),
+                checkout: plain_path(&checkout),
+                root: plain_path(&root),
+                config: plain_path(&config),
+                _folders: vec![fixture, checkout, root, config],
+            };
+            assert!(
+                !rig.fixture.to_string_lossy().contains(char::is_whitespace),
+                "the fixture path is typed into a command"
+            );
+            write(
+                &rig.fixture,
+                "Cargo.toml",
+                "[package]\nname = \"flake_fixture\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            );
+            write(&rig.fixture, "src/lib.rs", lib_rs);
+            git_in(&rig.checkout, &["init", "-q", "-b", "main"]);
+            git_in(&rig.checkout, &["config", "user.name", "Flake Test"]);
+            git_in(&rig.checkout, &["config", "user.email", "flake@example.invalid"]);
+            git_in(&rig.checkout, &["config", "core.autocrlf", "false"]);
+            write(&rig.checkout, "src/a.rs", "first\n");
+            git_in(&rig.checkout, &["add", "-A"]);
+            git_in(&rig.checkout, &["commit", "-qm", "base"]);
+            rig
+        }
+
+        /// The check command: a real `cargo test` of the fixture crate, with
+        /// `flags` before the manifest path.
+        fn command_with(&self, flags: &str) -> String {
+            let manifest = self.fixture.join("Cargo.toml").display().to_string();
+            format!(
+                "cargo test {flags}--manifest-path {}",
+                manifest.replace('\\', "/")
+            )
+        }
+
+        /// The first run of the check, as the check run records it.
+        async fn first_run(&self) -> RunReport {
+            self.first_run_of(&self.command_with("--no-fail-fast ")).await
+        }
+
+        /// The first run of `command`.
+        async fn first_run_of(&self, command: &str) -> RunReport {
+            run_all(&self.checkout, &[command.to_string()], &self.config, false)
+                .await
+                .expect("the first run")
+        }
+
+        /// The flake rerun on a report, as worker `w1`.
+        async fn rerun(&self, report: &mut RunReport) {
+            rerun_flakes(&self.checkout, &self.root, "w1", &self.config, report).await;
+        }
+
+        /// The titles of the project's backlog ideas.
+        fn backlog_titles(&self) -> Vec<String> {
+            backlog::read_items(&backlog::backlog_file(&self.root))
+                .into_iter()
+                .filter_map(|item| item.text.lines().next().map(str::to_string))
+                .collect()
+        }
+    }
+
+    /// A test crate whose `flaky_once` fails the first time it runs (it makes
+    /// `counter.txt`) and passes from then on, beside one steady test.
+    const FLAKY_LIB: &str = "#[test]\nfn steady() {}\n\n#[test]\nfn flaky_once() {\n    let counter = std::path::Path::new(\"counter.txt\");\n    if !counter.exists() {\n        std::fs::write(counter, \"1\").unwrap();\n        panic!(\"first run\");\n    }\n}\n";
+
+    /// A test that fails on the first run and passes on the rerun is recorded as
+    /// a pass that says so, in the detail and the notice, and leaves one backlog
+    /// item (not a second one on a later flake of the same test).
+    #[tokio::test]
+    async fn a_test_that_passes_on_rerun_records_a_flake_and_a_backlog_item() {
+        let rig = FlakeRig::new(FLAKY_LIB);
+        let mut report = rig.first_run().await;
+        assert!(!report.outcomes[0].passed, "{:?}", report.outcomes);
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(outcome.passed, "{outcome:?}");
+        assert!(report.all_passed());
+        assert_eq!(outcome.flaky, vec!["flaky_once".to_string()]);
+        let detail = outcome.detail();
+        assert!(
+            detail.starts_with("flaky: flaky_once failed, then passed on a rerun"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("-- --exact flaky_once"),
+            "the rerun's own output: {detail}"
+        );
+        let notice = CheckCtx::notice_text(None, "ran", &report, "Merge it.");
+        assert!(
+            notice.contains("flaky: flaky_once failed, then passed on a rerun"),
+            "{notice}"
+        );
+        assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+
+        assert_eq!(
+            rig.backlog_titles(),
+            vec!["Flaky test: flaky_once".to_string()]
+        );
+        let items = backlog::read_items(&backlog::backlog_file(&rig.root));
+        assert!(items[0].text.contains("worker: w1"), "{}", items[0].text);
+        assert!(
+            items[0].text.contains("flaky_once ... FAILED"),
+            "{}",
+            items[0].text
+        );
+
+        // The same flake again: the open item is not duplicated.
+        std::fs::remove_file(rig.fixture.join("counter.txt")).expect("reset the counter");
+        let mut again = rig.first_run().await;
+        rig.rerun(&mut again).await;
+        assert!(again.outcomes[0].passed, "{:?}", again.outcomes);
+        assert_eq!(rig.backlog_titles().len(), 1, "{:?}", rig.backlog_titles());
+    }
+
+    /// A test that fails again on the rerun keeps the check failed, records no
+    /// backlog item, and still shows the rerun's output.
+    #[tokio::test]
+    async fn a_test_that_fails_again_fails_the_check() {
+        let rig =
+            FlakeRig::new("#[test]\nfn always_fails() {\n    panic!(\"still broken\");\n}\n");
+        let mut report = rig.first_run().await;
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.flaky.is_empty(), "{outcome:?}");
+        assert!(!report.all_passed());
+        assert!(
+            outcome.rerun_output.contains("-- --exact always_fails"),
+            "{outcome:?}"
+        );
+        assert!(outcome.detail().contains("rerun:"), "{}", outcome.detail());
+        assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// A build error names no test: the command is not rerun and stays failed.
+    #[tokio::test]
+    async fn a_compile_error_is_not_rerun() {
+        let rig = FlakeRig::new("#[test]\nfn broken() {\n    let x: u32 = \"text\";\n}\n");
+        let mut report = rig.first_run().await;
+        assert!(!report.outcomes[0].passed, "{:?}", report.outcomes);
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.flaky.is_empty(), "{outcome:?}");
+        assert!(
+            outcome.rerun_output.is_empty(),
+            "no rerun happened: {outcome:?}"
+        );
+        assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// A unit test and a doctest both fail: the doctest's name has whitespace and
+    /// is not parsed, so a rerun of the unit test alone could not vouch for the
+    /// check. The failed counts (2) do not match the parsed names (1): no rerun.
+    #[tokio::test]
+    async fn a_doctest_plus_unit_failure_is_not_rerun() {
+        let rig = FlakeRig::new(
+            "/// ```\n/// panic!(\"doctest\");\n/// ```\npub fn documented() {}\n\n#[test]\nfn unit_fails() {\n    panic!(\"unit\");\n}\n",
+        );
+        let mut report = rig.first_run().await;
+        assert!(!report.outcomes[0].passed, "{:?}", report.outcomes);
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.flaky.is_empty(), "{outcome:?}");
+        assert!(outcome.rerun_output.is_empty(), "no rerun: {outcome:?}");
+        assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// Without `--no-fail-fast` cargo stops at the first failing binary, so a
+    /// passing filtered rerun could hide tests that never ran: not rerun.
+    #[tokio::test]
+    async fn a_command_without_no_fail_fast_is_not_rerun() {
+        let rig = FlakeRig::new(FLAKY_LIB);
+        let mut report = rig.first_run_of(&rig.command_with("")).await;
+        assert!(!report.outcomes[0].passed, "{:?}", report.outcomes);
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.rerun_output.is_empty(), "no rerun: {outcome:?}");
+        assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// Only plain test paths go into a rerun command, the failed counts must
+    /// match the names, and the rerun must have run exactly those tests.
+    #[test]
+    fn rerun_names_counts_and_scope_are_checked() {
+        for name in ["a", "_a1", "module::a_test", "a::b::c"] {
+            assert!(is_valid_test_name(name), "{name}");
+        }
+        for name in ["", "1a", "a::", "::a", "a b", "a;b", "a&&b", "a$(x)", "a-b", "a::b c", "a|b", "a\"b"] {
+            assert!(!is_valid_test_name(name), "{name}");
+        }
+        assert!(is_rerunnable_command("cargo test --workspace --no-fail-fast"));
+        assert!(!is_rerunnable_command("cargo test --workspace"));
+        assert!(!is_rerunnable_command("cargo clippy --no-fail-fast"));
+
+        let result = "test result: FAILED. 3 passed; 1 failed; 0 ignored\ntest result: FAILED. 0 passed; 2 failed; 0 ignored";
+        assert_eq!(failed_count_sum(result), Some(3));
+        assert_eq!(failed_count_sum("test a ... FAILED"), None);
+
+        let names = vec!["a".to_string(), "b::c".to_string()];
+        let good = json!({"ok": ["a", "b::c"], "passed": 2, "failed": 0});
+        assert!(rerun_ran_exactly(Some(&good), &names));
+        for bad in [
+            json!({"ok": ["a", "b::c"], "passed": 3, "failed": 0}),
+            json!({"ok": ["a"], "passed": 2, "failed": 0}),
+            json!({"ok": ["a", "x"], "passed": 2, "failed": 0}),
+            json!({"ok": ["a", "b::c"], "passed": 2, "failed": 1}),
+        ] {
+            assert!(!rerun_ran_exactly(Some(&bad), &names), "{bad}");
+        }
+        assert!(!rerun_ran_exactly(None, &names));
+    }
+
+    /// The failing names come from the `test ... FAILED` lines and the
+    /// `failures:` list, each once; only a `cargo test` command is rerun.
+    #[test]
+    fn failing_names_are_parsed_and_only_cargo_test_is_rerun() {
+        let text = "test a::one ... FAILED\ntest two ... ok\nfailures:\n    a::one\n    b::two\n\ntest result: FAILED. 1 passed";
+        assert_eq!(failing_test_names(text), vec!["a::one", "b::two"]);
+        assert!(is_cargo_test("cargo test --lib"));
+        assert!(is_cargo_test("cargo test"));
+        assert!(!is_cargo_test("cargo testing"));
+        assert!(!is_cargo_test("cargo clippy"));
+        assert!(is_build_or_harness_error("error[E0308]: mismatched types"));
+        assert!(!is_build_or_harness_error(
+            "error: test failed, to rerun pass `--lib`"
+        ));
     }
 }

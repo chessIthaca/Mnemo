@@ -64,7 +64,7 @@ async fn lead_calls_carry_the_lead_identity() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     init_git(&git, root.path());
     write_unreachable_config(config.path());
     let lead = LeadRuntime::open(LeadRuntimeOptions {
@@ -111,7 +111,7 @@ async fn worker_calls_carry_worker_plan_and_step() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     init_git(&git, root.path());
     write_unreachable_config(config.path());
     let engine = Engine::start(EngineOptions {

@@ -1023,8 +1023,16 @@ impl RepoHost {
     }
 
     /// Up to 50 `git status --porcelain` lines.
+    ///
+    /// `--no-optional-locks`: `checkout.list` and `repo.tip` read a pool
+    /// without its checkout lock, and a plain status takes the pool's
+    /// `index.lock` to write back its refreshed index. A `prepare` running in
+    /// that pool meanwhile (`reset --hard`, `checkout -B`) then fails with
+    /// "index.lock': File exists".
     async fn dirty(&self, path: &Path) -> Result<Vec<String>, RemoteError> {
-        let status = self.checkout(path, &["status", "--porcelain"]).await?;
+        let status = self
+            .checkout(path, &["--no-optional-locks", "status", "--porcelain"])
+            .await?;
         Ok(status
             .lines()
             .take(50)
@@ -1812,5 +1820,64 @@ mod tests {
             .await
             .expect_err("a path escape is refused");
         assert_eq!(error.code, crate::remote::CODE_BAD_PARAMS);
+    }
+
+    /// The read-only answers (`checkout.list`, `repo.tip`) run in a pool
+    /// without its checkout lock, so they must never take the pool's
+    /// `index.lock`: a plain `git status` does (it refreshes and rewrites a
+    /// stale index), and a `prepare` running in that pool at the same moment
+    /// then fails with "index.lock': File exists".
+    #[tokio::test]
+    async fn listing_never_writes_a_pools_index() {
+        let root = scratch("listing-index");
+        let source = root.join("source");
+        let base = source_repo(&source);
+        let host = RepoHost::new(root.join("home"), 2);
+        let project = "0123456789ab";
+        push_branch(&host, project, &source, "main").await;
+        let answer = host
+            .prepare(json!({
+                "project": project,
+                "branch": "wt/agent-listing",
+                "base": base,
+            }))
+            .await
+            .expect("prepare");
+        let answer: CheckoutAnswer = serde_json::from_value(answer).expect("answer");
+        let index = host
+            .repo_dir(project)
+            .join("worktrees")
+            .join(&answer.checkout)
+            .join("index");
+        // A tracked file whose stat data no longer matches the index (same
+        // content, newer mtime): a status that may write refreshes the index.
+        let readme = std::fs::File::options()
+            .write(true)
+            .open(Path::new(&answer.path).join("README.md"))
+            .expect("open README.md");
+        readme
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .expect("touch README.md");
+        drop(readme);
+        let before = std::fs::read(&index).expect("read the pool index");
+
+        let listed = host
+            .list_checkouts(json!({ "project": project }))
+            .await
+            .expect("list");
+        let listed: CheckoutListAnswer = serde_json::from_value(listed).expect("list answer");
+        assert_eq!(listed.checkouts.len(), 1);
+        assert!(!listed.checkouts[0].dirty, "a touched file is not a change");
+        let tip = host
+            .tip(json!({ "checkout": answer.checkout }))
+            .await
+            .expect("tip");
+        let tip: TipAnswer = serde_json::from_value(tip).expect("tip answer");
+        assert!(tip.dirty.is_empty());
+
+        assert!(
+            std::fs::read(&index).expect("read the pool index again") == before,
+            "checkout.list and repo.tip rewrote the pool index, so they took its index.lock"
+        );
     }
 }

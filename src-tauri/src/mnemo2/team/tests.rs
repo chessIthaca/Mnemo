@@ -1895,6 +1895,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         cached_tokens: 0,
         requests: 0,
         cost_micros: None,
+        agent_cost_micros: None,
         cost_notified_micros: 0,
         created_at_ms: 0,
         elapsed_ms: 0,
@@ -19168,6 +19169,13 @@ async fn team_status_shows_agent_activity_from_the_transcript() {
     assert_eq!(agent["id"], "a1b2c3");
     assert_eq!(agent["tool_calls"], 2, "{agent}");
     assert_eq!(agent["tokens"], 1125, "{agent}");
+    assert_eq!(agent["input_tokens"], 11, "{agent}");
+    assert_eq!(agent["output_tokens"], 7, "{agent}");
+    assert_eq!(agent["cache_read_tokens"], 103, "{agent}");
+    assert_eq!(agent["cache_write_tokens"], 1004, "{agent}");
+    // The lines name no model, so nothing prices them: unknown, never zero.
+    assert!(agent["cost_micros"].is_null(), "{agent}");
+    assert_eq!(agent["cost_note"], "unknown not priced", "{agent}");
     assert_eq!(agent["finished"], false);
     assert_eq!(agent["stalled"], false);
     assert!(agent["last_activity_ms"].as_u64().unwrap_or(0) > 0, "{agent}");
@@ -19181,6 +19189,45 @@ async fn team_status_shows_agent_activity_from_the_transcript() {
     let more = status_agent(team, "agentWatch02").await;
     assert_eq!(more["tool_calls"], 3, "{more}");
     assert_eq!(more["tokens"], 1130, "{more}");
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_watch_prices_an_opus_agent_in_team_status() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentCost01").await;
+    let team = &fixture.team;
+    write_agent_transcript(
+        &transcript,
+        concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-11-27T09:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"do the step\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-11-27T09:00:04.000Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"input_tokens\":1000,\"output_tokens\":2000,\"cache_read_input_tokens\":30000,\"cache_creation_input_tokens\":4000}}}\n",
+        ),
+    );
+    assert!(start_agent(team, "agentCost01", serde_json::json!({})).await.success);
+    // Spend from a Mnemo session before the worker ran as an agent.
+    if let Some(record) = team.records.lock().await.iter_mut().find(|r| r.id == "agentCost01") {
+        record.cost_micros = Some(5_000);
+    }
+    // Looked at twice: the agent's part never counts twice.
+    for _ in 0..2 {
+        let result = team
+            .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": "agentCost01"}))
+            .await;
+        assert!(result.success, "{}", result.output);
+        let parsed: serde_json::Value = serde_json::from_str(&result.output).expect("status json");
+        let worker = &parsed["result"][0];
+        let agent = &worker["agent"];
+        // 1000 x 4 + 2000 x 20 + 30000 x 0.20 + 4000 x 5 micro-USD.
+        assert_eq!(agent["cost_micros"], 70_000, "{agent}");
+        assert!(agent["cost_note"].is_null(), "{agent}");
+        // The session's spend plus the agent's.
+        assert_eq!(worker["cost_micros"], 75_000, "{worker}");
+        assert_eq!(agent["started_ms"], 1_795_770_000_000_u64, "{agent}");
+    }
+    let record = team.worker("agentCost01").await.expect("the worker");
+    assert_eq!(record.cost_micros, Some(5_000), "the session's spend is kept");
+    assert_eq!(record.agent_cost_micros, Some(70_000));
+    assert_eq!(record.total_cost_micros(), Some(75_000));
     team.shutdown().await;
 }
 

@@ -1247,6 +1247,14 @@ impl TeamRuntime {
                 if let Some(object) = view.as_object_mut() {
                     if let Some(agent) = &agent {
                         object.insert("agent".to_string(), agent.to_json());
+                        // The record was read before this look priced it.
+                        let total = match (worker.cost_micros, agent.cost.micros) {
+                            (None, None) => None,
+                            (session, agent) => {
+                                Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0)))
+                            }
+                        };
+                        object.insert("cost_micros".to_string(), json!(total));
                     }
                     // Derived, never stored: the record has no such field.
                     if let Some(phase) = agent_watch::agent_phase(worker, agent.as_ref()) {
@@ -1541,7 +1549,7 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
         "pending": worker.pending,
         "findings": findings,
         "checks": checks,
-        "cost_micros": worker.cost_micros,
+        "cost_micros": worker.total_cost_micros(),
         "last_activity_ms": worker.last_activity_ms,
     });
     if let Some(routing) = &worker.routing {

@@ -11,12 +11,14 @@
     Trash2,
     XCircle,
   } from "@lucide/svelte";
+  import { agentRunning, agentUsageText } from "../lib/agentUsage";
   import { workerPlanLabel } from "../lib/boardState";
   import { actions, app } from "../lib/store";
   import { canMerge, isAuditWorker } from "../lib/review";
   import { workerAgentPhaseText, workerStatusText, type TaskWorkflowStepId, type Worker } from "../lib/types";
   import { deriveTaskWorkflow } from "../lib/workflow";
   import { hostAway, hostBadgeTitle } from "../lib/workerHost";
+  import AgentRunTime from "./AgentRunTime.svelte";
   import ElapsedTime from "./ElapsedTime.svelte";
   import FindingsPanel from "./FindingsPanel.svelte";
   import Markdown from "./Markdown.svelte";
@@ -272,7 +274,11 @@
     {#if tab === "review"}
       <section class="checks-panel">
         <div class="checks-heading"><span>BRANCH-TIP CHECKS</span><code>{worker.worktree}</code></div>
-        <div class="usage-line">{worker.tokens} cumulative tokens · {worker.turns} completed turns · {worker.elapsed || "—"}</div>
+        {#if worker.agent}
+          <div class="usage-line">{agentUsageText(worker.agent)} · {worker.turns} completed turns · <AgentRunTime agent={worker.agent} running={agentRunning(worker.status)} /></div>
+        {:else}
+          <div class="usage-line">{worker.tokens} cumulative tokens · {worker.turns} completed turns · {worker.elapsed || "—"}</div>
+        {/if}
         {#each worker.checks as check (check.name)}
           <div class="check-row">
             {#if check.status === "passed"}<CheckCircle2 size={13} />{:else if check.status === "running"}<LoaderCircle size={13} />{:else}<XCircle size={13} />{/if}

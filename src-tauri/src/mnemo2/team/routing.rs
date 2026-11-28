@@ -389,7 +389,7 @@ pub(super) fn outcome_row(record: &WorkerRecord, status: &str) -> Option<Dispatc
         findings: record.findings.len(),
         findings_high: high_findings,
         audits: record.audits as usize,
-        cost_micros: record.cost_micros.unwrap_or(0),
+        cost_micros: record.total_cost_micros().unwrap_or(0),
         label: label.map(|(label, _)| label.to_string()),
         merge_commit,
     })

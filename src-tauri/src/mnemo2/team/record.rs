@@ -330,6 +330,13 @@ pub struct WorkerRecord {
     /// Estimated cost in millionths of a dollar when pricing is configured.
     #[serde(default)]
     pub cost_micros: Option<u64>,
+    /// What the worker's Claude Code agent transcript cost, in millionths of a
+    /// dollar, as the agent watch last priced it (replaced on each look, so it
+    /// never counts twice); `None` before a look or when a model has no
+    /// price. Kept apart from `cost_micros`, the Mnemo sessions' spend, so a
+    /// worker that ran both keeps both: [`WorkerRecord::total_cost_micros`].
+    #[serde(default)]
+    pub agent_cost_micros: Option<u64>,
     /// The last cost-alert threshold the lead was told about, in millionths
     /// of a dollar: the notice fires once at `cost_notice_usd`, then at each
     /// doubling. 0 when no notice has gone out yet.
@@ -802,6 +809,15 @@ pub(super) fn audit_finished(record: &WorkerRecord) -> bool {
 }
 
 impl WorkerRecord {
+    /// Everything the worker spent: its Mnemo sessions' cost plus its Claude
+    /// Code agent's; `None` when neither is known.
+    pub fn total_cost_micros(&self) -> Option<u64> {
+        match (self.cost_micros, self.agent_cost_micros) {
+            (None, None) => None,
+            (session, agent) => Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0))),
+        }
+    }
+
     /// Whether this worker is blocked on the person's review or intervention.
     ///
     /// The status decides, with one audit exception: an audit worker's job is

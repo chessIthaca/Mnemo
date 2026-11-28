@@ -29,7 +29,7 @@
 //! so each pass asks the host (`claude.watch`) instead and keeps the answer
 //! ([`RemoteSeen`]); the same finish and stall rules then apply to it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -39,10 +39,12 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 use mnemo::app::worktrees::is_link_or_junction;
+use mnemo::config::PricingEntry;
 use mnemo::provider::Role;
 
 use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
 use crate::mnemo2::phase3;
+use crate::mnemo2::pricing::{agent_cost, AgentCost, ModelTokens, TokenSums};
 use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
 
 use super::agent_log;
@@ -76,6 +78,12 @@ pub(super) struct AgentView {
     pub(super) last_activity_ms: Option<u128>,
     pub(super) tool_calls: u64,
     pub(super) tokens: u64,
+    /// The transcript's token sums by kind, each assistant message once.
+    pub(super) usage: TokenSums,
+    /// When the current run's first transcript line was written.
+    pub(super) started_ms: Option<u128>,
+    /// What the transcript's tokens cost at the Claude prices.
+    pub(super) cost: AgentCost,
     pub(super) finished: bool,
     pub(super) stalled: bool,
 }
@@ -88,6 +96,13 @@ impl AgentView {
             "last_activity_ms": self.last_activity_ms,
             "tool_calls": self.tool_calls,
             "tokens": self.tokens,
+            "input_tokens": self.usage.input_tokens,
+            "output_tokens": self.usage.output_tokens,
+            "cache_read_tokens": self.usage.cache_read_tokens,
+            "cache_write_tokens": self.usage.cache_write_tokens,
+            "started_ms": self.started_ms,
+            "cost_micros": self.cost.micros,
+            "cost_note": self.cost.note(),
             "finished": self.finished,
             "stalled": self.stalled,
         })
@@ -118,8 +133,21 @@ pub(super) struct Observed {
     fingerprint: Option<(u64, u64)>,
     /// Tool calls the transcript's assistant records carried.
     pub(super) tool_calls: u64,
-    /// Tokens the transcript's assistant records reported.
+    /// Tokens the transcript's assistant messages reported, all four kinds
+    /// together.
     pub(super) tokens: u64,
+    /// The same tokens by kind.
+    pub(super) usage: TokenSums,
+    /// The same tokens by kind and by `message.model`, so a mixed-model
+    /// transcript is priced per model.
+    pub(super) usage_by_model: BTreeMap<String, ModelTokens>,
+    /// The id of the last assistant message counted: Claude Code writes one
+    /// line per content block, each repeating the message's id and usage,
+    /// and those lines follow each other, so a repeat is skipped.
+    last_message_id: Option<String>,
+    /// The timestamp of the first line past the run floor: when the current
+    /// run started.
+    pub(super) started_ms: Option<u128>,
     /// Who spoke last in the transcript: the turn's last word.
     pub(super) last_role: Option<Role>,
     /// The latest non-null `stop_reason` among the current turn's assistant
@@ -196,6 +224,10 @@ pub(super) struct RemoteSeen {
     pub(super) last_activity_ms: Option<u64>,
     pub(super) tool_calls: u64,
     pub(super) tokens: u64,
+    /// The session's tokens by kind and model.
+    pub(super) usage_by_model: BTreeMap<String, ModelTokens>,
+    /// When the session's transcript began, in the host's Unix milliseconds.
+    pub(super) started_ms: Option<u64>,
     /// Whether the session's last word ended an assistant turn.
     pub(super) turn_ended: bool,
     /// The ended turn's last assistant text: the run's report.
@@ -236,9 +268,26 @@ struct Inner {
 #[derive(Clone, Default)]
 pub(super) struct AgentWatch {
     inner: Arc<StdMutex<Inner>>,
+    /// The user's `[[pricing]]` rows, shared with the runtime: they beat the
+    /// built-in Claude prices.
+    pricing: Arc<std::sync::RwLock<Vec<PricingEntry>>>,
 }
 
 impl AgentWatch {
+    /// A watch that prices agents with the runtime's pricing rows.
+    pub(super) fn with_pricing(pricing: Arc<std::sync::RwLock<Vec<PricingEntry>>>) -> Self {
+        Self {
+            inner: Arc::default(),
+            pricing,
+        }
+    }
+
+    /// The cost of per-model token sums at the current prices.
+    fn cost_of(&self, usage_by_model: &BTreeMap<String, ModelTokens>) -> AgentCost {
+        let pricing = self.pricing.read().unwrap_or_else(|e| e.into_inner());
+        agent_cost(usage_by_model, &pricing)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -339,6 +388,8 @@ impl AgentWatch {
         observed.run_floor = Some(len);
         observed.run_start_ms = now;
         observed.stall_noticed = false;
+        // The new run starts with the first line past the new floor.
+        observed.started_ms = None;
         Some(len)
     }
 
@@ -527,6 +578,12 @@ fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return;
     };
+    if observed.started_ms.is_none() && observed.run_floor.is_none_or(|floor| end > floor) {
+        observed.started_ms = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(timestamp_ms);
+    }
     if agent_log::handback_message(&value).is_some() {
         observed.handback_at = Some(end);
     }
@@ -588,16 +645,50 @@ fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
         observed.tool_calls = observed.tool_calls.saturating_add(calls as u64);
     }
     if let Some(usage) = message.get("usage") {
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ] {
-            let tokens = usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-            observed.tokens = observed.tokens.saturating_add(tokens);
+        // One line per content block, each repeating the message's id and
+        // usage: the message counts once.
+        if let Some(id) = message.get("id").and_then(Value::as_str) {
+            if observed.last_message_id.as_deref() == Some(id) {
+                return;
+            }
+            observed.last_message_id = Some(id.to_string());
+        }
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let cache_write_tokens = count("cache_creation_input_tokens");
+        // The 1-hour part of the cache writes, when the usage splits them;
+        // without a split every write counts as a 5-minute one.
+        let cache_write_1h_tokens = usage
+            .get("cache_creation")
+            .and_then(|split| split.get("ephemeral_1h_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(cache_write_tokens);
+        let sums = TokenSums {
+            input_tokens: count("input_tokens"),
+            output_tokens: count("output_tokens"),
+            cache_read_tokens: count("cache_read_input_tokens"),
+            cache_write_tokens,
+            cache_write_1h_tokens,
+        };
+        observed.tokens = observed.tokens.saturating_add(sums.total());
+        observed.usage.add(&sums);
+        // A message that used nothing (Claude Code's own synthetic records)
+        // names no model worth pricing.
+        if sums.total() > 0 {
+            let model = message.get("model").and_then(Value::as_str).unwrap_or("unknown");
+            observed
+                .usage_by_model
+                .entry(model.to_string())
+                .or_default()
+                .add_request(&sums);
         }
     }
+}
+
+/// An RFC 3339 transcript timestamp in Unix milliseconds.
+fn timestamp_ms(text: &str) -> Option<u128> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    u128::try_from(parsed.timestamp_millis()).ok()
 }
 
 /// The longest unfinished line kept between looks; a longer line is skipped.
@@ -642,6 +733,10 @@ impl Observed {
         self.offset = 0;
         self.tool_calls = 0;
         self.tokens = 0;
+        self.usage = TokenSums::default();
+        self.usage_by_model.clear();
+        self.last_message_id = None;
+        self.started_ms = None;
         self.last_role = None;
         self.last_stop = None;
         self.last_tool_use = false;
@@ -827,13 +922,20 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
         observed.waiting_on_background() && now.saturating_sub(last) < BACKGROUND_CAP_MS;
     let finished = observed.handed_back() || (meta_done && grown && silent && !waiting);
     let stalled = running && !finished && silent && !waiting;
+    let (usage, started_ms, usage_by_model) =
+        (observed.usage, observed.started_ms, observed.usage_by_model.clone());
+    let (tool_calls, tokens) = (observed.tool_calls, observed.tokens);
+    drop(inner);
     Some(Looked {
         view: AgentView {
             id: agent_id,
             transcript: path.map(|path| path.to_string_lossy().into_owned()),
             last_activity_ms: last_activity,
-            tool_calls: observed.tool_calls,
-            tokens: observed.tokens,
+            tool_calls,
+            tokens,
+            usage,
+            started_ms,
+            cost: watch.cost_of(&usage_by_model),
             finished,
             stalled,
         },
@@ -868,6 +970,18 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
         .as_ref()
         .is_some_and(|remote| remote.offline_since_ms.is_some());
     let stalled = running && !finished && !offline && now.saturating_sub(last) >= STALL_MS;
+    // The host follows the whole session; a continuation's run starts when
+    // the hub put the worker back to work.
+    let started_ms = if observed.run_start_ms > 0 {
+        Some(observed.run_start_ms)
+    } else {
+        seen.started_ms.map(u128::from)
+    };
+    drop(inner);
+    let mut usage = TokenSums::default();
+    for tokens in seen.usage_by_model.values() {
+        usage.add(&tokens.all);
+    }
     Looked {
         view: AgentView {
             id: agent_id,
@@ -878,6 +992,18 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
             last_activity_ms: last_activity,
             tool_calls: seen.tool_calls,
             tokens: seen.tokens,
+            usage,
+            started_ms,
+            // A host too old to report its models says only a total: unknown,
+            // never zero.
+            cost: if seen.usage_by_model.is_empty() && seen.tokens > 0 {
+                AgentCost {
+                    micros: None,
+                    unpriced: vec!["the host's model".to_string()],
+                }
+            } else {
+                watch.cost_of(&seen.usage_by_model)
+            },
             finished,
             stalled,
         },
@@ -1062,7 +1188,8 @@ async fn refresh(
     let looked = look(watch, worker, phase3::now_ms())?;
     let found = looked.found.clone();
     let last = looked.view.last_activity_ms;
-    if found.is_some() || last.is_some() {
+    let cost = looked.view.cost.micros;
+    {
         let mut records = records.lock().await;
         if let Some(record) = records.iter_mut().find(|record| record.id == worker.id) {
             // Only while it is still the same agent.
@@ -1073,6 +1200,10 @@ async fn refresh(
                 if let Some(last) = last {
                     record.last_activity_ms = record.last_activity_ms.max(last);
                 }
+                // The agent's whole cost as priced now, replacing the last
+                // look's: kept apart from the sessions' `cost_micros`, so a
+                // worker that ran both keeps both and no look counts twice.
+                record.agent_cost_micros = cost;
             }
         }
     }
@@ -1293,6 +1424,8 @@ async fn watch_remote(
                 last_activity_ms: answer.last_activity_ms,
                 tool_calls: answer.tool_calls,
                 tokens: answer.tokens,
+                usage_by_model: answer.usage_by_model.clone(),
+                started_ms: answer.started_ms,
                 turn_ended: answer.turn_ended,
                 last_text: answer.last_text.clone(),
                 failed: false,
@@ -2217,5 +2350,165 @@ impl TeamRuntime {
             text: format!("worker_id={worker_id}\n{worker_id} progress: {note}"),
         });
         self.worker(worker_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixture folder under the workspace's `target/`, never the system temp.
+    fn fixture_dir() -> tempfile::TempDir {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join("agent-watch-tests");
+        std::fs::create_dir_all(&parent).expect("fixture parent");
+        tempfile::tempdir_in(&parent).expect("fixture folder")
+    }
+
+    fn assistant_line(id: &str, model: &str, at: &str, block: &str, usage: &str) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{at}\",\"message\":{{\"id\":\"{id}\",\"model\":\"{model}\",\"role\":\"assistant\",\"content\":[{block}],\"usage\":{usage}}}}}\n"
+        )
+    }
+
+    fn read_all(observed: &mut Observed, path: &Path) {
+        let len = std::fs::metadata(path).expect("transcript").len();
+        read_new(observed, path, len);
+    }
+
+    fn epoch(text: &str) -> u128 {
+        timestamp_ms(text).expect("a timestamp")
+    }
+
+    #[test]
+    fn usage_sums_split_by_kind_and_dedupe_by_message_id() {
+        let dir = fixture_dir();
+        let path = dir.path().join("agent-a1.jsonl");
+        let usage = "{\"input_tokens\":2,\"output_tokens\":124,\"cache_read_input_tokens\":39675,\"cache_creation_input_tokens\":17402}";
+        // One message written as two content-block lines with the same id and
+        // usage, as Claude Code writes them, then a tool result.
+        let mut text = String::new();
+        text.push_str(&assistant_line(
+            "msg_1",
+            "claude-opus-5-5",
+            "2026-11-27T09:43:06.362Z",
+            "{\"type\":\"text\",\"text\":\"looking\"}",
+            usage,
+        ));
+        text.push_str(&assistant_line(
+            "msg_1",
+            "claude-opus-5-5",
+            "2026-11-27T09:43:06.900Z",
+            "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}",
+            usage,
+        ));
+        text.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n");
+        std::fs::write(&path, &text).expect("write");
+        let mut observed = Observed::starting("a1", 0, None);
+        read_all(&mut observed, &path);
+        let once = TokenSums {
+            input_tokens: 2,
+            output_tokens: 124,
+            cache_read_tokens: 39_675,
+            cache_write_tokens: 17_402,
+            cache_write_1h_tokens: 0,
+        };
+        assert_eq!(observed.usage, once, "the repeated message counts once");
+        assert_eq!(observed.tokens, once.total());
+        assert_eq!(observed.tool_calls, 1);
+        assert_eq!(observed.usage_by_model.len(), 1);
+        assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
+
+        // A second message on another model, appended: read incrementally, the
+        // first one is not counted again.
+        text.push_str(&assistant_line(
+            "msg_2",
+            "claude-sonnet-5-5",
+            "2026-11-27T09:43:08.000Z",
+            "{\"type\":\"text\",\"text\":\"done\"}",
+            "{\"input_tokens\":1,\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}",
+        ));
+        std::fs::write(&path, &text).expect("append");
+        read_all(&mut observed, &path);
+        read_all(&mut observed, &path);
+        assert_eq!(observed.usage.input_tokens, 3);
+        assert_eq!(observed.usage.output_tokens, 126);
+        assert_eq!(observed.usage.cache_read_tokens, 39_678);
+        assert_eq!(observed.usage.cache_write_tokens, 17_406);
+        assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
+        assert_eq!(observed.usage_by_model["claude-sonnet-5-5"].all.total(), 10);
+
+        // A fresh reading of the same file (a restart) arrives at the same sums.
+        let mut again = Observed::starting("a1", 0, None);
+        read_all(&mut again, &path);
+        assert_eq!(again.usage, observed.usage);
+        assert_eq!(again.usage_by_model, observed.usage_by_model);
+    }
+
+    #[test]
+    fn usage_sums_keep_the_one_hour_cache_writes_apart() {
+        let dir = fixture_dir();
+        let path = dir.path().join("agent-a3.jsonl");
+        let text = assistant_line(
+            "msg_1",
+            "claude-opus-5-5",
+            "2026-11-27T09:43:06.362Z",
+            "{\"type\":\"text\",\"text\":\"ok\"}",
+            "{\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}",
+        );
+        std::fs::write(&path, &text).expect("write");
+        let mut observed = Observed::starting("a3", 0, None);
+        read_all(&mut observed, &path);
+        assert_eq!(observed.usage.cache_write_tokens, 4_000);
+        assert_eq!(observed.usage.cache_write_1h_tokens, 1_000);
+        // 1 x 4 + 1 x 20 + 3000 x 5 (5-minute) + 1000 x 8 (1-hour).
+        let cost = agent_cost(&observed.usage_by_model, &[]);
+        assert_eq!(cost.micros, Some(23_024));
+    }
+
+    #[test]
+    fn agent_started_ms_is_the_first_line_of_the_current_run() {
+        let dir = fixture_dir();
+        let path = dir.path().join("agent-a2.jsonl");
+        let usage = "{\"input_tokens\":1,\"output_tokens\":1}";
+        let mut text = String::from(
+            "{\"type\":\"user\",\"timestamp\":\"2026-11-27T09:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"do the step\"}}\n",
+        );
+        text.push_str(&assistant_line(
+            "msg_1",
+            "claude-opus-5-5",
+            "2026-11-27T09:00:05.000Z",
+            "{\"type\":\"text\",\"text\":\"done\"}",
+            usage,
+        ));
+        std::fs::write(&path, &text).expect("write");
+        let mut observed = Observed::starting("a2", 0, None);
+        read_all(&mut observed, &path);
+        assert_eq!(observed.started_ms, Some(epoch("2026-11-27T09:00:00.000Z")));
+
+        // A continuation: the run floor is the transcript's length then, and
+        // the run starts with the first line written past it.
+        let floor = text.len() as u64;
+        text.push_str("{\"type\":\"user\",\"timestamp\":\"2026-11-27T10:30:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"continue\"}}\n");
+        text.push_str(&assistant_line(
+            "msg_2",
+            "claude-opus-5-5",
+            "2026-11-27T10:30:09.000Z",
+            "{\"type\":\"text\",\"text\":\"more\"}",
+            usage,
+        ));
+        std::fs::write(&path, &text).expect("append");
+        let second_run = Some(epoch("2026-11-27T10:30:00.000Z"));
+        // After a restart: a fresh reading seeded with the record's floor.
+        let mut restarted = Observed::starting("a2", 0, Some(floor));
+        read_all(&mut restarted, &path);
+        assert_eq!(restarted.started_ms, second_run);
+        // The live reading, as `note_run_start` moves it to the new run.
+        observed.run_floor = Some(floor);
+        observed.started_ms = None;
+        read_all(&mut observed, &path);
+        assert_eq!(observed.started_ms, second_run);
     }
 }

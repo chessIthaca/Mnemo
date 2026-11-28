@@ -717,7 +717,8 @@ impl TeamRuntime {
         // never launched, or has stalled, goes back to Mnemo only once the
         // grace period has passed with no lead attached. Recovery keeps
         // agent workers at work, and the agent watch follows them.
-        let agent_watch = agent_watch::AgentWatch::default();
+        let pricing = Arc::new(std::sync::RwLock::new(options.pricing));
+        let agent_watch = agent_watch::AgentWatch::with_pricing(pricing.clone());
         let held: Vec<(String, PathBuf)> = workers
             .iter()
             .filter(|worker| !worker.worktree.as_os_str().is_empty())
@@ -786,7 +787,7 @@ impl TeamRuntime {
             lead_session: Mutex::new(None),
             merge_lock: Arc::new(Mutex::new(())),
             checkout_pool_lock: Mutex::new(()),
-            pricing: Arc::new(std::sync::RwLock::new(options.pricing)),
+            pricing,
             config_dir: config_dir.clone(),
             routing: Arc::new(std::sync::RwLock::new(load_routing_settings(&config_dir))),
             usage_limits: routing::UsageLimits::default(),
@@ -2069,9 +2070,10 @@ impl TeamRuntime {
             revisions.retain(|id, _| transcript_revs.contains_key(id));
             workers
         };
+        let mut workers = workers;
         let mut agents = HashMap::new();
         let mut agent_phases = HashMap::new();
-        for worker in workers.iter().filter(|worker| worker.claude_agent.is_some()) {
+        for worker in workers.iter_mut().filter(|worker| worker.claude_agent.is_some()) {
             let view = if worker.claude_agent_id.is_some() {
                 self.agent_view(worker).await
             } else {
@@ -2079,6 +2081,8 @@ impl TeamRuntime {
             };
             if let Some(view) = &view {
                 agents.insert(worker.id.clone(), view.to_json());
+                // The record was copied before this look priced it.
+                worker.agent_cost_micros = view.cost.micros;
             }
             if let Some(phase) = agent_watch::agent_phase(worker, view.as_ref()) {
                 agent_phases.insert(worker.id.clone(), phase);

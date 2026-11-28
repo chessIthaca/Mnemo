@@ -108,6 +108,17 @@ export interface TeamAgentView {
   last_activity_ms: number | null;
   tool_calls: number;
   tokens: number;
+  /** The same tokens by kind, each assistant message once; absent from an older host. */
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  /** When the current run's first transcript line was written (ms epoch). */
+  started_ms?: number | null;
+  /** What the tokens cost at the Claude prices; null when a model has no price. */
+  cost_micros?: number | null;
+  /** Why the cost is unknown, naming the unpriced models ("x not priced"). */
+  cost_note?: string | null;
   finished: boolean;
   stalled: boolean;
 }
@@ -155,7 +166,10 @@ export interface TeamWorkerRecord {
   completion_tokens: number;
   cached_tokens: number;
   requests: number;
+  /** The Mnemo sessions' spend; the agent's is `agent_cost_micros`. */
   cost_micros: number | null;
+  /** What the worker's Claude Code agent cost; absent from an older host. */
+  agent_cost_micros?: number | null;
   created_at_ms: number;
   elapsed_ms: number;
   turns: number;
@@ -427,6 +441,17 @@ export interface TeamViewState {
   messages: TeamMessage[];
 }
 
+/**
+ * Everything a worker spent: its Mnemo sessions' cost plus its Claude Code
+ * agent's; null when neither is known.
+ */
+export function totalCostMicros(record: Pick<TeamWorkerRecord, "cost_micros" | "agent_cost_micros">): number | null {
+  const session = record.cost_micros ?? null;
+  const agent = record.agent_cost_micros ?? null;
+  if (session === null && agent === null) return null;
+  return (session ?? 0) + (agent ?? 0);
+}
+
 /** A zeroed usage aggregate for a project that has recorded nothing yet. */
 export function emptyProjectUsage(): ProjectUsage {
   return {
@@ -650,7 +675,7 @@ function toView(record: TeamWorkerRecord): TeamWorkerView {
     completionTokens: record.completion_tokens,
     cachedTokens: record.cached_tokens,
     requests: record.requests,
-    costMicros: record.cost_micros,
+    costMicros: totalCostMicros(record),
     elapsedMs: record.elapsed_ms,
     turns: record.turns,
     lastActivityMs: record.last_activity_ms,

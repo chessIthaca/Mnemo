@@ -1710,12 +1710,15 @@ async fn pump_team_notifications(
                 if worker.status == crate::mnemo2::team::WorkerStatus::Completed
                     && worker.kind != "audit" =>
             {
+                // The checkout's uncommitted paths (plan f8088ffd step 16):
+                // a Mnemo worker that ended dirty twice, or a Claude agent.
+                let dirty = crate::mnemo2::team::finished_dirty_paths(&worker).await;
                 (
                     format!(
                         "{}:{}:finished:{}",
                         worker.id, event.generation, worker.turns
                     ),
-                    finished_notice(&worker),
+                    finished_notice(&worker, &dirty),
                     Some(NoticeState::Finished),
                 )
             }
@@ -1758,7 +1761,16 @@ async fn pump_team_notifications(
 /// the next move toward a merge (review, close findings, or merge). Shared
 /// with `team_agent_done`, which closes a Claude Code agent worker with the
 /// same notice shape.
-pub(crate) fn finished_notice(worker: &crate::mnemo2::team::WorkerRecord) -> String {
+///
+/// `dirty` lists the uncommitted paths of the worker's checkout (empty for a
+/// clean one): a Mnemo worker that ended its turn dirty a second time gets a
+/// "checkout still has uncommitted changes" line; a Claude agent worker, which
+/// cannot be messaged automatically, gets a line telling the lead to have it
+/// commit or restore them.
+pub(crate) fn finished_notice(
+    worker: &crate::mnemo2::team::WorkerRecord,
+    dirty: &[String],
+) -> String {
     let step = match (&worker.plan_id, worker.plan_step) {
         (Some(plan), Some(step)) => format!(" on plan {plan} step {}", step + 1),
         _ => String::new(),
@@ -1775,7 +1787,18 @@ pub(crate) fn finished_notice(worker: &crate::mnemo2::team::WorkerRecord) -> Str
     } else {
         "Its tip is reviewed with no open findings: it is ready for team_merge (the merge ticks its step).".to_string()
     };
-    format!("{} finished its turn{step}. {next}", worker.name)
+    let dirt = match (dirty.is_empty(), worker.claude_agent.is_some()) {
+        (true, _) => String::new(),
+        (false, true) => format!(
+            "\nIts checkout has uncommitted changes: {}. Have the agent commit them or restore them (a deliberate break must be reverted) before you review.",
+            crate::mnemo2::team::dirty_paths_text(dirty)
+        ),
+        (false, false) => format!(
+            "\ncheckout still has uncommitted changes: {}",
+            crate::mnemo2::team::dirty_paths_text(dirty)
+        ),
+    };
+    format!("{} finished its turn{step}. {next}{dirt}", worker.name)
 }
 
 /// Send a TeamManager notice to the lead: a steer while it works, a prompt

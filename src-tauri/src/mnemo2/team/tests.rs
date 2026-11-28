@@ -11,6 +11,7 @@ use mnemo::SerializableAgentEvent;
 use mnemo::tool::{SafetyLevel, ToolResult};
 use serde_json::{json, Value};
 
+use crate::mnemo2::runtime::finished_notice;
 use crate::mnemo2::dispatch_routing::{outcome_label, DispatchRoutingRow, RoutingMode};
 use crate::mnemo2::phase3::{Finding, MergeRecord, ReviewEvidence, ReviewLane, ReviewRecord};
 
@@ -25165,4 +25166,145 @@ async fn a_restart_keeps_the_run_floor_so_an_old_handback_does_not_finish() {
     assert_eq!(worker.report.as_deref(), Some("Second run: tests pass."));
     assert_eq!(finished_notices(&reopened, "agentFloor01").len(), 1);
     reopened.shutdown().await;
+}
+
+// ---- Plan f8088ffd step 16: a dirty checkout is not a finished turn ----
+
+/// A scripted batch that ends the turn with plain text.
+fn text_stop_batch(text: &str) -> Vec<mnemo::provider::LlmEvent> {
+    vec![
+        mnemo::provider::LlmEvent::TextDelta { text: text.to_string() },
+        mnemo::provider::LlmEvent::Finish {
+            reason: mnemo::provider::FinishReason::Stop,
+        },
+    ]
+}
+
+/// The dirty-checkout prompts a worker's inbox holds.
+fn dirty_prompts(record: &WorkerRecord) -> Vec<String> {
+    record
+        .inbox
+        .iter()
+        .filter(|entry| entry.text.starts_with("Your checkout has uncommitted changes"))
+        .map(|entry| entry.text.clone())
+        .collect()
+}
+
+fn finished_events(events: &[SerializableAgentEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, SerializableAgentEvent::Finished { .. }))
+        .count()
+}
+
+/// The first turn writes an uncommitted file and ends. Mnemo sends the worker
+/// one message naming it and holds the finished event back; the worker commits
+/// in its next turn, and only that turn's end reaches the lead.
+#[tokio::test]
+async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
+    let (_root, _state, _config, team, mut events) = report_streak_team(vec![
+        tool_call_batch("c1", "file_write", r#"{"path":"dirty.txt","content":"x\n"}"#),
+        text_stop_batch("done with the step"),
+        tool_call_batch("c2", "shell", r#"{"command":"git add -A","purpose":"stage"}"#),
+        tool_call_batch("c3", "shell", r#"{"command":"git commit -m step","purpose":"commit"}"#),
+    ])
+    .await;
+    let worker = team
+        .dispatch("do the work".to_string(), None)
+        .await
+        .expect("the worker dispatches");
+    // The first Finished the lead's side sees is the second turn's: the dirty
+    // first turn was held back.
+    let forwarded = forwarded_until_finished(&mut events).await;
+    let record = team.worker(&worker.id).await.expect("worker");
+    assert_eq!(record.turns, 2, "the dirty turn was sent back, not finished: {forwarded:?}");
+    assert_eq!(record.status, WorkerStatus::Completed);
+    let prompts = dirty_prompts(&record);
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("dirty.txt"), "{}", prompts[0]);
+    assert!(prompts[0].contains("git checkout -- <path>"), "{}", prompts[0]);
+    assert_eq!(finished_events(&forwarded), 1);
+    // Clean after the commit: the lead's notice carries no dirty line.
+    let paths = finished_dirty_paths(&record).await;
+    assert!(paths.is_empty(), "{paths:?}");
+    assert!(!finished_notice(&record, &paths).contains("uncommitted"));
+    team.shutdown().await;
+}
+
+/// A worker that ends its sent-back turn dirty again is not sent back twice:
+/// that finish reaches the lead, and its notice names the paths.
+#[tokio::test]
+async fn a_second_dirty_finish_reaches_the_lead_with_the_paths() {
+    let (_root, _state, _config, team, mut events) = report_streak_team(vec![
+        tool_call_batch("c1", "file_write", r#"{"path":"dirty.txt","content":"x\n"}"#),
+        text_stop_batch("done with the step"),
+    ])
+    .await;
+    let worker = team
+        .dispatch("do the work".to_string(), None)
+        .await
+        .expect("the worker dispatches");
+    let forwarded = forwarded_until_finished(&mut events).await;
+    let record = team.worker(&worker.id).await.expect("worker");
+    assert_eq!(record.turns, 2, "{forwarded:?}");
+    assert_eq!(dirty_prompts(&record).len(), 1, "sent back once only");
+    let paths = finished_dirty_paths(&record).await;
+    assert_eq!(paths, vec!["dirty.txt".to_string()]);
+    let notice = finished_notice(&record, &paths);
+    assert!(
+        notice.contains("checkout still has uncommitted changes: dirty.txt"),
+        "{notice}"
+    );
+    // Nothing more is sent after that finish.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let record = team.worker(&worker.id).await.expect("worker");
+    assert_eq!(dirty_prompts(&record).len(), 1);
+    assert_eq!(record.turns, 2);
+    team.shutdown().await;
+}
+
+/// A Claude agent worker cannot be messaged: its finished notice names the
+/// dirty paths and tells the lead to have the agent commit or restore them.
+#[tokio::test]
+async fn a_dirty_agent_finish_names_the_paths_in_the_notice() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("agentDirty01").await;
+    let team = &fixture.team;
+    let record = team.worker("agentDirty01").await.expect("worker");
+    std::fs::write(record.worktree.join("leftover.txt"), "x\n").expect("dirty file");
+    write_agent_transcript(&transcript, FINISHED_TRANSCRIPT);
+    assert!(start_agent(team, "agentDirty01", serde_json::json!({})).await.success);
+    team.drain_external_notices();
+    append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+    std::fs::write(
+        transcript.with_extension("meta.json"),
+        "{\"agentType\":\"general-purpose\",\"finished\":true}",
+    )
+    .expect("meta");
+    team.agent_watch_tick().await;
+    let sent = finished_notices(team, "agentDirty01");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("leftover.txt"), "{}", sent[0]);
+    assert!(sent[0].contains("commit them or restore them"), "{}", sent[0]);
+    team.shutdown().await;
+}
+
+/// A clean checkout behaves as before: one turn, one finished event, no
+/// message to the worker, no dirty line.
+#[tokio::test]
+async fn a_clean_finish_is_unchanged() {
+    let (_root, _state, _config, team, mut events) = report_streak_team(Vec::new()).await;
+    let worker = team
+        .dispatch("do the work".to_string(), None)
+        .await
+        .expect("the worker dispatches");
+    let forwarded = forwarded_until_finished(&mut events).await;
+    assert_eq!(finished_events(&forwarded), 1);
+    let record = team.worker(&worker.id).await.expect("worker");
+    assert_eq!(record.turns, 1);
+    assert_eq!(record.status, WorkerStatus::Completed);
+    assert!(dirty_prompts(&record).is_empty());
+    let paths = finished_dirty_paths(&record).await;
+    assert!(paths.is_empty());
+    assert!(!finished_notice(&record, &paths).contains("uncommitted"));
+    team.shutdown().await;
 }

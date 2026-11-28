@@ -261,6 +261,128 @@ async fn ask_audit_for_its_report(
     true
 }
 
+/// How many dirty paths a message or notice names (plan f8088ffd step 16).
+const DIRTY_PATHS_SHOWN: usize = 10;
+
+/// The dirty paths as a notice or message names them: up to
+/// [`DIRTY_PATHS_SHOWN`], then a count of the rest.
+pub(crate) fn dirty_paths_text(paths: &[String]) -> String {
+    let shown = paths
+        .iter()
+        .take(DIRTY_PATHS_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    match paths.len().saturating_sub(DIRTY_PATHS_SHOWN) {
+        0 => shown,
+        more => format!("{shown} (and {more} more)"),
+    }
+}
+
+/// The uncommitted paths of a finished implementation worker's checkout (plan
+/// f8088ffd step 16): `git status --porcelain`, gitignored paths excluded. An
+/// audit, a worker on a host (its hub copy is only a shadow) and a checkout
+/// Git cannot read have none to report.
+pub(crate) async fn finished_dirty_paths(worker: &WorkerRecord) -> Vec<String> {
+    if worker.kind == "audit" || worker.remote.is_some() || !worker.worktree.is_dir() {
+        return Vec::new();
+    }
+    crate::mnemo2::phase3::uncommitted_files(&worker.worktree)
+        .await
+        .unwrap_or_default()
+}
+
+/// A Mnemo worker's turn ended Completed: when its checkout holds uncommitted
+/// changes, send it one automatic message naming them (plan f8088ffd step 16)
+/// instead of letting the lead see a finished turn. `sent_back` remembers that
+/// the previous finish was already sent back: a second dirty finish in a row
+/// is not sent again — it reaches the lead with the paths. Returns whether the
+/// worker was sent back, i.e. the turn is not finished and the lead must not
+/// be told it was.
+async fn send_back_dirty_checkout(
+    session: &SharedWorkerSession,
+    worker_id: &str,
+    generation: u64,
+    records: &Arc<Mutex<Vec<WorkerRecord>>>,
+    busy: &Arc<AtomicBool>,
+    sent_back: &mut bool,
+) -> bool {
+    let worker = {
+        let records = records.lock().await;
+        records
+            .iter()
+            .find(|worker| {
+                worker.id == worker_id && (worker.generation == 0 || worker.generation == generation)
+            })
+            .cloned()
+    };
+    let Some(worker) = worker else {
+        return false;
+    };
+    // A Claude agent worker has no session to message: its notice names the
+    // paths instead.
+    if worker.claude_agent.is_some() {
+        return false;
+    }
+    let paths = finished_dirty_paths(&worker).await;
+    if paths.is_empty() {
+        *sent_back = false;
+        return false;
+    }
+    if std::mem::take(sent_back) {
+        return false;
+    }
+    // A closed session takes no message: the lead is told instead.
+    if !session.is_open().await {
+        return false;
+    }
+    let ask = format!(
+        "Your checkout has uncommitted changes: {}. Commit them if they belong to your step, or restore them with git checkout -- <path> (a deliberate break must be reverted), then end your turn.",
+        dirty_paths_text(&paths)
+    );
+    {
+        let mut records = records.lock().await;
+        let Some(worker) = records.iter_mut().find(|worker| worker.id == worker_id) else {
+            return false;
+        };
+        append_inbox(
+            worker,
+            InboxEntry {
+                sender: MessageSender::Mnemo,
+                kind: InboxKind::Prompt,
+                text: ask.clone(),
+                at_ms: now_key(),
+            },
+        );
+        worker.status = WorkerStatus::Working;
+        worker.pending = None;
+        worker.error = None;
+    }
+    busy.store(true, Ordering::SeqCst);
+    let text = format!("{}\n{ask}", MessageSender::Mnemo.header());
+    if session
+        .send(SessionCommand::Prompt {
+            text,
+            images: Vec::new(),
+        })
+        .await
+        .is_err()
+    {
+        busy.store(false, Ordering::SeqCst);
+        if let Some(worker) = records
+            .lock()
+            .await
+            .iter_mut()
+            .find(|worker| worker.id == worker_id)
+        {
+            worker.status = WorkerStatus::Completed;
+        }
+        return false;
+    }
+    *sent_back = true;
+    true
+}
+
 pub(super) fn snapshot_model(snapshot: &mnemo::headless::SessionSnapshot) -> Option<String> {
     snapshot.model.clone().or_else(|| {
         snapshot
@@ -658,6 +780,9 @@ pub(super) async fn pump_worker(
     // Any other tool call resets it, except `memory_*` calls; a new turn
     // (`Started`) starts it over.
     let mut report_streak: usize = 0;
+    // Whether the worker's previous finish was sent back for a dirty checkout
+    // (plan f8088ffd step 16): its next dirty finish reaches the lead.
+    let mut dirty_sent_back = false;
     // The audit turn already answered with the automatic "send your report"
     // ask (bug 2026-11-16): one ask per turn, never a second for the same
     // turn's finish.
@@ -714,6 +839,7 @@ pub(super) async fn pump_worker(
                         continue;
                     }
                     busy.store(false, Ordering::SeqCst);
+                    let mut sent_back_dirty = false;
                     if held.is_some() {
                         sync_shadow_quietly(&proof, &records, &worker_id, generation).await;
                         record_turn_checks(
@@ -723,9 +849,25 @@ pub(super) async fn pump_worker(
                             &ledger,
                         )
                         .await;
+                        if completed {
+                            sent_back_dirty = send_back_dirty_checkout(
+                                &session,
+                                &worker_id,
+                                generation,
+                                &records,
+                                &busy,
+                                &mut dirty_sent_back,
+                            )
+                            .await;
+                        }
                     }
                     if completed {
                         let _ = save_workers(&records, &usage, &save_lock, &persistence).await;
+                    }
+                    if sent_back_dirty {
+                        // Sent back for its dirty checkout: no finished event,
+                        // no proofs — the turn is not over.
+                        continue;
                     }
                     if let Some(event) = held {
                         // The held turn end, now that the record reads
@@ -1451,6 +1593,11 @@ pub(super) async fn pump_worker(
                 .await;
             }
         }
+        // The turn ended with uncommitted changes in the worker's checkout
+        // and the worker was sent back for them (plan f8088ffd step 16): the
+        // turn is not finished, so neither its proofs nor its finished event
+        // (and with it the lead's notice) fire.
+        let mut sent_back_dirty = false;
         if (terminal && matches!(&event.event, SerializableAgentEvent::Finished { .. }))
             || settled_parked_finish.is_some()
         {
@@ -1468,14 +1615,28 @@ pub(super) async fn pump_worker(
             // not finished the work, and its resume would run under the
             // proof's checkout.
             if completed_turn_end {
-                fire_turn_end_proofs(&proof, &worker_id, &persistence.tasks).await;
+                sent_back_dirty = send_back_dirty_checkout(
+                    &session,
+                    &worker_id,
+                    generation,
+                    &records,
+                    &busy,
+                    &mut dirty_sent_back,
+                )
+                .await;
+                if !sent_back_dirty {
+                    fire_turn_end_proofs(&proof, &worker_id, &persistence.tasks).await;
+                }
             }
         }
         // A suppressed repeated report is not forwarded (plan 9a6cffc1):
         // no TeamEvent means the runtime never turns it into a lead
         // notice — the pump is the single source of truth for the
         // suppression.
-        if !suppressed_report {
+        if !suppressed_report
+            && !(sent_back_dirty
+                && matches!(&event.event, SerializableAgentEvent::Finished { .. }))
+        {
             let _ = events.send(TeamEvent {
                 worker_id: worker_id.clone(),
                 generation,
@@ -1489,12 +1650,15 @@ pub(super) async fn pump_worker(
         }
         if let Some(held) = settled_parked_finish.take() {
             // The held turn end, now that the record reads Completed: this
-            // fires the normal finished notice.
-            let _ = events.send(TeamEvent {
-                worker_id: worker_id.clone(),
-                generation,
-                event: held,
-            });
+            // fires the normal finished notice — unless the worker was sent
+            // back for a dirty checkout.
+            if !sent_back_dirty {
+                let _ = events.send(TeamEvent {
+                    worker_id: worker_id.clone(),
+                    generation,
+                    event: held,
+                });
+            }
         }
         if audit_release {
             // The record with the report and the `Completed` status is

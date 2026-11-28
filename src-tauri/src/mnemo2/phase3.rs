@@ -609,6 +609,20 @@ async fn status_entries(root: &Path) -> Result<Vec<(String, Option<String>)>, St
     Ok(found)
 }
 
+/// Every uncommitted path of a checkout (modified, added, deleted or
+/// untracked), in porcelain order, each once. Gitignored paths (`target/`
+/// included) never appear: `git status` leaves them out. A rename lists its
+/// new path.
+pub async fn uncommitted_files(root: &Path) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    for (path, _) in status_entries(root).await? {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
 /// The lead checkout's uncommitted paths (modified, added or untracked) under
 /// `.coding/`, leaving out the bookkeeping Mnemo serves from the lead's own
 /// store ([`LEAD_BOOKKEEPING_PREFIXES`]). A rename counts when either side

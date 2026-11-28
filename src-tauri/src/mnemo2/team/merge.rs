@@ -6,7 +6,7 @@
 //! the merge lock, the lead's branch and worktree cleanups with their retries,
 //! and the board notices a merge or a revert posts back to the plan.
 
-use mnemo::project::git_seam::Git;
+use mnemo::project::git_seam::{Git, GitError, GitResult, MergeOutcome, Untracked};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -145,13 +145,16 @@ pub(super) async fn cleanup_agent_worktree(
 /// `git branch -d` refuses a branch that is not fully merged into the
 /// checked-out lead branch, or that a worktree still uses; that refusal comes
 /// back as `Err` and the branch stays.
-pub(super) async fn delete_merged_branch(root: &Path, worker: &WorkerRecord) -> Result<bool, String> {
+pub(super) async fn delete_merged_branch(
+    git: &dyn Git,
+    root: &Path,
+    worker: &WorkerRecord,
+) -> Result<bool, String> {
     if !owns_its_branch(worker) || !branch_exists(root, &worker.branch).await {
         return Ok(false);
     }
-    phase3::git_value(root, &["branch", "-d", &worker.branch])
-        .await
-        .map(|_| true)
+    git.branch_delete(root, &worker.branch, false).await?;
+    Ok(true)
 }
 
 /// The model to attribute a worker's merge to. A session-free Claude Code
@@ -201,11 +204,11 @@ pub(super) async fn merge_record_from_git(
     })
 }
 
-pub(super) async fn merge_conflicts_only(root: &Path) -> Result<bool, String> {
-    let status = phase3::git_value(root, &["status", "--porcelain", "-uall"]).await?;
+pub(super) async fn merge_conflicts_only(git: &dyn Git, root: &Path) -> Result<bool, String> {
+    let status = git.status(root, Untracked::All).await?;
     let mut conflicts = false;
-    for line in status.lines().filter(|line| !line.is_empty()) {
-        if line.len() < 3 || !matches!(&line[..2], "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
+    for entry in &status {
+        if !matches!(entry.code.as_str(), "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
             return Ok(false);
         }
         conflicts = true;
@@ -313,11 +316,27 @@ pub(super) fn validate_merge(
 /// Merge the exact reviewed commit, never a mutable branch name that could
 /// advance between validation and this Git invocation.
 pub(super) async fn merge_tip(
+    git: &dyn Git,
     root: &Path,
     tip: &str,
     message: &str,
-) -> Result<std::process::Output, String> {
-    phase3::git(root, &["merge", "--no-ff", tip, "-m", message]).await
+) -> GitResult<MergeOutcome> {
+    git.merge_no_ff(root, tip, message).await
+}
+
+/// `git merge-base --is-ancestor`: a git that could not run is an error, and
+/// any other failure answers "no", as the exit-code check always did.
+async fn is_ancestor_or_no(
+    git: &dyn Git,
+    root: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, String> {
+    match git.is_ancestor(root, ancestor, descendant).await {
+        Ok(answer) => Ok(answer),
+        Err(error @ GitError::Spawn { .. }) => Err(error.into()),
+        Err(_) => Ok(false),
+    }
 }
 
 impl TeamRuntime {
@@ -397,13 +416,13 @@ impl TeamRuntime {
         if pool {
             let on_branch = current_branch(&*self.git, &worker.worktree).await
                 .is_ok_and(|branch| branch == worker.branch)
-                && phase3::git_value(
-                    &worker.worktree,
-                    &["rev-parse", &format!("refs/heads/{}", worker.branch)],
-                )
-                .await
-                .ok()
-                .is_some_and(|branch_tip| branch_tip.trim() == tip.as_str());
+                && self
+                    .git
+                    .resolve(&worker.worktree, &format!("refs/heads/{}", worker.branch))
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|branch_tip| branch_tip == tip);
             if !on_branch {
                 return Err(
                     "the worker checkout is not on its branch; refusing to merge".to_string()
@@ -427,27 +446,24 @@ impl TeamRuntime {
             return Err(err);
         }
         let message = format!("team: merge {} ({})", worker.name, worker.id);
-        let output = match merge_tip(&self.workspace_root, &tip, &message).await
-        {
-            Ok(output) => output,
-            Err(err) => {
+        let failure = match merge_tip(&*self.git, &self.workspace_root, &tip, &message).await {
+            Ok(MergeOutcome::Merged { .. }) => None,
+            // The merge stopped on conflicts: the diagnostic names the files.
+            Ok(MergeOutcome::Conflict { paths }) => Some(format!(
+                "git merge --no-ff --no-edit {tip} -m {message} failed: merge conflict in {}",
+                paths.join(", ")
+            )),
+            Err(err @ GitError::Spawn { .. }) => {
                 self.update_worker(worker_id, |current| *current = previous.clone())
                     .await;
                 let _ = self.persist().await;
-                return Err(err);
+                return Err(err.into());
             }
+            Err(err) => Some(err.to_string()),
         };
-        if !output.status.success() {
-            let diagnostic = phase3::git_error(
-                &["merge", "--no-ff", &tip, "-m", &message],
-                &output,
-            );
-            let merge_head = phase3::git(
-                &self.workspace_root,
-                &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-            )
-            .await?;
-            if !merge_head.status.success() {
+        if let Some(diagnostic) = failure {
+            let merge_head = self.git.merge_in_progress(&self.workspace_root).await?;
+            if !merge_head {
                 self.update_worker(worker_id, |current| {
                     *current = previous.clone();
                     current.error = Some(diagnostic.clone());
@@ -456,23 +472,8 @@ impl TeamRuntime {
                 self.persist().await?;
                 return Err(diagnostic);
             }
-            let abort = match phase3::git(&self.workspace_root, &["merge", "--abort"]).await {
-                Ok(output) => output,
-                Err(err) => {
-                    let diagnostic = format!("{diagnostic}\n{err}");
-                    self.update_worker(worker_id, |current| {
-                        current.error = Some(diagnostic.clone())
-                    })
-                    .await;
-                    let _ = self.persist().await;
-                    return Err(diagnostic);
-                }
-            };
-            if !abort.status.success() {
-                let diagnostic = format!(
-                    "{diagnostic}\n{}",
-                    phase3::git_error(&["merge", "--abort"], &abort)
-                );
+            if let Err(err) = self.git.merge_abort(&self.workspace_root).await {
+                let diagnostic = format!("{diagnostic}\n{err}");
                 self.update_worker(worker_id, |current| {
                     current.error = Some(diagnostic.clone())
                 })
@@ -579,7 +580,7 @@ impl TeamRuntime {
                     .iter()
                     .any(|other| other.id != worker.id && other.branch == worker.branch);
                 if !shared {
-                    if let Err(err) = delete_merged_branch(&self.workspace_root, &worker).await {
+                    if let Err(err) = delete_merged_branch(&*self.git, &self.workspace_root, &worker).await {
                         self.update_worker(worker_id, |worker| {
                             worker.error = Some(format!("{BRANCH_CLEANUP_ERROR}: {err}"));
                         })
@@ -723,7 +724,7 @@ impl TeamRuntime {
             {
                 continue;
             }
-            if let Ok(true) = delete_merged_branch(&self.workspace_root, &candidate).await {
+            if let Ok(true) = delete_merged_branch(&*self.git, &self.workspace_root, &candidate).await {
                 self.update_worker(&candidate.id, |worker| {
                     if worker
                         .error
@@ -779,29 +780,25 @@ impl TeamRuntime {
         if target == "main" || target != merge.target {
             return Err("revert requires the original non-main lead branch".to_string());
         }
-        let in_history = phase3::git(
-            &self.workspace_root,
-            &["merge-base", "--is-ancestor", &merge.commit, "HEAD"],
-        )
-        .await?;
-        if !in_history.status.success() {
+        let in_history =
+            is_ancestor_or_no(&*self.git, &self.workspace_root, &merge.commit, "HEAD").await?;
+        if !in_history {
             return Err("the original merge is not in the current lead history".to_string());
         }
-        let landed = phase3::git(
-            &self.workspace_root,
-            &["merge-base", "--is-ancestor", &merge.commit, "main"],
-        )
-        .await?;
-        if landed.status.success() {
+        let landed =
+            is_ancestor_or_no(&*self.git, &self.workspace_root, &merge.commit, "main").await?;
+        if landed {
             return Err("the worker merge has already reached main".to_string());
         }
-        let output = phase3::git(
-            &self.workspace_root,
-            &["revert", "--no-edit", "-m", "1", &merge.commit],
-        )
-        .await?;
+        let output = self
+            .git
+            .run(
+                &self.workspace_root,
+                &["revert", "--no-edit", "-m", "1", &merge.commit],
+            )
+            .await?;
         if !output.status.success() {
-            let _ = phase3::git(&self.workspace_root, &["revert", "--abort"]).await;
+            let _ = self.git.run(&self.workspace_root, &["revert", "--abort"]).await;
             return Err(phase3::git_error(
                 &["revert", "--no-edit", "-m", "1", &merge.commit],
                 &output,

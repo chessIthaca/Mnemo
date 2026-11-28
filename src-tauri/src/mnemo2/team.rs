@@ -1635,13 +1635,8 @@ impl TeamRuntime {
     /// Delete the `refs/mnemo/remote/<id>` refs of workers that no longer
     /// exist.
     async fn drop_stale_remote_refs(&self) {
-        let listing = match remote::git_value(
-            &self.workspace_root,
-            &["for-each-ref", "--format=%(refname)", "refs/mnemo/remote/"],
-        )
-        .await
-        {
-            Ok(text) => text,
+        let listing = match self.git.refs(&self.workspace_root, "refs/mnemo/remote/").await {
+            Ok(refs) => refs,
             Err(_) => return,
         };
         if listing.is_empty() {
@@ -1654,19 +1649,14 @@ impl TeamRuntime {
             .iter()
             .map(|record| record.id.clone())
             .collect();
-        for reference in listing.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        for (reference, _) in &listing {
             let Some(id) = reference.strip_prefix("refs/mnemo/remote/") else {
                 continue;
             };
             if known.contains(id) {
                 continue;
             }
-            if let Err(error) = remote::git_value(
-                &self.workspace_root,
-                &["update-ref", "-d", reference],
-            )
-            .await
-            {
+            if let Err(error) = self.git.delete_ref(&self.workspace_root, reference, None).await {
                 eprintln!("team: could not drop {reference}: {error}");
             }
         }

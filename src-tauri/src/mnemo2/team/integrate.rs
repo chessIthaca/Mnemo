@@ -71,13 +71,7 @@ impl TeamRuntime {
             return Err(format!("{branch} is {worker_id}'s own branch"));
         }
         let reference = format!("refs/heads/{branch}");
-        if crate::mnemo2::phase3::git_value(
-            &self.workspace_root,
-            &["rev-parse", "--verify", "--quiet", &reference],
-        )
-        .await
-        .is_err()
-        {
+        if !matches!(self.git.resolve(&self.workspace_root, &reference).await, Ok(Some(_))) {
             return Err(format!("there is no local branch named {branch}"));
         }
         let message = format!(

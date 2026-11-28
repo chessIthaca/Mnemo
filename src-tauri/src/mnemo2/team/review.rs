@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 
 use mnemo::app::worktrees::agent_branch;
-use mnemo::project::git_seam::Git;
+use mnemo::project::git_seam::{Git, GitError};
 use mnemo::tool::agent::edit_ops::count_matches;
 use mnemo::tool::agent::file_edit::{FileEditArgs, PreparedEdit, prepare_edit};
 
@@ -109,10 +109,14 @@ impl<'a> CheckRecorder<'a> {
             return;
         };
         let revision = format!("{tip}^{{tree}}");
-        let Ok(tree) = phase3::git_value(&worker.worktree, &["rev-parse", &revision]).await
-        else {
+        // A tree is not a commit, so `resolve` cannot answer it: passthrough.
+        let Ok(output) = git.run(&worker.worktree, &["rev-parse", &revision]).await else {
             return;
         };
+        if !output.status.success() {
+            return;
+        }
+        let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let short_tip = tip.get(..7).unwrap_or(tip.as_str());
         let mut recorded = false;
         for (name, observed_tree) in observations {
@@ -137,6 +141,14 @@ impl<'a> CheckRecorder<'a> {
     }
 }
 
+/// `git merge-base HEAD <tip>`; no common commit is an error, as it was when
+/// git's exit code 1 failed the call.
+pub(super) async fn merge_base_of_head(git: &dyn Git, root: &std::path::Path, tip: &str) -> Result<String, String> {
+    git.merge_base(root, "HEAD", tip)
+        .await?
+        .ok_or_else(|| format!("git merge-base HEAD {tip} failed: "))
+}
+
 impl TeamRuntime {
     pub(super) async fn worker_tip(&self, worker: &WorkerRecord) -> Result<String, String> {
         if worker.status == WorkerStatus::Cancelled && worker.worktree.as_os_str().is_empty() {
@@ -146,14 +158,12 @@ impl TeamRuntime {
             {
                 return Err("the worker ledger has an invalid branch identity".to_string());
             }
-            return phase3::git_value(
-                &self.workspace_root,
-                &[
-                    "rev-parse",
-                    &format!("refs/heads/{}^{{commit}}", worker.branch),
-                ],
-            )
-            .await;
+            let reference = format!("refs/heads/{}", worker.branch);
+            return self
+                .git
+                .resolve(&self.workspace_root, &reference)
+                .await?
+                .ok_or_else(|| format!("git rev-parse {reference}^{{commit}} failed: unknown revision"));
         }
         phase3::tip(&*self.git, &worker.worktree).await
     }
@@ -167,7 +177,7 @@ impl TeamRuntime {
         tip: &str,
         review_risk: &str,
     ) -> Result<phase3::ReviewLane, String> {
-        let base = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", tip])
+        let base = merge_base_of_head(&*self.git, &self.workspace_root, tip)
             .await
             .map_err(|err| format!("could not compute the review's diff base: {err}"))?;
         phase3::review_lane(&*self.git, &self.workspace_root, &base, tip, review_risk)
@@ -551,31 +561,24 @@ impl TeamRuntime {
         } = prepare_review_fix(relative, old_string, new_string, &original)?;
         std::fs::write(&path, &new_content)
             .map_err(|err| format!("could not write {}: {err}", path.display()))?;
-        let add = match phase3::git(&worker.worktree, &["add", "--", relative]).await {
-            Ok(output) => output,
-            Err(err) => {
+        match self.git.stage(&worker.worktree, &[relative]).await {
+            Ok(()) => {}
+            // git never ran: nothing was staged.
+            Err(err @ GitError::Spawn { .. }) => {
                 let _ = std::fs::write(&path, &original);
-                return Err(err);
+                return Err(err.into());
             }
-        };
-        if !add.status.success() {
-            let _ = phase3::git(&worker.worktree, &["reset", "--", relative]).await;
-            let _ = std::fs::write(&path, &original);
-            return Err(phase3::git_error(&["add", "--", relative], &add));
+            Err(err) => {
+                let _ = self.git.unstage(&worker.worktree, &[relative]).await;
+                let _ = std::fs::write(&path, &original);
+                return Err(err.into());
+            }
         }
         let message = format!("review: fix {finding_id}");
-        let commit = match phase3::git(&worker.worktree, &["commit", "-m", &message]).await {
-            Ok(output) => output,
-            Err(err) => {
-                let _ = phase3::git(&worker.worktree, &["reset", "--", relative]).await;
-                let _ = std::fs::write(&path, &original);
-                return Err(err);
-            }
-        };
-        if !commit.status.success() {
-            let _ = phase3::git(&worker.worktree, &["reset", "--", relative]).await;
+        if let Err(err) = self.git.commit(&worker.worktree, &message).await {
+            let _ = self.git.unstage(&worker.worktree, &[relative]).await;
             let _ = std::fs::write(&path, &original);
-            return Err(phase3::git_error(&["commit", "-m", &message], &commit));
+            return Err(err.into());
         }
         let fix_tip = phase3::tip(&*self.git, &worker.worktree).await?;
         self.update_worker(worker_id, |worker| {

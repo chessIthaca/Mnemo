@@ -3404,7 +3404,7 @@ async fn delete_merged_branch_deletes_a_fully_merged_branch() {
     let worker = worker(root.path(), "00000001000000000001");
     run_git(root.path(), &["branch", &worker.branch, "main"]);
 
-    assert_eq!(delete_merged_branch(root.path(), &worker).await, Ok(true));
+    assert_eq!(delete_merged_branch(&CliGit, root.path(), &worker).await, Ok(true));
     assert!(!branch_exists(root.path(), &worker.branch).await);
 }
 
@@ -3421,7 +3421,7 @@ async fn delete_merged_branch_refuses_a_branch_that_is_not_fully_merged() {
     run_git(root.path(), &["commit", "-m", "unmerged work"]);
     run_git(root.path(), &["checkout", "wt/mnemo"]);
 
-    let deleted = delete_merged_branch(root.path(), &worker).await;
+    let deleted = delete_merged_branch(&CliGit, root.path(), &worker).await;
 
     assert!(
         deleted.is_err(),
@@ -3440,11 +3440,11 @@ async fn delete_merged_branch_skips_a_branch_the_worker_does_not_own() {
     other.branch = "wt/other".to_string();
     run_git(root.path(), &["branch", "wt/other", "main"]);
 
-    assert_eq!(delete_merged_branch(root.path(), &other).await, Ok(false));
+    assert_eq!(delete_merged_branch(&CliGit, root.path(), &other).await, Ok(false));
     assert!(branch_exists(root.path(), "wt/other").await);
 
     let missing = worker(root.path(), "00000002000000000002");
-    assert_eq!(delete_merged_branch(root.path(), &missing).await, Ok(false));
+    assert_eq!(delete_merged_branch(&CliGit, root.path(), &missing).await, Ok(false));
 }
 
 /// The leftover branch of an earlier merged worker — its checkout already
@@ -13894,10 +13894,13 @@ async fn merge_tip_pins_the_reviewed_commit_after_the_branch_advances() {
     run_git(&checkout, &["commit", "-m", "later B"]);
     let later = phase3::tip(&CliGit, &checkout).await.expect("later branch tip");
 
-    let output = merge_tip(root.path(), &reviewed, "merge exact reviewed tip")
+    let outcome = merge_tip(&CliGit, root.path(), &reviewed, "merge exact reviewed tip")
         .await
         .expect("run exact-tip merge");
-    assert!(output.status.success(), "{}", phase3::git_error(&["merge"], &output));
+    assert!(
+        matches!(outcome, mnemo::project::git_seam::MergeOutcome::Merged { .. }),
+        "{outcome:?}"
+    );
 
     assert_eq!(
         phase3::git_value(root.path(), &["rev-parse", "HEAD^2"])
@@ -24203,7 +24206,7 @@ async fn remote_agent_hand_back_checks_node_dirty() {
     let node_checkout = std::path::PathBuf::from(&never.remote.as_ref().expect("remote").path);
     std::fs::write(node_checkout.join("left-behind.txt"), "uncommitted\n").expect("write");
     assert!(team.worker_checkout_dirty(&never).await);
-    assert!(!super::agent_watch::checkout_dirty(&never.worktree).await, "the shadow is clean");
+    assert!(!super::agent_watch::checkout_dirty(&CliGit, &never.worktree).await, "the shadow is clean");
 
     set_hand_back_grace(team, 0);
     assert!(team.detach_external_lead());

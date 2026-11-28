@@ -1135,7 +1135,7 @@ impl TeamRuntime {
                     return None;
                 }
             };
-            let subject = match phase3::git_value(worktree, &["log", "-1", "--format=%s", sha]).await {
+            let subject = match self.git.subject(worktree, sha).await {
                 Ok(subject) => subject,
                 Err(err) => {
                     eprintln!("team: base line skipped, no subject for {sha}: {err}");
@@ -1177,7 +1177,12 @@ impl TeamRuntime {
                 if phase3::tip(&*self.git, &worker.worktree).await? != base {
                     return Ok(None);
                 }
-                if phase3::git_value(&self.workspace_root, &["rev-parse", &lead]).await? == base {
+                let lead_tip = self
+                    .git
+                    .resolve(&self.workspace_root, &lead)
+                    .await?
+                    .ok_or_else(|| format!("git rev-parse {lead} failed: unknown revision"))?;
+                if lead_tip == base {
                     return Ok(None);
                 }
                 let moved = fast_forward_checkout(
@@ -1191,8 +1196,7 @@ impl TeamRuntime {
                     return Ok(None);
                 }
                 let tip = phase3::tip(&*self.git, &worker.worktree).await?;
-                let subject =
-                    phase3::git_value(&worker.worktree, &["log", "-1", "--format=%s", &tip]).await?;
+                let subject = self.git.subject(&worker.worktree, &tip).await?;
                 Ok(Some((tip, subject)))
             }
             .await;

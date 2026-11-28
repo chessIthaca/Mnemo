@@ -5,6 +5,7 @@
 //! Independent audits: the read-only audit worker dispatch plus the
 //! brief and linkage helpers that path needs.
 
+use mnemo::project::git_seam::{Git, StatusEntry, Untracked};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -95,11 +96,23 @@ fn truncate_for_brief(text: &str, limit: usize) -> String {
     )
 }
 
+/// `git <args>` through the seam's passthrough, read like
+/// [`phase3::git_value`]: trimmed stdout on success, git's error otherwise.
+async fn run_value(git: &dyn Git, root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git.run(root, args).await?;
+    if !output.status.success() {
+        return Err(phase3::git_error(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Build the audit worker's opening brief: the plan context, the lead's
 /// intent brief, and the target diff. It never includes the implementation
 /// worker's own summary, findings, or review — the reviewer starts
 /// unanchored to the implementer's conclusions.
+#[allow(clippy::too_many_arguments)]
 async fn audit_brief_text(
+    git: &dyn Git,
     root: &Path,
     target: &WorkerRecord,
     tip: &str,
@@ -108,17 +121,17 @@ async fn audit_brief_text(
     lead_instructions: Option<&str>,
     reasoning_effort: Option<&str>,
 ) -> Result<String, String> {
-    let merge_base = phase3::git_value(root, &["merge-base", "HEAD", tip])
+    let merge_base = super::review::merge_base_of_head(git, root, tip)
         .await
         .map_err(|err| format!("could not compute the audit's diff base: {err}"))?;
-    let log = phase3::git_value(root, &["log", "--oneline", &format!("{merge_base}..{tip}")])
+    let log = run_value(git, root, &["log", "--oneline", &format!("{merge_base}..{tip}")])
         .await
         .unwrap_or_default();
-    let stat = phase3::git_value(root, &["diff", "--stat", &merge_base, tip])
+    let stat = run_value(git, root, &["diff", "--stat", &merge_base, tip])
         .await
         .unwrap_or_default();
     let diff = truncate_for_brief(
-        &phase3::git_value(root, &["diff", &merge_base, tip])
+        &run_value(git, root, &["diff", &merge_base, tip])
             .await
             .unwrap_or_default(),
         48_000,
@@ -462,6 +475,7 @@ impl TeamRuntime {
         })?;
         let plan_doc = self.plan_document(&plan_id)?;
         let audit_brief = audit_brief_text(
+            &*self.git,
             &self.workspace_root,
             &target,
             &tip,
@@ -654,7 +668,7 @@ impl TeamRuntime {
         }
         let tip = record.audit_tip.as_deref().unwrap_or_default();
         let checkout = record.worktree.display();
-        let status = match phase3::git_value(&record.worktree, &["status", "--porcelain"]).await {
+        let status = match self.git.status(&record.worktree, Untracked::Normal).await {
             Ok(status) => status,
             Err(error) => {
                 return Some(format!(
@@ -662,8 +676,8 @@ impl TeamRuntime {
                 ));
             }
         };
-        if !status.trim().is_empty() {
-            let listed: Vec<&str> = status.lines().take(5).collect();
+        if !status.is_empty() {
+            let listed: Vec<String> = status.iter().take(5).map(StatusEntry::line).collect();
             return Some(format!(
                 "the audit agent changed its read-only checkout {checkout} ({}); a read-only audit must leave it unchanged, so its findings are not used",
                 listed.join("; ")

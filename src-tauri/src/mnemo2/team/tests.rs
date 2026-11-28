@@ -25217,7 +25217,7 @@ async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
     // first turn was held back.
     let forwarded = forwarded_until_finished(&mut events).await;
     let record = team.worker(&worker.id).await.expect("worker");
-    assert_eq!(record.turns, 2, "the dirty turn was sent back, not finished: {forwarded:?}");
+    assert_eq!(record.turns, 1, "the dirty turn was sent back, not finished: {forwarded:?}");
     assert_eq!(record.status, WorkerStatus::Completed);
     let prompts = dirty_prompts(&record);
     assert_eq!(prompts.len(), 1, "{prompts:?}");
@@ -25246,7 +25246,7 @@ async fn a_second_dirty_finish_reaches_the_lead_with_the_paths() {
         .expect("the worker dispatches");
     let forwarded = forwarded_until_finished(&mut events).await;
     let record = team.worker(&worker.id).await.expect("worker");
-    assert_eq!(record.turns, 2, "{forwarded:?}");
+    assert_eq!(record.turns, 1, "{forwarded:?}");
     assert_eq!(dirty_prompts(&record).len(), 1, "sent back once only");
     let paths = finished_dirty_paths(&record).await;
     assert_eq!(paths, vec!["dirty.txt".to_string()]);
@@ -25259,7 +25259,7 @@ async fn a_second_dirty_finish_reaches_the_lead_with_the_paths() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let record = team.worker(&worker.id).await.expect("worker");
     assert_eq!(dirty_prompts(&record).len(), 1);
-    assert_eq!(record.turns, 2);
+    assert_eq!(record.turns, 1);
     team.shutdown().await;
 }
 

@@ -1,0 +1,611 @@
+// Copyright (c) 2026 Carsten Hess
+// SPDX-License-Identifier: MIT
+// See LICENSE in the repository root.
+
+//! Merge trains: several reviewed workers checked together in one run (plan
+//! f8088ffd, step 8).
+//!
+//! The machine runs one full check run at a time ([`super::check_run`]), so a
+//! queue of N reviewed workers costs N runs. When the machine's check run frees
+//! for a run started for a worker's missing checks, and other local workers
+//! still wait in line for theirs, Mnemo checks them together:
+//!
+//! 1. the reused train checkout `<workspace>/.worktrees/check-train` is put on
+//!    the lead branch tip;
+//! 2. each waiting worker's tip is merged into it, in queue order (a worker that
+//!    conflicts leaves the train and runs alone next);
+//! 3. every `.coding/checks.toml` command runs once there (no `[paths]` skips,
+//!    no flake rerun, the strict worker counting rule);
+//! 4. on a pass each command is recorded as passed on EACH member's own tip, so
+//!    `team_merge` accepts each of them as it does after a single run. On a
+//!    failure nothing is recorded and every member runs alone, in queue order.
+//!
+//! A train forms only at the moment a run's turn comes after a wait in line; a
+//! run that can start at once never waits for company. Every member keeps its
+//! check-run claim from the moment it queued until its notice, so the merge gate
+//! refuses meanwhile. Remote workers never join: their checkout is on the node.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+
+use tokio::sync::oneshot;
+
+use crate::mnemo2::phase3;
+
+use super::check_run::{
+    run_all, short, skip_reasons, worker_changes, CheckCtx, CheckRunGuard, MachineTicket,
+    RunReport,
+};
+use super::now_key;
+use super::pump::save_workers;
+use super::record::{WorkerCheck, WorkerStatus};
+use super::review::CheckRecorder;
+use super::spawn::load_check_paths;
+
+/// The train checkout's folder under `.worktrees`. Never a `pool-<n>` name, so
+/// the pool bookkeeping never counts, reuses or trims it.
+const TRAIN_DIR: &str = "check-train";
+
+/// The identity the train's merge commits carry, so no git identity is needed.
+const TRAIN_NAME: &str = "Mnemo train";
+const TRAIN_EMAIL: &str = "train@mnemo.invalid";
+
+/// Why a worker whose merge into the train conflicts left it.
+pub(super) const CONFLICTS: &str = "conflicts with the train";
+
+/// The one reused train checkout: `<workspace>/.worktrees/check-train`.
+pub(super) fn train_checkout(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".worktrees").join(TRAIN_DIR)
+}
+
+/// One train: the lead tip it started from, the merge commit it checked, the
+/// members merged into it (worker id, tip) and the workers that left it
+/// (worker id, reason), each in queue order.
+pub(super) struct MergeTrain {
+    lead_tip: String,
+    train_tip: String,
+    members: Vec<(String /* worker id */, String /* tip */)>,
+    skipped: Vec<(String, String /* reason */)>,
+}
+
+impl MergeTrain {
+    fn member_ids(&self) -> Vec<&str> {
+        self.members.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    /// The members other than `worker_id`, in queue order.
+    fn others(&self, worker_id: &str) -> String {
+        self.member_ids()
+            .into_iter()
+            .filter(|id| *id != worker_id)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The check detail each member's passed command carries.
+    fn detail(&self, worker_id: &str) -> String {
+        format!(
+            "passed on merge train {} with {}",
+            short(&self.train_tip),
+            self.others(worker_id)
+        )
+    }
+}
+
+/// One local run waiting for its missing checks: what a single run needs, and
+/// the claim that keeps the worker's merge refused.
+pub(super) struct Seat {
+    pub(super) worker_id: String,
+    pub(super) worktree: PathBuf,
+    pub(super) tip: String,
+    pub(super) commands: Vec<String>,
+    pub(super) guard: CheckRunGuard,
+}
+
+/// A seat in the line, with the sender whose drop tells its run that a train
+/// took it (or that it left the line).
+struct Waiting {
+    seat: Seat,
+    _leave: oneshot::Sender<()>,
+}
+
+/// The seats of the runs that may still join a train, in the line's order.
+#[derive(Clone, Default)]
+pub(super) struct TrainSeats {
+    seats: Arc<StdMutex<Vec<Waiting>>>,
+}
+
+impl fmt::Debug for TrainSeats {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<String> = self.lock().iter().map(|w| w.seat.worker_id.clone()).collect();
+        formatter.debug_struct("TrainSeats").field("seats", &ids).finish()
+    }
+}
+
+impl TrainSeats {
+    fn lock(&self) -> MutexGuard<'_, Vec<Waiting>> {
+        self.seats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Seat `seat`'s run. Called right after its place in the machine's line is
+    /// taken, so the seats keep the line's order.
+    pub(super) fn sit(&self, seat: Seat) -> SeatHandle {
+        let (leave, left) = oneshot::channel();
+        let handle = SeatHandle {
+            seats: self.clone(),
+            worker_id: seat.worker_id.clone(),
+            tip: seat.tip.clone(),
+            commands: seat.commands.clone(),
+            left,
+        };
+        self.lock().push(Waiting {
+            seat,
+            _leave: leave,
+        });
+        handle
+    }
+
+    /// Take `worker_id`'s seat out of the line; its run sees it left.
+    fn take(&self, worker_id: &str) -> Option<Seat> {
+        let mut seats = self.lock();
+        let index = seats.iter().position(|w| w.seat.worker_id == worker_id)?;
+        Some(seats.remove(index).seat)
+    }
+
+    /// The waiting seats (worker id, tip, commands), in line order.
+    fn waiting(&self) -> Vec<(String, String, Vec<String>)> {
+        self.lock()
+            .iter()
+            .map(|w| (w.seat.worker_id.clone(), w.seat.tip.clone(), w.seat.commands.clone()))
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// The seated worker ids, in line order. Tests only.
+    #[cfg(test)]
+    pub(super) fn waiting_for_test(&self) -> Vec<String> {
+        self.waiting().into_iter().map(|(id, _, _)| id).collect()
+    }
+}
+
+/// The seated run's handle on its seat. Dropping it (the run ended, panicked or
+/// was cancelled) gives the seat up, and with it the worker's claim.
+pub(super) struct SeatHandle {
+    seats: TrainSeats,
+    worker_id: String,
+    tip: String,
+    commands: Vec<String>,
+    left: oneshot::Receiver<()>,
+}
+
+impl SeatHandle {
+    /// Take the seat back to run it: `None` when a train took it meanwhile.
+    fn take_back(&self) -> Option<Seat> {
+        self.seats.take(&self.worker_id)
+    }
+}
+
+impl Drop for SeatHandle {
+    fn drop(&mut self) {
+        drop(self.seats.take(&self.worker_id));
+    }
+}
+
+/// Run git in the train checkout with the train's fixed author and committer.
+async fn train_git(checkout: &Path, args: &[&str]) -> Result<Output, String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(args)
+        .current_dir(checkout)
+        .env("GIT_AUTHOR_NAME", TRAIN_NAME)
+        .env("GIT_AUTHOR_EMAIL", TRAIN_EMAIL)
+        .env("GIT_COMMITTER_NAME", TRAIN_NAME)
+        .env("GIT_COMMITTER_EMAIL", TRAIN_EMAIL);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .output()
+        .await
+        .map_err(|err| format!("could not run git in {}: {err}", checkout.display()))
+}
+
+/// [`train_git`], failing on a non-zero exit.
+async fn train_git_ok(checkout: &Path, args: &[&str]) -> Result<(), String> {
+    let output = train_git(checkout, args).await?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(phase3::git_error(args, &output))
+    }
+}
+
+/// Put the train checkout on `lead_tip`: create it detached when it is missing,
+/// otherwise force it there and clean everything but `target/`, which stays
+/// warm between trains.
+async fn prepare_checkout(workspace_root: &Path, lead_tip: &str) -> Result<PathBuf, String> {
+    let checkout = train_checkout(workspace_root);
+    if checkout.join(".git").exists() {
+        train_git_ok(&checkout, &["checkout", "--detach", "--force", lead_tip]).await?;
+        train_git_ok(&checkout, &["clean", "-fdx", "-e", "target/"]).await?;
+    } else {
+        let path = checkout.to_string_lossy().into_owned();
+        train_git_ok(
+            workspace_root,
+            &["worktree", "add", "--detach", &path, lead_tip],
+        )
+        .await?;
+    }
+    Ok(checkout)
+}
+
+/// Merge `tip` into the train checkout. A merge that fails is aborted; the
+/// error is the reason the worker leaves the train.
+async fn merge_into(checkout: &Path, tip: &str) -> Result<(), String> {
+    let output = train_git(checkout, &["merge", "--no-ff", "--no-edit", tip])
+        .await
+        .map_err(|error| format!("could not be merged into it: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if train_git_ok(checkout, &["merge", "--abort"]).await.is_err() {
+        // No merge in progress to abort, or a broken one: put the tree back on
+        // the train's last commit either way.
+        let _ = train_git(checkout, &["reset", "--hard", "-q", "HEAD"]).await;
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.contains("CONFLICT") {
+        Err(CONFLICTS.to_string())
+    } else {
+        Err(format!(
+            "could not be merged into it: {}",
+            phase3::git_error(&["merge", "--no-ff", "--no-edit", tip], &output)
+        ))
+    }
+}
+
+impl CheckCtx {
+    /// The background run of a worker's missing checks: like
+    /// [`CheckCtx::run_worker`], but while it waits in line a train may take its
+    /// seat, and when its own turn comes after a wait it may lead a train.
+    pub(super) async fn run_seated(&self, mut seat: SeatHandle, mut ticket: MachineTicket) {
+        #[cfg(test)]
+        if self.inject_panic {
+            panic!("injected check run panic");
+        }
+        // A run that skips every command never waits, so it never joins.
+        if self.skips_everything(&seat.tip, &seat.commands).await {
+            if let Some(own) = seat.take_back() {
+                self.run_worker_turn(own, &mut Some(ticket), true).await;
+            }
+            return;
+        }
+        let left = tokio::select! {
+            biased;
+            _ = &mut seat.left => true,
+            _ = ticket.wait(&self.config_dir) => false,
+        };
+        // A train took the seat (its run owns the claim now) or the worker
+        // left the line: this run's place in line goes with the ticket.
+        if left {
+            return;
+        }
+        let Some(own) = seat.take_back() else {
+            return;
+        };
+        // A train forms only at the moment the machine frees for a run that
+        // waited, and only with company: otherwise this is a single run.
+        if !ticket.waited_in_line() || self.check_runs.train.is_empty() {
+            self.run_worker_turn(own, &mut Some(ticket), true).await;
+            return;
+        }
+        self.run_train(own, ticket).await;
+    }
+
+    /// Whether every command would be skipped for `tip` (a documentation-only
+    /// change, or `[paths]` matching nothing): such a run never waits in line.
+    async fn skips_everything(&self, tip: &str, commands: &[String]) -> bool {
+        let paths = load_check_paths(&self.workspace_root);
+        let changes = worker_changes(&self.workspace_root, tip).await;
+        skip_reasons(commands, &paths, changes.as_deref())
+            .iter()
+            .all(Option::is_some)
+    }
+
+    /// Lead a train from `head` and the seats waiting behind it, under `head`'s
+    /// machine turn, then run alone whoever must, in queue order.
+    async fn run_train(&self, head: Seat, mut ticket: MachineTicket) {
+        // The wait belongs to no single notice of a train.
+        ticket.forget_wait();
+        let ticket = Some(ticket);
+        let mut queue = vec![head];
+        for (worker_id, tip, commands) in self.check_runs.train.waiting() {
+            if self.skips_everything(&tip, &commands).await {
+                continue;
+            }
+            if let Some(seat) = self.check_runs.train.take(&worker_id) {
+                queue.push(seat);
+            }
+        }
+        if queue.len() < 2 {
+            self.run_singles(queue, ticket).await;
+            return;
+        }
+        let prepared = match phase3::tip(&self.workspace_root).await {
+            Ok(lead_tip) => prepare_checkout(&self.workspace_root, &lead_tip)
+                .await
+                .map(|checkout| (lead_tip, checkout)),
+            Err(error) => Err(error),
+        };
+        let (lead_tip, checkout) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!("team: the merge train checkout could not be prepared: {error}");
+                self.run_singles(queue, ticket).await;
+                return;
+            }
+        };
+        let mut train = MergeTrain {
+            lead_tip,
+            train_tip: String::new(),
+            members: Vec::new(),
+            skipped: Vec::new(),
+        };
+        // Queue order, with whether each seat made it into the train.
+        let mut seats: Vec<(Seat, bool)> = Vec::new();
+        for seat in queue {
+            // The tip is read again right before the merge: the worker may
+            // have committed while it waited.
+            if let Some(reason) = self.changed_reason(&seat).await {
+                self.leave_line(seat, &reason);
+                continue;
+            }
+            match merge_into(&checkout, &seat.tip).await {
+                Ok(()) => {
+                    train.members.push((seat.worker_id.clone(), seat.tip.clone()));
+                    seats.push((seat, true));
+                }
+                Err(reason) => {
+                    train.skipped.push((seat.worker_id.clone(), reason));
+                    seats.push((seat, false));
+                }
+            }
+        }
+        // A train of one is just a normal single run.
+        if train.members.len() < 2 {
+            self.run_singles(seats.into_iter().map(|(seat, _)| seat).collect(), ticket)
+                .await;
+            return;
+        }
+        train.train_tip = match phase3::tip(&checkout).await {
+            Ok(tip) => tip,
+            Err(error) => {
+                eprintln!("team: the merge train tip could not be read: {error}");
+                self.run_singles(seats.into_iter().map(|(seat, _)| seat).collect(), ticket)
+                    .await;
+                return;
+            }
+        };
+        for (worker_id, reason) in &train.skipped {
+            self.notice(
+                format!("checks:{worker_id}:train:{}", now_key()),
+                format!(
+                    "worker_id={worker_id}\n{worker_id} left merge train {} ({}) because it {reason}; its own check run follows.",
+                    short(&train.train_tip),
+                    train.member_ids().join(", ")
+                ),
+            );
+        }
+        // Every command, strictly: no [paths] skips, no flake rerun, and never
+        // the lead checkout's forgiving rule.
+        let commands = seats[0].0.commands.clone();
+        let outcome = run_all(&checkout, &commands, &self.config_dir, false).await;
+        match outcome {
+            Ok(report) if report.all_passed() => {
+                let mut alone = Vec::new();
+                for (seat, member) in seats {
+                    if member {
+                        self.record_member(&train, &report, seat).await;
+                    } else {
+                        alone.push(seat);
+                    }
+                }
+                self.run_singles(alone, ticket).await;
+            }
+            failed => {
+                let what = match &failed {
+                    Ok(report) => failed_commands(report),
+                    Err(error) => format!("to run: {error}"),
+                };
+                let blocks = match &failed {
+                    Ok(report) => report
+                        .outcomes
+                        .iter()
+                        .filter(|outcome| !outcome.passed)
+                        .map(|outcome| format!("\n{}", outcome.notice_block()))
+                        .collect::<String>(),
+                    Err(_) => String::new(),
+                };
+                for (worker_id, _) in &train.members {
+                    self.notice(
+                        format!("checks:{worker_id}:train:{}", now_key()),
+                        format!(
+                            "worker_id={worker_id}\nMerge train {} ({}) failed {what}; nothing was recorded on {worker_id}. Its own check run follows.{blocks}",
+                            short(&train.train_tip),
+                            train.member_ids().join(", ")
+                        ),
+                    );
+                }
+                // No bisection: every worker runs alone, in queue order.
+                self.run_singles(seats.into_iter().map(|(seat, _)| seat).collect(), ticket)
+                    .await;
+            }
+        }
+    }
+
+    /// Run each seat alone, in order, under the train's machine turn; the last
+    /// one gives the turn up.
+    async fn run_singles(&self, seats: Vec<Seat>, mut ticket: Option<MachineTicket>) {
+        let last = seats.len();
+        for (index, seat) in seats.into_iter().enumerate() {
+            self.run_worker_turn(seat, &mut ticket, index + 1 == last).await;
+        }
+    }
+
+    /// Why a queued worker may no longer join a train, `None` when it may: it
+    /// must still be a local, reviewed, idle worker with no open finding and a
+    /// clean checkout on the tip it queued with.
+    async fn changed_reason(&self, seat: &Seat) -> Option<String> {
+        let record = {
+            let records = self.records.lock().await;
+            records.iter().find(|worker| worker.id == seat.worker_id).cloned()
+        };
+        let Some(record) = record else {
+            return Some("it is no longer on the team".to_string());
+        };
+        if record.remote.is_some() {
+            return Some("its checkout is on a remote host".to_string());
+        }
+        if matches!(
+            record.status,
+            WorkerStatus::Merging
+                | WorkerStatus::Merged
+                | WorkerStatus::Cancelled
+                | WorkerStatus::Stopped
+                | WorkerStatus::Failed
+        ) {
+            return Some(format!("it is {:?}", record.status));
+        }
+        if record.findings.iter().any(|finding| finding.status == "open") {
+            return Some("it has an open finding".to_string());
+        }
+        if record.review.as_ref().map(|review| review.tip.as_str()) != Some(seat.tip.as_str()) {
+            return Some("its review is not at the tip it queued with".to_string());
+        }
+        let busy = self
+            .live
+            .lock()
+            .await
+            .get(&seat.worker_id)
+            .is_some_and(|live| live.busy.load(Ordering::SeqCst));
+        if busy {
+            return Some("it is busy".to_string());
+        }
+        if phase3::require_clean(&seat.worktree, "worker").await.is_err() {
+            return Some("its checkout has uncommitted changes".to_string());
+        }
+        match phase3::tip(&seat.worktree).await {
+            Ok(now) if now == seat.tip => None,
+            Ok(now) => Some(format!(
+                "its tip moved from {} to {}",
+                short(&seat.tip),
+                short(&now)
+            )),
+            Err(error) => Some(format!("its tip cannot be read: {error}")),
+        }
+    }
+
+    /// A worker that changed while it waited leaves the line: its claim goes,
+    /// nothing runs, and its next review starts its checks again.
+    fn leave_line(&self, seat: Seat, reason: &str) {
+        let worker_id = seat.worker_id.clone();
+        drop(seat);
+        self.notice(
+            format!("checks:{worker_id}:train:{}", now_key()),
+            format!(
+                "worker_id={worker_id}\n{worker_id} changed while it waited for the machine's check run ({reason}), so it left the line before its merge train. Nothing was run or recorded; review it again or run team_run_checks to check it."
+            ),
+        );
+    }
+
+    /// Record a passed train on one member's own tip and tell the lead.
+    async fn record_member(&self, train: &MergeTrain, report: &RunReport, seat: Seat) {
+        let Seat {
+            worker_id,
+            worktree,
+            tip,
+            guard,
+            ..
+        } = seat;
+        let header = format!("worker_id={worker_id}");
+        let now = phase3::tip(&worktree).await.unwrap_or_default();
+        let text = if now != tip {
+            format!(
+                "{header}\nMerge train {} passed, but {worker_id}'s tip moved from {} to {} while it ran, so nothing was recorded. Run team_run_checks again.",
+                short(&train.train_tip),
+                short(&tip),
+                short(&now)
+            )
+        } else {
+            let recorder =
+                CheckRecorder::new(&self.records, &self.usage, &self.save_lock, &self.persistence);
+            let mut problem = None;
+            for outcome in &report.outcomes {
+                let check = WorkerCheck {
+                    name: outcome.command.clone(),
+                    status: "passed".to_string(),
+                    detail: Some(train.detail(&worker_id)),
+                    tip: tip.clone(),
+                };
+                if let Err(error) = recorder.record_at_tip(&worker_id, check).await {
+                    problem = Some(error);
+                    break;
+                }
+            }
+            if problem.is_none() {
+                problem = save_workers(&self.records, &self.usage, &self.save_lock, &self.persistence)
+                    .await
+                    .err();
+            }
+            let next = match problem {
+                Some(error) => format!("The results could not be recorded: {error}"),
+                None => format!(
+                    "Merging {} in this queue order onto the lead tip {} matches what was checked.\nMerge it with team_merge.",
+                    train.member_ids().join(", then "),
+                    short(&train.lead_tip)
+                ),
+            };
+            Self::notice_text(
+                Some(&header),
+                &format!(
+                    "Mnemo ran the checks for {worker_id} at {} on merge train {} with {}",
+                    short(&tip),
+                    short(&train.train_tip),
+                    train.others(&worker_id)
+                ),
+                report,
+                &next,
+            )
+        };
+        // The claim goes before the notice, so the lead's merge is not refused.
+        drop(guard);
+        self.notice(format!("checks:{worker_id}:{}", now_key()), text);
+    }
+}
+
+/// The failed commands of a train report, for its notice.
+fn failed_commands(report: &RunReport) -> String {
+    let failed: Vec<String> = report
+        .outcomes
+        .iter()
+        .filter(|outcome| !outcome.passed)
+        .map(|outcome| format!("`{}`", outcome.command))
+        .collect();
+    if failed.is_empty() {
+        "(a command returned no result)".to_string()
+    } else {
+        failed.join(", ")
+    }
+}

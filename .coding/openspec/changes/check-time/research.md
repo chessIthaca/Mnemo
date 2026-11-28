@@ -224,6 +224,26 @@ per test, libtest runs N threads in one process) and any test that needs the
 libtest-in-process model (`#[should_panic]` is fine; process-global state and
 `--test-threads=1`-style tests are the risk). **Table to fill.**
 
+Viability checks already done (no build needed):
+
+- **No suite-wide serialization.** `serial_test` is not a dependency and no
+  `#[serial]` attribute exists anywhere in the workspace, so nothing depends on
+  libtest's single-process model to keep tests apart.
+- **Process-global in-memory caches exist and will go cold per test** under
+  nextest: `src/config/mod.rs:545` (`LAST_WRITTEN`), `src/host/models_host.rs:577`
+  (`REGISTRY`), `src-tauri/src/mnemo2/team/agent_log.rs:46` and
+  `claude_node.rs:293` (path-keyed caches). Per-test they get a fresh process
+  (slightly colder, no cross-test lock contention); the JUnit run will show
+  whether that moves any test materially.
+- **Loopback binds use port 0** at every `TcpListener::bind` site checked (e.g.
+  `src/host/laya.rs:1012`, `src/host/models_host.rs:245`, `src/headless/session.rs:1732`),
+  so parallel binaries cannot collide on a port. The one fixed host name
+  (`MANAGED_HOST`) binds an ephemeral port.
+- **Fixed on-disk paths** remain the risk to watch: nextest runs binaries
+  concurrently, so any test writing a non-unique path under `target/` could
+  collide in a way it cannot today (cargo runs binaries one at a time). Any such
+  test shows up as a failure in the nextest run, never as a silent pass.
+
 ## (d) Frontend and clippy, warm
 
 After `npm ci --no-audit --no-fund` (root) and `target/mnemo2-dist` exist in this
@@ -243,33 +263,45 @@ real-time sleeps ≥ 0.5 s in test context, 35 `start_paused` tests (virtual clo
 cost ≈ 0), 42 loopback `TcpListener::bind` sites, 56 `Command::new("git")` sites
 (many in helpers that build a throwaway repo per test).
 
-### Class A — real wall-clock waits that must elapse
+### Class A — real waits the test actually pays
 
-| Site | What it waits for |
-| --- | --- |
-| `src-tauri/src/mnemo2/team/proof.rs:3391` (5 s) | a timed-out proof's leaked child must not write its marker; child sleeps 3 s, so the test needs a real ≥3 s window |
-| `src-tauri/src/mnemo2/team/proof.rs:3230`, `:3325` (4 s each) | a slow git seam (`sleep 3` / `sleep 3` in the script) finishing after the proof was dropped |
-| `src-tauri/src/mnemo2/team/proof.rs:3451` (1.5 s) | a machine slot held by a helper thread so the proof must wait |
-| `src-tauri/src/mnemo2/runtime/tests.rs:206` (5 s) | runtime worker test with a real wait |
-| `src-tauri/src/mnemo2/team/tests.rs:9031` (4 s), `:18248` (2.5 s) | team tests with real (non-virtual) waits |
-| `src/remote/node.rs:2415` (4 s), `:2955` (2 s) | remote node dial/retry waits |
-| `src/agent/step_verify.rs:466` (4 s) | step verification wait |
-| `src/codegraph/mod.rs:3857` (3 s), `:4026` (0.6 s) | code graph watcher/debounce |
-| `src/host/machine_slots.rs:602` (1.5 s), `:665` (1.2 s) | heavy-slot contention |
-| `src/host/models_host.rs:1634` (1.8 s) | models-host lease/idle exit |
-| `src/host/memory_watcher.rs:621` (0.6 s), `src/host/config_watcher.rs:315` (0.6 s) | file-watcher debounce (real 600 ms) |
-| `src/browser/mod.rs:1864` (1.5 s), `:1935` (1 s) | browser/pane waits |
-| `src/safety_rules.rs:829` (1.1 s), `src/mcp/mod.rs:896` (1.1 s), `src/thread_util.rs:168` (0.5 s), `src/host/laya.rs:1861` (0.5 s), `src/host/embed_download.rs:409` (0.5 s) | debounce/readiness waits |
+Function names and attributes verified in the source; `start_paused` tests are
+**not** in this table.
 
-### Class B — stub "holds" that cost nothing in a passing run (keep)
+| Site | Test | What it waits for |
+| --- | --- | --- |
+| `src-tauri/src/mnemo2/team/proof.rs:3391` (5 s) | `timed_out_proof_kills_child_tree` (`#[tokio::test]`) | a timed-out proof's leaked child must not write its marker; the child sleeps 3 s, so the test needs a real ≥3 s window |
+| `src-tauri/src/mnemo2/team/proof.rs:3230` (4 s) | `dropped_proof_mid_apply_restores_the_checkout` | seam script sleeps 3 s, then the dropped proof must have restored the checkout |
+| `src-tauri/src/mnemo2/team/proof.rs:3325` (4 s) | `dropped_proof_mid_restore_leaves_the_checkout_clean` | same seam, restore side |
+| `src-tauri/src/mnemo2/team/proof.rs:3451` (1.5 s) | `a_proof_takes_its_slot_in_the_runtime_config_dir` | a helper thread holds the machine slot so the proof must wait |
+| `src/agent/step_verify.rs:466` (4 s) | `timeout_kills_the_child_before_it_can_finish` | the timeout is the subject — keep |
+| `src/remote/node.rs:2415` (4 s) | `outage_beyond_budget_fails_turn_boundedly` | the retry budget is the subject — keep or shorten the budget |
+| `src/remote/node.rs:2955` (2 s) | `instant_link_death_redials_with_backoff` | backoff timing |
+| `src-tauri/src/mnemo2/team/tests.rs:18248` (2.5 s) | `queued_runs_start_in_arrival_order` (`multi_thread`) | the second check run must observe the queue |
+| `src/host/models_host.rs:1634` (1.8 s) | `host_stays_up_while_an_instance_holds_a_live_lease` | idle exit versus a live lease |
+| `src/host/machine_slots.rs:602` (1.5 s), `:665` (1.2 s) | `slot_crash_child`, `acquire_waits_for_the_held_slot` | slot contention |
+| `src/codegraph/mod.rs:3857` (3 s), `:4026` (0.6 s) | `cached_answers_promptly_while_a_build_is_in_progress` … | a fake in-progress build |
+| `src/host/memory_watcher.rs:621`, `src/host/config_watcher.rs:315` (0.6 s each) | watcher tests | the debounce is the subject |
+| `src/browser/mod.rs:1935` (1 s) | `profile_removal_retries_until_a_lock_is_released` | lock-release retry |
+| `src/safety_rules.rs:829` (1.1 s), `src/mcp/mod.rs:896` (1.1 s), `src/remote/link.rs:2491` (1 s) | `reload_picks_up_external_edits`, `idle_timeout_expires_stale_connections_lazily`, `stream_item_gap_fails_stream` | debounce / idle timeout / stream gap |
 
-- `src/provider/openai/tests.rs:5519` — 300 s hold in a server that never closes;
-  the comment says it is "a hold, not an assertion": the client's own short read
-  timeout ends the test. **Not** a 300 s cost.
-- `src/memory/classifier.rs:754` — 30 s hanging stub; the test's own timeout is
-  shorter.
-- `src/agent/tests.rs:1108` — 11 s sleep inside `#[tokio::test(start_paused = true)]`
-  → virtual, instant.
+`src/browser/mod.rs:1864` (`watchdog_probe_does_not_reap_healthy_browser`, 1.5 s)
+is `#[ignore]`d (it spawns headless Chromium), so it costs nothing in a normal run.
+
+### Class B — holds and virtual clock (cost ≈ 0; do not "fix")
+
+- `src/provider/openai/tests.rs:5519` (300 s) and `:4370` (30 s) — sleeps inside a
+  stub server's `start()`; the comment says "a hold, not an assertion": the
+  client's own short timeout ends the test. **Not** a 300 s cost.
+- `src/memory/classifier.rs:754` (`start_hanging`, 30 s) — hanging stub; the
+  test's own timeout is shorter.
+- `src/agent/tests.rs:1108` (`complete`, 11 s) — inside
+  `#[tokio::test(start_paused = true)]` → virtual, instant.
+- `src-tauri/src/mnemo2/team/tests.rs:9031` (4 s) —
+  `explicit_choice_dispatch_never_waits_for_the_classification` is `start_paused`
+  → virtual. (An earlier draft listed it as a real wait; it is not.)
+- `src-tauri/src/mnemo2/runtime/tests.rs:206` (`complete`, 5 s) — hold inside a
+  fake provider; whether any test waits it out is for the JUnit ranking to show.
 
 Caveat: a hold only stays free while the test ends before the hold does; a test
 that *asserts* on the timeout pays it in full (see Class A).
@@ -283,12 +315,11 @@ that *asserts* on the timeout pays it in full (see Class A).
   Each is several `git` child processes (init/add/commit/rev-parse ≈ 30–100 ms
   each on Windows).
 - Shell/PowerShell scripts spawned by proof tests (`proof.rs` `run_shell` seams).
-- Real Mnemo binaries spawned by tests (observed running during a check run):
-  `mnemo2`, `mnemo2-mcp`, `mnemo-models` — the models host is a long-lived
-  loopback server, and `mnemo-models` alone accumulated thousands of CPU-seconds
-  across the run.
-- `node_e2e` (7 tests) spawns a real `mnemo2-node` against a loopback hub — 2 s
-  measured, stays in the normal suite deliberately.
+- Real Mnemo binaries are spawned only by the e2e tests (`CARGO_BIN_EXE_` at
+  `mcp_cli_e2e.rs:190`, `node_e2e.rs:400`, `remote_agent_e2e.rs:251`,
+  `remote_team_e2e.rs:388`); of those only `node_e2e` (7 tests, real
+  `mnemo2-node` against a loopback hub, 2 s measured) stays in the normal suite.
+  Everything else in the normal run talks to in-process stubs or loopback stubs.
 - Loopback HTTP stubs (42 binds): each test binds, serves, and waits for the
   client; usually fast, but they are the tests that flake/take longer under load.
 
@@ -326,6 +357,12 @@ that *asserts* on the timeout pays it in full (see Class A).
   compare *totals*, not single binaries.
 - Timings under load are not comparable; each measured run is labelled with the
   load snapshot.
+- **The machine is never at zero load.** The live Mnemo app runs here
+  (`mnemo2.exe --hidden --project D:\Mnemo`, started 18:44 the day before, 2989
+  CPU-s; its `mnemo-models.exe` models host 4362 CPU-s; three `mnemo2-mcp`
+  servers), i.e. ≈0.2 of a core continuously plus whatever indexing it does.
+  "Quiet" in this note means *no other check run and no worker build*, not zero
+  CPU — and all production timings above already include that background load.
 - Windows process spawn is expensive (git/PowerShell/node), so per-test times on
   this machine are not portable to CI's Linux runners.
 - `sccache` wraps `rustc` (`RUSTC_WRAPPER`) for spawned commands; the cold-build

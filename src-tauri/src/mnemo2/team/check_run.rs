@@ -17,7 +17,7 @@
 //! checks and one notice. The run happens on a spawned task and the tool
 //! returns at once, like the proofs ([`super::proving`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -29,7 +29,7 @@ use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
 use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, watch, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use mnemo::app::backlog::BacklogStatus;
 
@@ -74,7 +74,10 @@ const NO_CHECKS: &str = "no checks configured: add commands to .coding/checks.to
 /// ([`MachineTicket`]).
 #[derive(Clone, Debug)]
 pub(super) struct CheckRuns {
-    ids: Arc<StdMutex<HashSet<String>>>,
+    ids: Arc<StdMutex<HashMap<String, ClaimState>>>,
+    /// Bumped on every [`CheckRuns::cancel`], so a run racing its work against
+    /// [`CheckRuns::cancelled_any`] wakes and reads its claim's flag.
+    cancels: Arc<watch::Sender<u64>>,
     /// One permit: the local check run that may run its commands. Tokio hands
     /// permits out in request order, which is the arrival order because each
     /// request registers before its run is spawned ([`CheckRuns::enqueue`]).
@@ -94,6 +97,7 @@ impl Default for CheckRuns {
     fn default() -> Self {
         Self {
             ids: Arc::default(),
+            cancels: Arc::new(watch::channel(0).0),
             machine: Arc::new(Semaphore::new(1)),
             queued: Arc::default(),
             train: TrainSeats::default(),
@@ -152,7 +156,93 @@ impl CheckRuns {
         self.ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
+            .contains_key(key)
+    }
+
+    /// The refusal for a worker whose run is in progress: `running` once its
+    /// commands have their turn, `queued behind N` while it waits in line.
+    pub(super) fn busy_error(&self, worker_id: &str) -> String {
+        let running = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(worker_id)
+            .is_none_or(|state| state.running);
+        let position = self
+            .queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .position(|key| key == worker_id);
+        match position {
+            Some(ahead) if !running => queued_error(worker_id, ahead),
+            _ => check_run_error(worker_id),
+        }
+    }
+
+    /// Mark `key`'s run as running: its turn on the machine came (or a merge
+    /// train took it), so a stop cancels it rather than dropping it from line.
+    pub(super) fn mark_running(&self, key: &str) {
+        if let Some(state) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            state.running = true;
+        }
+    }
+
+    /// Whether `key`'s run was cancelled ([`CheckRuns::cancel`]).
+    pub(super) fn is_cancelled(&self, key: &str) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|state| state.cancelled)
+    }
+
+    /// Resolve once any of `keys`' runs is cancelled; never otherwise. A run
+    /// races its work against this, so a cancel drops the work (and with it a
+    /// running command's process tree) at its next await.
+    pub(super) async fn cancelled_any(&self, keys: &[String]) {
+        // Subscribe before reading the flags, so a cancel between the read
+        // and the wait still wakes this.
+        let mut bumps = self.cancels.subscribe();
+        loop {
+            if keys.iter().any(|key| self.is_cancelled(key)) {
+                return;
+            }
+            if bumps.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Drop `worker_id`'s check run (plan f8088ffd step 25). A seat still
+    /// waiting for a merge train leaves the line at once; any other run is
+    /// flagged, and its task stops at its next await: a running command's
+    /// process tree is killed, nothing is recorded, and its place in line, the
+    /// machine's check-run lock and its claim are freed. `None` when the
+    /// worker has no run in progress.
+    pub(super) fn cancel(&self, worker_id: &str) -> Option<CheckRunDrop> {
+        // Dropped outside every lock: the seat's claim takes `ids` as it goes.
+        if let Some(seat) = self.train.take_worker(worker_id) {
+            drop(seat);
+            return Some(CheckRunDrop::Queued);
+        }
+        let dropped = {
+            let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+            let state = ids.get_mut(worker_id)?;
+            state.cancelled = true;
+            if state.running {
+                CheckRunDrop::Running
+            } else {
+                CheckRunDrop::Queued
+            }
+        };
+        self.cancels.send_modify(|bumps| *bumps = bumps.wrapping_add(1));
+        Some(dropped)
     }
 
     /// Hold a worker's run for the rest of the test. Tests only: production
@@ -162,19 +252,53 @@ impl CheckRuns {
         self.ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string())
+            .insert(key.to_string(), ClaimState::default())
+            .is_none()
     }
 
     /// Claim `key`, or `None` when its run is already in progress.
     pub(super) fn claim(&self, key: &str) -> Option<CheckRunGuard> {
         let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
-        if !ids.insert(key.to_string()) {
+        if ids.contains_key(key) {
             return None;
         }
+        ids.insert(key.to_string(), ClaimState::default());
         Some(CheckRunGuard {
             runs: self.clone(),
             key: key.to_string(),
         })
+    }
+}
+
+/// Where one claimed run stands.
+#[derive(Clone, Copy, Debug, Default)]
+struct ClaimState {
+    /// Its commands have their turn on the machine (or a merge train took it).
+    running: bool,
+    /// A stop cancelled it: it ends without recording anything.
+    cancelled: bool,
+}
+
+/// What [`CheckRuns::cancel`] did to a stopped worker's check run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckRunDrop {
+    /// The run still waited in line; it left the line without running.
+    Queued,
+    /// The run had its turn; its commands were killed.
+    Running,
+}
+
+impl CheckRunDrop {
+    /// The line a stop answer adds.
+    pub(super) fn stop_line(self) -> &'static str {
+        match self {
+            CheckRunDrop::Queued => {
+                "Mnemo dropped its queued check run; nothing ran or was recorded."
+            }
+            CheckRunDrop::Running => {
+                "Mnemo cancelled its running check run; nothing was recorded, and the next check run starts now."
+            }
+        }
     }
 }
 
@@ -255,6 +379,7 @@ impl MachineTicket {
             .acquire(|_| busy = true)
             .await;
         self.slot = Some(slot);
+        self.runs.mark_running(&self.key);
         self.in_line = in_line || busy;
         let waited = started.elapsed();
         self.waited = Some(waited);
@@ -329,6 +454,18 @@ fn check_run_heavy_slots(heavy_commands: usize) -> usize {
 /// returns while Mnemo runs its checks.
 pub(super) fn check_run_error(worker_id: &str) -> String {
     format!("Mnemo is running the checks for {worker_id}; wait for its notice.")
+}
+
+/// The refusal while `worker_id`'s run waits in line with `ahead` local runs
+/// before it (none: it waits for the machine-wide lock, which another Mnemo
+/// instance may hold).
+fn queued_error(worker_id: &str, ahead: usize) -> String {
+    let place = if ahead == 0 {
+        "waiting for the machine's check-run lock".to_string()
+    } else {
+        format!("queued behind {ahead} check run(s)")
+    };
+    format!("Mnemo has queued the checks for {worker_id}, {place}; wait for its notice.")
 }
 
 /// The refusal for a checkout with uncommitted changes: Mnemo checks only a
@@ -1258,39 +1395,26 @@ impl CheckCtx {
             commands,
             guard,
         } = seat;
-        let worker_id = worker_id.as_str();
         let header = format!("worker_id={worker_id}");
-        let mut waited = Duration::ZERO;
-        let paths = load_check_paths(&self.workspace_root);
-        let notes = path_notes(&paths);
-        let changes = worker_changes(&*self.git, &self.workspace_root, &tip).await;
-        let reasons = skip_reasons(&commands, &paths, changes.as_deref());
-        let mut outcomes = if reasons.iter().all(Option::is_some) {
-            // Nothing runs, so the skip leaves the machine's line at once.
+        // A stop cancels the run (plan f8088ffd step 25): the work below is
+        // dropped at its next await, which kills a running command's process
+        // tree, and nothing is recorded or announced.
+        let cancel_keys = [worker_id.clone()];
+        let work = self.worker_turn_work(&worker_id, &worktree, &tip, &commands, ticket, release);
+        let done = tokio::select! {
+            biased;
+            () = self.check_runs.cancelled_any(&cancel_keys) => None,
+            done = work => Some(done),
+        };
+        let worker_id = worker_id.as_str();
+        let Some((outcomes, waited)) = done.filter(|_| !self.check_runs.is_cancelled(worker_id))
+        else {
+            drop(guard);
             if release {
                 drop(ticket.take());
             }
-            Ok(skipped_report(&commands, &reasons, notes))
-        } else {
-            if let Some(ticket) = ticket.as_mut() {
-                waited = ticket.wait(&self.config_dir).await;
-            }
-            run_all(&worktree, &commands_to_run(&commands, &reasons), &self.config_dir)
-                .await
-                .map(|report| with_skipped(&commands, &reasons, report, notes))
+            return;
         };
-        // The one flake rerun (plan f8088ffd step 2): still inside this run's
-        // machine turn, and only for a command that actually ran.
-        if let Ok(report) = outcomes.as_mut() {
-            rerun_flakes(
-                &worktree,
-                &self.workspace_root,
-                worker_id,
-                &self.config_dir,
-                report,
-            )
-            .await;
-        }
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
@@ -1355,6 +1479,52 @@ impl CheckCtx {
             drop(ticket.take());
         }
         self.notice(format!("checks:{worker_id}:{}", now_key()), text);
+    }
+
+    /// The cancellable part of [`CheckCtx::run_worker_turn`]: wait for the
+    /// machine's turn, run the commands, and rerun a flake once. Returns the
+    /// report and how long the run waited for its turn.
+    async fn worker_turn_work(
+        &self,
+        worker_id: &str,
+        worktree: &Path,
+        tip: &str,
+        commands: &[String],
+        ticket: &mut Option<MachineTicket>,
+        release: bool,
+    ) -> (Result<RunReport, String>, Duration) {
+        let mut waited = Duration::ZERO;
+        let paths = load_check_paths(&self.workspace_root);
+        let notes = path_notes(&paths);
+        let changes = worker_changes(&*self.git, &self.workspace_root, tip).await;
+        let reasons = skip_reasons(commands, &paths, changes.as_deref());
+        let mut outcomes = if reasons.iter().all(Option::is_some) {
+            // Nothing runs, so the skip leaves the machine's line at once.
+            if release {
+                drop(ticket.take());
+            }
+            Ok(skipped_report(commands, &reasons, notes))
+        } else {
+            if let Some(ticket) = ticket.as_mut() {
+                waited = ticket.wait(&self.config_dir).await;
+            }
+            run_all(worktree, &commands_to_run(commands, &reasons), &self.config_dir)
+                .await
+                .map(|report| with_skipped(commands, &reasons, report, notes))
+        };
+        // The one flake rerun (plan f8088ffd step 2): still inside this run's
+        // machine turn, and only for a command that actually ran.
+        if let Ok(report) = outcomes.as_mut() {
+            rerun_flakes(
+                worktree,
+                &self.workspace_root,
+                worker_id,
+                &self.config_dir,
+                report,
+            )
+            .await;
+        }
+        (outcomes, waited)
     }
 
     /// The same run for a remote worker: the commands run in its node checkout,
@@ -1731,7 +1901,7 @@ impl TeamRuntime {
                 return Err(super::proving::proving_error(worker_id));
             }
             if self.check_runs.is_active(worker_id) {
-                return Err(check_run_error(worker_id));
+                return Err(self.check_runs.busy_error(worker_id));
             }
             if self.worker_is_busy(worker_id).await {
                 return Err(format!(
@@ -1739,7 +1909,7 @@ impl TeamRuntime {
                 ));
             }
             let Some(guard) = self.check_runs.claim(worker_id) else {
-                return Err(check_run_error(worker_id));
+                return Err(self.check_runs.busy_error(worker_id));
             };
             if let Some(remote) = worker.remote.clone() {
                 // A remote worker's checkout lives on its node: take the

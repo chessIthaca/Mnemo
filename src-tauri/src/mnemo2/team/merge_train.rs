@@ -163,6 +163,14 @@ impl TrainSeats {
         Some(seats.remove(index).seat)
     }
 
+    /// Take `worker_id`'s waiting seat out of the line (a stop drops its run);
+    /// its run sees it left.
+    pub(super) fn take_worker(&self, worker_id: &str) -> Option<Seat> {
+        let mut seats = self.lock();
+        let index = seats.iter().position(|w| w.seat.worker_id == worker_id)?;
+        Some(seats.remove(index).seat)
+    }
+
     /// The waiting seats (token, worker id, tip, commands), in line order.
     fn waiting(&self) -> Vec<(u64, String, String, Vec<String>)> {
         self.lock()
@@ -421,6 +429,10 @@ impl CheckCtx {
                 queue.push(seat);
             }
         }
+        // Every seat in the train has its turn now: a stop cancels it.
+        for seat in &queue {
+            self.check_runs.mark_running(&seat.worker_id);
+        }
         if queue.len() < 2 {
             self.run_singles(queue, ticket, &mut watch).await;
             return;
@@ -448,6 +460,11 @@ impl CheckCtx {
         // Queue order, with whether each seat made it into the train.
         let mut seats: Vec<(Seat, bool)> = Vec::new();
         for seat in queue {
+            // A stopped worker leaves without a word: its stop answered.
+            if self.check_runs.is_cancelled(&seat.worker_id) {
+                watch.done(&seat.worker_id);
+                continue;
+            }
             // The tip is read again right before the merge: the worker may
             // have committed while it waited.
             if let Some(reason) = self.changed_reason(&seat).await {
@@ -498,12 +515,26 @@ impl CheckCtx {
         if let Some(ticket) = ticket.as_mut() {
             ticket.forget_wait();
         }
-        let outcome = run_all(&checkout, &commands, &self.config_dir).await;
+        // A member's stop cancels the train's commands (plan f8088ffd step
+        // 25): the rest run alone, as after a failed train.
+        let member_ids: Vec<String> = train.members.iter().map(|(id, _)| id.clone()).collect();
+        let outcome = tokio::select! {
+            biased;
+            () = self.check_runs.cancelled_any(&member_ids) => None,
+            outcome = run_all(&checkout, &commands, &self.config_dir) => Some(outcome),
+        };
+        let Some(outcome) = outcome else {
+            self.train_stopped(&train, seats, ticket, &mut watch).await;
+            return;
+        };
         match outcome {
             Ok(report) if report.all_passed() => {
                 let mut alone = Vec::new();
                 for (seat, member) in seats {
-                    if member {
+                    if self.check_runs.is_cancelled(&seat.worker_id) {
+                        // Stopped after the train ran: nothing is recorded.
+                        watch.done(&seat.worker_id);
+                    } else if member {
                         let worker_id = seat.worker_id.clone();
                         self.record_member(&train, &report, seat).await;
                         watch.done(&worker_id);
@@ -542,6 +573,42 @@ impl CheckCtx {
                 self.run_singles(alone, ticket, &mut watch).await;
             }
         }
+    }
+
+    /// A member was stopped while the train ran: its commands were killed, so
+    /// nothing is recorded. The stopped members leave; every other worker
+    /// hears why and runs alone, in queue order.
+    async fn train_stopped(
+        &self,
+        train: &MergeTrain,
+        seats: Vec<(Seat, bool)>,
+        ticket: Option<MachineTicket>,
+        watch: &mut TrainWatch,
+    ) {
+        let stopped: Vec<&str> = train
+            .member_ids()
+            .into_iter()
+            .filter(|id| self.check_runs.is_cancelled(id))
+            .collect();
+        let mut alone = Vec::new();
+        for (seat, _) in seats {
+            if self.check_runs.is_cancelled(&seat.worker_id) {
+                watch.done(&seat.worker_id);
+                continue;
+            }
+            let worker_id = &seat.worker_id;
+            self.notice(
+                format!("checks:{worker_id}:train:{}", now_key()),
+                format!(
+                    "worker_id={worker_id}\nMerge train {} ({}) was cancelled because {} was stopped; nothing was recorded on {worker_id}. Its own check run follows.",
+                    short(&train.train_tip),
+                    train.member_ids().join(", "),
+                    stopped.join(", ")
+                ),
+            );
+            alone.push(seat);
+        }
+        self.run_singles(alone, ticket, watch).await;
     }
 
     /// Run each seat alone, in order, under the train's machine turn; the last

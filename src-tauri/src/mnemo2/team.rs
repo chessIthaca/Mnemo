@@ -1777,7 +1777,7 @@ impl TeamRuntime {
             return Err(proving::proving_error(worker_id));
         }
         if self.check_runs.is_active(worker_id) {
-            return Err(check_run::check_run_error(worker_id));
+            return Err(self.check_runs.busy_error(worker_id));
         }
         Ok(())
     }

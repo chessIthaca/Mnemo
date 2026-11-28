@@ -529,10 +529,29 @@ impl TeamRuntime {
     /// A reported audit of the stopped worker is closed with it (plan
     /// aa4903ac), and the board is told to refresh.
     pub async fn stop(&self, worker_id: &str) -> Result<WorkerRecord, String> {
+        self.stop_dropping_checks(worker_id)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    /// [`TeamRuntime::stop`], also saying what happened to the worker's check
+    /// run (plan f8088ffd step 25): a stopped worker can no longer merge, so
+    /// its queued run leaves the machine's line and its running one is
+    /// cancelled (commands killed, nothing recorded, the next run starts). A
+    /// remote worker's run is left alone: its commands run on the node.
+    pub(super) async fn stop_dropping_checks(
+        &self,
+        worker_id: &str,
+    ) -> Result<(WorkerRecord, Option<super::check_run::CheckRunDrop>), String> {
         let record = self.stop_locked(worker_id).await?;
+        let dropped = if record.remote.is_none() {
+            self.check_runs.cancel(worker_id)
+        } else {
+            None
+        };
         self.close_audits_of(worker_id, false).await;
         self.signal_board_changed();
-        Ok(record)
+        Ok((record, dropped))
     }
 
     async fn stop_locked(&self, worker_id: &str) -> Result<WorkerRecord, String> {

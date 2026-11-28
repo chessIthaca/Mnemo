@@ -1,0 +1,288 @@
+# Check time: where it goes (measurements and method)
+
+Plan `f8088ffd` (Mnemo effectiveness), step 9 — research only, no product code changes.
+
+- **Status:** in progress. The static inventory and the measurement method below are
+  done. The timed tables ((a), (c), (d)) and the per-test ranking (b) are filled in
+  once the lead has freed disk space on `D:` (see "Environment").
+- **Date:** 2026-11-28.
+- **Tip measured:** `bc378728` (`team: merge poolCache01`), checkout
+  `D:\Mnemo\.worktrees\pool-6` (branch `wt/agent-checkTim`).
+- **Machine:** Windows 11, 32 logical cores, 123.6 GB RAM. Project and every
+  checkout live on `D:`.
+
+## Environment and the build constraint
+
+`D:` held **12.64 GB free** when this step started, while a warm pool `target/` is
+**32–46 GB** (`debug/deps` 12.2 GB + `debug/incremental` 23.1 GB in the lead
+checkout). My own pool checkout (`pool-6`) was fresh — no `target/`, no
+`node_modules` — so a cold build could neither fit beside the other pools nor be
+seeded from them. I briefly junctioned `target/` to `C:`; the lead vetoed that
+(**build output must stay on the checkout's own drive**) and is freeing the
+rebuildable `debug/incremental` caches of idle pools first. **No cargo build, no
+`npm ci`, and no timed run happens before the lead's go.** Nothing is deleted
+here, `CARGO_TARGET_DIR` is never set, and all output goes under
+`target/check-time/` in this checkout.
+
+Checkout/branch/process facts at 04:08 (start of this step):
+
+| Where | State |
+| --- | --- |
+| `pool-6` (mine) | cold: no `target/`, no `node_modules` |
+| `pool-1`, `pool-2`, `pool-5` | warm targets, other workers' branches (`734aab0c`, `bd43eb79`, `96d0a7e4` — all behind my base) |
+| `pool-3` | actively building a `merge_train` test |
+| `pool-4` | running `cargo test --workspace --no-fail-fast` (a full check run) |
+| `D:\Mnemo\target` (lead checkout) | warm, idle since 23:43 |
+
+**Quiet-machine protocol** (the brief): immediately before each timed run, take a
+process snapshot —
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='cargo.exe'" | ForEach-Object { $_.CommandLine }
+```
+
+— and write it into `target/check-time/load.log` with the run label and timestamp.
+If a full `cargo test --workspace` check run was active, the timing is repeated once
+the machine is quiet; a run taken under load is kept in the note only if the repeat
+never becomes possible, and is labelled as such. `cargo test` timings are
+load-sensitive (that is the reason flakes appear under load, see the plan's context).
+
+## What a check run runs today
+
+`.coding/checks.toml` has six commands; after step 10 (`[paths]`) and step 11
+(`slow-e2e` split) the ones that still run for a typical Rust change are:
+
+1. `cargo test --workspace --no-fail-fast` — all default-feature test binaries below.
+2. `cargo clippy --workspace --all-targets`
+3. `npm test --workspace mnemo2`
+4. `npm run check --workspace mnemo2`
+5. `cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e` (only for changes matching its `[paths]` entry; always for the lead/merge train)
+6. `cargo clippy -p mnemo2-app --features slow-e2e --all-targets` (same gating)
+
+### Test binaries in `cargo test --workspace` (static count)
+
+5747 `#[test]`/`#[tokio::test]` functions across 404 Rust files (excluding
+`vendor/`, `target/`, `node_modules/`). Mapping of test modules to the binary that
+runs them:
+
+| Test binary | Where the tests live | Tests |
+| --- | --- | --- |
+| `mnemo` lib (unit) | `src/**` (193 files) | 4080 |
+| `mnemo` `boundary` | `tests/boundary.rs` | 4 |
+| `mnemo` `integration` | `tests/integration/*` (one merged binary, 9 modules) | 102 |
+| `mnemo_app` lib (unit, incl. the whole `mnemo2` module tree) | `src-tauri/src/**` (63 files) | 1322 |
+| `mnemo_app` `gating` / `webview_udf` / `wry_hard_reload_patch` / `wry_sso_patch` | `src-tauri/tests/*` | 9 |
+| `mnemo2-mcp` bin (unit) | `src-tauri/mnemo2-app/src/mnemo2_mcp.rs` + `src/mnemo2_mcp/*` | 193 |
+| `mnemo2-node` bin (unit) | `src-tauri/mnemo2-app/src/node/*` | 10 |
+| `mnemo-models` bin (unit) | `src-tauri/mnemo2-app/src/mnemo_models.rs` | 4 |
+| `mnemo2` bin (unit) | `src-tauri/mnemo2-app/src/main.rs` | 0 |
+| `node_e2e` (stays in the normal suite) | `src-tauri/mnemo2-app/tests/node_e2e.rs` | 7 |
+| doctests | `cargo test --doc` (separate from nextest) | tbd |
+
+Biggest single test modules: `src-tauri/src/mnemo2/team/tests.rs` (477),
+`src/agent/tests.rs` (253), `src/provider/openai/tests.rs` (166),
+`src/app/tool/workflow/plan.rs` (137), `src/tool/agent/file_edit.rs` (119),
+`src-tauri/src/mnemo2/runtime/tests.rs` (104). The whole `mnemo2` team/runtime/
+proof suite runs inside the single `mnemo_app` lib binary.
+
+Already-known process-level numbers (comment in `src-tauri/mnemo2-app/Cargo.toml`,
+timed 2026-11-27 quiet + warm): `remote_agent_e2e` 65 s, `remote_team_e2e` 23 s,
+`mcp_cli_e2e` 60 s, `node_e2e` 2 s. Those three gated suites alone were ~2.5 min of
+every full run before step 11 moved them out.
+
+Precedent worth reusing: `tests/integration/main.rs` documents that merging four
+integration targets into one binary cut 1.5–2 min of link time per full run —
+per-binary wall time is a real lever, not just test bodies.
+
+## (a) Per-binary wall time, build vs test
+
+Method (after the lead's go, on a quiet machine, warm `target/` in this pool —
+the cold build is paid once, separately, and reported as such):
+
+```powershell
+# build phase, once (cold), then warm no-op
+cargo test --workspace --no-run
+# test phase: capture the whole log
+cargo test --workspace --no-fail-fast
+```
+
+Per-binary time = the `test result: … finished in <s>` line that follows each
+`Running <binary>` line (and `Doc-tests <crate>` lines); parse with
+
+```
+^\s+Running (.+?)(?: \(.*\))?$      -> current binary
+^test result: .* finished in ([\d.]+)s -> its wall time
+```
+
+Build time = wall time of the `--no-run` build; test time = wall time of the run
+minus its (no-op) build. Capture into `target/check-time/a-build.log` and
+`target/check-time/a-test.log`. **Table to fill:**
+
+| Binary | Wall time | Tests | Note |
+| --- | --- | --- | --- |
+| (pending) | | | |
+
+Totals to report: cold build wall time, warm build wall time, sum of per-binary
+test time, whole-run wall time, and the same numbers for a typical worker run
+(run taken while `pool-4`'s full check run was active, if I cannot get a quiet
+repeat — labelled).
+
+## (b) The 20 slowest individual tests — nextest + JUnit
+
+Method:
+
+1. `cargo install cargo-nextest --locked`, record `cargo nextest --version`.
+2. JUnit report without touching the repo: write
+   `target/check-time/nextest.toml` (never committed, under the ignored `target/`):
+
+   ```toml
+   [profile.default.junit]
+   path = "junit.xml"
+   store-success-output = false
+   store-failure-output = true
+   ```
+
+   and run with `--config-file target/check-time/nextest.toml`.
+3. `cargo nextest run --workspace --no-fail-fast --config-file target/check-time/nextest.toml`
+   (nextest runs every test by default; it does **not** run doctests).
+4. Parse `target/check-time/junit.xml`: each `<testcase name classname time file line>`;
+   `time` is the per-test wall time. Sort desc, keep 20. `file`/`line` in the
+   report point at the test function; where the attribute is absent, resolve
+   `classname` against the module path.
+5. For each of the 20: read the test body and classify the cost (see "Static
+   slow patterns" for the classes and the sites already known), then write a
+   recommendation: **fix** (virtual clock, shorter holds, marker+poll), **move**
+   to the slow e2e command, or **keep** (needs the real wait to be meaningful).
+
+**Table to fill:** rank, test id, file:line, seconds, what makes it slow,
+recommendation.
+
+## (c) nextest vs cargo test, medians of three warm runs
+
+Only on a quiet machine (no check run active). Three runs each:
+
+| Run | Command | Wall |
+| --- | --- | --- |
+| cargo test | `cargo test --workspace --no-fail-fast` | ×3 |
+| nextest | `cargo nextest run --workspace --no-fail-fast` | ×3 |
+| doctests | `cargo test --workspace --doc` | ×3 |
+
+Comparison: median(cargo test) vs median(nextest) + median(doc). Report all six
+numbers, not only the medians, plus the process counts (nextest runs one process
+per test, libtest runs N threads in one process) and any test that needs the
+libtest-in-process model (`#[should_panic]` is fine; process-global state and
+`--test-threads=1`-style tests are the risk). **Table to fill.**
+
+## (d) Frontend and clippy, warm
+
+After `npm ci --no-audit --no-fund` (root) and `target/mnemo2-dist` exist in this
+pool: time each command once warm, three times if each run is under ~2 min:
+
+- `npm test --workspace mnemo2`
+- `npm run check --workspace mnemo2`
+- `cargo clippy --workspace --all-targets`
+- (gated) `cargo clippy -p mnemo2-app --features slow-e2e --all-targets`
+
+**Table to fill.**
+
+## Static slow patterns (candidates until the JUnit ranking lands)
+
+Rough scan of all non-vendor Rust (`#[cfg(test)]` blocks and `tests/` files): 34
+real-time sleeps ≥ 0.5 s in test context, 35 `start_paused` tests (virtual clock,
+cost ≈ 0), 42 loopback `TcpListener::bind` sites, 56 `Command::new("git")` sites
+(many in helpers that build a throwaway repo per test).
+
+### Class A — real wall-clock waits that must elapse
+
+| Site | What it waits for |
+| --- | --- |
+| `src-tauri/src/mnemo2/team/proof.rs:3391` (5 s) | a timed-out proof's leaked child must not write its marker; child sleeps 3 s, so the test needs a real ≥3 s window |
+| `src-tauri/src/mnemo2/team/proof.rs:3230`, `:3325` (4 s each) | a slow git seam (`sleep 3` / `sleep 3` in the script) finishing after the proof was dropped |
+| `src-tauri/src/mnemo2/team/proof.rs:3451` (1.5 s) | a machine slot held by a helper thread so the proof must wait |
+| `src-tauri/src/mnemo2/runtime/tests.rs:206` (5 s) | runtime worker test with a real wait |
+| `src-tauri/src/mnemo2/team/tests.rs:9031` (4 s), `:18248` (2.5 s) | team tests with real (non-virtual) waits |
+| `src/remote/node.rs:2415` (4 s), `:2955` (2 s) | remote node dial/retry waits |
+| `src/agent/step_verify.rs:466` (4 s) | step verification wait |
+| `src/codegraph/mod.rs:3857` (3 s), `:4026` (0.6 s) | code graph watcher/debounce |
+| `src/host/machine_slots.rs:602` (1.5 s), `:665` (1.2 s) | heavy-slot contention |
+| `src/host/models_host.rs:1634` (1.8 s) | models-host lease/idle exit |
+| `src/host/memory_watcher.rs:621` (0.6 s), `src/host/config_watcher.rs:315` (0.6 s) | file-watcher debounce (real 600 ms) |
+| `src/browser/mod.rs:1864` (1.5 s), `:1935` (1 s) | browser/pane waits |
+| `src/safety_rules.rs:829` (1.1 s), `src/mcp/mod.rs:896` (1.1 s), `src/thread_util.rs:168` (0.5 s), `src/host/laya.rs:1861` (0.5 s), `src/host/embed_download.rs:409` (0.5 s) | debounce/readiness waits |
+
+### Class B — stub "holds" that cost nothing in a passing run (keep)
+
+- `src/provider/openai/tests.rs:5519` — 300 s hold in a server that never closes;
+  the comment says it is "a hold, not an assertion": the client's own short read
+  timeout ends the test. **Not** a 300 s cost.
+- `src/memory/classifier.rs:754` — 30 s hanging stub; the test's own timeout is
+  shorter.
+- `src/agent/tests.rs:1108` — 11 s sleep inside `#[tokio::test(start_paused = true)]`
+  → virtual, instant.
+
+Caveat: a hold only stays free while the test ends before the hold does; a test
+that *asserts* on the timeout pays it in full (see Class A).
+
+### Class C — process spawns and real git (the "rig" cost)
+
+- Real git repos per test: `src-tauri/src/mnemo2/team/remote_testkit.rs:31`,
+  `team/tests.rs:1637,1829,16954`, `runtime/tests.rs:2391,2404,3790,3873,7195`,
+  `runtime/trace_tests.rs:24`, `team/proof.rs:621,1970`, `team/proving.rs:1743`,
+  `tests/integration/headless.rs:581`, `tests/integration/headless_kernel.rs:226`.
+  Each is several `git` child processes (init/add/commit/rev-parse ≈ 30–100 ms
+  each on Windows).
+- Shell/PowerShell scripts spawned by proof tests (`proof.rs` `run_shell` seams).
+- Real Mnemo binaries spawned by tests (observed running during a check run):
+  `mnemo2`, `mnemo2-mcp`, `mnemo-models` — the models host is a long-lived
+  loopback server, and `mnemo-models` alone accumulated thousands of CPU-seconds
+  across the run.
+- `node_e2e` (7 tests) spawns a real `mnemo2-node` against a loopback hub — 2 s
+  measured, stays in the normal suite deliberately.
+- Loopback HTTP stubs (42 binds): each test binds, serves, and waits for the
+  client; usually fast, but they are the tests that flake/take longer under load.
+
+### Class D — module-level rigs
+
+- `src-tauri/src/mnemo2/team/tests.rs` — 477 tests, most building a hub + worker
+  fixture (git repo, notices, check runs) per test.
+- `src/agent/tests.rs` — 253 tests, scripted LLM streams; sleeps are mostly
+  virtual or holds.
+- `src/provider/openai/tests.rs` — 166 tests, one loopback stub server each.
+- `mnemo_app` lib = the entire `mnemo2` tree: whatever the team/runtime suites
+  cost lands on one binary.
+
+## Initial recommendations (to be confirmed by the numbers)
+
+1. **Holds are fine; assertions on timeouts are not.** Keep class B; for class A,
+   prefer a marker + poll with a short deadline (e.g. the leaked-child test can
+   poll for the marker for ~1 s instead of sleeping 5 s, and the seam scripts can
+   sleep 300 ms). If a test's whole point is a real timeout, shorten the subject
+   (1 s stays 1 s).
+2. **Virtual clock where the wait is not the subject** — 35 tests already do it;
+   the class-A sites that only need "time passed" should join them.
+3. **Move the genuinely long, process-heavy suites** — the three gated e2e suites
+   are already out of the worker run (step 11); `node_e2e` stays. Watch `proof.rs`
+   shell-seam tests and `models_host`/`embed_download` spawn tests: candidates for
+   the slow e2e command if their totals are large.
+4. **One binary, many tests** is already used for `tests/integration`; the
+   `mnemo_app` lib is the opposite extreme — a single binary whose slowest test
+   gates the whole binary's completion.
+
+## Caveats
+
+- nextest is not a drop-in for a `cargo test` gate: no doctests, one process per
+  test, different `--test-threads` semantics, `--no-fail-fast` default. (c) must
+  compare *totals*, not single binaries.
+- Timings under load are not comparable; each measured run is labelled with the
+  load snapshot.
+- Windows process spawn is expensive (git/PowerShell/node), so per-test times on
+  this machine are not portable to CI's Linux runners.
+- `sccache` wraps `rustc` (`RUSTC_WRAPPER`) for spawned commands; the cold-build
+  number therefore already includes cache hits and understates a truly cold build.
+
+## Pending
+
+- Lead's go on disk space → cold build in this checkout (D:), then (a), (b), (d),
+  and (c) on a quiet machine.
+- Fill every "Table to fill" above, then write the follow-up step the lead needs:
+  the slowest tests with a concrete fix / move / keep decision each.

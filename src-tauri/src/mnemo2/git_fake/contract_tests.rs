@@ -1005,6 +1005,10 @@ fn merges<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
         o.status(git, root, "status after reset --merge", Untracked::All)
             .await;
         o.disk("files after reset --merge", root);
+        let reset = git.reset_merge(root).await;
+        o.kind("reset --merge without a merge", reset);
+        o.status(git, root, "status after idle reset --merge", Untracked::All)
+            .await;
 
         // --ff-only.
         must(

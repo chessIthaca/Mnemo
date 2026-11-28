@@ -1099,6 +1099,24 @@ impl FakeState {
         Ok(())
     }
 
+    /// `reset --merge`: ends a merge in progress like `merge --abort`; with
+    /// no merge in progress it succeeds as git does. The fake models that
+    /// idle case only without staged changes (git would reset them).
+    fn reset_merge(&mut self, root: &Path) -> GitResult<()> {
+        let (r, w) = self.locate(root)?;
+        let repo = &self.repos[r];
+        if repo.worktrees[w].merge_head.is_some() {
+            return self.end_merge(root, &["reset", "--merge"]);
+        }
+        if repo.worktrees[w].index != repo.head_tree(w) {
+            return Err(unsupported(
+                "reset_merge",
+                "reset --merge with staged changes and no merge in progress",
+            ));
+        }
+        Ok(())
+    }
+
     fn reset_hard(&mut self, root: &Path, rev: Option<&str>) -> GitResult<()> {
         let (r, w) = self.locate(root)?;
         let rev_text = rev.unwrap_or("HEAD");
@@ -1603,6 +1621,9 @@ impl Git for FakeGit {
         })
     }
 
+    /// Known difference: on an unborn repository (no commit yet) real
+    /// `git rev-parse --abbrev-ref HEAD` fails, while the fake returns the
+    /// unborn branch's name. No contract or current caller depends on it.
     async fn current_branch(&self, root: &Path) -> GitResult<Option<String>> {
         self.call("current_branch", root, |state| {
             let (r, w) = state.locate(root)?;
@@ -1703,9 +1724,7 @@ impl Git for FakeGit {
     }
 
     async fn reset_merge(&self, root: &Path) -> GitResult<()> {
-        self.call("reset_merge", root, |state| {
-            state.end_merge(root, &["reset", "--merge"])
-        })
+        self.call("reset_merge", root, |state| state.reset_merge(root))
     }
 
     async fn reset_hard(&self, root: &Path, rev: Option<&str>) -> GitResult<()> {
@@ -1963,6 +1982,16 @@ mod tests {
         std::fs::write(root.join("sub").join(".gitignore"), "x\n").unwrap();
         is_unsupported(git.status(&root, Untracked::All).await, "ignore");
         is_unsupported(git.stage(&root, &[]).await, "ignore");
+    }
+
+    #[tokio::test]
+    async fn idle_reset_merge_with_staged_changes_is_unsupported() {
+        let (_dir, root, fake) = seeded();
+        let git: &dyn Git = &*fake;
+        assert_eq!(git.reset_merge(&root).await, Ok(()));
+        std::fs::write(root.join("README.md"), "staged\n").unwrap();
+        git.stage(&root, &["README.md"]).await.unwrap();
+        is_unsupported(git.reset_merge(&root).await, "reset_merge");
     }
 
     #[tokio::test]

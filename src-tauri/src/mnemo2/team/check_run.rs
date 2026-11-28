@@ -419,8 +419,8 @@ fn skipped_report(
 /// HEAD and `tip` (the base the review lane uses). `None` on any git error:
 /// then nothing is skipped.
 pub(super) async fn worker_changes(git: &dyn mnemo::project::git_seam::Git, root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
-    let base = phase3::git_value(root, &["merge-base", "HEAD", tip]).await.ok()?;
-    phase3::changed_paths(git, root, base.trim(), tip).await.ok()
+    let base = git.merge_base(root, "HEAD", tip).await.ok()??;
+    phase3::changed_paths(git, root, &base, tip).await.ok()
 }
 
 /// Per command, why it is skipped for a worker whose diff is `changes`
@@ -1560,7 +1560,7 @@ impl CheckCtx {
     ) {
         let waited = ticket.wait(&self.config_dir).await;
         let snapshot =
-            super::merge_train::prepare_checkout(&self.workspace_root, LEAD_SNAPSHOT_DIR, &tip)
+            super::merge_train::prepare_checkout(&*self.git, &self.workspace_root, LEAD_SNAPSHOT_DIR, &tip)
                 .await;
         let text = match snapshot {
             Err(error) => format!(

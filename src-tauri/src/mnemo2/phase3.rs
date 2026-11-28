@@ -524,6 +524,39 @@ pub async fn git_value(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// `git <args>` through the seam's passthrough, read like [`git_value`]:
+/// trimmed stdout on success, git's error otherwise.
+pub async fn run_value(git: &dyn Git, root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git.run(root, args).await?;
+    if !output.status.success() {
+        return Err(git_error(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `git merge-base <a> <b>` through the seam, as a value: two commits with no
+/// shared history are an error, like a failed [`git_value`] call.
+pub async fn merge_base_value(git: &dyn Git, root: &Path, a: &str, b: &str) -> Result<String, String> {
+    git.merge_base(root, a, b)
+        .await?
+        .ok_or_else(|| format!("git merge-base {a} {b} failed: the commits share no history"))
+}
+
+/// `git status` entries as porcelain lines, one per entry, for messages that
+/// quote the status.
+pub fn status_text(entries: &[mnemo::project::git_seam::StatusEntry]) -> String {
+    entries
+        .iter()
+        .map(mnemo::project::git_seam::StatusEntry::line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// [`run_value`] without the output.
+pub async fn run_ok(git: &dyn Git, root: &Path, args: &[&str]) -> Result<(), String> {
+    run_value(git, root, args).await.map(|_| ())
+}
+
 /// Hash the checkout's full content tree without touching its real index.
 pub async fn content_tree(checkout: &Path) -> Result<String, String> {
     mnemo::project::git_ops::content_tree(checkout).await

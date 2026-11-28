@@ -96,16 +96,6 @@ fn truncate_for_brief(text: &str, limit: usize) -> String {
     )
 }
 
-/// `git <args>` through the seam's passthrough, read like
-/// [`phase3::git_value`]: trimmed stdout on success, git's error otherwise.
-async fn run_value(git: &dyn Git, root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = git.run(root, args).await?;
-    if !output.status.success() {
-        return Err(phase3::git_error(args, &output));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Build the audit worker's opening brief: the plan context, the lead's
 /// intent brief, and the target diff. It never includes the implementation
 /// worker's own summary, findings, or review — the reviewer starts
@@ -124,14 +114,14 @@ async fn audit_brief_text(
     let merge_base = super::review::merge_base_of_head(git, root, tip)
         .await
         .map_err(|err| format!("could not compute the audit's diff base: {err}"))?;
-    let log = run_value(git, root, &["log", "--oneline", &format!("{merge_base}..{tip}")])
+    let log = phase3::run_value(git, root, &["log", "--oneline", &format!("{merge_base}..{tip}")])
         .await
         .unwrap_or_default();
-    let stat = run_value(git, root, &["diff", "--stat", &merge_base, tip])
+    let stat = phase3::run_value(git, root, &["diff", "--stat", &merge_base, tip])
         .await
         .unwrap_or_default();
     let diff = truncate_for_brief(
-        &run_value(git, root, &["diff", &merge_base, tip])
+        &phase3::run_value(git, root, &["diff", &merge_base, tip])
             .await
             .unwrap_or_default(),
         48_000,

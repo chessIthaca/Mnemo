@@ -752,7 +752,7 @@ impl TeamRuntime {
         // the claim marker names the tip to repair it back to (finding
         // restartWhileProving). Safe before anything else runs: no proof is
         // live at open.
-        proving::repair_interrupted_proofs(&options.workspace_root, &workers).await;
+        proving::repair_interrupted_proofs(&*options.git, &options.workspace_root, &workers).await;
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (signals, _) = broadcast::channel(EVENT_BUFFER);
         let routing_log_path = options.routing_log_path.clone().unwrap_or_else(

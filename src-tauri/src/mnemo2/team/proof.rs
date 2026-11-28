@@ -45,7 +45,9 @@ use mnemo::remote::RemoteError;
 #[cfg(windows)]
 use mnemo::process_tree::KillOnCloseJob;
 
-use crate::mnemo2::phase3::{git, git_error, git_value};
+use mnemo::project::git_seam::{Clean, CliGit, Git, Untracked};
+
+use crate::mnemo2::phase3::{self, git_error};
 
 /// How long one run of the regression command may take. A workspace test build
 /// at the tip is incremental in the worker's checkout, but a cold dependency
@@ -589,22 +591,23 @@ fn tail(text: &str, limit: usize) -> String {
 /// (never `-x`, so the ignored build cache the proof relied on survives).
 /// The repair hook in [`super::proving`] runs this too, for a proof a hard
 /// kill interrupted.
-pub(super) async fn restore_checkout(checkout: &Path, tip: &str) -> Result<(), String> {
-    let reset = git(checkout, &["reset", "--hard", tip]).await?;
-    if !reset.status.success() {
-        return Err(git_error(&["reset", "--hard", tip], &reset));
-    }
-    let clean = git(checkout, &["clean", "-ffd"]).await?;
-    if !clean.status.success() {
-        return Err(git_error(&["clean", "-ffd"], &clean));
-    }
-    let head = git_value(checkout, &["rev-parse", "HEAD"]).await?;
+pub(super) async fn restore_checkout(git: &dyn Git, checkout: &Path, tip: &str) -> Result<(), String> {
+    git.reset_hard(checkout, Some(tip)).await?;
+    git.clean(
+        checkout,
+        Clean {
+            ignored: false,
+            excludes: &[],
+        },
+    )
+    .await?;
+    let head = git.head(checkout).await?;
     if head != tip {
         return Err(format!(
             "the checkout is at {head} after the restore, not at {tip}"
         ));
     }
-    let status = git_value(checkout, &["status", "--porcelain", "-uall"]).await?;
+    let status = phase3::status_text(&git.status(checkout, Untracked::All).await?);
     if !status.is_empty() {
         return Err(format!(
             "the checkout is still dirty after the restore: {}",
@@ -707,6 +710,11 @@ fn reap_slot(slot: &std::sync::Mutex<Option<tokio::process::Child>>) -> bool {
 /// guard's [`Drop`] restores the checkout synchronously, so a dropped proof
 /// never leaves a worker checkout reverse-applied. Disarmed once the caller
 /// restored and verified the checkout itself.
+///
+/// The guard runs git itself ([`Self::run_git`], [`restore_now`]) instead of
+/// through the git seam (plan 347f4f78, design 1.4): it must own each git
+/// child to kill and reap it on drop, and its drop-path restore must run
+/// synchronously, neither of which an async `Git` call can give.
 struct RestoreGuard<'a> {
     /// The checkout the proof owns.
     checkout: &'a Path,
@@ -744,7 +752,7 @@ impl<'a> RestoreGuard<'a> {
         }
     }
 
-    /// Run `git <args>` in the checkout like [`git`], but with the child
+    /// Run `git <args>` in the checkout like [`phase3::git`], but with the child
     /// registered where [`Drop`] can reach it (and `kill_on_drop` as a second
     /// net). Never blocks the runtime: the child is polled with short sleeps.
     async fn run_git(&self, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1462,7 +1470,9 @@ fn vitest_package(checkout: &Path, file: &str) -> bool {
 /// — the normal paths through [`RestoreGuard::restore`], a dropped future through
 /// the armed [`RestoreGuard`] — and a restore that cannot be verified is an
 /// `Err` the caller must surface.
+#[expect(clippy::too_many_arguments, reason = "the git seam joins the proof inputs; a request struct would only rename them")]
 pub async fn prove_regression(
+    git: &dyn Git,
     checkout: PathBuf,
     base: String,
     tip: String,
@@ -1473,13 +1483,13 @@ pub async fn prove_regression(
 ) -> Result<RedOutcome, String> {
     // 1. Preconditions: the proof owns the checkout only while it is exactly at
     //    the tip; anything else is left untouched.
-    let head = git_value(&checkout, &["rev-parse", "HEAD"]).await?;
+    let head = git.head(&checkout).await?;
     if head != tip {
         return Ok(RedOutcome::Inconclusive {
             reason: format!("the checkout is at {head}, not at the tip {tip}"),
         });
     }
-    let status = git_value(&checkout, &["status", "--porcelain", "-uall"]).await?;
+    let status = phase3::status_text(&git.status(&checkout, Untracked::All).await?);
     if !status.is_empty() {
         return Ok(RedOutcome::Inconclusive {
             reason: format!(
@@ -1524,9 +1534,9 @@ pub async fn prove_regression(
 
     // 3. Reverse only the change's source hunks. Nothing is written into the
     //    checkout before the apply, so an early return here stays clean.
-    let merge_base = git_value(&checkout, &["merge-base", &base, &tip]).await?;
+    let merge_base = phase3::merge_base_value(git, &checkout, &base, &tip).await?;
     let diff_args = ["diff", "--no-color", "--no-ext-diff", "-U0", &merge_base, &tip];
-    let diff_output = git(&checkout, &diff_args).await?;
+    let diff_output = git.run(&checkout, &diff_args).await?;
     if !diff_output.status.success() {
         return Err(git_error(&diff_args, &diff_output));
     }
@@ -1706,7 +1716,9 @@ fn safe_component(worker_id: &str) -> String {
 /// The tool works in the checkout, but on its own copy of the tree: the
 /// checkout must be exactly clean at `tip` when the run is over, or the run is
 /// an error.
+#[expect(clippy::too_many_arguments, reason = "the git seam joins the mutation inputs; a request struct would only rename them")]
 pub async fn run_mutation(
+    git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
     base: String,
@@ -1717,13 +1729,13 @@ pub async fn run_mutation(
 ) -> Result<Vec<Mutant>, String> {
     // 1. The run lasts hours: refuse a checkout that is not exactly the tip, so
     //    a stale or dirty tree is never mutated.
-    let head = git_value(&checkout, &["rev-parse", "HEAD"]).await?;
+    let head = git.head(&checkout).await?;
     if head != tip {
         return Err(format!(
             "the mutation run needs the checkout at the tip {tip}, but it is at {head}"
         ));
     }
-    let status = git_value(&checkout, &["status", "--porcelain", "-uall"]).await?;
+    let status = phase3::status_text(&git.status(&checkout, Untracked::All).await?);
     if !status.is_empty() {
         return Err(format!(
             "the mutation run needs a clean checkout: {}",
@@ -1741,9 +1753,9 @@ pub async fn run_mutation(
     tokio::task::spawn_blocking(move || clear_dir(&prepare))
         .await
         .map_err(|error| format!("the run folder could not be prepared: {error}"))??;
-    let merge_base = git_value(&checkout, &["merge-base", &base, &tip]).await?;
+    let merge_base = phase3::merge_base_value(git, &checkout, &base, &tip).await?;
     let diff_args = ["diff", "--no-color", &merge_base, &tip];
-    let diff_output = git(&checkout, &diff_args).await?;
+    let diff_output = git.run(&checkout, &diff_args).await?;
     if !diff_output.status.success() {
         return Err(git_error(&diff_args, &diff_output));
     }
@@ -1789,8 +1801,8 @@ pub async fn run_mutation(
 
     // 5. The checkout must be exactly where it was: the tool copies the tree,
     //    so anything else means the run reached outside its copy.
-    let head = git_value(&checkout, &["rev-parse", "HEAD"]).await?;
-    let status = git_value(&checkout, &["status", "--porcelain", "-uall"]).await?;
+    let head = git.head(&checkout).await?;
+    let status = phase3::status_text(&git.status(&checkout, Untracked::All).await?);
     if head != tip || !status.is_empty() {
         return Err(format!(
             "the mutation run changed the checkout: HEAD {head} instead of {tip}{}\n{output_tail}",
@@ -1899,7 +1911,10 @@ async fn prove_on_node(params: Value, ctx: &NodeCallCtx) -> Result<Value, Remote
     let request: ProveNodeRequest = serde_json::from_value(params)
         .map_err(|error| RemoteError::bad_params(format!("proof.prove: {error}")))?;
     let checkout = checkout_path(&ctx.home, &request.checkout)?;
+    // The node has no team runtime and no git handle of its own: it runs the
+    // real git in its own checkout.
     let outcome = prove_regression(
+        &CliGit,
         checkout,
         request.base,
         request.tip,
@@ -1942,7 +1957,9 @@ async fn mutate_on_node(params: Value, ctx: &NodeCallCtx) -> Result<Value, Remot
                 ),
             )
         })?;
+    // The node runs the real git in its own checkout (see `prove_on_node`).
     let mutants = run_mutation(
+        &CliGit,
         main_root,
         checkout,
         request.base,
@@ -2293,6 +2310,7 @@ mod tests {
         );
         let calls = install_vitest_seam();
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2336,6 +2354,7 @@ mod tests {
         );
         let calls = install_vitest_seam();
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2397,6 +2416,7 @@ mod tests {
         });
         let cfg = cfg_for("cargo test --workspace -- {name}".to_string());
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2450,6 +2470,7 @@ mod tests {
             }));
         });
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2484,6 +2505,7 @@ mod tests {
         );
         let calls = install_node_seam();
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2591,6 +2613,7 @@ mod tests {
         );
         let calls = install_vitest_seam();
         let vitest_title = prove_regression(
+            &CliGit,
             root.clone(),
             base.clone(),
             tip.clone(),
@@ -2601,6 +2624,7 @@ mod tests {
         )
         .await;
         let node_import_title = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip,
@@ -2853,6 +2877,7 @@ mod tests {
         std::fs::create_dir_all(root.join("target")).expect("target dir");
         std::fs::write(root.join("target/warm.txt"), "warm\n").expect("warm cache");
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2890,6 +2915,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let (base, tip) = demo_repo(&root);
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2919,6 +2945,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let (base, tip) = demo_repo(&root);
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2948,6 +2975,7 @@ mod tests {
         // The test's own side effect is what breaks the reverse apply: the
         // proof must still put the checkout back at the tip afterwards.
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -2992,6 +3020,7 @@ mod tests {
             ))
         });
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3030,6 +3059,7 @@ mod tests {
         let (base, tip) = demo_repo(&root);
         std::fs::write(root.join("scratch.txt"), "work in progress\n").expect("untracked file");
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3062,6 +3092,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let (base, tip, tip_text) = mixed_repo(&root);
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3094,6 +3125,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let (base, tip) = demo_repo_with_eol(&root, "\r\n");
         let outcome = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3128,7 +3160,7 @@ mod tests {
         std::fs::write(root.join("target/warm.txt"), "warm\n").expect("warm cache");
         std::fs::write(root.join("src.txt"), "reverted\n").expect("dirty source");
         std::fs::write(root.join("scratch.txt"), "leftover\n").expect("untracked file");
-        restore_checkout(&root, &tip).await.expect("restore");
+        restore_checkout(&CliGit, &root, &tip).await.expect("restore");
         assert_eq!(git_in(&root, &["rev-parse", "HEAD"]), tip);
         assert_eq!(git_in(&root, &["status", "--porcelain", "-uall"]), "");
         assert_eq!(
@@ -3148,6 +3180,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let (base, tip) = demo_repo(&root);
         let proof = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3221,6 +3254,7 @@ Start-Sleep -Seconds 3
         };
         APPLY_SEAM.with(|cell| *cell.borrow_mut() = Some(seam));
         let proof = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3319,6 +3353,7 @@ $rest = $args[1..($args.Length-1)]
             "if [ \"$(cat src.txt)\" = fixed ]; then echo 'demo ... ok'; else echo scratch > leftover.txt; echo 'demo ... FAILED'; exit 1; fi"
         };
         let proof = prove_regression(
+            &CliGit,
             root.clone(),
             base,
             tip.clone(),
@@ -3443,6 +3478,7 @@ $rest = $args[1..($args.Length-1)]
         };
         std::fs::write(root.join("scratch.txt"), "work in progress\n").expect("untracked file");
         let error = run_mutation(
+            &CliGit,
             root.clone(),
             root.clone(),
             base,

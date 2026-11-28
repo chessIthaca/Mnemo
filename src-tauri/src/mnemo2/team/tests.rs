@@ -2852,10 +2852,10 @@ async fn delete_workers_continues_past_a_failed_worker() {
     // worker's branch and checkout stay.
     assert!(!first.worktree.exists());
     assert!(!third.worktree.exists());
-    assert!(!branch_exists(root.path(), &first.branch).await);
-    assert!(!branch_exists(root.path(), &third.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &first.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &third.branch).await);
     assert!(stuck.worktree.exists());
-    assert!(branch_exists(root.path(), &stuck.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &stuck.branch).await);
     team.shutdown().await;
 }
 
@@ -2892,12 +2892,12 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
     // The worktree registration is pruned and the branch is gone —
     // the branch delete would refuse while a worktree still uses it.
     assert!(
-        !checkout_is_registered(root.path(), &first.worktree)
+        !checkout_is_registered(&CliGit, root.path(), &first.worktree)
             .await
             .expect("worktree registry"),
         "the renamed checkout is deregistered"
     );
-    assert!(!branch_exists(root.path(), &first.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &first.branch).await);
     // The renamed folder leaves the trash with the sweep.
     sweep_trash(root.path()).await;
     assert!(trash_entries(root.path()).is_empty());
@@ -3231,7 +3231,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     assert!(team.live.lock().await.contains_key(&worker.id));
     assert!(worker.worktree.exists());
     assert!(
-        branch_exists(root.path(), &worker.branch).await,
+        branch_exists(&CliGit, root.path(), &worker.branch).await,
         "a failed close keeps the branch"
     );
     let persisted = TeamPersistence::new(state.path())
@@ -3246,7 +3246,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     assert_eq!(merged.error, None);
     assert!(!worker.worktree.exists());
     assert!(!team.live.lock().await.contains_key(&worker.id));
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     team.shutdown().await;
 }
 
@@ -3368,7 +3368,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
         lane: None,
     });
     let team = open_test_team(root.path(), state.path(), vec![worker.clone()]).await;
-    assert!(branch_exists(root.path(), &worker.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &worker.branch).await);
 
     let merged = team.merge(&worker.id).await.expect("merge");
 
@@ -3376,7 +3376,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     assert_eq!(merged.error, None);
     assert!(!worker.worktree.exists());
     assert!(
-        !branch_exists(root.path(), &worker.branch).await,
+        !branch_exists(&CliGit, root.path(), &worker.branch).await,
         "the merge deletes the worker branch"
     );
     let commit = merged
@@ -3406,7 +3406,7 @@ async fn delete_merged_branch_deletes_a_fully_merged_branch() {
     run_git(root.path(), &["branch", &worker.branch, "main"]);
 
     assert_eq!(delete_merged_branch(&CliGit, root.path(), &worker).await, Ok(true));
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
 }
 
 #[tokio::test]
@@ -3428,7 +3428,7 @@ async fn delete_merged_branch_refuses_a_branch_that_is_not_fully_merged() {
         deleted.is_err(),
         "Git refuses to delete an unmerged branch: {deleted:?}"
     );
-    assert!(branch_exists(root.path(), &worker.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &worker.branch).await);
 }
 
 #[tokio::test]
@@ -3442,7 +3442,7 @@ async fn delete_merged_branch_skips_a_branch_the_worker_does_not_own() {
     run_git(root.path(), &["branch", "wt/other", "main"]);
 
     assert_eq!(delete_merged_branch(&CliGit, root.path(), &other).await, Ok(false));
-    assert!(branch_exists(root.path(), "wt/other").await);
+    assert!(branch_exists(&CliGit, root.path(), "wt/other").await);
 
     let missing = worker(root.path(), "00000002000000000002");
     assert_eq!(delete_merged_branch(&CliGit, root.path(), &missing).await, Ok(false));
@@ -3492,9 +3492,9 @@ async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
     let merged = team.merge(&worker.id).await.expect("merge");
 
     assert_eq!(merged.status, WorkerStatus::Merged);
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     assert!(
-        !branch_exists(root.path(), &early.branch).await,
+        !branch_exists(&CliGit, root.path(), &early.branch).await,
         "the sweep deletes the earlier merged worker's leftover branch"
     );
     assert_eq!(team.worker(&early.id).await.expect("early worker").error, None);
@@ -3564,17 +3564,17 @@ async fn the_sweep_keeps_reverted_held_and_unmerged_branches() {
     let merged = team.merge(&worker.id).await.expect("merge");
 
     assert_eq!(merged.status, WorkerStatus::Merged);
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     assert!(
-        branch_exists(root.path(), &reverted.branch).await,
+        branch_exists(&CliGit, root.path(), &reverted.branch).await,
         "a reverted merge keeps its branch"
     );
     assert!(
-        branch_exists(root.path(), &held.branch).await,
+        branch_exists(&CliGit, root.path(), &held.branch).await,
         "a checkout that is still there keeps its branch"
     );
     assert!(
-        branch_exists(root.path(), &unmerged.branch).await,
+        branch_exists(&CliGit, root.path(), &unmerged.branch).await,
         "commits outside the lead branch keep the branch"
     );
     team.shutdown().await;
@@ -3660,10 +3660,10 @@ async fn a_later_merge_retries_an_earlier_merged_workers_stuck_checkout() {
     );
     assert_eq!(team.worker(&early.id).await.expect("early worker").error, None);
     assert!(
-        !branch_exists(root.path(), &early.branch).await,
+        !branch_exists(&CliGit, root.path(), &early.branch).await,
         "the sweep deletes the branch the stuck checkout was blocking"
     );
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     let persisted = TeamPersistence::new(state.path())
         .load()
         .expect("load team")
@@ -3714,7 +3714,7 @@ async fn a_stuck_checkout_that_still_cannot_be_removed_keeps_its_note_and_branch
         "outside\n"
     );
     assert!(
-        branch_exists(root.path(), &early.branch).await,
+        branch_exists(&CliGit, root.path(), &early.branch).await,
         "the stuck checkout keeps its branch"
     );
     team.shutdown().await;
@@ -3778,7 +3778,7 @@ async fn open_retries_a_stuck_checkout_left_by_an_earlier_run() {
     );
     assert_eq!(team.worker(&early.id).await.expect("early worker").error, None);
     assert!(
-        !branch_exists(root.path(), &early.branch).await,
+        !branch_exists(&CliGit, root.path(), &early.branch).await,
         "the open-time sweep deletes the branch the stuck checkout was blocking"
     );
     let persisted = TeamPersistence::new(state.path())
@@ -13414,7 +13414,7 @@ async fn a_pool_held_by_another_record_is_blocked_in_preview_and_deletion() {
     let error = outcome.results[0].error.as_deref().expect("deletion refused");
     assert!(error.contains("another worker record holds"), "{error}");
     assert!(team.worker(&first.id).await.is_ok());
-    assert!(branch_exists(root.path(), &first.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &first.branch).await);
     assert_eq!(
         mnemo::app::worktrees::current_branch(&CliGit, &first.worktree).await.expect("unchanged pool branch"),
         first.branch
@@ -13668,7 +13668,7 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
         .expect("delete detached pool worker");
     assert!(outcome.results[0].error.is_none(), "{:?}", outcome.results[0].error);
     assert!(team.worker(&failed.id).await.is_err());
-    assert!(!branch_exists(root.path(), &failed.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &failed.branch).await);
     assert!(pool.exists());
     assert!(!pool.join("dirty.txt").exists());
     let saved = TeamPersistence::new(state.path())
@@ -13809,7 +13809,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
         .expect("delete unregistered pool record");
     assert!(outcome.results[0].error.is_none());
     assert!(team.worker(&failed.id).await.is_err());
-    assert!(!branch_exists(root.path(), &failed.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &failed.branch).await);
     assert_eq!(
         std::fs::read_to_string(pool.join("marker.txt")).expect("unregistered folder remains"),
         "keep\n"
@@ -14669,7 +14669,7 @@ async fn startup_repairs_an_interrupted_proof() {
     )
     .expect("the claim marker");
     let workers = vec![team.worker(&worker_id).await.expect("worker")];
-    proving::repair_interrupted_proofs(root.path(), &workers).await;
+    proving::repair_interrupted_proofs(&CliGit, root.path(), &workers).await;
     let status = phase3::git_value(&worker.worktree, &["status", "--porcelain", "-uall"])
         .await
         .expect("read the checkout status");
@@ -14690,7 +14690,7 @@ async fn startup_repairs_an_interrupted_proof() {
     )
     .expect("the stale marker");
     std::fs::write(worker.worktree.join("stray.txt"), "stray\n").expect("stray file");
-    proving::repair_interrupted_proofs(root.path(), &workers).await;
+    proving::repair_interrupted_proofs(&CliGit, root.path(), &workers).await;
     let status = phase3::git_value(&worker.worktree, &["status", "--porcelain", "-uall"])
         .await
         .expect("read the checkout status");

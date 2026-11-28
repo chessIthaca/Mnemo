@@ -116,7 +116,7 @@ pub(super) async fn cleanup_agent_worktree(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.to_string()),
     }
-    if !checkout_is_registered(root, &worktree).await? {
+    if !checkout_is_registered(git, root, &worktree).await? {
         return remove_leftover_checkout(root, worker).await;
     }
     if current_branch(git, &worktree).await? != agent_branch(&worker.id) {
@@ -131,7 +131,7 @@ pub(super) async fn cleanup_agent_worktree(
             Err(_) if !worktree.exists() => return Ok(()),
             Err(err) => last_error = err,
         }
-        if !checkout_is_registered(root, &worktree).await? {
+        if !checkout_is_registered(git, root, &worktree).await? {
             return remove_leftover_checkout(root, worker).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -150,7 +150,7 @@ pub(super) async fn delete_merged_branch(
     root: &Path,
     worker: &WorkerRecord,
 ) -> Result<bool, String> {
-    if !owns_its_branch(worker) || !branch_exists(root, &worker.branch).await {
+    if !owns_its_branch(worker) || !branch_exists(git, root, &worker.branch).await {
         return Ok(false);
     }
     git.branch_delete(root, &worker.branch, false).await?;

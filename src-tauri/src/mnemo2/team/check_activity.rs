@@ -47,6 +47,10 @@ const COMPACT_RECENT: usize = 5;
 /// The note a run that stopped without finishing carries.
 const STOPPED: &str = "the check run stopped unexpectedly";
 
+/// How the note of a run a stop cancelled starts (plan f8088ffd step 25): its
+/// result is `cancelled`, not a failure.
+pub(in super::super) const CANCELLED_PREFIX: &str = "cancelled: ";
+
 /// What a check run checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -431,7 +435,13 @@ impl CheckActivity {
                     None,
                 ),
                 Err(reason) => (
-                    if reason == STOPPED { "failed" } else { "error" },
+                    if reason == STOPPED {
+                        "failed"
+                    } else if reason.starts_with(CANCELLED_PREFIX) {
+                        "cancelled"
+                    } else {
+                        "error"
+                    },
                     running.finished.clone(),
                     Some(reason.to_string()),
                 ),

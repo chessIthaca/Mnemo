@@ -19141,6 +19141,316 @@ async fn a_panicking_check_run_still_notifies() {
     .await;
 }
 
+// --- team_stop drops the worker's check run (plan f8088ffd, step 25) ---
+
+/// Mark `worker_id` reviewed at its current tip, so its run takes a seat a
+/// merge train may fill.
+async fn review_at_tip(team: &TeamRuntime, worker_id: &str) {
+    let worker = team.worker(worker_id).await.expect("worker");
+    let tip = phase3::tip(&*team.git, &worker.worktree).await.expect("tip");
+    team.update_worker(worker_id, |worker| {
+        worker.review = Some(ReviewRecord {
+            summary: "reviewed".into(),
+            tip: tip.clone(),
+            reviewed_at_ms: 1,
+            evidence: Some(evidence()),
+            lane: None,
+        });
+    })
+    .await;
+}
+
+/// A stopped worker's queued check run leaves the line: its train seat and
+/// its place in the machine's line go, nothing runs, and the stop answer says
+/// so. While it waited, team_run_checks said it was queued, not running.
+#[tokio::test]
+async fn stopping_a_queued_worker_drops_its_check_run() {
+    crate::mnemo2::test_budget::within_budget("stopping_a_queued_worker_drops_its_check_run", async move {
+        let (_root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("stopRun01", &["git --version"]).await;
+        review_at_tip(&team, &worker_id).await;
+        // Another local run holds the machine's turn.
+        let (_blocker, _) = team.check_runs.enqueue("@blocker");
+        let answer = team
+            .run_checks_tool(Some(&worker_id))
+            .await
+            .expect("the run queues");
+        assert!(answer.contains(", queued behind 1 check run(s)"), "{answer}");
+        assert_eq!(team.check_runs.train.waiting_for_test(), vec![worker_id.clone()]);
+        assert_eq!(
+            team.run_checks_tool(Some(&worker_id))
+                .await
+                .expect_err("a second run is refused"),
+            format!(
+                "Mnemo has queued the checks for {worker_id}, queued behind 1 check run(s); wait for its notice."
+            )
+        );
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": worker_id}))
+            .await;
+        assert!(stopped.success, "{stopped:?}");
+        assert!(
+            stopped
+                .output
+                .contains("Mnemo dropped its queued check run; nothing ran or was recorded."),
+            "{}",
+            stopped.output
+        );
+        assert!(team.check_runs.train.waiting_for_test().is_empty());
+        assert!(!team.check_runs.is_active(&worker_id));
+        eventually(|| async {
+            (team.check_runs.queued_for_test() == vec!["@blocker".to_string()]).then_some(())
+        })
+        .await;
+        let worker = team.worker(&worker_id).await.expect("worker");
+        assert!(worker.checks.is_empty(), "{:?}", worker.checks);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A stopped worker's running check run is cancelled: it records nothing,
+/// and its claim, its place in line and the machine's check-run lock are
+/// freed, so the next run gets its turn at once.
+#[tokio::test]
+async fn stopping_a_running_worker_cancels_its_check_run() {
+    crate::mnemo2::test_budget::within_budget("stopping_a_running_worker_cancels_its_check_run", async move {
+        let (_root, _state, config, team, worker_id, _git) =
+            check_run_fixture("stopRun02", &["git --version"]).await;
+        // The run gets its turn, then its command waits for a heavy slot.
+        let _slots = hold_all_slots(config.path());
+        let answer = team
+            .run_checks_tool(Some(&worker_id))
+            .await
+            .expect("the run starts");
+        assert!(!answer.contains("queued behind"), "{answer}");
+        // Its turn came: the Checks view shows it running.
+        eventually(|| async {
+            team.check_runs
+                .activity
+                .snapshot()
+                .running
+                .is_some_and(|running| running.worker_ids == vec![worker_id.clone()])
+                .then_some(())
+        })
+        .await;
+        assert_eq!(
+            team.run_checks_tool(Some(&worker_id)).await.err(),
+            Some(super::check_run::check_run_error(&worker_id))
+        );
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": worker_id}))
+            .await;
+        assert!(stopped.success, "{stopped:?}");
+        assert!(
+            stopped
+                .output
+                .contains("Mnemo cancelled its running check run; nothing was recorded"),
+            "{}",
+            stopped.output
+        );
+        eventually(|| async {
+            (team.check_runs.queued_for_test().is_empty() && !team.check_runs.is_active(&worker_id))
+                .then_some(())
+        })
+        .await;
+        let (mut next, ahead) = team.check_runs.enqueue("@next");
+        assert_eq!(ahead, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), next.wait(config.path()))
+            .await
+            .expect("the next run gets the local turn and the machine's lock at once");
+        let worker = team.worker(&worker_id).await.expect("worker");
+        assert!(worker.checks.is_empty(), "{:?}", worker.checks);
+        drop(next);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The worker ids in the Checks view's queue, in line order.
+fn activity_queue(team: &TeamRuntime) -> Vec<String> {
+    team.check_runs
+        .activity
+        .snapshot()
+        .queue
+        .into_iter()
+        .filter_map(|queued| queued.worker_id)
+        .collect()
+}
+
+/// The Checks view follows a stop: a dropped queued run leaves its queue, and
+/// a cancelled running run ends in its recent runs as cancelled, naming the
+/// stopped worker, not as stopped unexpectedly.
+#[tokio::test]
+async fn a_cancelled_check_run_leaves_the_activity_queue_and_ends_as_cancelled() {
+    crate::mnemo2::test_budget::within_budget("a_cancelled_check_run_leaves_the_activity_queue_and_ends_as_cancelled", async move {
+        let (_root, _state, config, team, first, _git) =
+            check_run_fixture("actStop1", &["git --version"]).await;
+        let second = add_checked_worker(&team, "actStop2").await.id;
+        // The first run gets its turn, then waits for a heavy slot.
+        let _slots = hold_all_slots(config.path());
+        team.run_checks_tool(Some(&first)).await.expect("the first run starts");
+        eventually(|| async {
+            let snapshot = team.check_runs.activity.snapshot();
+            snapshot
+                .running
+                .is_some_and(|running| running.worker_ids == vec![first.clone()])
+                .then_some(())
+        })
+        .await;
+        team.run_checks_tool(Some(&second)).await.expect("the second run queues");
+        assert_eq!(activity_queue(&team), vec![second.clone()]);
+
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": second}))
+            .await;
+        assert!(stopped.output.contains("dropped its queued check run"), "{}", stopped.output);
+        eventually(|| async { activity_queue(&team).is_empty().then_some(()) }).await;
+        assert!(team.check_runs.activity.snapshot().running.is_some());
+
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": first}))
+            .await;
+        assert!(stopped.output.contains("cancelled its running check run"), "{}", stopped.output);
+        let recent = eventually(|| async {
+            let snapshot = team.check_runs.activity.snapshot();
+            snapshot.running.is_none().then_some(snapshot.recent)
+        })
+        .await;
+        assert_eq!(recent.len(), 1, "{recent:?}");
+        assert_eq!(recent[0].result, "cancelled");
+        assert_eq!(recent[0].worker_ids, vec![first.clone()]);
+        assert_eq!(
+            recent[0].note.as_deref(),
+            Some(format!("cancelled: {first} was stopped").as_str())
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+// --- The check queue survives a restart (plan f8088ffd, step 22) ---
+
+/// The saved line of check runs: (worker id, train, running) per run.
+fn saved_line(team: &TeamRuntime) -> Vec<(String, bool, bool)> {
+    team.check_runs
+        .saved
+        .runs_for_test()
+        .into_iter()
+        .map(|run| (run.worker_id, run.train, run.running))
+        .collect()
+}
+
+/// A restart queues the saved check runs again in their order: the one that
+/// was running goes first and is marked restarted, a train run takes its seat
+/// again, and the rest follow.
+#[tokio::test]
+async fn a_restart_requeues_the_check_queue_in_order() {
+    crate::mnemo2::test_budget::within_budget("a_restart_requeues_the_check_queue_in_order", async move {
+        let (root, state, config, team, first, git) =
+            check_run_fixture("reqA0001", &["git --version"]).await;
+        let second = add_checked_worker(&team, "reqB0002").await.id;
+        let third = add_checked_worker(&team, "reqC0003").await.id;
+        review_at_tip(&team, &second).await;
+        // The first run gets its turn, then waits for a heavy slot.
+        let slots = hold_all_slots(config.path());
+        team.run_checks_tool(Some(&first)).await.expect("the first run starts");
+        // Its turn came: the Checks view shows it running.
+        eventually(|| async {
+            team.check_runs
+                .activity
+                .snapshot()
+                .running
+                .is_some_and(|running| running.worker_ids == vec![first.clone()])
+                .then_some(())
+        })
+        .await;
+        assert_eq!(
+            team.run_checks_tool(Some(&first)).await.err(),
+            Some(super::check_run::check_run_error(&first))
+        );
+        for id in [&second, &third] {
+            let answer = team.run_checks_tool(Some(id)).await.expect("the run queues");
+            assert!(answer.contains("queued behind"), "{answer}");
+        }
+        assert_eq!(
+            saved_line(&team),
+            vec![
+                (first.clone(), false, true),
+                (second.clone(), true, false),
+                (third.clone(), false, false)
+            ]
+        );
+        let workers = team.records.lock().await.clone();
+        team.shutdown().await;
+        eventually(|| async { team.check_runs.queued_for_test().is_empty().then_some(()) }).await;
+        drop(slots);
+        // The restarted runs wait in line, so nothing runs here.
+        let _lock = hold_check_run_lock(config.path());
+        let restarted =
+            open_test_team_with_config(&git, root.path(), state.path(), workers, config.path()).await;
+        assert_eq!(
+            restarted.check_runs.queued_for_test(),
+            vec![first.clone(), second.clone(), third.clone()]
+        );
+        assert_eq!(restarted.check_runs.train.waiting_for_test(), vec![second.clone()]);
+        assert_eq!(
+            activity_queue(&restarted),
+            vec![first.clone(), second.clone(), third.clone()],
+            "the Checks view shows the restored line in order"
+        );
+        assert!(restarted.check_runs.was_restarted(&first));
+        assert!(!restarted.check_runs.was_restarted(&second));
+        assert_eq!(
+            saved_line(&restarted),
+            vec![
+                (first.clone(), false, false),
+                (second.clone(), true, false),
+                (third.clone(), false, false)
+            ]
+        );
+        restarted.shutdown().await;
+    })
+    .await;
+}
+
+/// A saved run whose worker moved on while Mnemo was down is dropped at the
+/// restart: nothing is queued for it and the saved line forgets it.
+#[tokio::test]
+async fn a_run_for_a_changed_worker_is_dropped_after_restart() {
+    crate::mnemo2::test_budget::within_budget("a_run_for_a_changed_worker_is_dropped_after_restart", async move {
+        let (root, state, config, team, worker_id, git) =
+            check_run_fixture("dropA001", &["git --version"]).await;
+        let lock = hold_check_run_lock(config.path());
+        team.run_checks_tool(Some(&worker_id)).await.expect("the run queues");
+        assert_eq!(saved_line(&team), vec![(worker_id.clone(), false, false)]);
+        let workers = team.records.lock().await.clone();
+        team.shutdown().await;
+        eventually(|| async { team.check_runs.queued_for_test().is_empty().then_some(()) }).await;
+        // The worker commits again while Mnemo is down.
+        let worktree = workers
+            .iter()
+            .find(|worker| worker.id == worker_id)
+            .expect("worker")
+            .worktree
+            .clone();
+        git.commit_files(&worktree, "later change", &[("later.txt", "later\n")]);
+        let restarted =
+            open_test_team_with_config(&git, root.path(), state.path(), workers, config.path()).await;
+        assert!(restarted.check_runs.queued_for_test().is_empty());
+        assert!(!restarted.check_runs.is_active(&worker_id));
+        assert!(saved_line(&restarted).is_empty());
+        let file = std::fs::read_to_string(
+            state.path().join(super::check_queue::CHECK_QUEUE_FILE),
+        )
+        .expect("the saved line");
+        assert!(!file.contains(&worker_id), "{file}");
+        drop(lock);
+        restarted.shutdown().await;
+    })
+    .await;
+}
+
 // --- One full check run at a time on this machine (plan f8088ffd, step 7) ---
 
 /// A check command that marks its checkout's run in `dir` while it runs: it
@@ -19348,17 +19658,19 @@ async fn a_queued_worker_still_refuses_merge() {
         .await
         .expect("the run starts while the machine is held");
     assert_eq!(team.check_runs.queued_for_test(), vec![worker_id.clone()]);
-    let refused = team
-        .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
-        .await;
-    assert!(!refused.success, "{refused:?}");
-    assert!(
-        refused.output.contains(&format!(
-            "Mnemo is running the checks for {worker_id}; wait for its notice."
-        )),
-        "{}",
-        refused.output
+    // Every refusal while it waits says so; once the run found the lock
+    // held, the refusal names the lock.
+    let waiting = format!(
+        "Mnemo has queued the checks for {worker_id}, waiting for the machine's check-run lock; wait for its notice."
     );
+    eventually(|| async {
+        let refused = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(!refused.success, "{refused:?}");
+        refused.output.contains(&waiting).then_some(())
+    })
+    .await;
     drop(lock);
     let notice = next_notice(&mut notices, "Mnemo ran the checks for").await;
     assert!(notice.contains("1 passed, 0 failed"), "{notice}");
@@ -19956,6 +20268,53 @@ mod merge_train {
         let last_train = index(&first, "Merge train ").max(index(&second, "Merge train "));
         let (first_ran, second_ran) = (index(&first, &first_single), index(&second, &second_single));
         assert!(last_train < first_ran && first_ran < second_ran, "{texts:#?}");
+        team.shutdown().await;
+    }
+
+    /// Stopping a member while its train runs cancels the train's commands
+    /// (plan f8088ffd step 25): nothing is recorded on the stopped worker, and
+    /// the other member hears why and runs its own checks.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn stopping_a_train_member_cancels_the_train_and_the_rest_run_alone() {
+        let marks = tempfile::tempdir().expect("marks dir");
+        let command = recording_check(marks.path());
+        let (_root, _state, config, team, first, _git) =
+            check_run_fixture_on(TestGit::Real, "train20", &[command.as_str()]).await;
+        let first = team.worker(&first).await.expect("worker");
+        let second = add_checked_worker(&team, "train21").await;
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        for worker in [&first, &second] {
+            review_clean(&team, &worker.id).await;
+        }
+        drop(lock);
+        let running = marks.path().join("check-train.running");
+        eventually(|| async { running.exists().then_some(()) }).await;
+        let stopped = team
+            .handle_lead_host_tool("team_stop", json!({"worker_id": second.id}))
+            .await;
+        assert!(stopped.success, "{stopped:?}");
+        assert!(
+            stopped.output.contains("Mnemo cancelled its running check run"),
+            "{}",
+            stopped.output
+        );
+        let own = format!("Mnemo ran the checks for {} at", first.id);
+        let texts = gather_notices(&mut notices, &[(&first.id, "Merge train "), (&first.id, &own)]).await;
+        let cancelled = &texts[find_notice_in(&texts, &first.id, "Merge train ").expect("train notice")];
+        assert!(
+            cancelled.contains(&format!("was cancelled because {} was stopped", second.id)),
+            "{cancelled}"
+        );
+        let ran = &texts[find_notice_in(&texts, &first.id, &own).expect("single run")];
+        assert!(ran.contains("1 passed, 0 failed"), "{ran}");
+        assert!(
+            !texts.iter().any(|text| text.starts_with(&format!("worker_id={}\n", second.id))),
+            "the stopped worker gets no check notice: {texts:#?}"
+        );
+        assert!(team.worker(&second.id).await.expect("worker").checks.is_empty());
+        assert!(!team.check_runs.is_active(&second.id));
         team.shutdown().await;
     }
 

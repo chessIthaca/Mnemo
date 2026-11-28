@@ -976,12 +976,17 @@ impl TeamRuntime {
         // The same for a worker on a host: the `claude_session` block the
         // lead starts its session with over SSH (plan 5e64ccd5).
         let mut session_block: Option<Value> = None;
+        // What a stop did to the worker's check run (plan f8088ffd step 25).
+        let mut check_run_line: Option<&str> = None;
         let result = match name {
             "team_message" => match args.get("text").and_then(Value::as_str) {
                 Some(text) => self.message(worker_id, text.to_string(), sender).await,
                 None => Err("team_message requires a 'text' string".to_string()),
             },
-            "team_stop" => self.stop(worker_id).await,
+            "team_stop" => self.stop_dropping_checks(worker_id).await.map(|(record, dropped)| {
+                check_run_line = dropped.map(|dropped| dropped.stop_line());
+                record
+            }),
             "team_agent_done" => {
                 let report = args.get("report").and_then(Value::as_str);
                 let failed = args.get("failed").and_then(Value::as_bool).unwrap_or(false);
@@ -1120,6 +1125,9 @@ impl TeamRuntime {
         };
         if let (true, Some(missing)) = (answer.success, stale) {
             answer.output = format!("{}\n{}", answer.output, stale_base_line(missing));
+        }
+        if let (true, Some(line)) = (answer.success, check_run_line) {
+            answer.output = format!("{}\n{line}", answer.output);
         }
         // Resume and route-fix results carry no `warnings` array: the tier
         // change line follows the JSON, as the stale-base line does.

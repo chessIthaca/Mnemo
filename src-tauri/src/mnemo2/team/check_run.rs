@@ -17,7 +17,7 @@
 //! checks and one notice. The run happens on a spawned task and the tool
 //! returns at once, like the proofs ([`super::proving`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -29,7 +29,7 @@ use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
 use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, watch, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use mnemo::app::backlog::BacklogStatus;
 
@@ -37,6 +37,7 @@ use crate::mnemo2::backlog;
 use crate::mnemo2::phase3::{self, ChangedPath};
 use crate::mnemo2::usage::ProjectUsage;
 
+use super::check_queue::{SavedQueue, SavedRun, RESTARTED_NOTE};
 use super::dispatch::BoxFuture;
 use super::merge_train::{Seat, TrainSeats};
 use super::persistence::TeamPersistence;
@@ -79,7 +80,10 @@ const NO_CHECKS: &str = "no checks configured: add commands to .coding/checks.to
 /// ([`MachineTicket`]).
 #[derive(Clone, Debug)]
 pub(super) struct CheckRuns {
-    ids: Arc<StdMutex<HashSet<String>>>,
+    ids: Arc<StdMutex<HashMap<String, ClaimState>>>,
+    /// Bumped on every [`CheckRuns::cancel`], so a run racing its work against
+    /// [`CheckRuns::cancelled_any`] wakes and reads its claim's flag.
+    cancels: Arc<watch::Sender<u64>>,
     /// One permit: the local check run that may run its commands. Tokio hands
     /// permits out in request order, which is the arrival order because each
     /// request registers before its run is spawned ([`CheckRuns::enqueue`]).
@@ -90,6 +94,9 @@ pub(super) struct CheckRuns {
     /// The runs started for missing checks that may still join a merge train
     /// ([`super::merge_train`]), in the order they joined the line.
     pub(super) train: TrainSeats,
+    /// The local worker runs in line, saved so a restart queues them again
+    /// ([`super::check_queue`]).
+    pub(super) saved: SavedQueue,
     /// What the line's runs are doing, for the Checks view (memory only).
     pub(super) activity: CheckActivity,
     /// Tests only: the next spawned worker run panics at its start.
@@ -101,9 +108,11 @@ impl Default for CheckRuns {
     fn default() -> Self {
         Self {
             ids: Arc::default(),
+            cancels: Arc::new(watch::channel(0).0),
             machine: Arc::new(Semaphore::new(1)),
             queued: Arc::default(),
             train: TrainSeats::default(),
+            saved: SavedQueue::default(),
             activity: CheckActivity::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
@@ -112,6 +121,64 @@ impl Default for CheckRuns {
 }
 
 impl CheckRuns {
+    /// The check runs of a team whose line is saved under `state_dir` and
+    /// frozen once `closed` (the ledger's shutdown flag) is set.
+    pub(super) fn saved_under(
+        state_dir: &Path,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            saved: SavedQueue::new(state_dir, closed),
+            ..Self::default()
+        }
+    }
+
+    /// Save a local worker run that just took its place in line.
+    pub(super) fn remember(&self, worker_id: &str, tip: &str, train: bool) {
+        self.saved.push(SavedRun {
+            worker_id: worker_id.to_string(),
+            tip: tip.to_string(),
+            train,
+            running: false,
+        });
+    }
+
+    /// Mark a restored run that was cut off mid-run: its notice says it
+    /// restarted.
+    pub(super) fn mark_restarted(&self, key: &str) {
+        if let Some(state) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            state.restarted = true;
+        }
+    }
+
+    /// Whether `key`'s run restarted after Mnemo restarted.
+    pub(super) fn was_restarted(&self, key: &str) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|state| state.restarted)
+    }
+
+    /// Cancel every run in progress: the team is shutting down, and its saved
+    /// line (frozen by now) brings them back on the next start.
+    pub(super) fn cancel_all(&self) {
+        let keys: Vec<String> = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for key in keys {
+            self.cancel(&key);
+        }
+    }
     /// The keys of the local runs in line, the running one first. Tests only.
     #[cfg(test)]
     pub(super) fn queued_for_test(&self) -> Vec<String> {
@@ -161,7 +228,109 @@ impl CheckRuns {
         self.ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
+            .contains_key(key)
+    }
+
+    /// The refusal for a worker whose run is in progress: `queued behind N`
+    /// while local runs are ahead of it, `waiting for the machine's check-run
+    /// lock` once it found that lock held (by another Mnemo), and `running`
+    /// otherwise: its turn came, or it is first in line and about to take it
+    /// (it then waits only for heavy slots, which the run itself reports).
+    pub(super) fn busy_error(&self, worker_id: &str) -> String {
+        let (running, lock_wait) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(worker_id)
+            .map_or((true, false), |state| (state.running, state.lock_wait));
+        let position = self
+            .queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .position(|key| key == worker_id);
+        match position {
+            Some(ahead) if !running && (ahead > 0 || lock_wait) => queued_error(worker_id, ahead),
+            _ => check_run_error(worker_id),
+        }
+    }
+
+    /// Mark `key`'s run as running: its turn on the machine came (or a merge
+    /// train took it), so a stop cancels it rather than dropping it from line.
+    pub(super) fn mark_running(&self, key: &str) {
+        if let Some(state) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            state.running = true;
+        }
+        self.saved.mark_running(key);
+    }
+
+    /// Mark `key`'s run as waiting for the machine-wide check-run lock.
+    fn mark_lock_wait(&self, key: &str) {
+        if let Some(state) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            state.lock_wait = true;
+        }
+    }
+
+    /// Whether `key`'s run was cancelled ([`CheckRuns::cancel`]).
+    pub(super) fn is_cancelled(&self, key: &str) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|state| state.cancelled)
+    }
+
+    /// Resolve once any of `keys`' runs is cancelled; never otherwise. A run
+    /// races its work against this, so a cancel drops the work (and with it a
+    /// running command's process tree) at its next await.
+    pub(super) async fn cancelled_any(&self, keys: &[String]) {
+        // Subscribe before reading the flags, so a cancel between the read
+        // and the wait still wakes this.
+        let mut bumps = self.cancels.subscribe();
+        loop {
+            if keys.iter().any(|key| self.is_cancelled(key)) {
+                return;
+            }
+            if bumps.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Drop `worker_id`'s check run (plan f8088ffd step 25). A seat still
+    /// waiting for a merge train leaves the line at once; any other run is
+    /// flagged, and its task stops at its next await: a running command's
+    /// process tree is killed, nothing is recorded, and its place in line, the
+    /// machine's check-run lock and its claim are freed. `None` when the
+    /// worker has no run in progress.
+    pub(super) fn cancel(&self, worker_id: &str) -> Option<CheckRunDrop> {
+        // Dropped outside every lock: the seat's claim takes `ids` as it goes.
+        if let Some(seat) = self.train.take_worker(worker_id) {
+            drop(seat);
+            return Some(CheckRunDrop::Queued);
+        }
+        let dropped = {
+            let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+            let state = ids.get_mut(worker_id)?;
+            state.cancelled = true;
+            if state.running {
+                CheckRunDrop::Running
+            } else {
+                CheckRunDrop::Queued
+            }
+        };
+        self.cancels.send_modify(|bumps| *bumps = bumps.wrapping_add(1));
+        Some(dropped)
     }
 
     /// Hold a worker's run for the rest of the test. Tests only: production
@@ -171,19 +340,57 @@ impl CheckRuns {
         self.ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string())
+            .insert(key.to_string(), ClaimState::default())
+            .is_none()
     }
 
     /// Claim `key`, or `None` when its run is already in progress.
     pub(super) fn claim(&self, key: &str) -> Option<CheckRunGuard> {
         let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
-        if !ids.insert(key.to_string()) {
+        if ids.contains_key(key) {
             return None;
         }
+        ids.insert(key.to_string(), ClaimState::default());
         Some(CheckRunGuard {
             runs: self.clone(),
             key: key.to_string(),
         })
+    }
+}
+
+/// Where one claimed run stands.
+#[derive(Clone, Copy, Debug, Default)]
+struct ClaimState {
+    /// Its commands have their turn on the machine (or a merge train took it).
+    running: bool,
+    /// A stop cancelled it: it ends without recording anything.
+    cancelled: bool,
+    /// It was running when Mnemo stopped and starts over after the restart.
+    restarted: bool,
+    /// It found the machine-wide check-run lock held and waits for it.
+    lock_wait: bool,
+}
+
+/// What [`CheckRuns::cancel`] did to a stopped worker's check run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckRunDrop {
+    /// The run still waited in line; it left the line without running.
+    Queued,
+    /// The run had its turn; its commands were killed.
+    Running,
+}
+
+impl CheckRunDrop {
+    /// The line a stop answer adds.
+    pub(super) fn stop_line(self) -> &'static str {
+        match self {
+            CheckRunDrop::Queued => {
+                "Mnemo dropped its queued check run; nothing ran or was recorded."
+            }
+            CheckRunDrop::Running => {
+                "Mnemo cancelled its running check run; nothing was recorded, and the next check run starts now."
+            }
+        }
     }
 }
 
@@ -195,6 +402,9 @@ pub(super) struct CheckRunGuard {
 
 impl Drop for CheckRunGuard {
     fn drop(&mut self) {
+        // Out of the saved line first: once the claim goes, a new run of the
+        // same worker may save its own entry.
+        self.runs.saved.remove(&self.key);
         self.runs
             .ids
             .lock()
@@ -260,10 +470,15 @@ impl MachineTicket {
             None => {}
         }
         let mut busy = false;
+        let (runs, key) = (self.runs.clone(), self.key.clone());
         let slot = HeavySlots::new(check_run_lock_dir(config_dir), 1)
-            .acquire(|_| busy = true)
+            .acquire(|_| {
+                busy = true;
+                runs.mark_lock_wait(&key);
+            })
             .await;
         self.slot = Some(slot);
+        self.runs.mark_running(&self.key);
         self.in_line = in_line || busy;
         let waited = started.elapsed();
         self.waited = Some(waited);
@@ -329,6 +544,15 @@ fn with_wait_note(text: String, header: Option<&str>, waited: Duration) -> Strin
     format!("{note}\n{text}")
 }
 
+/// Put `note` on the line right after `header`, or first when the text does
+/// not open with it.
+fn with_note_after(text: String, header: &str, note: &str) -> String {
+    match text.strip_prefix(header).and_then(|rest| rest.strip_prefix('\n')) {
+        Some(rest) => format!("{header}\n{note}\n{rest}"),
+        None => format!("{note}\n{text}"),
+    }
+}
+
 /// The heavy slots one full check run may use: every slot but one, so a
 /// worker's or a proof's own command always finds a free slot while the run
 /// goes on (a one-slot machine keeps its one slot).
@@ -336,10 +560,28 @@ fn check_run_heavy_slots(heavy_commands: usize) -> usize {
     heavy_commands.saturating_sub(1).max(1)
 }
 
+/// The Checks view's note on a run a stop cancelled (plan f8088ffd step 25):
+/// `cancelled: <worker(s)> was stopped`.
+pub(super) fn cancelled_reason(stopped: &[String]) -> String {
+    format!("cancelled: {} was stopped", stopped.join(", "))
+}
+
 /// The refusal every entry point that would move or judge a worker's checkout
 /// returns while Mnemo runs its checks.
 pub(super) fn check_run_error(worker_id: &str) -> String {
     format!("Mnemo is running the checks for {worker_id}; wait for its notice.")
+}
+
+/// The refusal while `worker_id`'s run waits in line with `ahead` local runs
+/// before it (none: it waits for the machine-wide lock, which another Mnemo
+/// instance may hold).
+fn queued_error(worker_id: &str, ahead: usize) -> String {
+    let place = if ahead == 0 {
+        "waiting for the machine's check-run lock".to_string()
+    } else {
+        format!("queued behind {ahead} check run(s)")
+    };
+    format!("Mnemo has queued the checks for {worker_id}, {place}; wait for its notice.")
 }
 
 /// The refusal for a checkout with uncommitted changes: Mnemo checks only a
@@ -387,6 +629,12 @@ pub(super) struct CommandOutcome {
     /// The rerun's own `run_checks` block, appended to the detail of a flaked
     /// command so the pass carries the evidence it stood on.
     rerun_output: String,
+    /// A failing command's whole output (both streams, at most
+    /// [`mnemo::tool::agent::run_checks::FULL_OUTPUT_TAIL_BYTES`]), which the
+    /// flake rerun reads its test names and counts from. `None` when the tool
+    /// gave none, or when the output was longer and its head was cut: then
+    /// failing names may be lost, and nothing is rerun.
+    full_output: Option<String>,
 }
 
 /// The detail of a command skipped for a documentation-only change.
@@ -406,6 +654,7 @@ fn skipped_outcome(command: &str, reason: &str) -> CommandOutcome {
         skipped: true,
         flaky: Vec::new(),
         rerun_output: String::new(),
+        full_output: None,
     }
 }
 
@@ -650,6 +899,26 @@ fn is_build_or_harness_error(text: &str) -> bool {
             || line.starts_with("error: unexpected argument")
             || line.starts_with("error: Couldn't parse")
     })
+}
+
+/// The failing tests one rerun may address for a failed `cargo test` command,
+/// read from its full output (plan f8088ffd step 21), never from the display
+/// excerpt, which is capped at a few diagnostic lines and may have lost names.
+/// `None` when no rerun may vouch for the command: there is no complete
+/// output, it names no test, a name is not a plain test path, the `test
+/// result: FAILED` counts differ from the names (a doctest or another unnamed
+/// failure), or it shows a build or harness error.
+fn rerun_candidates(outcome: &CommandOutcome) -> Option<Vec<String>> {
+    let full = outcome.full_output.as_deref()?;
+    let names = failing_test_names(full);
+    if names.is_empty()
+        || !names.iter().all(|name| is_valid_test_name(name))
+        || failed_count_sum(full) != Some(names.len())
+        || is_build_or_harness_error(full)
+    {
+        return None;
+    }
+    Some(names)
 }
 
 /// The headline of a command whose named tests all passed on a rerun.
@@ -917,7 +1186,8 @@ fn check_tool(
     // remaining commands test another tree.
     let mut tool = RunChecksTool::new(sandbox)
         .with_check_commands(commands.to_vec())
-        .with_head_guard();
+        .with_head_guard()
+        .with_full_output();
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
         // find a free slot while the run goes on.
@@ -983,9 +1253,10 @@ fn exact_filter(names: &[String]) -> String {
 /// command into a recorded flake when they all pass (plan f8088ffd step 2).
 ///
 /// At most ONE rerun happens per check run. It runs only when a command that
-/// actually ran (never a skipped one) starts with `cargo test`, failed, named at
-/// least one failing test in its extracted output, and shows no build or harness
-/// error — a compile error names no test a filter could re-address. The rerun is
+/// actually ran (never a skipped one) starts with `cargo test` with
+/// `--no-fail-fast`, failed, and whose full output names every failing test
+/// ([`rerun_candidates`]) with no build or harness error — a compile error names
+/// no test a filter could re-address. The rerun is
 /// the same allow-listed command with [`exact_filter`] appended, run through the
 /// same tool (so it waits for a machine heavy slot), while the run still holds
 /// the machine's check-run ticket.
@@ -1013,21 +1284,12 @@ async fn rerun_flakes(
     }) else {
         return;
     };
-    let failing = report.outcomes[index].failing.clone();
-    let names = failing_test_names(&failing);
-    // A diagnostics block cut at its line cap may have lost failing names: a
-    // rerun of the visible ones could not vouch for the rest.
-    // The rerun must cover every failure: the `test result: FAILED` lines count
-    // them (a doctest's name has whitespace and was not parsed), and a name
-    // that is not a plain test path never goes into a command.
-    if names.is_empty()
-        || !names.iter().all(|name| is_valid_test_name(name))
-        || failed_count_sum(&failing) != Some(names.len())
-        || is_build_or_harness_error(&failing)
-        || failing.contains("more diagnostic lines)")
-    {
+    // The rerun must cover every failure, so the names and counts come from
+    // the command's full output, not its capped excerpt.
+    let Some(names) = rerun_candidates(&report.outcomes[index]) else {
         return;
-    }
+    };
+    let failing = report.outcomes[index].failing.clone();
     let command = report.outcomes[index].command.clone();
     let rerun_commands = vec![format!("{command} {}", exact_filter(&names))];
     let Ok(tool) = check_tool(checkout, &rerun_commands, config_dir) else {
@@ -1134,6 +1396,12 @@ fn build_report_at(
             skipped: false,
             flaky: Vec::new(),
             rerun_output: String::new(),
+            // Only a complete output may feed the flake rerun.
+            full_output: entry
+                .get("output_tail")
+                .and_then(Value::as_str)
+                .filter(|_| entry.get("output_truncated").and_then(Value::as_bool) == Some(false))
+                .map(str::to_string),
         });
     }
     let missing = commands
@@ -1286,58 +1554,40 @@ impl CheckCtx {
             commands,
             guard,
         } = seat;
-        let worker_id = worker_id.as_str();
         let header = format!("worker_id={worker_id}");
-        let mut waited = Duration::ZERO;
-        let paths = load_check_paths(&self.workspace_root);
-        let notes = path_notes(&paths);
-        let changes = worker_changes(&*self.git, &self.workspace_root, &tip).await;
-        let reasons = skip_reasons(&commands, &paths, changes.as_deref());
+        // A stop cancels the run (plan f8088ffd step 25): the work below is
+        // dropped at its next await, which kills a running command's process
+        // tree, and nothing is recorded or announced.
+        let cancel_keys = [worker_id.clone()];
+        // The Checks view's handle on the run, once its turn came: a cancel
+        // ends it as cancelled rather than as stopped unexpectedly.
         let mut activity = None;
-        let mut outcomes = if reasons.iter().all(Option::is_some) {
-            // Nothing runs, so the skip leaves the machine's line at once.
+        let work = self.worker_turn_work(
+            &worker_id,
+            &worktree,
+            &tip,
+            &commands,
+            (ticket, release),
+            &mut activity,
+        );
+        let done = tokio::select! {
+            biased;
+            () = self.check_runs.cancelled_any(&cancel_keys) => None,
+            done = work => Some(done),
+        };
+        let worker_id = worker_id.as_str();
+        let Some((outcomes, waited)) = done.filter(|_| !self.check_runs.is_cancelled(worker_id))
+        else {
+            if let Some(run) = activity {
+                run.finish(Err(&cancelled_reason(std::slice::from_ref(&worker_id.to_string()))));
+            }
+            drop(guard);
             if release {
                 drop(ticket.take());
             }
-            let report = skipped_report(&commands, &reasons, notes);
-            self.check_runs.activity.record_skipped(worker_id, &tip, &report);
-            Ok(report)
-        } else {
-            if let Some(ticket) = ticket.as_mut() {
-                waited = ticket.wait(&self.config_dir).await;
-            }
-            let to_run = commands_to_run(&commands, &reasons);
-            let run = self.check_runs.activity.begin(
-                RunSubject {
-                    kind: CheckRunKind::Worker,
-                    worker_ids: vec![worker_id.to_string()],
-                    tip: Some(tip.clone()),
-                    train_sha: None,
-                    lead_tip: None,
-                },
-                &to_run,
-            );
-            let report = run_all_observed(&worktree, &to_run, &self.config_dir, Some(&run))
-                .await
-                .map(|report| with_skipped(&commands, &reasons, report, notes));
-            activity = Some(run);
-            report
+            return;
         };
-        // The one flake rerun (plan f8088ffd step 2): still inside this run's
-        // machine turn, and only for a command that actually ran.
-        if let Ok(report) = outcomes.as_mut() {
-            rerun_flakes(
-                &worktree,
-                &self.workspace_root,
-                worker_id,
-                &self.config_dir,
-                report,
-            )
-            .await;
-        }
-        if let Some(run) = activity {
-            run.finish(outcomes.as_ref().map_err(String::as_str));
-        }
+        let restarted = self.check_runs.was_restarted(worker_id);
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
@@ -1394,6 +1644,11 @@ impl CheckCtx {
             }
         };
         let text = with_wait_note(text, Some(&header), waited);
+        let text = if restarted {
+            with_note_after(text, &header, RESTARTED_NOTE)
+        } else {
+            text
+        };
         // The claim and the machine's turn go before the notice, so the lead's
         // next call is not refused, nor the next run held, for a run that
         // already ended.
@@ -1402,6 +1657,68 @@ impl CheckCtx {
             drop(ticket.take());
         }
         self.notice(format!("checks:{worker_id}:{}", now_key()), text);
+    }
+
+    /// The cancellable part of [`CheckCtx::run_worker_turn`]: wait for the
+    /// machine's turn, run the commands, and rerun a flake once. Returns the
+    /// report and how long the run waited for its turn.
+    async fn worker_turn_work(
+        &self,
+        worker_id: &str,
+        worktree: &Path,
+        tip: &str,
+        commands: &[String],
+        (ticket, release): (&mut Option<MachineTicket>, bool),
+        activity: &mut Option<ActivityRun>,
+    ) -> (Result<RunReport, String>, Duration) {
+        let mut waited = Duration::ZERO;
+        let paths = load_check_paths(&self.workspace_root);
+        let notes = path_notes(&paths);
+        let changes = worker_changes(&*self.git, &self.workspace_root, tip).await;
+        let reasons = skip_reasons(commands, &paths, changes.as_deref());
+        let mut outcomes = if reasons.iter().all(Option::is_some) {
+            // Nothing runs, so the skip leaves the machine's line at once.
+            if release {
+                drop(ticket.take());
+            }
+            let report = skipped_report(commands, &reasons, notes);
+            self.check_runs.activity.record_skipped(worker_id, tip, &report);
+            Ok(report)
+        } else {
+            if let Some(ticket) = ticket.as_mut() {
+                waited = ticket.wait(&self.config_dir).await;
+            }
+            let to_run = commands_to_run(commands, &reasons);
+            let run = activity.insert(self.check_runs.activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Worker,
+                    worker_ids: vec![worker_id.to_string()],
+                    tip: Some(tip.to_string()),
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &to_run,
+            ));
+            run_all_observed(worktree, &to_run, &self.config_dir, Some(run))
+                .await
+                .map(|report| with_skipped(commands, &reasons, report, notes))
+        };
+        // The one flake rerun (plan f8088ffd step 2): still inside this run's
+        // machine turn, and only for a command that actually ran.
+        if let Ok(report) = outcomes.as_mut() {
+            rerun_flakes(
+                worktree,
+                &self.workspace_root,
+                worker_id,
+                &self.config_dir,
+                report,
+            )
+            .await;
+        }
+        if let Some(run) = activity.as_ref() {
+            run.finish(outcomes.as_ref().map_err(String::as_str));
+        }
+        (outcomes, waited)
     }
 
     /// The same run for a remote worker: the commands run in its node checkout,
@@ -1735,7 +2052,7 @@ impl TeamRuntime {
     /// ([`TeamRuntime::start_missing_checks`]) or an explicit run of a reviewed
     /// worker ([`TeamRuntime::run_checks_tool`]): a local one takes a seat that a
     /// merge train may fill ([`super::merge_train`]); remote runs never do.
-    fn start_checks<'a>(
+    pub(super) fn start_checks<'a>(
         &'a self,
         worker_id: Option<&'a str>,
         train: bool,
@@ -1793,7 +2110,7 @@ impl TeamRuntime {
                 return Err(super::proving::proving_error(worker_id));
             }
             if self.check_runs.is_active(worker_id) {
-                return Err(check_run_error(worker_id));
+                return Err(self.check_runs.busy_error(worker_id));
             }
             if self.worker_is_busy(worker_id).await {
                 return Err(format!(
@@ -1801,7 +2118,7 @@ impl TeamRuntime {
                 ));
             }
             let Some(guard) = self.check_runs.claim(worker_id) else {
-                return Err(check_run_error(worker_id));
+                return Err(self.check_runs.busy_error(worker_id));
             };
             if let Some(remote) = worker.remote.clone() {
                 // A remote worker's checkout lives on its node: take the
@@ -1851,6 +2168,7 @@ impl TeamRuntime {
             // Only the place in line is taken here; the wait for the turn
             // happens in the spawned run, never under the merge lock.
             let (ticket, ahead) = self.check_runs.enqueue(worker_id);
+            self.check_runs.remember(worker_id, &tip, train);
             let run = if train {
                 // The seat is taken right after the place in line, under the
                 // merge lock, so the seats keep the line's order.
@@ -2525,6 +2843,94 @@ mod tests {
         assert!(!outcome.passed, "{outcome:?}");
         assert!(outcome.rerun_output.is_empty(), "no rerun: {outcome:?}");
         assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// A failed `cargo test` outcome whose display excerpt is `failing` and
+    /// whose full output is `full`.
+    fn failed_cargo_test(failing: &str, full: Option<&str>) -> CommandOutcome {
+        CommandOutcome {
+            command: "cargo test --workspace --no-fail-fast".to_string(),
+            passed: false,
+            headline: "exit 101, 9.0s".to_string(),
+            failing: failing.to_string(),
+            changed_files: false,
+            skipped: false,
+            flaky: Vec::new(),
+            rerun_output: String::new(),
+            full_output: full.map(str::to_string),
+        }
+    }
+
+    /// The flake rerun reads the failing names and counts from the full
+    /// output (plan f8088ffd step 21): an excerpt cut at its line cap, which
+    /// lost names, still yields every named flake.
+    #[test]
+    fn a_truncated_excerpt_still_reruns_named_flakes() {
+        crate::mnemo2::test_budget::within_budget_sync("a_truncated_excerpt_still_reruns_named_flakes", move || {
+            let excerpt = "test a_lost_follow_up_still_finishes ... FAILED\nthread 'a_lost_follow_up_still_finishes' panicked at src/lib.rs:10:5:\n... (3 more diagnostic lines)";
+            let full = "running 3 tests\ntest a_lost_follow_up_still_finishes ... FAILED\ntest steady ... ok\ntest team::merge_requires_tip_checks ... FAILED\n\nfailures:\n\n---- a_lost_follow_up_still_finishes stdout ----\nthread 'a_lost_follow_up_still_finishes' panicked at src/lib.rs:10:5:\nload\n\n---- team::merge_requires_tip_checks stdout ----\nindex.lock exists\n\nfailures:\n    a_lost_follow_up_still_finishes\n    team::merge_requires_tip_checks\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n\nerror: test failed, to rerun pass `--lib`\n";
+            let outcome = failed_cargo_test(excerpt, Some(full));
+            assert_eq!(
+                rerun_candidates(&outcome),
+                Some(vec![
+                    "a_lost_follow_up_still_finishes".to_string(),
+                    "team::merge_requires_tip_checks".to_string()
+                ])
+            );
+        });
+    }
+
+    /// Every step-2 rule holds on the full output: an unnamed failure (a
+    /// doctest's name has whitespace) makes the counts differ, a build error
+    /// names no test, and an output whose head was cut (no full output) is
+    /// never rerun.
+    #[test]
+    fn a_full_output_with_an_unnamed_failure_is_not_rerun() {
+        crate::mnemo2::test_budget::within_budget_sync("a_full_output_with_an_unnamed_failure_is_not_rerun", move || {
+            let excerpt = "test unit_fails ... FAILED";
+            let doctest = "test unit_fails ... FAILED\n\nfailures:\n    unit_fails\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n\ntest src/lib.rs - documented (line 1) ... FAILED\n\nfailures:\n    src/lib.rs - documented (line 1)\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+            assert_eq!(rerun_candidates(&failed_cargo_test(excerpt, Some(doctest))), None);
+            let build = "error[E0308]: mismatched types\ntest unit_fails ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+            assert_eq!(rerun_candidates(&failed_cargo_test(excerpt, Some(build))), None);
+            let unsafe_name = "test a$(x) ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+            assert_eq!(rerun_candidates(&failed_cargo_test(excerpt, Some(unsafe_name))), None);
+            // The excerpt alone names the test and its count, but without a
+            // complete output nothing is rerun.
+            let counted = "test unit_fails ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored";
+            assert_eq!(rerun_candidates(&failed_cargo_test(counted, None)), None);
+        });
+    }
+
+    /// Many flaky tests fill the excerpt past its line cap; the rerun still
+    /// finds every one in the full output and records the check as a flake.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_long_flaky_failure_list_is_rerun_end_to_end() {
+        let names: Vec<String> = (1..=8).map(|n| format!("flaky_{n}")).collect();
+        let lib: String = names
+            .iter()
+            .map(|name| {
+                format!(
+                    "#[test]\nfn {name}() {{\n    let counter = std::path::Path::new(\"{name}.txt\");\n    if !counter.exists() {{\n        std::fs::write(counter, \"1\").unwrap();\n        panic!(\"first run of {name}\");\n    }}\n}}\n\n"
+                )
+            })
+            .collect();
+        let rig = FlakeRig::new(&lib);
+        let mut report = rig.first_run().await;
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(
+            outcome.failing.contains("more diagnostic lines)"),
+            "the excerpt is cut at its cap: {}",
+            outcome.failing
+        );
+        rig.rerun(&mut report).await;
+        let outcome = &report.outcomes[0];
+        assert!(outcome.passed, "{outcome:?}");
+        let mut flaky = outcome.flaky.clone();
+        flaky.sort();
+        assert_eq!(flaky, names);
     }
 
     /// Only plain test paths go into a rerun command, the failed counts must

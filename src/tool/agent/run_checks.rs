@@ -133,6 +133,26 @@ pub struct RunChecksTool {
     /// Whether a command that changes the checkout's HEAD fails the whole run
     /// (Mnemo's own check runs, plan 0855d667): see [`Self::with_head_guard`].
     head_guard: bool,
+    /// Whether a failing command's entry carries its full output's tail: see
+    /// [`Self::with_full_output`].
+    full_output: bool,
+}
+
+/// The most of a failing command's output a [`RunChecksTool::with_full_output`]
+/// entry keeps: its last 256 KiB.
+pub const FULL_OUTPUT_TAIL_BYTES: usize = 256 * 1024;
+
+/// The last [`FULL_OUTPUT_TAIL_BYTES`] of `text` (cut on a character
+/// boundary), and whether anything before them was cut.
+fn output_tail(text: &str) -> (&str, bool) {
+    if text.len() <= FULL_OUTPUT_TAIL_BYTES {
+        return (text, false);
+    }
+    let mut start = text.len() - FULL_OUTPUT_TAIL_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (&text[start..], true)
 }
 
 /// The error a guarded run returns when a command moved the checkout's HEAD.
@@ -160,7 +180,18 @@ impl RunChecksTool {
             slots_dir: None,
             progress: None,
             head_guard: false,
+            full_output: false,
         }
+    }
+
+    /// Give each failing command's entry its whole output (both streams, the
+    /// last [`FULL_OUTPUT_TAIL_BYTES`]) as `output_tail`, and whether its head
+    /// was cut as `output_truncated`. The text answer stays capped; Mnemo's
+    /// flake rerun reads the failing test names from this instead (plan
+    /// f8088ffd step 21).
+    pub fn with_full_output(mut self) -> Self {
+        self.full_output = true;
+        self
     }
 
     /// Report each command's start, output and end to `progress` while the
@@ -504,14 +535,20 @@ impl Tool for RunChecksTool {
                 block.push_str(&note);
             }
             blocks.push(block);
-            entries.push(json!({
+            let mut entry = json!({
                 "command": command,
                 "exit_code": exit_code,
                 "tree_before": tree_before,
                 "tree_after": tree_after,
                 "cwd": cwd_text,
                 "tests": tests_summary(&combined),
-            }));
+            });
+            if self.full_output && exit_code != Some(0) {
+                let (tail, truncated) = output_tail(&combined);
+                entry["output_tail"] = json!(tail);
+                entry["output_truncated"] = json!(truncated);
+            }
+            entries.push(entry);
         }
         let mut text = blocks.join("\n\n");
         text.push_str(&format!("\n\n{passed} passed, {failed} failed"));

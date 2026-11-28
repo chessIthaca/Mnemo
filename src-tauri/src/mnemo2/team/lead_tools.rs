@@ -144,8 +144,8 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_run_checks".to_string(),
-                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or in the lead checkout when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead checkout."}}}),
+                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or on a snapshot of the lead branch's tip when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead branch."}}}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },

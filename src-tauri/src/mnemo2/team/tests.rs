@@ -18819,6 +18819,52 @@ mod merge_train {
         }
         team.shutdown().await;
     }
+
+    /// A train records its results on every member, so two waiting workers
+    /// that queued with different command lists are never trained together:
+    /// each runs alone and records its own list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workers_with_different_command_lists_are_not_trained_together() {
+        let (root, _state, config, team, first) =
+            check_run_fixture("train11", &["git --version"]).await;
+        let first = team.worker(&first).await.expect("worker");
+        let second = add_checked_worker(&team, "train12").await;
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        review_clean(&team, &first.id).await;
+        // The project's list grows before the second worker queues.
+        std::fs::write(
+            root.path().join(".coding/checks.toml"),
+            "commands = [\"git --version\", \"git status\"]\n",
+        )
+        .expect("checks.toml");
+        review_clean(&team, &second.id).await;
+        assert_eq!(
+            team.check_runs.train.waiting_for_test(),
+            vec![first.id.clone(), second.id.clone()]
+        );
+        drop(lock);
+        let single = |worker: &WorkerRecord| format!("Mnemo ran the checks for {} at", worker.id);
+        let (first_single, second_single) = (single(&first), single(&second));
+        let texts = gather_notices(
+            &mut notices,
+            &[(&first.id, &first_single), (&second.id, &second_single)],
+        )
+        .await;
+        assert!(
+            texts.iter().all(|text| !text.contains("merge train")),
+            "{texts:#?}"
+        );
+        for (worker, count) in [(&first, 1), (&second, 2)] {
+            let current = team.worker(&worker.id).await.expect("worker");
+            assert_eq!(current.checks.len(), count, "{:?}", current.checks);
+            for check in &current.checks {
+                let detail = check.detail.clone().unwrap_or_default();
+                assert!(detail.starts_with("run by Mnemo: exit 0"), "{detail}");
+            }
+        }
+        team.shutdown().await;
+    }
 }
 
 // --- Claude Code agent workers are observable (plan ca7f2177, step 1) -------

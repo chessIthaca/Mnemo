@@ -331,16 +331,26 @@ impl CheckCtx {
         ticket.forget_wait();
         let ticket = Some(ticket);
         let mut queue = vec![head];
+        // Each seat taken hands its claim to this train: a panic or a cancel
+        // must still tell the lead about each of them.
+        let mut watch = TrainWatch {
+            signals: self.signals.clone(),
+            pending: Vec::new(),
+        };
         for (worker_id, tip, commands) in self.check_runs.train.waiting() {
-            if self.skips_everything(&tip, &commands).await {
+            // The train's results are recorded on every member, so a member
+            // must have queued with exactly the head's command list; a worker
+            // with another list keeps its seat and runs alone.
+            if commands != queue[0].commands || self.skips_everything(&tip, &commands).await {
                 continue;
             }
             if let Some(seat) = self.check_runs.train.take(&worker_id) {
+                watch.pending.push(worker_id);
                 queue.push(seat);
             }
         }
         if queue.len() < 2 {
-            self.run_singles(queue, ticket).await;
+            self.run_singles(queue, ticket, &mut watch).await;
             return;
         }
         let prepared = match phase3::tip(&self.workspace_root).await {
@@ -353,7 +363,7 @@ impl CheckCtx {
             Ok(prepared) => prepared,
             Err(error) => {
                 eprintln!("team: the merge train checkout could not be prepared: {error}");
-                self.run_singles(queue, ticket).await;
+                self.run_singles(queue, ticket, &mut watch).await;
                 return;
             }
         };
@@ -369,6 +379,7 @@ impl CheckCtx {
             // The tip is read again right before the merge: the worker may
             // have committed while it waited.
             if let Some(reason) = self.changed_reason(&seat).await {
+                watch.done(&seat.worker_id);
                 self.leave_line(seat, &reason);
                 continue;
             }
@@ -385,16 +396,16 @@ impl CheckCtx {
         }
         // A train of one is just a normal single run.
         if train.members.len() < 2 {
-            self.run_singles(seats.into_iter().map(|(seat, _)| seat).collect(), ticket)
-                .await;
+            let alone = seats.into_iter().map(|(seat, _)| seat).collect();
+            self.run_singles(alone, ticket, &mut watch).await;
             return;
         }
         train.train_tip = match phase3::tip(&checkout).await {
             Ok(tip) => tip,
             Err(error) => {
                 eprintln!("team: the merge train tip could not be read: {error}");
-                self.run_singles(seats.into_iter().map(|(seat, _)| seat).collect(), ticket)
-                    .await;
+                let alone = seats.into_iter().map(|(seat, _)| seat).collect();
+                self.run_singles(alone, ticket, &mut watch).await;
                 return;
             }
         };
@@ -417,12 +428,14 @@ impl CheckCtx {
                 let mut alone = Vec::new();
                 for (seat, member) in seats {
                     if member {
+                        let worker_id = seat.worker_id.clone();
                         self.record_member(&train, &report, seat).await;
+                        watch.done(&worker_id);
                     } else {
                         alone.push(seat);
                     }
                 }
-                self.run_singles(alone, ticket).await;
+                self.run_singles(alone, ticket, &mut watch).await;
             }
             failed => {
                 let what = match &failed {
@@ -449,18 +462,25 @@ impl CheckCtx {
                     );
                 }
                 // No bisection: every worker runs alone, in queue order.
-                self.run_singles(seats.into_iter().map(|(seat, _)| seat).collect(), ticket)
-                    .await;
+                let alone = seats.into_iter().map(|(seat, _)| seat).collect();
+                self.run_singles(alone, ticket, &mut watch).await;
             }
         }
     }
 
     /// Run each seat alone, in order, under the train's machine turn; the last
     /// one gives the turn up.
-    async fn run_singles(&self, seats: Vec<Seat>, mut ticket: Option<MachineTicket>) {
+    async fn run_singles(
+        &self,
+        seats: Vec<Seat>,
+        mut ticket: Option<MachineTicket>,
+        watch: &mut TrainWatch,
+    ) {
         let last = seats.len();
         for (index, seat) in seats.into_iter().enumerate() {
+            let worker_id = seat.worker_id.clone();
             self.run_worker_turn(seat, &mut ticket, index + 1 == last).await;
+            watch.done(&worker_id);
         }
     }
 
@@ -593,6 +613,41 @@ impl CheckCtx {
         drop(guard);
         self.notice(format!("checks:{worker_id}:{}", now_key()), text);
     }
+}
+
+/// The members a train took from the line whose final notice has not gone out
+/// yet. The head's own run is supervised by its spawn; when the train stops
+/// unexpectedly (a panic or a cancel drops it with members pending), each of
+/// them gets the same "stopped unexpectedly" notice the head gets.
+struct TrainWatch {
+    signals: tokio::sync::broadcast::Sender<super::BoardSignal>,
+    pending: Vec<String>,
+}
+
+impl TrainWatch {
+    /// `worker_id`'s final notice went out (or it left the line with one).
+    fn done(&mut self, worker_id: &str) {
+        self.pending.retain(|pending| pending != worker_id);
+    }
+}
+
+impl Drop for TrainWatch {
+    fn drop(&mut self) {
+        for worker_id in self.pending.drain(..) {
+            let _ = self.signals.send(super::BoardSignal::Notice {
+                key: format!("checks:{worker_id}:stopped:{}", now_key()),
+                text: stopped_text(&worker_id),
+            });
+        }
+    }
+}
+
+/// The notice a check run that stopped unexpectedly leaves for `worker_id`:
+/// the text the spawned run's supervisor sends.
+fn stopped_text(worker_id: &str) -> String {
+    format!(
+        "worker_id={worker_id}\nMnemo's check run for {worker_id} stopped unexpectedly; nothing was recorded. Run team_run_checks again."
+    )
 }
 
 /// The failed commands of a train report, for its notice.

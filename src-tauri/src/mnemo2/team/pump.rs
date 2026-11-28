@@ -307,10 +307,29 @@ pub(crate) async fn finished_dirty_paths(worker: &WorkerRecord) -> Vec<String> {
     if worker.kind == "audit" || worker.remote.is_some() || !worker.worktree.is_dir() {
         return Vec::new();
     }
+    #[cfg(test)]
+    {
+        let delay = DIRTY_READ_DELAY_FOR_TEST
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|(id, _)| *id == worker.id)
+            .map(|(_, delay)| delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
     crate::mnemo2::phase3::uncommitted_files(&worker.worktree)
         .await
         .unwrap_or_default()
 }
+
+/// Test only: a slow `git status` for one worker, standing in for a loaded
+/// machine.
+#[cfg(test)]
+pub(crate) static DIRTY_READ_DELAY_FOR_TEST: std::sync::Mutex<
+    Option<(String, std::time::Duration)>,
+> = std::sync::Mutex::new(None);
 
 /// A Mnemo worker's turn ended Completed: when its checkout holds uncommitted
 /// changes, send it one automatic message naming them (plan f8088ffd step 16)
@@ -345,11 +364,25 @@ async fn send_back_dirty_checkout(
         return false;
     }
     let paths = finished_dirty_paths(&worker).await;
+    // The finish that reaches the lead carries its paths on the record, so
+    // the finished notice does not read the checkout again.
+    let note_paths = |paths: Vec<String>| async {
+        if let Some(worker) = records
+            .lock()
+            .await
+            .iter_mut()
+            .find(|worker| worker.id == worker_id)
+        {
+            worker.finish_dirty = paths;
+        }
+    };
     if paths.is_empty() {
         *sent_back = false;
+        note_paths(Vec::new()).await;
         return false;
     }
     if std::mem::take(sent_back) {
+        note_paths(paths).await;
         return false;
     }
     if !send_dirty_prompt(session, worker_id, records, busy, &paths).await {
@@ -361,6 +394,7 @@ async fn send_back_dirty_checkout(
             .find(|worker| worker.id == worker_id)
         {
             worker.status = WorkerStatus::Completed;
+            worker.finish_dirty = paths;
         }
         return false;
     }
@@ -1471,6 +1505,7 @@ pub(super) async fn pump_worker(
                             // This finish reaches the lead, dirty or clean:
                             // the next dirty finish is sent back again.
                             dirty_sent_back = false;
+                            worker.finish_dirty = finish_dirty.clone();
                         }
                         if completed_turn
                             && !dirty_finish
@@ -1701,6 +1736,7 @@ pub(super) async fn pump_worker(
                 }) {
                     worker.status = WorkerStatus::Completed;
                     worker.turns = worker.turns.saturating_add(1);
+                    worker.finish_dirty = finish_dirty.clone();
                     completed_turn_end = true;
                 }
             }

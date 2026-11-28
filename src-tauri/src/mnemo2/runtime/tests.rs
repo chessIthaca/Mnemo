@@ -6691,7 +6691,49 @@ async fn a_lost_follow_up_still_finishes() {
     let completed = wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
     assert_eq!(completed.turns, 1);
     assert_eq!(llm.calls(), 1, "no follow-up turn ever ran");
-    let notices = team.wait_external_notices(Duration::from_secs(5)).await;
+    let notices = team.wait_external_notices(Duration::from_secs(30)).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("finished its turn"), "{}", notices[0]);
+    team.shutdown().await;
+    lead.shutdown().await;
+}
+
+/// A slow `git status` is read once on the finish path (the pump's), not
+/// again for the finished notice: with each read taking 4 s the notice still
+/// arrives inside 7 s of the worker reading Completed.
+#[tokio::test]
+async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
+    use crate::mnemo2::team::WorkerStatus;
+
+    let root = tempfile::tempdir().expect("workspace");
+    let config = tempfile::tempdir().expect("config");
+    let state = tempfile::tempdir().expect("state");
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let llm = Arc::new(ScriptedLlm::new_gated(
+        vec!["scripted-a"],
+        vec![(Some(gate_rx), text_turn(&["only turn"]))],
+    ));
+    let (lead, _) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let team = lead.team_handle().await.expect("lead's actual team");
+    team.attach_external_lead();
+    let worker = team
+        .dispatch_with_id("finish slowly".into(), None, Some("slowread01".into()), None)
+        .await
+        .expect("worker dispatches");
+    wait_for_worker_status(&team, &worker.id, WorkerStatus::Working).await;
+    team.set_steer_pending_for_test(&worker.id, true).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    team.set_steer_pending_for_test(&worker.id, true).await;
+    *crate::mnemo2::team::DIRTY_READ_DELAY_FOR_TEST
+        .lock()
+        .expect("delay slot") = Some((worker.id.clone(), Duration::from_secs(4)));
+    gate_tx.send(()).expect("release the only turn");
+
+    wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
+    let notices = team.wait_external_notices(Duration::from_secs(7)).await;
+    *crate::mnemo2::team::DIRTY_READ_DELAY_FOR_TEST
+        .lock()
+        .expect("delay slot") = None;
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("finished its turn"), "{}", notices[0]);
     team.shutdown().await;

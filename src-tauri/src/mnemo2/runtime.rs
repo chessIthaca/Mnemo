@@ -1712,7 +1712,13 @@ async fn pump_team_notifications(
             {
                 // The checkout's uncommitted paths (plan f8088ffd step 16):
                 // a Mnemo worker that ended dirty twice, or a Claude agent.
-                let dirty = crate::mnemo2::team::finished_dirty_paths(&worker).await;
+                // A Mnemo worker's pump already read them when the turn ended; only a
+                // Claude agent worker has no pump to do it.
+                let dirty = if worker.claude_agent.is_some() {
+                    crate::mnemo2::team::finished_dirty_paths(&worker).await
+                } else {
+                    worker.finish_dirty.clone()
+                };
                 (
                     format!(
                         "{}:{}:finished:{}",

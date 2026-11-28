@@ -79,6 +79,8 @@ use merge::{
 use persistence::TeamPersistence;
 use pump::{close_worker_session, save_workers_now, save_workers_soon};
 pub(crate) use pump::{dirty_paths_text, finished_dirty_paths};
+#[cfg(test)]
+pub(crate) use pump::DIRTY_READ_DELAY_FOR_TEST;
 use remote::{RemoteWorkers, ShadowSync};
 use worker_session::SharedWorkerSession;
 

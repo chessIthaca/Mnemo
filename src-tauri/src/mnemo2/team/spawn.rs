@@ -351,6 +351,7 @@ impl TeamRuntime {
             plan_step: plan.map(|plan| plan.step),
             tier,
             claude_agent: None,
+            finish_dirty: Vec::new(),
             claude_agent_effort: None,
             claude_agent_id: None,
             claude_agent_transcript: None,

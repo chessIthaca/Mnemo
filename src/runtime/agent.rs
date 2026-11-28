@@ -5995,7 +5995,7 @@ mod tests {
         // error — the turn continued with the next tool call.
         let dir = tempdir().unwrap();
         let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-            dir.path().join("plans"),
+            dir.path().join(".coding").join("plans"),
         )));
         let mut registry = ToolRegistry::new();
         let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
@@ -6071,7 +6071,7 @@ mod tests {
         // with the next tool call.
         let dir = tempdir().unwrap();
         let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-            dir.path().join("plans"),
+            dir.path().join(".coding").join("plans"),
         )));
         let mut registry = ToolRegistry::new();
         let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());

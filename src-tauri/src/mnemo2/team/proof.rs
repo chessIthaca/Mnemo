@@ -22,8 +22,10 @@
 //! to the cargo command for a cargo workspace. A plan's regression test that is
 //! not a Rust test but the exact title of an `it(...)`/`test(...)` call in a
 //! `*.test.ts`, `*.test.tsx` or `*.test.js` file runs with vitest from its
-//! package folder, and `[regression_js]` overrides that command. `[mutation]`
-//! has no default and must be configured.
+//! package folder, and `[regression_js]` overrides that command. The same title
+//! in a `*.test.mjs`, `*.test.cjs` or `*.test.js` file importing `node:test`
+//! runs with `node --test` from the checkout root. `[mutation]` has no default
+//! and must be configured.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -73,9 +75,20 @@ const CARGO_REGRESSION_RAN: &str = "{name} ... ";
 /// instead (see [`regression_run`]).
 const JS_REGRESSION_COMMAND: &str = "npx vitest run {file} -t {name}";
 
+/// The `node --test` command a `node:test` title gets: run the one test file
+/// holding the plan's title, filtered to that title. node's
+/// `--test-name-pattern` is a regular expression matched against the full test
+/// name, so the title is regex-escaped and anchored at the end, then
+/// shell-quoted, before it is filled in.
+const NODE_TEST_COMMAND: &str = "node --test --test-name-pattern={name} {file}";
+
 /// The file suffixes a vitest test file can carry when the proof looks for the
 /// plan's test title.
 const JS_TEST_SUFFIXES: [&str; 3] = [".test.ts", ".test.tsx", ".test.js"];
+
+/// The file suffixes a `node:test` test file can carry when the proof looks for
+/// the plan's test title.
+const NODE_TEST_SUFFIXES: [&str; 3] = [".test.mjs", ".test.js", ".test.cjs"];
 
 /// Folders a test-file scan never enters: build output, dependencies and Git's
 /// own store hold no test the proof may run.
@@ -880,6 +893,14 @@ enum RanProof {
     Text(String),
     /// A vitest run: its summary must count at least one executed test.
     VitestSummary,
+    /// A `node --test` run of `title`: its summary must count at least one
+    /// executed test, and it must name the title as a test it ran. When no test
+    /// matches the pattern node reports the whole file as one passing test
+    /// instead, which proves nothing about the title.
+    NodeSummary {
+        /// The raw title the run filtered for.
+        title: String,
+    },
 }
 
 impl RanProof {
@@ -888,6 +909,10 @@ impl RanProof {
         match self {
             RanProof::Text(text) => output.contains(text),
             RanProof::VitestSummary => vitest_executed_tests(output).is_some_and(|count| count > 0),
+            RanProof::NodeSummary { title } => {
+                node_test_executed_tests(output).is_some_and(|count| count > 0)
+                    && node_printed_test(output, title)
+            }
         }
     }
 }
@@ -897,8 +922,8 @@ impl RanProof {
 struct RegressionRun {
     /// The command with `{file}` and `{name}` filled in.
     command: String,
-    /// The folder the command runs in: the checkout root for cargo, the test
-    /// file's package folder for vitest.
+    /// The folder the command runs in: the checkout root for cargo and
+    /// `node --test`, the test file's package folder for vitest.
     cwd: PathBuf,
     /// What proves the test itself ran.
     ran: RanProof,
@@ -916,17 +941,21 @@ enum RegressionChoice {
 ///
 /// A Rust test of the name wins when both exist: a name that is a Rust
 /// identifier is looked up as a test in the checkout's `.rs` files before a
-/// vitest title of the same name is used. Otherwise a title of an
+/// JavaScript title of the same name is used. Otherwise a title of an
 /// `it(...)`/`test(...)` call in a `*.test.ts`/`*.test.tsx`/`*.test.js` file
 /// runs with vitest from the nearest folder holding a `package.json` (the file
-/// is passed relative to that folder). A title in two test files cannot be
-/// proven: the reason names both. Without a title the configured cargo command
-/// runs in the checkout root; with neither, the proof is inconclusive.
+/// is passed relative to that folder), and a title in a
+/// `*.test.mjs`/`*.test.cjs`/`*.test.js` file that imports `node:test` runs
+/// with `node --test` from the checkout root — unless the file's package
+/// declares vitest, which keeps the file on the vitest rule. A title in two
+/// test files cannot be proven: the reason names both. Without a title the
+/// configured cargo command runs in the checkout root; with neither, the proof
+/// is inconclusive.
 ///
-/// The built-in vitest command gets the title as a regex-escaped, end-anchored
-/// `-t` pattern; a configured `[regression_js]` command gets `{name}` as the
-/// raw title (shell-quoted, but neither escaped nor anchored), so the project
-/// writes its own filter.
+/// The built-in vitest and `node --test` commands get the title as a
+/// regex-escaped, end-anchored filter; a configured `[regression_js]` command
+/// gets `{name}` as the raw title (shell-quoted, but neither escaped nor
+/// anchored), so the project writes its own filter.
 fn regression_run(
     cargo: Option<&RegressionCfg>,
     js: Option<&RegressionCfg>,
@@ -938,8 +967,8 @@ fn regression_run(
         return match cargo {
             Some(cfg) => RegressionChoice::Run(cargo_run(cfg, checkout, test)),
             None => RegressionChoice::Inconclusive(format!(
-                "{test} is not a vitest test title and no [regression] command is configured: \
-                 add a [regression] table to .coding/checks.toml"
+                "{test} is not a JavaScript test title and no [regression] command is \
+                 configured: add a [regression] table to .coding/checks.toml"
             )),
         };
     }
@@ -955,15 +984,23 @@ fn regression_run(
     }
     let [file] = files.as_slice() else {
         return RegressionChoice::Inconclusive(format!(
-            "the vitest title {test:?} lives in {} test files ({}); make it unique so the proof \
+            "the test title {test:?} lives in {} test files ({}); make it unique so the proof \
              knows which one to run",
             files.len(),
-            files.join(", ")
+            files
+                .iter()
+                .map(|file| file.file.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     };
-    let Some((cwd, relative)) = package_folder(checkout, file) else {
+    if file.runner == JsRunner::NodeTest {
+        return RegressionChoice::Run(node_run(test, checkout, &file.file));
+    }
+    let Some((cwd, relative)) = package_folder(checkout, &file.file) else {
         return RegressionChoice::Inconclusive(format!(
-            "no package.json above {file}, so its vitest package cannot be found"
+            "no package.json above {}, so its vitest package cannot be found",
+            file.file
         ));
     };
     RegressionChoice::Run(match js {
@@ -978,11 +1015,26 @@ fn regression_run(
         None => RegressionRun {
             command: JS_REGRESSION_COMMAND
                 .replace("{file}", &relative)
-                .replace("{name}", &shell_quote(&vitest_title_pattern(test))),
+                .replace("{name}", &shell_quote(&test_title_pattern(test))),
             cwd,
             ran: RanProof::VitestSummary,
         },
     })
+}
+
+/// The built-in `node --test` run of one title: from the checkout root, the
+/// file relative to it, filtered by the title as an escaped, end-anchored
+/// `--test-name-pattern`.
+fn node_run(test: &str, checkout: &Path, file: &str) -> RegressionRun {
+    RegressionRun {
+        command: NODE_TEST_COMMAND
+            .replace("{file}", file)
+            .replace("{name}", &shell_quote(&test_title_pattern(test))),
+        cwd: checkout.to_path_buf(),
+        ran: RanProof::NodeSummary {
+            title: test.to_string(),
+        },
+    }
 }
 
 /// The configured cargo run: the command in the checkout root, proven by the
@@ -1006,12 +1058,13 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
-/// The vitest `-t` pattern of a test title: every regular-expression
-/// metacharacter escaped, and the pattern anchored at the end. vitest matches
-/// `-t` as a regular expression against the full test name (`describe` text
-/// included), so a title holding `(`, `[`, `.` or `$` must not be read as a
-/// pattern, and the trailing `$` pins the match to the title's end.
-fn vitest_title_pattern(title: &str) -> String {
+/// The regex filter of a test title for vitest's `-t` and node's
+/// `--test-name-pattern`: every regular-expression metacharacter escaped, and
+/// the pattern anchored at the end. Both runners match the filter as a regular
+/// expression against the full test name (`describe` text included), so a
+/// title holding `(`, `[`, `.` or `$` must not be read as a pattern, and the
+/// trailing `$` pins the match to the title's end.
+fn test_title_pattern(title: &str) -> String {
     let mut pattern = String::with_capacity(title.len() + 1);
     for character in title.chars() {
         if matches!(
@@ -1051,10 +1104,82 @@ fn vitest_executed_tests(output: &str) -> Option<usize> {
     })
 }
 
-/// Every `*.test.ts`/`*.test.tsx`/`*.test.js` file under `root` (repo-relative,
-/// `/`-separated, sorted) whose `it(...)`/`test(...)` title is exactly `title`.
-/// `node_modules`, `target` and `.git` are never entered.
-fn js_test_files(root: &Path, title: &str) -> Vec<String> {
+/// How many tests a `node --test` run executed: the `pass` and `fail` counts of
+/// its final summary (`tests 1`, `pass 1`, `fail 0`, or the older TAP
+/// `# tests 1` shape). `None` when the output holds no complete summary. A
+/// title that only matched a skipped test counts as zero executed tests.
+fn node_test_executed_tests(output: &str) -> Option<usize> {
+    let mut summarized = false;
+    let mut passed = None;
+    let mut failed = None;
+    for line in output.lines() {
+        let Some((label, count)) = node_summary_line(line) else {
+            continue;
+        };
+        match label {
+            "tests" => summarized = true,
+            "pass" => passed = Some(count),
+            "fail" => failed = Some(count),
+            _ => {}
+        }
+    }
+    if !summarized {
+        return None;
+    }
+    Some(passed? + failed?)
+}
+
+/// The label and count of one `node --test` summary line, whatever marker
+/// character the reporter put in front (the spec reporter's information-source
+/// marker U+2139, or TAP's `#`). `None` for a line that is not one of the
+/// summary's counted labels.
+fn node_summary_line(line: &str) -> Option<(&str, usize)> {
+    let rest = line.trim_start_matches(|character: char| !character.is_ascii_alphabetic());
+    let (label, count) = rest.split_once(char::is_whitespace)?;
+    if !matches!(
+        label,
+        "tests" | "suites" | "pass" | "fail" | "cancelled" | "skipped" | "todo"
+    ) {
+        return None;
+    }
+    Some((label, count.trim().parse().ok()?))
+}
+
+/// Whether node's reporter printed `title` as a test it ran: a passed test is
+/// printed with the U+2714 check mark before the title, a failed one with the
+/// U+2716 cross, each followed by ` (<duration>)`. The file-level fallback for
+/// a pattern that matched no test is printed under the file path instead, so
+/// it never names the title.
+fn node_printed_test(output: &str, title: &str) -> bool {
+    output.contains(&format!("\u{2714} {title} ("))
+        || output.contains(&format!("\u{2716} {title} ("))
+}
+
+/// One JavaScript test file holding the plan's title, and the runner that
+/// title runs with.
+struct JsTestFile {
+    /// The path relative to the checkout, `/`-separated.
+    file: String,
+    /// The runner the title runs with.
+    runner: JsRunner,
+}
+
+/// The runner a JavaScript test title runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsRunner {
+    /// A vitest title: `npx vitest run <file> -t <title>` (or the
+    /// `[regression_js]` command) from the file's package folder.
+    Vitest,
+    /// A `node:test` title: `node --test --test-name-pattern=<title> <file>`
+    /// from the checkout root.
+    NodeTest,
+}
+
+/// Every JavaScript test file under `root` (repo-relative, `/`-separated,
+/// sorted) whose `it(...)`/`test(...)` title is exactly `title`, with the
+/// runner [`js_test_runner`] chose. `node_modules`, `target` and `.git` are
+/// never entered.
+fn js_test_files(root: &Path, title: &str) -> Vec<JsTestFile> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1075,21 +1200,78 @@ fn js_test_files(root: &Path, title: &str) -> Vec<String> {
             } else if kind.is_file() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if !JS_TEST_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)) {
+                let candidate = JS_TEST_SUFFIXES
+                    .iter()
+                    .chain(NODE_TEST_SUFFIXES.iter())
+                    .any(|suffix| name.ends_with(suffix));
+                if !candidate {
                     continue;
                 }
                 let Ok(source) = std::fs::read_to_string(&path) else {
                     continue;
                 };
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let Some(runner) = js_test_runner(root, &rel, &source) else {
+                    continue;
+                };
                 if has_js_title(&source, title) {
-                    let rel = path.strip_prefix(root).unwrap_or(&path);
-                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                    found.push(JsTestFile { file: rel, runner });
                 }
             }
         }
     }
-    found.sort();
+    found.sort_by(|a, b| a.file.cmp(&b.file));
     found
+}
+
+/// The runner a JavaScript test file's title runs with, when the proof knows
+/// one.
+///
+/// A file importing `vitest` is a vitest file. Otherwise a `*.test.mjs` or
+/// `*.test.cjs` file, or a `*.test.js` file whose package does not declare
+/// vitest, is a `node:test` file when it imports `node:test`; a `*.test.js`
+/// file inside a vitest package stays with the step-4 vitest rule, and so does
+/// every `*.test.ts`/`*.test.tsx` file. A file neither rule claims — say a
+/// `*.test.mjs` file with no `node:test` import — is no test title at all.
+fn js_test_runner(checkout: &Path, rel: &str, source: &str) -> Option<JsRunner> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let node_file = NODE_TEST_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    let vitest_file = JS_TEST_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    if imports_module(source, "vitest") {
+        return Some(JsRunner::Vitest);
+    }
+    if node_file && imports_module(source, "node:test") && !vitest_package(checkout, rel) {
+        return Some(JsRunner::NodeTest);
+    }
+    vitest_file.then_some(JsRunner::Vitest)
+}
+
+/// Whether `source` imports or requires `module`: `import ... from "module"`,
+/// a bare `import "module"`, `require("module")` or `import("module")`, with
+/// either quote.
+fn imports_module(source: &str, module: &str) -> bool {
+    for quote in ['"', '\''] {
+        let quoted = format!("{quote}{module}{quote}");
+        let mut from = 0;
+        while let Some(offset) = source[from..].find(&quoted) {
+            let start = from + offset;
+            from = start + quoted.len();
+            let before = source[..start].trim_end();
+            if before.ends_with("from")
+                || before.ends_with("import")
+                || before.ends_with("require(")
+                || before.ends_with("import(")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `source` holds an `it(...)`/`test(...)` call whose first string
@@ -1244,12 +1426,34 @@ fn package_folder(checkout: &Path, file: &str) -> Option<(PathBuf, String)> {
     }
 }
 
+/// Whether the nearest `package.json` above a test file declares vitest in its
+/// dependencies, so the step-4 vitest rule claims the file's title.
+fn vitest_package(checkout: &Path, file: &str) -> bool {
+    let Some((folder, _)) = package_folder(checkout, file) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(folder.join("package.json")) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    ["dependencies", "devDependencies", "peerDependencies"]
+        .iter()
+        .any(|table| {
+            json.get(table)
+                .and_then(Value::as_object)
+                .is_some_and(|dependencies| dependencies.contains_key("vitest"))
+        })
+}
+
 /// Prove the plan's regression test fails without the change's source hunks.
 ///
 /// The runner comes from [`regression_run`]: a Rust test name runs the
 /// configured `[regression]` command in the checkout root, a vitest test title
 /// runs with vitest from its package folder (or the `[regression_js]`
-/// command), and a test neither runner can run is inconclusive before anything
+/// command), a `node:test` title runs with `node --test` from the checkout
+/// root, and a test no runner can run is inconclusive before anything
 /// executes.
 ///
 /// The checkout must sit at `tip` with a clean status when the proof starts;
@@ -1943,8 +2147,14 @@ mod tests {
         git_in(root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join(".gitignore"), "target/\nnode_modules/\n").expect("gitignore");
         std::fs::create_dir_all(root.join("mnemo2/src")).expect("source dir");
-        std::fs::write(root.join("mnemo2/package.json"), "{\"name\": \"demo\"}\n")
-            .expect("package.json");
+        // A package that declares vitest, like the real mnemo2: it keeps a
+        // `.test.js` file inside it on the vitest rule even when that file
+        // imports `node:test`.
+        std::fs::write(
+            root.join("mnemo2/package.json"),
+            "{\"name\": \"demo\", \"devDependencies\": {\"vitest\": \"^5.1.1\"}}\n",
+        )
+        .expect("package.json");
         std::fs::write(root.join("mnemo2/src/source.ts"), "broken\n").expect("base source");
         git_in(root, &["add", "."]);
         git_in(root, &["commit", "-m", "base"]);
@@ -1970,6 +2180,13 @@ mod tests {
         )
     }
 
+    /// A `node:test` file with one test title, the shape the proof looks for.
+    fn node_test_file(title: &str) -> String {
+        format!(
+            "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\n\ntest(\"{title}\", () => {{\n  assert.equal(1 + 1, 2);\n}});\n"
+        )
+    }
+
     /// Install a shell seam that records every proof run and answers like the
     /// vitest suite on `mnemo2/src/source.ts` when the command's `cwd` is the
     /// `mnemo2` package: passing while the source holds the fix, failing once
@@ -1991,6 +2208,70 @@ mod tests {
                         "Tests  1 passed | 2 skipped (3)\n".to_string()
                     } else {
                         "Tests  1 failed | 2 skipped (3)\n".to_string()
+                    },
+                }
+            }));
+        });
+        calls
+    }
+
+    /// The plan's example `node:test` title.
+    const NODE_TITLE: &str = "refreshes_the_installed_plugins_agents_folder";
+
+    /// A real node 24 spec-reporter summary of one matched, passing title (the
+    /// `node --test --test-name-pattern=...` run of
+    /// `scripts/install-mnemo2-mcp.test.mjs`).
+    fn node_pass_output(title: &str) -> String {
+        format!(
+            "\u{2714} {title} (63.4847ms)\n\
+             \u{2139} tests 1\n\
+             \u{2139} suites 0\n\
+             \u{2139} pass 1\n\
+             \u{2139} fail 0\n\
+             \u{2139} cancelled 0\n\
+             \u{2139} skipped 0\n\
+             \u{2139} todo 0\n\
+             \u{2139} duration_ms 344.2231\n"
+        )
+    }
+
+    /// The same summary for the reverted run: the title fails.
+    fn node_fail_output(title: &str) -> String {
+        format!(
+            "\u{2716} {title} (61.2ms)\n\
+             \u{2139} tests 1\n\
+             \u{2139} suites 0\n\
+             \u{2139} pass 0\n\
+             \u{2139} fail 1\n\
+             \u{2139} cancelled 0\n\
+             \u{2139} skipped 0\n\
+             \u{2139} todo 0\n\
+             \u{2139} duration_ms 330.5\n"
+        )
+    }
+
+    /// Install a shell seam that records every proof run and answers like the
+    /// `node --test` run of one title on `mnemo2/src/source.ts`: passing while
+    /// the source holds the fix, failing once the fix is reverted. The command
+    /// runs from the checkout root, so the source path is the repo one.
+    /// Returns the recorded `(script, cwd)` calls.
+    fn install_node_seam() -> std::sync::Arc<std::sync::Mutex<Vec<(String, PathBuf)>>> {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |script: &str, cwd: &Path| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((script.to_string(), cwd.to_path_buf()));
+                let fixed = std::fs::read_to_string(cwd.join("mnemo2/src/source.ts"))
+                    .is_ok_and(|text| text == "fixed\n");
+                ShellRun::Finished {
+                    success: fixed,
+                    output: if fixed {
+                        node_pass_output(NODE_TITLE)
+                    } else {
+                        node_fail_output(NODE_TITLE)
                     },
                 }
             }));
@@ -2186,6 +2467,167 @@ mod tests {
             calls.lock().unwrap_or_else(|error| error.into_inner()).is_empty(),
             "an ambiguous title runs nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn a_node_test_title_runs_with_node_test() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let (base, tip) = vitest_repo(
+            &root,
+            &[("scripts/thing.test.mjs", &node_test_file(NODE_TITLE))],
+        );
+        let calls = install_node_seam();
+        let outcome = prove_regression(
+            root.clone(),
+            base,
+            tip.clone(),
+            None,
+            None,
+            NODE_TITLE.to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        let recorded = calls.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        assert_eq!(recorded.len(), 2, "the tip run and the run without the fix");
+        assert_eq!(
+            recorded[0],
+            (
+                format!("node --test --test-name-pattern='{NODE_TITLE}$' scripts/thing.test.mjs"),
+                root.clone()
+            ),
+            "the node:test title runs with node --test from the checkout root"
+        );
+        match outcome.expect("proof") {
+            RedOutcome::Red { output } => assert!(output.contains("fail 1"), "{output}"),
+            other => panic!("expected Red, got {other:?}"),
+        }
+        assert_eq!(git_in(&root, &["status", "--porcelain", "-uall"]), "");
+        assert_eq!(
+            std::fs::read_to_string(root.join("mnemo2/src/source.ts")).expect("source"),
+            "fixed\n"
+        );
+    }
+
+    #[test]
+    fn a_node_test_summary_proves_the_test_ran() {
+        // The real `node --test --test-name-pattern=...$` output of
+        // `scripts/install-mnemo2-mcp.test.mjs` (node 24.15, spec reporter).
+        let matched = "\u{2714} refreshes_the_installed_plugins_agents_folder (63.4847ms)\n\
+                       \u{2139} tests 1\n\
+                       \u{2139} suites 0\n\
+                       \u{2139} pass 1\n\
+                       \u{2139} fail 0\n\
+                       \u{2139} cancelled 0\n\
+                       \u{2139} skipped 0\n\
+                       \u{2139} todo 0\n\
+                       \u{2139} duration_ms 344.2231\n";
+        let ran = RanProof::NodeSummary {
+            title: "refreshes_the_installed_plugins_agents_folder".to_string(),
+        };
+        assert!(ran.proved(matched), "a matched, passing title proves it ran");
+        assert_eq!(node_test_executed_tests(matched), Some(1));
+
+        // The real output when no title matches the pattern: node reports the
+        // whole file as one passing test, so the summary alone would pretend
+        // the title ran.
+        let unmatched = "\u{2714} scripts\\install-mnemo2-mcp.test.mjs (68.3867ms)\n\
+                         \u{2139} tests 1\n\
+                         \u{2139} suites 0\n\
+                         \u{2139} pass 1\n\
+                         \u{2139} fail 0\n\
+                         \u{2139} cancelled 0\n\
+                         \u{2139} skipped 0\n\
+                         \u{2139} todo 0\n\
+                         \u{2139} duration_ms 73.4308\n";
+        assert!(
+            !ran.proved(unmatched),
+            "a file-level pass is not the title"
+        );
+
+        // A skipped title is counted as a test, but nothing executed.
+        let skipped = "\u{fe63} refreshes_the_installed_plugins_agents_folder (0.4926ms) # SKIP\n\
+                       \u{2139} tests 1\n\
+                       \u{2139} suites 0\n\
+                       \u{2139} pass 0\n\
+                       \u{2139} fail 0\n\
+                       \u{2139} cancelled 0\n\
+                       \u{2139} skipped 1\n\
+                       \u{2139} todo 0\n\
+                       \u{2139} duration_ms 78.0364\n";
+        assert!(!ran.proved(skipped), "a skipped title never ran");
+
+        // Without a summary the run proves nothing, however it printed the
+        // title.
+        assert!(!ran.proved(
+            "\u{2714} refreshes_the_installed_plugins_agents_folder (63.4ms)\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_vitest_file_keeps_the_vitest_runner() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let (base, tip) = vitest_repo(
+            &root,
+            &[
+                (
+                    "mnemo2/src/thing.test.ts",
+                    &vitest_file("renders the list"),
+                ),
+                (
+                    "mnemo2/src/legacy.test.js",
+                    &node_test_file("runs the legacy check"),
+                ),
+            ],
+        );
+        let calls = install_vitest_seam();
+        let vitest_title = prove_regression(
+            root.clone(),
+            base.clone(),
+            tip.clone(),
+            None,
+            None,
+            "renders the list".to_string(),
+            None,
+        )
+        .await;
+        let node_import_title = prove_regression(
+            root.clone(),
+            base,
+            tip,
+            None,
+            None,
+            "runs the legacy check".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        let recorded = calls.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        assert_eq!(recorded.len(), 4, "two runs per proof");
+        assert_eq!(
+            recorded[0],
+            (
+                "npx vitest run src/thing.test.ts -t 'renders the list$'".to_string(),
+                root.join("mnemo2")
+            ),
+            "a vitest title runs with vitest even beside a node:test file"
+        );
+        assert_eq!(
+            recorded[2],
+            (
+                "npx vitest run src/legacy.test.js -t 'runs the legacy check$'".to_string(),
+                root.join("mnemo2")
+            ),
+            "a node:test import inside a package that declares vitest keeps the vitest rule"
+        );
+        for outcome in [vitest_title, node_import_title] {
+            match outcome.expect("proof") {
+                RedOutcome::Red { .. } => {}
+                other => panic!("expected Red, got {other:?}"),
+            }
+        }
     }
 
     #[test]

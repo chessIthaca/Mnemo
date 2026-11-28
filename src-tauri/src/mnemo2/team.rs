@@ -50,6 +50,7 @@ mod guardrails;
 mod integrate;
 mod lead_tools;
 mod merge;
+mod merge_train;
 mod nudge;
 mod persistence;
 mod placement;

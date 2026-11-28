@@ -467,8 +467,19 @@ pub fn now_ms() -> u128 {
 
 /// Run Git without a shell in one repository and preserve diagnostics.
 pub async fn git(root: &Path, args: &[&str]) -> Result<Output, String> {
+    git_with_env(root, args, &[]).await
+}
+
+/// [`git`] with extra environment variables for the Git process (a fixed
+/// author and committer, say).
+pub async fn git_with_env(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<Output, String> {
     let mut command = tokio::process::Command::new("git");
     command.args(args).current_dir(root);
+    command.envs(env.iter().copied());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

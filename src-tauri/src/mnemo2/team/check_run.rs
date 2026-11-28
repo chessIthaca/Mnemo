@@ -17,7 +17,7 @@
 //! checks and one notice. The run happens on a spawned task and the tool
 //! returns at once, like the proofs ([`super::proving`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -38,6 +38,7 @@ use crate::mnemo2::phase3::{self, ChangedPath};
 use crate::mnemo2::usage::ProjectUsage;
 
 use super::dispatch::BoxFuture;
+use super::merge_train::{Seat, TrainSeats};
 use super::persistence::TeamPersistence;
 use super::pump::{counted_checks_at, CheckoutRoot};
 use super::pump::save_workers;
@@ -45,7 +46,7 @@ use super::record::{RemoteCheckout, WorkerCheck, WorkerRecord, WorkerStatus};
 use super::remote::{checks_hash, environmental_failure, RemoteWorkers};
 use super::review::CheckRecorder;
 use super::spawn::{glob_matches, load_check_commands, load_check_paths, CheckPaths};
-use super::{now_key, BoardSignal, TeamRuntime};
+use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 
 #[cfg(test)]
 #[path = "remote_testkit.rs"]
@@ -75,6 +76,9 @@ pub(super) struct CheckRuns {
     /// The keys of the local runs in line (the running one first, then the
     /// waiting ones), for the position a new request reports.
     queued: Arc<StdMutex<Vec<String>>>,
+    /// The runs started for missing checks that may still join a merge train
+    /// ([`super::merge_train`]), in the order they joined the line.
+    pub(super) train: TrainSeats,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
@@ -86,6 +90,7 @@ impl Default for CheckRuns {
             ids: Arc::default(),
             machine: Arc::new(Semaphore::new(1)),
             queued: Arc::default(),
+            train: TrainSeats::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
         }
@@ -129,6 +134,8 @@ impl CheckRuns {
                 key: key.to_string(),
                 permit: state,
                 slot: None,
+                waited: None,
+                in_line: false,
             },
             ahead,
         )
@@ -153,7 +160,7 @@ impl CheckRuns {
     }
 
     /// Claim `key`, or `None` when its run is already in progress.
-    fn claim(&self, key: &str) -> Option<CheckRunGuard> {
+    pub(super) fn claim(&self, key: &str) -> Option<CheckRunGuard> {
         let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
         if !ids.insert(key.to_string()) {
             return None;
@@ -166,7 +173,7 @@ impl CheckRuns {
 }
 
 /// The claim one running check run holds; dropping it frees the worker.
-struct CheckRunGuard {
+pub(super) struct CheckRunGuard {
     runs: CheckRuns,
     key: String,
 }
@@ -206,16 +213,30 @@ pub(super) struct MachineTicket {
     /// The machine-wide check-run lock, once taken. Never read: holding it is
     /// the point.
     slot: Option<SlotGuard>,
+    /// How long [`MachineTicket::wait`] waited, once it has: a second call
+    /// returns it without waiting again.
+    waited: Option<Duration>,
+    /// Whether the turn came only after a wait in line: behind another local
+    /// run, or for the machine-wide lock.
+    in_line: bool,
 }
 
 impl MachineTicket {
     /// Wait for this run's turn: the local permit, then the machine-wide lock.
     /// Returns how long it waited. A crashed holder of the machine-wide lock
     /// releases it on exit; an unusable lock directory runs unqueued.
+    /// A ticket that already has its turn returns the wait it took.
     pub(super) async fn wait(&mut self, config_dir: &Path) -> Duration {
+        if let Some(waited) = self.waited {
+            return waited;
+        }
         let started = Instant::now();
+        let mut in_line = false;
         let granted = match &mut self.permit {
-            TicketPermit::Pending(permit) => Some(permit.await),
+            TicketPermit::Pending(permit) => {
+                in_line = true;
+                Some(permit.await)
+            }
             TicketPermit::Held { .. } | TicketPermit::Closed => None,
         };
         match granted {
@@ -223,11 +244,29 @@ impl MachineTicket {
             Some(Err(_)) => self.permit = TicketPermit::Closed,
             None => {}
         }
+        let mut busy = false;
         let slot = HeavySlots::new(check_run_lock_dir(config_dir), 1)
-            .acquire(|_| {})
+            .acquire(|_| busy = true)
             .await;
         self.slot = Some(slot);
-        started.elapsed()
+        self.in_line = in_line || busy;
+        let waited = started.elapsed();
+        self.waited = Some(waited);
+        waited
+    }
+
+    /// Whether this run got its turn only after waiting in line: the moment
+    /// the machine's check run freed for it, when a merge train may form.
+    pub(super) fn waited_in_line(&self) -> bool {
+        self.in_line
+    }
+
+    /// Forget the wait, so the runs that follow under the same turn (a merge
+    /// train's single runs) do not report it again.
+    pub(super) fn forget_wait(&mut self) {
+        if self.waited.is_some() {
+            self.waited = Some(Duration::ZERO);
+        }
     }
 }
 
@@ -308,11 +347,11 @@ const CHANGED_FILES: &str = ", but it changed the checkout's files, so it does n
 
 /// One command's outcome as the run reports and records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CommandOutcome {
+pub(super) struct CommandOutcome {
     /// The exact allow-listed command.
-    command: String,
+    pub(super) command: String,
     /// Whether it exited 0.
-    passed: bool,
+    pub(super) passed: bool,
     /// The block's headline inside the parentheses: `exit 0, 1.2s`.
     headline: String,
     /// The failing lines `run_checks` extracted, one per line; empty on a pass.
@@ -373,7 +412,7 @@ fn skipped_report(
 /// The files a worker diff at `tip` changes, against the merge-base of the lead
 /// HEAD and `tip` (the base the review lane uses). `None` on any git error:
 /// then nothing is skipped.
-async fn worker_changes(root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
+pub(super) async fn worker_changes(root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
     let base = phase3::git_value(root, &["merge-base", "HEAD", tip]).await.ok()?;
     phase3::changed_paths(root, base.trim(), tip).await.ok()
 }
@@ -384,7 +423,7 @@ async fn worker_changes(root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
 /// sides) matches its globs. Everything runs when the diff is unknown or empty,
 /// when `.coding/checks.toml` changed, or when a non-Markdown path matches no
 /// command's globs at all.
-fn skip_reasons(
+pub(super) fn skip_reasons(
     commands: &[String],
     paths: &CheckPaths,
     changes: Option<&[ChangedPath]>,
@@ -681,7 +720,7 @@ impl CommandOutcome {
 
     /// The notice line(s) for this command. A flaked command's parentheses
     /// carry the flake phrase, so the notice itself says which tests flaked.
-    fn notice_block(&self) -> String {
+    pub(super) fn notice_block(&self) -> String {
         let word = if self.passed { "PASS" } else { "FAIL" };
         let headline = if self.flaky.is_empty() {
             self.headline.clone()
@@ -774,8 +813,8 @@ fn parse_blocks(commands: &[String], text: &str) -> Vec<Option<Block>> {
 
 /// What one run found: an outcome per `data.checks` entry, and the commands
 /// that had no entry at all.
-struct RunReport {
-    outcomes: Vec<CommandOutcome>,
+pub(super) struct RunReport {
+    pub(super) outcomes: Vec<CommandOutcome>,
     /// Allow-listed commands the tool returned no entry for.
     missing: Vec<String>,
     /// Lines the notice carries about how the run was planned.
@@ -785,7 +824,7 @@ struct RunReport {
 impl RunReport {
     /// Everything ran and counted: an empty list, or a command with no entry,
     /// is never a pass.
-    fn all_passed(&self) -> bool {
+    pub(super) fn all_passed(&self) -> bool {
         !self.outcomes.is_empty()
             && self.missing.is_empty()
             && self.outcomes.iter().all(|outcome| outcome.passed)
@@ -882,7 +921,7 @@ fn check_tool(
 /// `lead` marks the lead checkout's run: there a tree change confined to the
 /// lead's own bookkeeping still counts as a pass ([`forgive_lead_bookkeeping`]).
 /// A worker's run stays strict.
-async fn run_all(
+pub(super) async fn run_all(
     checkout: &Path,
     commands: &[String],
     config_dir: &Path,
@@ -1167,29 +1206,33 @@ fn supervise(
 }
 
 /// The first eight characters of a commit id.
-fn short(sha: &str) -> &str {
+pub(super) fn short(sha: &str) -> &str {
     sha.get(..8).unwrap_or(sha)
 }
 
 /// The handles one background run reads from the runtime.
-struct CheckCtx {
-    workspace_root: PathBuf,
-    config_dir: PathBuf,
-    records: Arc<Mutex<Vec<WorkerRecord>>>,
-    usage: Arc<Mutex<ProjectUsage>>,
-    save_lock: Arc<Mutex<()>>,
-    persistence: TeamPersistence,
-    signals: broadcast::Sender<BoardSignal>,
+pub(super) struct CheckCtx {
+    pub(super) workspace_root: PathBuf,
+    pub(super) config_dir: PathBuf,
+    pub(super) records: Arc<Mutex<Vec<WorkerRecord>>>,
+    pub(super) usage: Arc<Mutex<ProjectUsage>>,
+    pub(super) save_lock: Arc<Mutex<()>>,
+    pub(super) persistence: TeamPersistence,
+    pub(super) signals: broadcast::Sender<BoardSignal>,
+    /// The live sessions, for the busy test a merge train repeats.
+    pub(super) live: Arc<Mutex<HashMap<String, LiveWorker>>>,
+    /// The claims and the machine's line, for a merge train's seats.
+    pub(super) check_runs: CheckRuns,
     /// The remote-worker seam: the node check run and the host measurement.
     remote: Arc<RemoteWorkers>,
     /// Tests only: this run panics at its start.
     #[cfg(test)]
-    inject_panic: bool,
+    pub(super) inject_panic: bool,
 }
 
 impl CheckCtx {
     /// The run's notice text. `subject` is what ran, `tip` where.
-    fn notice_text(
+    pub(super) fn notice_text(
         header: Option<&str>,
         subject: &str,
         report: &RunReport,
@@ -1231,7 +1274,7 @@ impl CheckCtx {
         text
     }
 
-    fn notice(&self, key: String, text: String) {
+    pub(super) fn notice(&self, key: String, text: String) {
         let _ = self.signals.send(BoardSignal::Notice { key, text });
     }
 
@@ -1250,8 +1293,36 @@ impl CheckCtx {
         if self.inject_panic {
             panic!("injected check run panic");
         }
+        let seat = Seat {
+            worker_id: worker_id.to_string(),
+            worktree,
+            tip,
+            commands,
+            guard,
+        };
+        self.run_worker_turn(seat, &mut Some(ticket), true).await;
+    }
+
+    /// [`CheckCtx::run_worker`] under a machine turn the caller may keep:
+    /// `release` drops the ticket when the run is done (before its notice), and
+    /// a run with nothing to run leaves the line at once. A merge train passes
+    /// `false` for every single run but its last, so the runs that follow it go
+    /// on under the same turn.
+    pub(super) async fn run_worker_turn(
+        &self,
+        seat: Seat,
+        ticket: &mut Option<MachineTicket>,
+        release: bool,
+    ) {
+        let Seat {
+            worker_id,
+            worktree,
+            tip,
+            commands,
+            guard,
+        } = seat;
+        let worker_id = worker_id.as_str();
         let header = format!("worker_id={worker_id}");
-        let mut ticket = Some(ticket);
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
         let notes = path_notes(&paths);
@@ -1259,7 +1330,9 @@ impl CheckCtx {
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
         let mut outcomes = if reasons.iter().all(Option::is_some) {
             // Nothing runs, so the skip leaves the machine's line at once.
-            drop(ticket.take());
+            if release {
+                drop(ticket.take());
+            }
             Ok(skipped_report(&commands, &reasons, notes))
         } else {
             if let Some(ticket) = ticket.as_mut() {
@@ -1341,7 +1414,9 @@ impl CheckCtx {
         // next call is not refused, nor the next run held, for a run that
         // already ended.
         drop(guard);
-        drop(ticket);
+        if release {
+            drop(ticket.take());
+        }
         self.notice(format!("checks:{worker_id}:{}", now_key()), text);
     }
 
@@ -1590,6 +1665,8 @@ impl TeamRuntime {
             save_lock: self.save_lock.clone(),
             persistence: self.persistence.clone(),
             signals: self.signals.clone(),
+            live: self.live.clone(),
+            check_runs: self.check_runs.clone(),
             remote: self.remote.clone(),
             #[cfg(test)]
             inject_panic: self
@@ -1608,7 +1685,7 @@ impl TeamRuntime {
         worker_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            self.start_checks(worker_id)
+            self.start_checks(worker_id, false)
                 .await
                 .map(|(answer, _ahead)| answer)
         })
@@ -1619,9 +1696,14 @@ impl TeamRuntime {
     /// turn inside the spawned task, so this answers at once; the worker's
     /// claim is taken before the spawn, so the worker refuses a merge while
     /// its run waits.
+    ///
+    /// `train` marks a worker's run for its missing checks
+    /// ([`TeamRuntime::start_missing_checks`]): a local one takes a seat that a
+    /// merge train may fill ([`super::merge_train`]); remote runs never do.
     fn start_checks<'a>(
         &'a self,
         worker_id: Option<&'a str>,
+        train: bool,
     ) -> BoxFuture<'a, Result<(String, usize), String>> {
         Box::pin(async move {
             let commands: Vec<String> = load_check_commands(&self.workspace_root).as_ref().clone();
@@ -1734,10 +1816,23 @@ impl TeamRuntime {
             // Only the place in line is taken here; the wait for the turn
             // happens in the spawned run, never under the merge lock.
             let (ticket, ahead) = self.check_runs.enqueue(worker_id);
-            let run = tokio::spawn(async move {
-                ctx.run_worker(&id, worktree, tip, commands, guard, ticket)
-                    .await
-            });
+            let run = if train {
+                // The seat is taken right after the place in line, under the
+                // merge lock, so the seats keep the line's order.
+                let seat = self.check_runs.train.sit(Seat {
+                    worker_id: id,
+                    worktree,
+                    tip,
+                    commands,
+                    guard,
+                });
+                tokio::spawn(async move { ctx.run_seated(seat, ticket).await })
+            } else {
+                tokio::spawn(async move {
+                    ctx.run_worker(&id, worktree, tip, commands, guard, ticket)
+                        .await
+                })
+            };
             supervise(signals, worker_id.to_string(), stopped, run);
             Ok((
                 format!(
@@ -1772,7 +1867,7 @@ impl TeamRuntime {
             if !missing {
                 return None;
             }
-            match self.start_checks(Some(&reviewed.id)).await {
+            match self.start_checks(Some(&reviewed.id), true).await {
                 Ok((_, ahead)) => Some(format!(
                     "Mnemo is running the missing checks at {}{}; merge after its notice.",
                     short(&tip),

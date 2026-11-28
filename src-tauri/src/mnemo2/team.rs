@@ -45,6 +45,7 @@ mod deletion;
 mod dispatch;
 mod escalation;
 mod external_lead;
+mod fallback_worktree;
 pub(crate) mod findings_ledger;
 mod guardrails;
 mod integrate;

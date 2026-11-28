@@ -2012,6 +2012,12 @@ impl TeamRuntime {
             let _ = self.signals.send(BoardSignal::Changed);
         }
         let worker = self.worker(worker_id).await?;
+        // An agent that landed in a worktree of Claude Code's own instead of
+        // the pool (bug 471525a2) is named, with what Mnemo does about it.
+        let text = format!(
+            "{text}{}",
+            super::fallback_worktree::started_outside_pool_note(&worker)
+        );
         Ok((worker, text))
     }
 

@@ -1065,6 +1065,7 @@ impl TeamRuntime {
             Some(violation) => (failed_audit_report(violation, &report), true),
             None => (report, failed),
         };
+        self.fold_stray_agent_worktree(&record).await;
         let worker = self
             .close_agent_run_locked(&record, report, failed, false, violation, snapshot_override)
             .await?;
@@ -1111,6 +1112,7 @@ impl TeamRuntime {
             Some(violation) => (failed_audit_report(violation, &report), true),
             None => (report, false),
         };
+        self.fold_stray_agent_worktree(&record).await;
         let worker = self
             .close_agent_run_locked(&record, report, failed, false, violation, None)
             .await?;
@@ -1130,6 +1132,30 @@ impl TeamRuntime {
         let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&worker).await };
         self.push_agent_done_notice(&worker, failed, true, &dirty);
         Ok(true)
+    }
+
+    /// When the finishing agent ran in a worktree of Claude Code's own instead
+    /// of its worker's pool (bug 471525a2), fold its commits onto the
+    /// worker's branch as a clean fast-forward and remove that worktree, or
+    /// leave everything as it is; either way the lead gets a notice saying
+    /// which. The caller holds the merge lock. An audit never commits, so it
+    /// is skipped.
+    async fn fold_stray_agent_worktree(&self, record: &WorkerRecord) {
+        if record.kind == "audit" {
+            return;
+        }
+        let Some(folded) = super::fallback_worktree::fold_stray_worktree(record).await else {
+            return;
+        };
+        let _ = self.signals.send(super::BoardSignal::Notice {
+            key: format!(
+                "fallback-worktree:{}:{}:{}",
+                record.id,
+                record.claude_agent_id.as_deref().unwrap_or_default(),
+                record.turns
+            ),
+            text: format!("worker_id={}\n{}", record.id, folded.text()),
+        });
     }
 
     /// Close one agent run on `previous` (the record the caller checked

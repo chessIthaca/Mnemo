@@ -2,9 +2,10 @@
 
 Plan `f8088ffd` (Mnemo effectiveness), step 9 — research only, no product code changes.
 
-- **Status:** in progress. The static inventory and the measurement method below are
-  done. The timed tables ((a), (c), (d)) and the per-test ranking (b) are filled in
-  once the lead has freed disk space on `D:` (see "Environment").
+- **Status:** in progress — measurements running. Inventory, method, ledger
+  analysis, the live-run observation and the fixture map are written; the
+  (a)/(b)/(c)/(d) tables are filled from the measured runs. Every measured cargo
+  command runs with `CARGO_INCREMENTAL=0` per the lead (see "Environment").
 - **Date:** 2026-11-28.
 - **Tip measured:** `bc378728` (`team: merge poolCache01`), checkout
   `D:\Mnemo\.worktrees\pool-6` (branch `wt/agent-checkTim`).
@@ -18,10 +19,18 @@ Plan `f8088ffd` (Mnemo effectiveness), step 9 — research only, no product code
 checkout). My own pool checkout (`pool-6`) was fresh — no `target/`, no
 `node_modules` — so a cold build could neither fit beside the other pools nor be
 seeded from them. I briefly junctioned `target/` to `C:`; the lead vetoed that
-(**build output must stay on the checkout's own drive**) and is freeing the
-rebuildable `debug/incremental` caches of idle pools first. **No cargo build, no
-`npm ci`, and no timed run happens before the lead's go.** Nothing is deleted
-here, `CARGO_TARGET_DIR` is never set, and all output goes under
+(**build output must stay on the checkout's own drive**) and freed the rebuildable
+`debug/incremental` caches of idle pools (`pool-1` 45.6→25.6, `pool-2` 38.7→17.4,
+`pool-5` 36.8→14.7 GB; `D:` 12.6 → 70.4 GB free). The lead's go then fixed the
+rule for every measured command: **`CARGO_INCREMENTAL=0`** on each cargo command
+(keeps the target near 12 GB; incremental state does not change test-run times),
+no `CARGO_TARGET_DIR`, no junction, nothing deleted; and stop-and-report if `D:`
+drops below 10 GB free.
+
+Measured under that rule: cold `cargo test --workspace --no-run` **249.5 s**
+(exit 0) with `RUSTC_WRAPPER=sccache`; `target/` **7.17 GB** afterwards; `D:` 63.1
+GB free. Machine load during that build: another worker's full check run in
+`pool-4` plus that worker's own `cargo clippy`/`cargo check`. All output under
 `target/check-time/` in this checkout.
 
 Checkout/branch/process facts at 04:08 (start of this step):
@@ -115,6 +124,28 @@ Tips behind the rows span `e52c706` … `1bc04d7`; each was one worker's check r
 its own warm pool. Runs whose checks were recorded as worker-observed (no elapsed
 detail) are not in the table, so N differs per command.
 
+**Correction (second read, 04:32).** The ledger is live and rolls (18 workers at
+04:14, 10 at 04:32): only the two newest `cargo test` rows survived, and **both are
+`exit 1` failures**:
+
+- `trainRun01`, 1213.3 s —
+  `merge_train::a_conflicting_worker_leaves_the_train_and_runs_alone`
+  (`team/tests.rs:18434`) did not observe its four expected notices within its own
+  **120 s** wait.
+- `steerNotice01`, 1256.8 s —
+  `runtime::tests::stale_audit_blocks_high_risk_merge_until_a_fresh_audit`
+  (`runtime/tests.rs:2396`) lost a git race: `git commit` → `Unable to create
+  …\.git\worktrees\pool-1\index.lock: File exists`.
+
+So the ~20 min figure is solid, and the last two full runs failed on **load**, not
+on their branch: the exact defect class this plan targets, and both are fixture
+problems — a long fixed wait, and unserialized git in pool provisioning. Every
+timed detail visible in the 04:14 snapshot was `exit 0`; these two are not. Other
+commands in the current snapshot: `cargo clippy --workspace --all-targets` 11.2 /
+30.6 s, slow-e2e suites 194.9 / 237.2 s, slow-e2e clippy 19.1 / 45.3 s; `npm test`
+and `npm run check` were recorded **skipped** ("no changed file matches its
+paths") — step 10's path rules at work.
+
 **Sum:** 1207 + 208 + 35 + 37 + 47 + 10 ≈ **1544 s (25.7 min)** for a run that
 matches the slow-e2e `[paths]` entry (today's worst case), and ≈ **1336 s
 (22.3 min)** when the gated suites are skipped. `cargo test --workspace` is **78 %
@@ -140,6 +171,31 @@ Sanity check from transcript fragments (tool output in
 `mnemo_app` lib binary alone took 35.4–59.9 s (once 131.1 s under load) in six
 runs, and `mcp_cli_e2e` 60.05 s — consistent with many minutes spread over ~15
 binaries, not with one pathological binary.
+
+## Live observation: one real full check run (04:05:30–04:26:56)
+
+A worker's full `cargo test --workspace --no-fail-fast` ran in `pool-4` while this
+step was prepared; I sampled its processes every 10 s (my own build overlapped only
+its last 4 min).
+
+- **Total 1406 s (23.4 min)** — under load: a worker's own `cargo clippy` /
+  `cargo check` ran beside it.
+- **Build+link ≈ 3 s.** The only files relinked at the start were the four bin
+  targets at 04:05:33 (`mnemo2.exe`, `mnemo2_mcp.exe`, `mnemo2_node.exe`,
+  `mnemo_models.exe`); every test binary was reused from 00:16–00:38.
+- **One binary is 81 % of the run.** `mnemo_app-4f05bf720b845169` started 04:07:50
+  and was still the only test process at 04:26:24; cargo exited 04:26:56, so it
+  took ≈1135 s of the 1406 s. The earlier binaries together took ≈135 s.
+- **It is process-latency-bound, not CPU-bound.** 117 s CPU over 1135 s (≈10 % of
+  one core), 212 threads, and dozens of concurrent `git.exe` children: `init`,
+  `config` ×2, `add`, `commit`, `merge --no-ff`, `worktree add`, `worktree
+  remove`, `worktree prune`, `rev-parse`, `merge-base`, `status`, `diff
+  --numstat`, `branch -d` — a fresh temp repo/worktree per test.
+- `--test-threads` = 32, so 32 tests run at once, each spawning git: the binary
+  spends its time waiting on Windows process creation, not on assertions.
+
+Caveat: its exit code is unknown (the ledger row rolled) and the machine was not
+quiet. The controlled numbers are in (a).
 
 ## (a) Per-binary wall time, build vs test
 
@@ -314,6 +370,17 @@ that *asserts* on the timeout pays it in full (see Class A).
   `tests/integration/headless.rs:581`, `tests/integration/headless_kernel.rs:226`.
   Each is several `git` child processes (init/add/commit/rev-parse ≈ 30–100 ms
   each on Windows).
+- **Fixture chains (the ranking input for (b)).** In the dominant binary
+  (`team/tests.rs`), `init_git` (`tests.rs:1841`) is **5 git spawns** (`init -b`,
+  `config` ×2, `add`, `commit`); every `run_git` edit or assertion is one more;
+  `make_worker_reviewable` (`tests.rs:12925`) adds 3 (`add`, `commit`, and
+  `rev-parse` through `phase3::tip`); and `provision_worker` (`spawn.rs:257`) runs
+  the real pool provisioning, which spawns git per worker (`rev-parse
+  --git-common-dir`, `worktree add -b wt/agent-…`, `worktree list`, …). A typical
+  team test therefore pays ~10–30 git spawns before its assertions; a
+  pool-provisioning test pays the pool chain per worker (2–3 workers = 3× the
+  chain). `remote_testkit.rs:45 init_repo` is the same 5-spawn chain for the remote
+  tests, copied by `placement.rs:401`, `remote.rs:1702` and `proving.rs:1757`.
 - Shell/PowerShell scripts spawned by proof tests (`proof.rs` `run_shell` seams).
 - Real Mnemo binaries are spawned only by the e2e tests (`CARGO_BIN_EXE_` at
   `mcp_cli_e2e.rs:190`, `node_e2e.rs:400`, `remote_agent_e2e.rs:251`,

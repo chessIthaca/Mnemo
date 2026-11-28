@@ -5,6 +5,7 @@
 //! Independent audits: the read-only audit worker dispatch plus the
 //! brief and linkage helpers that path needs.
 
+use mnemo::project::git_seam::{Git, StatusEntry, Untracked};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -99,7 +100,9 @@ fn truncate_for_brief(text: &str, limit: usize) -> String {
 /// intent brief, and the target diff. It never includes the implementation
 /// worker's own summary, findings, or review — the reviewer starts
 /// unanchored to the implementer's conclusions.
+#[expect(clippy::too_many_arguments, reason = "the git seam joins the audit brief inputs")]
 async fn audit_brief_text(
+    git: &dyn Git,
     root: &Path,
     target: &WorkerRecord,
     tip: &str,
@@ -108,17 +111,17 @@ async fn audit_brief_text(
     lead_instructions: Option<&str>,
     reasoning_effort: Option<&str>,
 ) -> Result<String, String> {
-    let merge_base = phase3::git_value(root, &["merge-base", "HEAD", tip])
+    let merge_base = super::review::merge_base_of_head(git, root, tip)
         .await
         .map_err(|err| format!("could not compute the audit's diff base: {err}"))?;
-    let log = phase3::git_value(root, &["log", "--oneline", &format!("{merge_base}..{tip}")])
+    let log = phase3::run_value(git, root, &["log", "--oneline", &format!("{merge_base}..{tip}")])
         .await
         .unwrap_or_default();
-    let stat = phase3::git_value(root, &["diff", "--stat", &merge_base, tip])
+    let stat = phase3::run_value(git, root, &["diff", "--stat", &merge_base, tip])
         .await
         .unwrap_or_default();
     let diff = truncate_for_brief(
-        &phase3::git_value(root, &["diff", &merge_base, tip])
+        &phase3::run_value(git, root, &["diff", &merge_base, tip])
             .await
             .unwrap_or_default(),
         48_000,
@@ -462,6 +465,7 @@ impl TeamRuntime {
         })?;
         let plan_doc = self.plan_document(&plan_id)?;
         let audit_brief = audit_brief_text(
+            &*self.git,
             &self.workspace_root,
             &target,
             &tip,
@@ -502,6 +506,7 @@ impl TeamRuntime {
         self.release_idle_checkouts().await;
         let held = self.held_checkouts().await;
         let (worktree, branch_created) = provision_agent_checkout(
+            &*self.git,
             self.workspace_root.clone(),
             reviewer_id.to_string(),
             target.branch.clone(),
@@ -509,11 +514,12 @@ impl TeamRuntime {
         )
         .await
         .map_err(|err| format!("could not provision the audit worktree: {err}"))?;
-        let base_tip = phase3::tip(&worktree).await?;
+        let base_tip = phase3::tip(&*self.git, &worktree).await?;
         // The audit must read exactly the tip it is recorded against: the
         // unchanged-checkout check at its end compares HEAD with that tip.
         if base_tip != tip {
             let rollback = rollback_agent_checkout(
+                &*self.git,
                 self.workspace_root.clone(),
                 reviewer_id.to_string(),
                 worktree.clone(),
@@ -653,7 +659,7 @@ impl TeamRuntime {
         }
         let tip = record.audit_tip.as_deref().unwrap_or_default();
         let checkout = record.worktree.display();
-        let status = match phase3::git_value(&record.worktree, &["status", "--porcelain"]).await {
+        let status = match self.git.status(&record.worktree, Untracked::Normal).await {
             Ok(status) => status,
             Err(error) => {
                 return Some(format!(
@@ -661,14 +667,14 @@ impl TeamRuntime {
                 ));
             }
         };
-        if !status.trim().is_empty() {
-            let listed: Vec<&str> = status.lines().take(5).collect();
+        if !status.is_empty() {
+            let listed: Vec<String> = status.iter().take(5).map(StatusEntry::line).collect();
             return Some(format!(
                 "the audit agent changed its read-only checkout {checkout} ({}); a read-only audit must leave it unchanged, so its findings are not used",
                 listed.join("; ")
             ));
         }
-        match phase3::tip(&record.worktree).await {
+        match phase3::tip(&*self.git, &record.worktree).await {
             Ok(head) if head == tip => None,
             Ok(head) => Some(format!(
                 "the audit agent moved its read-only checkout {checkout} from the audited tip {tip} to {head}; a read-only audit must leave it unchanged, so its findings are not used"
@@ -777,6 +783,7 @@ impl TeamRuntime {
         if let Err(err) = self.persist().await {
             self.records.lock().await.retain(|worker| worker.id != id);
             let rollback = rollback_agent_checkout(
+                &*self.git,
                 self.workspace_root.clone(),
                 id.clone(),
                 record.worktree.clone(),
@@ -892,7 +899,7 @@ impl TeamRuntime {
             if self.live.lock().await.contains_key(audit_id) {
                 return;
             }
-            match release_pool_checkout(self.workspace_root.clone(), checkout.clone(), branch).await
+            match release_pool_checkout(&*self.git, self.workspace_root.clone(), checkout.clone(), branch).await
             {
                 Ok(()) => {
                     self.update_worker(audit_id, |worker| worker.worktree = PathBuf::new())

@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use crate::project::git_seam::{cli_git, Git, GitError};
 use crate::remote::link::StreamTx;
 use crate::remote::node::{checkout_path, CHECKOUTS_DIR};
 use crate::remote::RemoteError;
@@ -327,6 +328,9 @@ pub struct RepoHost {
     /// One lock per checkout (and per project while a pool is being picked), so
     /// two calls never drive the same worktree at once.
     checkout_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The git every repo, checkout and check call runs (plan 347f4f78):
+    /// [`cli_git`] unless a test passes another through [`RepoHost::with_git`].
+    git: Arc<dyn Git>,
 }
 
 impl RepoHost {
@@ -341,7 +345,14 @@ impl RepoHost {
             slots: slots.max(1),
             uploads: Mutex::new(HashMap::new()),
             checkout_locks: StdMutex::new(HashMap::new()),
+            git: cli_git(),
         }
+    }
+
+    /// The same host running `git` instead of the real git.
+    pub fn with_git(mut self, git: Arc<dyn Git>) -> Self {
+        self.git = git;
+        self
     }
 
     /// The node home this host works in.
@@ -868,21 +879,23 @@ impl RepoHost {
             return;
         }
         let repo = self.repo_dir(project);
-        tokio::task::spawn_blocking(move || {
-            for path in doomed {
-                let _ = std::fs::remove_dir_all(&path);
-            }
+        let git = self.git.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                for path in doomed {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            })
+            .await;
             // Drop the deleted worktrees' admin entries; a failure here only
             // leaves stale metadata behind.
-            let _ = crate::project::git_ops::git_raw(
-                repo.parent().unwrap_or(&repo),
-                &[
-                    "--git-dir",
-                    &repo.to_string_lossy(),
-                    "worktree",
-                    "prune",
-                ],
-            );
+            let repo_text = repo.to_string_lossy().into_owned();
+            let _ = git
+                .run(
+                    repo.parent().unwrap_or(&repo),
+                    &["--git-dir", &repo_text, "worktree", "prune"],
+                )
+                .await;
         });
     }
 
@@ -1091,16 +1104,23 @@ impl RepoHost {
         self.git(self.home.clone(), args).await
     }
 
-    /// Run one git command on the blocking pool.
+    /// Run one git command through the seam's passthrough: stdout on success,
+    /// the error text `git_raw` always gave otherwise.
     async fn git(&self, root: PathBuf, args: &[&str]) -> Result<String, RemoteError> {
-        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let borrow: Vec<&str> = owned.iter().map(String::as_str).collect();
-            crate::project::git_ops::git_raw(&root, &borrow)
-        })
-        .await
-        .map_err(|error| RemoteError::internal(format!("git task failed: {error}")))?
-        .map_err(RemoteError::internal)
+        let output = self.git.run(&root, args).await.map_err(|error| match error {
+            GitError::Spawn { message, .. } => {
+                RemoteError::internal(format!("failed to spawn git {args:?}: {message}"))
+            }
+            other => RemoteError::internal(other.to_string()),
+        })?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            Err(RemoteError::internal(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
     }
 }
 

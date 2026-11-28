@@ -208,6 +208,7 @@ impl Rig {
             state.path().to_path_buf(),
             records.clone(),
             live,
+            mnemo::project::git_seam::cli_git(),
         ));
         workers.attach(Arc::new(TestHosts {
             server: hub.clone(),
@@ -239,7 +240,7 @@ impl Rig {
     }
 
     pub(super) async fn base(&self) -> String {
-        crate::mnemo2::team::remote::git_value(self.root.path(), &["rev-parse", "HEAD"])
+        crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, self.root.path())
             .await
             .expect("base commit")
     }
@@ -291,7 +292,7 @@ impl Rig {
             run_git(&node_checkout, &["config", "user.email", "mnemo2@example.invalid"]);
             run_git(&node_checkout, &["add", "-A"]);
             run_git(&node_checkout, &["commit", "-q", "-m", "remote work"]);
-            crate::mnemo2::team::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
                 .await
                 .expect("the node tip")
         } else {
@@ -351,6 +352,7 @@ pub(super) async fn open_test_team(root: &Path, state: &Path, config: &Path) -> 
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the test team")

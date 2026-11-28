@@ -448,6 +448,7 @@ mod tests {
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the test team")

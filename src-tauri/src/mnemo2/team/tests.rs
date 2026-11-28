@@ -6,6 +6,7 @@ use mnemo::app::worktrees::{
     agent_branch, agent_short_id, discard_and_release_pool_checkout, provision_agent_worktree,
     release_pool_checkout,
 };
+use mnemo::project::git_seam::CliGit;
 use mnemo::headless::{GateVerdict, SessionCommand, Transcript};
 use mnemo::SerializableAgentEvent;
 use mnemo::tool::{SafetyLevel, ToolResult};
@@ -104,6 +105,7 @@ async fn phase_two_ledgers_load_with_phase_three_defaults() {
     // Legacy ledgers predate review risk: they decode as standard.
     assert_eq!(worker.review_risk, "standard");
     recover_worker(
+        &CliGit,
         std::path::Path::new("unused"),
         &mut persisted.workers[0],
         &[],
@@ -1685,6 +1687,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
     lifecycle_git(root, &["add", "file.txt"]);
     lifecycle_git(root, &["commit", "-m", "base"]);
     let (clean_path, clean_branch) = provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         "clean001".to_string(),
         "wt/test".to_string(),
@@ -1692,6 +1695,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
     .await
     .expect("clean worktree");
     let (dirty_path, dirty_branch) = provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         "dirty002".to_string(),
         "wt/test".to_string(),
@@ -1724,6 +1728,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
         .expect("ledger");
 
     let report = cleanup_workspace(
+        &CliGit,
         root,
         state.path(),
         &state.path().join("dispatch_routing.jsonl"),
@@ -1788,10 +1793,10 @@ async fn the_lead_clean_check_ignores_plans_but_the_worker_check_does_not() {
         root,
         &["mv", ".coding/plans/moved.md", ".coding/plans/renamed.md"],
     );
-    phase3::require_clean_lead(root, "lead")
+    phase3::require_clean_lead(&CliGit, root, "lead")
         .await
         .expect("plans are ignored");
-    let strict = phase3::require_clean(root, "worker")
+    let strict = phase3::require_clean(&CliGit, root, "worker")
         .await
         .expect_err("strict check");
     assert!(strict.contains("must be clean"), "{strict}");
@@ -1799,7 +1804,7 @@ async fn the_lead_clean_check_ignores_plans_but_the_worker_check_does_not() {
     // Knowledge records are lead bookkeeping too; a source change still
     // blocks.
     std::fs::write(root.join(".coding/knowledge/note.md"), "note").expect("knowledge");
-    phase3::require_clean_lead(root, "lead")
+    phase3::require_clean_lead(&CliGit, root, "lead")
         .await
         .expect("knowledge records are lead bookkeeping too");
     std::fs::remove_file(root.join(".coding/knowledge/note.md")).expect("remove note");
@@ -1810,18 +1815,18 @@ async fn the_lead_clean_check_ignores_plans_but_the_worker_check_does_not() {
         "# Importer\n",
     )
     .expect("OpenSpec spec");
-    phase3::require_clean_lead(root, "lead")
+    phase3::require_clean_lead(&CliGit, root, "lead")
         .await
         .expect("OpenSpec specs and archives are lead bookkeeping too");
     std::fs::remove_dir_all(root.join(".coding/openspec")).expect("remove OpenSpec dir");
     std::fs::write(root.join("file.txt"), "changed").expect("change source");
-    phase3::require_clean_lead(root, "lead")
+    phase3::require_clean_lead(&CliGit, root, "lead")
         .await
         .expect_err("source change");
     lifecycle_git(root, &["checkout", "--", "file.txt"]);
     // A rename out of the plans dir is not a plan-only change.
     lifecycle_git(root, &["mv", ".coding/plans/renamed.md", "stolen.md"]);
-    phase3::require_clean_lead(root, "lead")
+    phase3::require_clean_lead(&CliGit, root, "lead")
         .await
         .expect_err("rename out of plans");
 }
@@ -1994,6 +1999,7 @@ models = [\"scripted-a\", \"scripted-b\"]
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the test team")
@@ -2013,6 +2019,7 @@ async fn worker_check_fixture(
     run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
     let worker = worker(root.path(), id);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         id.to_string(),
         "wt/mnemo".to_string(),
@@ -2056,6 +2063,7 @@ async fn finish_worker_checks(
         &team.persistence,
     )
     .record_worker_checks(
+        &CliGit,
         &team.merge_lock,
         &worker.id,
         worker.generation,
@@ -2312,7 +2320,7 @@ async fn a_worker_run_check_on_the_committed_tree_is_recorded() {
     .expect("the measured passing command counts");
     run_git(&worker.worktree, &["add", "checked.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
 
     finish_worker_checks(&team, &worker, HashMap::from([(name, observed_tree)])).await;
 
@@ -2494,7 +2502,7 @@ async fn a_real_shell_check_run_records_a_check_at_turn_end() {
     let check = &finished.checks[0];
     assert_eq!(check.name, "git status");
     assert_eq!(check.status, "passed");
-    let tip = phase3::tip(&finished.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &finished.worktree).await.expect("worker tip");
     assert_eq!(check.tip, tip);
     let detail = check.detail.as_deref().expect("worker detail");
     assert!(detail.contains("run by the worker"), "{detail}");
@@ -2637,7 +2645,7 @@ async fn a_real_run_checks_run_records_every_passing_check_at_turn_end() {
         "{:?}",
         finished.checks
     );
-    let tip = phase3::tip(&finished.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &finished.worktree).await.expect("worker tip");
     for check in &finished.checks {
         assert_eq!(check.status, "passed", "{:?}", finished.checks);
         assert_eq!(check.tip, tip, "{:?}", finished.checks);
@@ -2703,6 +2711,7 @@ async fn a_half_removed_checkout_is_finished_after_merge() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -2712,7 +2721,7 @@ async fn a_half_removed_checkout_is_finished_after_merge() {
     deregister_worktree(root.path(), &worker.id);
     assert!(worker.worktree.join(".git").is_file());
 
-    cleanup_agent_worktree(root.path(), &worker, &[], state.path())
+    cleanup_agent_worktree(&CliGit, root.path(), &worker, &[], state.path())
         .await
         .expect("finish removing the half-removed checkout");
 
@@ -2727,6 +2736,7 @@ async fn a_leftover_checkout_does_not_block_deleting_its_worker() {
     init_git(root.path());
     let dangling = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         dangling.id.clone(),
         "main".to_string(),
@@ -2842,10 +2852,10 @@ async fn delete_workers_continues_past_a_failed_worker() {
     // worker's branch and checkout stay.
     assert!(!first.worktree.exists());
     assert!(!third.worktree.exists());
-    assert!(!branch_exists(root.path(), &first.branch).await);
-    assert!(!branch_exists(root.path(), &third.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &first.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &third.branch).await);
     assert!(stuck.worktree.exists());
-    assert!(branch_exists(root.path(), &stuck.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &stuck.branch).await);
     team.shutdown().await;
 }
 
@@ -2861,6 +2871,7 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
     init_git(root.path());
     let first = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         first.id.clone(),
         "main".to_string(),
@@ -2881,12 +2892,12 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
     // The worktree registration is pruned and the branch is gone —
     // the branch delete would refuse while a worktree still uses it.
     assert!(
-        !checkout_is_registered(root.path(), &first.worktree)
+        !checkout_is_registered(&CliGit, root.path(), &first.worktree)
             .await
             .expect("worktree registry"),
         "the renamed checkout is deregistered"
     );
-    assert!(!branch_exists(root.path(), &first.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &first.branch).await);
     // The renamed folder leaves the trash with the sweep.
     sweep_trash(root.path()).await;
     assert!(trash_entries(root.path()).is_empty());
@@ -2973,6 +2984,7 @@ async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
     let other = worker(root.path(), "00000002000000000002");
     for record in [&held, &other] {
         provision_agent_worktree(
+            &CliGit,
             root.path().to_path_buf(),
             record.id.clone(),
             "main".to_string(),
@@ -3034,7 +3046,7 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
     let main_marker = root.path().join("README.md");
     let original_main = std::fs::read(&main_marker).expect("main checkout marker");
 
-    cleanup_agent_worktree(root.path(), &leftover, &[], state.path())
+    cleanup_agent_worktree(&CliGit, root.path(), &leftover, &[], state.path())
         .await
         .expect("remove only the leftover checkout");
     assert!(!leftover.worktree.exists());
@@ -3048,7 +3060,7 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
     let outside_marker = outside.path().join("keep.txt");
     std::fs::write(&outside_marker, "outside\n").expect("outside marker");
     create_directory_link(&linked.worktree, outside.path());
-    let error = cleanup_agent_worktree(root.path(), &linked, &[], state.path())
+    let error = cleanup_agent_worktree(&CliGit, root.path(), &linked, &[], state.path())
         .await
         .expect_err("a junction or symlink at the checkout path is refused");
     assert!(error.contains("refus"), "unexpected error: {error}");
@@ -3066,6 +3078,7 @@ async fn stop_close_error_is_persisted_and_retryable() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -3180,6 +3193,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3189,7 +3203,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3217,7 +3231,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     assert!(team.live.lock().await.contains_key(&worker.id));
     assert!(worker.worktree.exists());
     assert!(
-        branch_exists(root.path(), &worker.branch).await,
+        branch_exists(&CliGit, root.path(), &worker.branch).await,
         "a failed close keeps the branch"
     );
     let persisted = TeamPersistence::new(state.path())
@@ -3232,7 +3246,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     assert_eq!(merged.error, None);
     assert!(!worker.worktree.exists());
     assert!(!team.live.lock().await.contains_key(&worker.id));
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     team.shutdown().await;
 }
 
@@ -3245,6 +3259,7 @@ async fn merge_closes_a_live_session_before_finishing_its_checkout() {
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3254,7 +3269,7 @@ async fn merge_closes_a_live_session_before_finishing_its_checkout() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3328,6 +3343,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3337,7 +3353,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3352,7 +3368,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
         lane: None,
     });
     let team = open_test_team(root.path(), state.path(), vec![worker.clone()]).await;
-    assert!(branch_exists(root.path(), &worker.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &worker.branch).await);
 
     let merged = team.merge(&worker.id).await.expect("merge");
 
@@ -3360,7 +3376,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     assert_eq!(merged.error, None);
     assert!(!worker.worktree.exists());
     assert!(
-        !branch_exists(root.path(), &worker.branch).await,
+        !branch_exists(&CliGit, root.path(), &worker.branch).await,
         "the merge deletes the worker branch"
     );
     let commit = merged
@@ -3389,8 +3405,8 @@ async fn delete_merged_branch_deletes_a_fully_merged_branch() {
     let worker = worker(root.path(), "00000001000000000001");
     run_git(root.path(), &["branch", &worker.branch, "main"]);
 
-    assert_eq!(delete_merged_branch(root.path(), &worker).await, Ok(true));
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert_eq!(delete_merged_branch(&CliGit, root.path(), &worker).await, Ok(true));
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
 }
 
 #[tokio::test]
@@ -3406,13 +3422,13 @@ async fn delete_merged_branch_refuses_a_branch_that_is_not_fully_merged() {
     run_git(root.path(), &["commit", "-m", "unmerged work"]);
     run_git(root.path(), &["checkout", "wt/mnemo"]);
 
-    let deleted = delete_merged_branch(root.path(), &worker).await;
+    let deleted = delete_merged_branch(&CliGit, root.path(), &worker).await;
 
     assert!(
         deleted.is_err(),
         "Git refuses to delete an unmerged branch: {deleted:?}"
     );
-    assert!(branch_exists(root.path(), &worker.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &worker.branch).await);
 }
 
 #[tokio::test]
@@ -3425,11 +3441,11 @@ async fn delete_merged_branch_skips_a_branch_the_worker_does_not_own() {
     other.branch = "wt/other".to_string();
     run_git(root.path(), &["branch", "wt/other", "main"]);
 
-    assert_eq!(delete_merged_branch(root.path(), &other).await, Ok(false));
-    assert!(branch_exists(root.path(), "wt/other").await);
+    assert_eq!(delete_merged_branch(&CliGit, root.path(), &other).await, Ok(false));
+    assert!(branch_exists(&CliGit, root.path(), "wt/other").await);
 
     let missing = worker(root.path(), "00000002000000000002");
-    assert_eq!(delete_merged_branch(root.path(), &missing).await, Ok(false));
+    assert_eq!(delete_merged_branch(&CliGit, root.path(), &missing).await, Ok(false));
 }
 
 /// The leftover branch of an earlier merged worker — its checkout already
@@ -3446,6 +3462,7 @@ async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
     let mut worker = worker(root.path(), "00000002000000000002");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3455,7 +3472,7 @@ async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3475,9 +3492,9 @@ async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
     let merged = team.merge(&worker.id).await.expect("merge");
 
     assert_eq!(merged.status, WorkerStatus::Merged);
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     assert!(
-        !branch_exists(root.path(), &early.branch).await,
+        !branch_exists(&CliGit, root.path(), &early.branch).await,
         "the sweep deletes the earlier merged worker's leftover branch"
     );
     assert_eq!(team.worker(&early.id).await.expect("early worker").error, None);
@@ -3513,6 +3530,7 @@ async fn the_sweep_keeps_reverted_held_and_unmerged_branches() {
     let mut worker = worker(root.path(), "00000002000000000002");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3522,7 +3540,7 @@ async fn the_sweep_keeps_reverted_held_and_unmerged_branches() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3546,17 +3564,17 @@ async fn the_sweep_keeps_reverted_held_and_unmerged_branches() {
     let merged = team.merge(&worker.id).await.expect("merge");
 
     assert_eq!(merged.status, WorkerStatus::Merged);
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     assert!(
-        branch_exists(root.path(), &reverted.branch).await,
+        branch_exists(&CliGit, root.path(), &reverted.branch).await,
         "a reverted merge keeps its branch"
     );
     assert!(
-        branch_exists(root.path(), &held.branch).await,
+        branch_exists(&CliGit, root.path(), &held.branch).await,
         "a checkout that is still there keeps its branch"
     );
     assert!(
-        branch_exists(root.path(), &unmerged.branch).await,
+        branch_exists(&CliGit, root.path(), &unmerged.branch).await,
         "commits outside the lead branch keep the branch"
     );
     team.shutdown().await;
@@ -3567,6 +3585,7 @@ async fn ready_to_merge(root: &std::path::Path, id: &str) -> WorkerRecord {
     let mut worker = worker(root, id);
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3576,7 +3595,7 @@ async fn ready_to_merge(root: &std::path::Path, id: &str) -> WorkerRecord {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3641,10 +3660,10 @@ async fn a_later_merge_retries_an_earlier_merged_workers_stuck_checkout() {
     );
     assert_eq!(team.worker(&early.id).await.expect("early worker").error, None);
     assert!(
-        !branch_exists(root.path(), &early.branch).await,
+        !branch_exists(&CliGit, root.path(), &early.branch).await,
         "the sweep deletes the branch the stuck checkout was blocking"
     );
-    assert!(!branch_exists(root.path(), &worker.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &worker.branch).await);
     let persisted = TeamPersistence::new(state.path())
         .load()
         .expect("load team")
@@ -3695,7 +3714,7 @@ async fn a_stuck_checkout_that_still_cannot_be_removed_keeps_its_note_and_branch
         "outside\n"
     );
     assert!(
-        branch_exists(root.path(), &early.branch).await,
+        branch_exists(&CliGit, root.path(), &early.branch).await,
         "the stuck checkout keeps its branch"
     );
     team.shutdown().await;
@@ -3759,7 +3778,7 @@ async fn open_retries_a_stuck_checkout_left_by_an_earlier_run() {
     );
     assert_eq!(team.worker(&early.id).await.expect("early worker").error, None);
     assert!(
-        !branch_exists(root.path(), &early.branch).await,
+        !branch_exists(&CliGit, root.path(), &early.branch).await,
         "the open-time sweep deletes the branch the stuck checkout was blocking"
     );
     let persisted = TeamPersistence::new(state.path())
@@ -3784,6 +3803,7 @@ async fn audit_merge_is_refused_even_while_the_audit_is_busy() {
     audit.audit_target = Some("00000001000000000001".to_string());
     audit.status = WorkerStatus::Working;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         audit.id.clone(),
         "wt/mnemo".to_string(),
@@ -3872,6 +3892,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
     );
     let runall_branch = "wt/runall-abcd1234".to_string();
     let (agent_path, agent_branch) = provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         "agent001".to_string(),
         "wt/lead".to_string(),
@@ -3900,6 +3921,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
         .expect("ledger");
 
     let report = cleanup_workspace(
+        &CliGit,
         root,
         state.path(),
         &state.path().join("dispatch_routing.jsonl"),
@@ -4224,6 +4246,7 @@ async fn lane_fixture(
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     let record = worker(root.path(), id);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "wt/lead".to_string(),
@@ -5010,6 +5033,7 @@ async fn review_fixture(
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -5161,6 +5185,7 @@ async fn third_worker_with_category_proposes_a_guard() {
     for id in ["thrdwkr1", "thrdwkr2", "thrdwkr3", "thrdwkr4"] {
         let record = worker(root.path(), id);
         provision_agent_worktree(
+            &CliGit,
             root.path().to_path_buf(),
             record.id.clone(),
             "main".to_string(),
@@ -5245,6 +5270,7 @@ async fn review_and_fix_rounds_are_counted() {
     init_git(root.path());
     let record = worker(root.path(), "rounds000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -5313,6 +5339,7 @@ async fn audit_dispatch_counts_on_the_target() {
     record.plan_id = Some(plan.id.clone());
     record.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -5372,6 +5399,7 @@ async fn finished_audit_releases_its_slot() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5446,6 +5474,7 @@ async fn an_audit_ending_with_plain_text_delivers_it_as_its_report() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5539,6 +5568,7 @@ async fn an_audit_ending_silently_is_asked_for_its_report_once() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5677,6 +5707,7 @@ async fn audit_that_failed_before_reporting_can_still_be_resumed() {
     audit.status = WorkerStatus::Failed;
     audit.error = Some("the audit's turn failed before any report".to_string());
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         audit.id.clone(),
         "main".to_string(),
@@ -5718,6 +5749,7 @@ async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
     record.plan_id = Some(plan.id.clone());
     record.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -6324,6 +6356,7 @@ async fn report_streak_team(
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the team");
@@ -6808,6 +6841,7 @@ async fn nudge_fixture_with_classifier(
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the team");
@@ -7532,6 +7566,7 @@ async fn resume_still_refuses_a_running_worker() {
     let mut busy = worker(root.path(), "00000001000000000005");
     busy.status = WorkerStatus::Working;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         busy.id.clone(),
         "main".to_string(),
@@ -8461,6 +8496,7 @@ async fn second_high_finding_review_nudges() {
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -8572,6 +8608,7 @@ async fn ignored_nudge_is_logged_at_merge() {
         nudged: Some("high".into()),
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -8581,7 +8618,7 @@ async fn ignored_nudge_is_logged_at_merge() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -8697,6 +8734,7 @@ async fn nudges_off_disables_all_three() {
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -9348,6 +9386,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9357,7 +9396,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9439,6 +9478,7 @@ async fn revert_merge_appends_a_reverted_row() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9448,7 +9488,7 @@ async fn revert_merge_appends_a_reverted_row() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9553,6 +9593,7 @@ async fn a_merge_refreshes_the_project_learnings() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9562,7 +9603,7 @@ async fn a_merge_refreshes_the_project_learnings() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9639,6 +9680,7 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9648,7 +9690,7 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9695,6 +9737,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
     worker.tier = Some("routine".into());
     worker.model = Some("test/scripted-average".into());
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9708,7 +9751,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
     std::fs::write(root.path().join("shared.txt"), "lead side\n").expect("lead change");
     run_git(root.path(), &["add", "shared.txt"]);
     run_git(root.path(), &["commit", "-m", "lead change"]);
-    let worker_tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let worker_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9956,6 +9999,7 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
     // calibration log.
     worker.routing = None;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9965,7 +10009,7 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -10021,6 +10065,7 @@ async fn off_mode_rerouted_merge_writes_the_outcome_row() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -10030,7 +10075,7 @@ async fn off_mode_rerouted_merge_writes_the_outcome_row() {
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", "merged.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -10956,6 +11001,7 @@ async fn audit_defaults_to_high_and_unreported_audits_switch_tiers() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(1);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -12389,6 +12435,7 @@ async fn plan_edit_notifies_only_working_workers() {
     completed.plan_id = Some(plan.id.clone());
     completed.plan_step = Some(1);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         working.id.clone(),
         "main".to_string(),
@@ -12605,6 +12652,7 @@ async fn repeated_finding_fixture(mode: RoutingMode, id: &str) -> ReviewFixture 
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -12949,7 +12997,7 @@ async fn make_worker_reviewable(team: &TeamRuntime, worker: &WorkerRecord) {
     std::fs::write(worker.worktree.join(&file), "merged\n").expect("worker change");
     run_git(&worker.worktree, &["add", &file]);
     run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&worker.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
     team.update_worker(&worker.id, |current| {
         current.status = WorkerStatus::InReview;
         current.checks = vec![WorkerCheck {
@@ -13098,7 +13146,7 @@ async fn a_merged_workers_pool_is_reused_by_the_next_dispatch() {
     );
     assert!(!pool.join(".coding/tmp/stale.txt").exists());
     assert_eq!(
-        mnemo::app::worktrees::current_branch(&pool).expect("reused pool branch"),
+        mnemo::app::worktrees::current_branch(&CliGit, &pool).await.expect("reused pool branch"),
         second.branch
     );
     team.shutdown().await;
@@ -13366,9 +13414,9 @@ async fn a_pool_held_by_another_record_is_blocked_in_preview_and_deletion() {
     let error = outcome.results[0].error.as_deref().expect("deletion refused");
     assert!(error.contains("another worker record holds"), "{error}");
     assert!(team.worker(&first.id).await.is_ok());
-    assert!(branch_exists(root.path(), &first.branch).await);
+    assert!(branch_exists(&CliGit, root.path(), &first.branch).await);
     assert_eq!(
-        mnemo::app::worktrees::current_branch(&first.worktree).expect("unchanged pool branch"),
+        mnemo::app::worktrees::current_branch(&CliGit, &first.worktree).await.expect("unchanged pool branch"),
         first.branch
     );
     team.shutdown().await;
@@ -13407,7 +13455,7 @@ async fn retry_after_a_lost_detach_save_persists_and_reuses_the_pool() {
             "main",
         ],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach before the lost save");
     stale.worktree = pool.clone();
@@ -13447,12 +13495,12 @@ async fn merging_recovery_after_a_lost_detach_save_persists_and_reuses_the_pool(
     std::fs::write(pool.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&pool, &["add", "merged.txt"]);
     run_git(&pool, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&pool).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &pool).await.expect("worker tip");
     run_git(
         root.path(),
         &["merge", "--no-ff", &stale.branch, "-m", "merge worker"],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach before the lost save");
     stale.worktree = pool.clone();
@@ -13502,7 +13550,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
             "main",
         ],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach before the lost save");
     stale.worktree = pool.clone();
@@ -13517,6 +13565,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
         .expect("save stale cleanup record");
 
     let report = cleanup_workspace(
+        &CliGit,
         root.path(),
         state.path(),
         &state.path().join("dispatch_routing.jsonl"),
@@ -13599,7 +13648,7 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
     team.update_worker(&failed.id, |worker| worker.status = WorkerStatus::Failed)
         .await;
     let pool = failed.worktree.clone();
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), failed.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), failed.branch.clone())
         .await
         .expect("detach before the lost deletion save");
     if dirty {
@@ -13619,7 +13668,7 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
         .expect("delete detached pool worker");
     assert!(outcome.results[0].error.is_none(), "{:?}", outcome.results[0].error);
     assert!(team.worker(&failed.id).await.is_err());
-    assert!(!branch_exists(root.path(), &failed.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &failed.branch).await);
     assert!(pool.exists());
     assert!(!pool.join("dirty.txt").exists());
     let saved = TeamPersistence::new(state.path())
@@ -13662,7 +13711,7 @@ async fn retry_save_failure_is_best_effort_for_the_merge_caller() {
             "main",
         ],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach the retry candidate");
     stale.worktree = pool.clone();
@@ -13732,6 +13781,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
     assert!(preview[0].blocked.is_none());
     assert!(preview[0].pool && preview[0].checkout);
     let release = release_pool_checkout(
+        &CliGit,
         root.path().to_path_buf(),
         pool.clone(),
         failed.branch.clone(),
@@ -13740,6 +13790,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
     .expect_err("unregistered release refuses");
     assert!(release.contains("registered"), "{release}");
     let discard = discard_and_release_pool_checkout(
+        &CliGit,
         root.path().to_path_buf(),
         pool.clone(),
         failed.branch.clone(),
@@ -13758,7 +13809,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
         .expect("delete unregistered pool record");
     assert!(outcome.results[0].error.is_none());
     assert!(team.worker(&failed.id).await.is_err());
-    assert!(!branch_exists(root.path(), &failed.branch).await);
+    assert!(!branch_exists(&CliGit, root.path(), &failed.branch).await);
     assert_eq!(
         std::fs::read_to_string(pool.join("marker.txt")).expect("unregistered folder remains"),
         "keep\n"
@@ -13781,17 +13832,17 @@ async fn a_detached_pool_behind_its_branch_refuses_to_merge() {
     let team = open_test_team(root.path(), state.path(), Vec::new()).await;
     let worker = provision_pool_worker(&team, "mergeguard1").await;
     make_worker_reviewable(&team, &worker).await;
-    let reviewed_tip = phase3::tip(&worker.worktree).await.expect("reviewed tip A");
+    let reviewed_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("reviewed tip A");
     std::fs::write(worker.worktree.join("branch-b.txt"), "B\n").expect("branch B change");
     run_git(&worker.worktree, &["add", "branch-b.txt"]);
     run_git(&worker.worktree, &["commit", "-m", "branch advances to B"]);
-    let branch_tip = phase3::tip(&worker.worktree).await.expect("branch tip B");
+    let branch_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("branch tip B");
     assert_ne!(reviewed_tip, branch_tip);
     run_git(
         &worker.worktree,
         &["switch", "--detach", &reviewed_tip],
     );
-    let lead_tip = phase3::tip(root.path()).await.expect("lead tip before refusal");
+    let lead_tip = phase3::tip(&CliGit, root.path()).await.expect("lead tip before refusal");
 
     let error = team.merge(&worker.id).await.expect_err("detached A cannot merge B");
 
@@ -13800,7 +13851,7 @@ async fn a_detached_pool_behind_its_branch_refuses_to_merge() {
         "the worker checkout is not on its branch; refusing to merge"
     );
     assert_eq!(
-        phase3::tip(root.path()).await.expect("lead tip after refusal"),
+        phase3::tip(&CliGit, root.path()).await.expect("lead tip after refusal"),
         lead_tip
     );
     assert_eq!(
@@ -13838,16 +13889,19 @@ async fn merge_tip_pins_the_reviewed_commit_after_the_branch_advances() {
     std::fs::write(checkout.join("a.txt"), "reviewed A\n").expect("reviewed change");
     run_git(&checkout, &["add", "a.txt"]);
     run_git(&checkout, &["commit", "-m", "reviewed A"]);
-    let reviewed = phase3::tip(&checkout).await.expect("reviewed tip");
+    let reviewed = phase3::tip(&CliGit, &checkout).await.expect("reviewed tip");
     std::fs::write(checkout.join("b.txt"), "later B\n").expect("later change");
     run_git(&checkout, &["add", "b.txt"]);
     run_git(&checkout, &["commit", "-m", "later B"]);
-    let later = phase3::tip(&checkout).await.expect("later branch tip");
+    let later = phase3::tip(&CliGit, &checkout).await.expect("later branch tip");
 
-    let output = merge_tip(root.path(), &reviewed, "merge exact reviewed tip")
+    let outcome = merge_tip(&CliGit, root.path(), &reviewed, "merge exact reviewed tip")
         .await
         .expect("run exact-tip merge");
-    assert!(output.status.success(), "{}", phase3::git_error(&["merge"], &output));
+    assert!(
+        matches!(outcome, mnemo::project::git_seam::MergeOutcome::Merged { .. }),
+        "{outcome:?}"
+    );
 
     assert_eq!(
         phase3::git_value(root.path(), &["rev-parse", "HEAD^2"])
@@ -13880,14 +13934,14 @@ async fn unregistered_pool_is_rejected_before_worker_cleanliness_or_tip_probes()
     // this malformed gitfile instead of returning the registration refusal.
     std::fs::write(worker.worktree.join(".git"), "not a gitfile\n").expect("invalid gitfile");
     run_git(root.path(), &["branch", &worker.branch]);
-    let lead_tip = phase3::tip(root.path()).await.expect("lead tip");
+    let lead_tip = phase3::tip(&CliGit, root.path()).await.expect("lead tip");
     let team = open_test_team(root.path(), state.path(), vec![worker.clone()]).await;
 
     let error = team.merge(&worker.id).await.expect_err("unregistered pool refused");
 
     assert!(error.contains("not a registered worktree"), "{error}");
     assert!(!error.contains("gitfile"), "worker Git was probed first: {error}");
-    assert_eq!(phase3::tip(root.path()).await.expect("unchanged lead"), lead_tip);
+    assert_eq!(phase3::tip(&CliGit, root.path()).await.expect("unchanged lead"), lead_tip);
     assert_eq!(
         team.worker(&worker.id).await.expect("unchanged worker").status,
         WorkerStatus::InReview
@@ -14214,7 +14268,7 @@ async fn red_outcome_records_a_passed_check_and_notice() {
     team.set_proof_runner_for_test(Arc::new(proofs));
     let mut notices = team.subscribe_board();
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     team.prove_regression_tool(&worker_id)
         .await
         .expect("start the red proof");
@@ -14252,7 +14306,7 @@ async fn not_red_outcome_opens_a_high_finding() {
     team.set_proof_runner_for_test(Arc::new(proofs));
     let mut notices = team.subscribe_board();
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     team.prove_regression_tool(&worker_id)
         .await
         .expect("start the red proof");
@@ -14461,7 +14515,7 @@ async fn proof_tools_refuse_audit_workers() {
 async fn reproof_at_new_tip_runs_and_closes_old_finding() {
     let (_root, _state, team, worker_id) = proof_fixture("proveTipMove1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let first_tip = phase3::tip(&worker.worktree).await.expect("first tip");
+    let first_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("first tip");
     let proofs = ScriptedProofs::new(proof::RedOutcome::NotRed {
         output: "test regression_proves_red ... ok".to_string(),
     });
@@ -14493,7 +14547,7 @@ async fn reproof_at_new_tip_runs_and_closes_old_finding() {
     .expect("the second worker change");
     run_git(&worker.worktree, &["add", "fix.rs"]);
     run_git(&worker.worktree, &["commit", "-m", "the second change"]);
-    let second_tip = phase3::tip(&worker.worktree).await.expect("second tip");
+    let second_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("second tip");
     assert_ne!(first_tip, second_tip);
     team.set_proof_runner_for_test(Arc::new(ScriptedProofs::new(proof::RedOutcome::Red {
         output: "test regression_proves_red ... FAILED".to_string(),
@@ -14533,7 +14587,7 @@ async fn reproof_at_new_tip_runs_and_closes_old_finding() {
 async fn fixed_finding_does_not_waive_the_gate() {
     let (_root, _state, team, worker_id) = proof_fixture("proveFixedGate1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let detail = format!("tip {tip}\nthe test does not reproduce the defect");
     team.update_worker(&worker_id, |current| {
         current.findings.push(Finding {
@@ -14595,7 +14649,7 @@ async fn fixed_finding_does_not_waive_the_gate() {
 async fn startup_repairs_an_interrupted_proof() {
     let (root, _state, team, worker_id) = proof_fixture("proveRepair1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     // An interrupted proof: the reverse-applied source never made it back.
     std::fs::write(
         worker.worktree.join("fix.rs"),
@@ -14615,7 +14669,7 @@ async fn startup_repairs_an_interrupted_proof() {
     )
     .expect("the claim marker");
     let workers = vec![team.worker(&worker_id).await.expect("worker")];
-    proving::repair_interrupted_proofs(root.path(), &workers).await;
+    proving::repair_interrupted_proofs(&CliGit, root.path(), &workers).await;
     let status = phase3::git_value(&worker.worktree, &["status", "--porcelain", "-uall"])
         .await
         .expect("read the checkout status");
@@ -14628,7 +14682,7 @@ async fn startup_repairs_an_interrupted_proof() {
         &worker.worktree,
         &["commit", "--allow-empty", "-m", "past the marker"],
     );
-    let moved_tip = phase3::tip(&worker.worktree).await.expect("moved tip");
+    let moved_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("moved tip");
     std::fs::write(
         &marker,
         serde_json::json!({"tip": tip, "checkout": worker.worktree.to_string_lossy()})
@@ -14636,7 +14690,7 @@ async fn startup_repairs_an_interrupted_proof() {
     )
     .expect("the stale marker");
     std::fs::write(worker.worktree.join("stray.txt"), "stray\n").expect("stray file");
-    proving::repair_interrupted_proofs(root.path(), &workers).await;
+    proving::repair_interrupted_proofs(&CliGit, root.path(), &workers).await;
     let status = phase3::git_value(&worker.worktree, &["status", "--porcelain", "-uall"])
         .await
         .expect("read the checkout status");
@@ -14715,6 +14769,7 @@ async fn scripted_proof_fixture(
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the scripted team"),
@@ -14918,7 +14973,7 @@ async fn steer_timeout_completion_triggers_proof() {
     let (_root, _state, _config, team, worker_id) =
         scripted_proof_fixture("proveSteerGrace1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let proofs = ScriptedProofs::new(proof::RedOutcome::Red {
         output: "test regression_proves_red ... FAILED".to_string(),
     });
@@ -14956,7 +15011,7 @@ async fn steer_timeout_completion_triggers_proof() {
 async fn waiver_is_scoped_to_its_tip() {
     let (_root, _state, team, worker_id) = proof_fixture("proveWaiverTip1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let detail =
         "tip 0000000000000000000000000000000000000000\nthe harness cannot run this red".to_string();
     team.update_worker(&worker_id, |current| {
@@ -15004,7 +15059,7 @@ async fn waiver_is_scoped_to_its_tip() {
 async fn not_red_at_new_tip_reopens_closed_finding() {
     let (_root, _state, team, worker_id) = proof_fixture("proveReopen1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let first_tip = phase3::tip(&worker.worktree).await.expect("first tip");
+    let first_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("first tip");
     let proofs = ScriptedProofs::new(proof::RedOutcome::NotRed {
         output: "test regression_proves_red ... ok".to_string(),
     });
@@ -15041,7 +15096,7 @@ async fn not_red_at_new_tip_reopens_closed_finding() {
     .expect("the second worker change");
     run_git(&worker.worktree, &["add", "fix.rs"]);
     run_git(&worker.worktree, &["commit", "-m", "the second change"]);
-    let second_tip = phase3::tip(&worker.worktree).await.expect("second tip");
+    let second_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("second tip");
     assert_ne!(first_tip, second_tip);
     team.set_proof_runner_for_test(Arc::new(ScriptedProofs::new(
         proof::RedOutcome::NotRed {
@@ -15097,7 +15152,7 @@ fn mutant_ids_are_stable_by_content() {
 async fn later_run_reports_new_mutant_and_closes_gone_one() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantIds1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let mutant = |line: u32, text: &str| proof::Mutant {
         file: "src/fix.rs".to_string(),
         line,
@@ -15252,7 +15307,7 @@ async fn job_skips_when_worker_became_busy() {
 async fn review_keeps_unmentioned_proof_findings() {
     let (_root, _state, team, worker_id) = proof_fixture("proveReviewKeep1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     team.update_worker(&worker_id, |current| {
         current.findings.push(Finding {
             id: proving::NOT_RED_ID.to_string(),
@@ -15334,7 +15389,7 @@ fn scripted_mutant(line: u32, text: &str) -> proof::Mutant {
 async fn empty_mutation_run_closes_previous_mutants() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantEmpty1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     run_mutation_round(
         &team,
         &worker_id,
@@ -15441,7 +15496,7 @@ async fn mutant_past_cap_is_not_closed() {
 async fn mutant_more_closes_when_overflow_ends() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantMore1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let overflow: Vec<proof::Mutant> = (100..125)
         .map(|line| scripted_mutant(line, &format!("o{line} == {line}")))
         .collect();
@@ -17466,6 +17521,7 @@ async fn agent_workers_count_against_audit_slots() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -17700,7 +17756,7 @@ async fn team_run_checks_records_every_command_on_the_tip() {
     )
     .await;
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let mut notices = team.subscribe_board();
     let started = team
         .run_checks_tool(Some(&worker_id))
@@ -17787,7 +17843,7 @@ async fn a_clean_review_starts_the_missing_checks() {
     let slots = hold_all_slots(config.path());
     let mut notices = team.subscribe_board();
     let worker = team.worker(&worker_id).await.expect("worker");
-    let tip = phase3::tip(&worker.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
     let answer = team
         .handle_lead_host_tool(
             "team_review",
@@ -17914,7 +17970,7 @@ async fn merge_waits_for_a_running_check_run() {
 async fn team_run_checks_without_a_worker_runs_in_the_lead_checkout() {
     let (root, _state, _config, team, worker_id) =
         check_run_fixture("runChecks05", &["git --version"]).await;
-    let tip = phase3::tip(root.path()).await.expect("lead tip");
+    let tip = phase3::tip(&CliGit, root.path()).await.expect("lead tip");
     let mut notices = team.subscribe_board();
     let answer = team
         .handle_lead_host_tool("team_run_checks", json!({}))
@@ -18103,7 +18159,7 @@ async fn team_run_checks_refuses_a_dirty_checkout() {
 async fn the_lead_check_run_reports_a_moved_tip() {
     let (root, _state, config, team, _worker_id) =
         check_run_fixture("runChecks09", &["git --version"]).await;
-    let tip = phase3::tip(root.path()).await.expect("lead tip");
+    let tip = phase3::tip(&CliGit, root.path()).await.expect("lead tip");
     let slots = hold_all_slots(config.path());
     let mut notices = team.subscribe_board();
     team.run_checks_tool(None).await.expect("the run starts");
@@ -18111,7 +18167,7 @@ async fn the_lead_check_run_reports_a_moved_tip() {
         root.path(),
         &["commit", "--allow-empty", "-m", "the lead moves under the run"],
     );
-    let moved = phase3::tip(root.path()).await.expect("moved tip");
+    let moved = phase3::tip(&CliGit, root.path()).await.expect("moved tip");
     drop(slots);
     let notice = drain_notice_within(
         &mut notices,
@@ -18485,7 +18541,7 @@ mod merge_train {
         std::fs::write(worker.worktree.join(file), contents).expect("worker file");
         run_git(&worker.worktree, &["add", file]);
         run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-        phase3::tip(&worker.worktree).await.expect("worker tip")
+        phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip")
     }
 
     /// Collect lead notices until, for each `(worker id, needle)`, one notice for
@@ -18555,8 +18611,8 @@ mod merge_train {
             check_run_fixture("train01", &["git --version", "git status"]).await;
         let second = add_checked_worker(&team, "train02").await;
         let first = team.worker(&first).await.expect("worker");
-        let first_tip = phase3::tip(&first.worktree).await.expect("tip");
-        let second_tip = phase3::tip(&second.worktree).await.expect("tip");
+        let first_tip = phase3::tip(&CliGit, &first.worktree).await.expect("tip");
+        let second_tip = phase3::tip(&CliGit, &second.worktree).await.expect("tip");
         // Another instance's run holds the machine.
         let lock = hold_check_run_lock(config.path());
         let mut notices = team.subscribe_board();
@@ -18723,7 +18779,7 @@ mod merge_train {
                 .nth(1)
                 .and_then(|rest| rest.split(' ').next())
                 .expect("the train sha");
-            let tip = phase3::tip(&worker.worktree).await.expect("tip");
+            let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
             assert!(is_ancestor(root.path(), &tip, sha), "{notice}");
             let ran = find_notice_in(&texts, &worker.id, own).expect("single");
             assert!(failed < ran, "the single run follows the train's notice");
@@ -22296,6 +22352,7 @@ async fn mergeable_with_audits(
     let mut target = worker(root.path(), "00000001000000000001");
     target.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         target.id.clone(),
         "wt/mnemo".to_string(),
@@ -22305,7 +22362,7 @@ async fn mergeable_with_audits(
     std::fs::write(target.worktree.join("merged.txt"), "merged\n").expect("worker change");
     run_git(&target.worktree, &["add", "merged.txt"]);
     run_git(&target.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&target.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &target.worktree).await.expect("worker tip");
     target.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -22338,7 +22395,7 @@ async fn an_adjudicated_audit_is_closed_and_frees_its_slot() {
     let (fixture, pool) = stopped_pool_worker().await;
     let root = fixture._root.path();
     let target = worker(root, "auditTarget01");
-    provision_agent_worktree(root.to_path_buf(), target.id.clone(), "main".to_string())
+    provision_agent_worktree(&CliGit, root.to_path_buf(), target.id.clone(), "main".to_string())
         .await
         .expect("provision the target checkout");
     fixture.team.records.lock().await.push(target.clone());
@@ -22449,10 +22506,10 @@ async fn deleting_a_target_stops_its_audit() {
     let state = tempfile::tempdir().expect("state");
     init_git(root.path());
     let target = worker(root.path(), "00000001000000000001");
-    provision_agent_worktree(root.path().to_path_buf(), target.id.clone(), "main".to_string())
+    provision_agent_worktree(&CliGit, root.path().to_path_buf(), target.id.clone(), "main".to_string())
         .await
         .expect("provision the worker checkout");
-    let tip = phase3::tip(&target.worktree).await.expect("tip");
+    let tip = phase3::tip(&CliGit, &target.worktree).await.expect("tip");
     let audit = audit_worker(WorkerStatus::Working, &target.id, &tip);
     let team = open_test_team(root.path(), state.path(), vec![target.clone(), audit]).await;
 
@@ -22533,6 +22590,7 @@ async fn local_worker_session_reports_closed_after_close() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -22575,6 +22633,7 @@ async fn local_worker_session_is_open_until_closed() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -23138,7 +23197,7 @@ async fn remote_agent_workers_use_host_slots_not_local() {
 
 /// The project's current tip, the base a node checkout is prepared on.
 async fn remote_project_tip(team: &super::TeamRuntime) -> String {
-    crate::mnemo2::team::remote::git_value(&team.workspace_root, &["rev-parse", "HEAD"])
+    phase3::git_value(&team.workspace_root, &["rev-parse", "HEAD"])
         .await
         .expect("the project tip")
 }
@@ -23279,7 +23338,7 @@ async fn block_node_checkout(
 async fn unblock_node_checkout(blocked: &(std::path::PathBuf, std::path::PathBuf)) {
     std::fs::remove_file(&blocked.0).expect("free the checkout path");
     let text = blocked.1.to_string_lossy().into_owned();
-    crate::mnemo2::team::remote::git_value(
+    phase3::git_value(
         blocked.1.parent().expect("the node home"),
         &["--git-dir", &text, "worktree", "prune"],
     )
@@ -24194,7 +24253,7 @@ async fn remote_agent_hand_back_checks_node_dirty() {
     let node_checkout = std::path::PathBuf::from(&never.remote.as_ref().expect("remote").path);
     std::fs::write(node_checkout.join("left-behind.txt"), "uncommitted\n").expect("write");
     assert!(team.worker_checkout_dirty(&never).await);
-    assert!(!super::agent_watch::checkout_dirty(&never.worktree).await, "the shadow is clean");
+    assert!(!super::agent_watch::checkout_dirty(&CliGit, &never.worktree).await, "the shadow is clean");
 
     set_hand_back_grace(team, 0);
     assert!(team.detach_external_lead());
@@ -24632,7 +24691,7 @@ async fn a_live_remote_workers_branch_survives_reconcile_and_releases() {
     let id = "livebr01";
     let branch = format!("wt/agent-{id}");
     let root = team.workspace_root.clone();
-    let base = super::remote::git_value(&root, &["rev-parse", "HEAD"])
+    let base = phase3::git_value(&root, &["rev-parse", "HEAD"])
         .await
         .expect("base commit");
     let shadow = root.join(".worktrees").join(format!("agent-{id}"));
@@ -24695,7 +24754,7 @@ async fn a_live_remote_workers_branch_survives_reconcile_and_releases() {
     ] {
         run_git(&node_checkout, args);
     }
-    let tip = super::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+    let tip = phase3::git_value(&node_checkout, &["rev-parse", "HEAD"])
         .await
         .expect("the node tip");
 
@@ -25084,6 +25143,7 @@ async fn audit_target_in(fixture: &RoutingFixture, id: &str) -> WorkerRecord {
     target.plan_step = Some(0);
     target.report = Some("IMPLEMENTER SUMMARY: everything is perfect".to_string());
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -25653,7 +25713,7 @@ async fn run_worker_checks_for_test(
         .expect("start the check run");
     let notice = next_notice(&mut notices, &format!("worker_id={worker_id}")).await;
     let record = team.worker(worker_id).await.expect("worker");
-    let tip = phase3::tip(&record.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&CliGit, &record.worktree).await.expect("worker tip");
     (notice, record.checks, tip)
 }
 
@@ -25973,7 +26033,7 @@ async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
     assert!(prompts[0].contains("git checkout -- <path>"), "{}", prompts[0]);
     assert_eq!(finished_events(&forwarded), 1);
     // Clean after the commit: the lead's notice carries no dirty line.
-    let paths = finished_dirty_paths(&record).await;
+    let paths = finished_dirty_paths(&CliGit, &record).await;
     assert!(paths.is_empty(), "{paths:?}");
     assert!(!finished_notice(&record, &paths).contains("uncommitted"));
     team.shutdown().await;
@@ -25996,7 +26056,7 @@ async fn a_second_dirty_finish_reaches_the_lead_with_the_paths() {
     let record = team.worker(&worker.id).await.expect("worker");
     assert_eq!(record.turns, 1, "{forwarded:?}");
     assert_eq!(dirty_prompts(&record).len(), 1, "sent back once only");
-    let paths = finished_dirty_paths(&record).await;
+    let paths = finished_dirty_paths(&CliGit, &record).await;
     assert_eq!(paths, vec!["dirty.txt".to_string()]);
     let notice = finished_notice(&record, &paths);
     assert!(
@@ -26051,7 +26111,7 @@ async fn a_clean_finish_is_unchanged() {
     assert_eq!(record.turns, 1);
     assert_eq!(record.status, WorkerStatus::Completed);
     assert!(dirty_prompts(&record).is_empty());
-    let paths = finished_dirty_paths(&record).await;
+    let paths = finished_dirty_paths(&CliGit, &record).await;
     assert!(paths.is_empty());
     assert!(!finished_notice(&record, &paths).contains("uncommitted"));
     team.shutdown().await;

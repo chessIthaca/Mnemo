@@ -1068,7 +1068,7 @@ impl TeamRuntime {
         let worker = self
             .close_agent_run_locked(&record, report, failed, false, violation, snapshot_override)
             .await?;
-        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&worker).await };
+        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&*self.git, &worker).await };
         self.push_agent_done_notice(&worker, failed, false, &dirty);
         Ok(worker)
     }
@@ -1127,7 +1127,7 @@ impl TeamRuntime {
                 );
             }
         }
-        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&worker).await };
+        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&*self.git, &worker).await };
         self.push_agent_done_notice(&worker, failed, true, &dirty);
         Ok(true)
     }

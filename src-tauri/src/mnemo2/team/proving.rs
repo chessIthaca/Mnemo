@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use mnemo::project::git_seam::{Git, Untracked};
 use tokio::sync::{broadcast, Mutex};
 
 use mnemo::app::plan_board::PlanBoard;
@@ -141,8 +142,10 @@ fn marker_path(workspace_root: &Path, worker_id: &str) -> PathBuf {
 }
 
 /// The out-of-process work one red check needs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ProveRequest {
+    /// The git the real runner reads and restores the checkout with.
+    pub(super) git: Arc<dyn Git>,
     /// The worker checkout to prove in; it must sit exactly at `tip`.
     pub(super) checkout: PathBuf,
     /// The merge-base of the lead branch and `tip`.
@@ -157,9 +160,24 @@ pub(crate) struct ProveRequest {
     pub(super) test: String,
 }
 
+impl std::fmt::Debug for ProveRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProveRequest")
+            .field("checkout", &self.checkout)
+            .field("base", &self.base)
+            .field("tip", &self.tip)
+            .field("cfg", &self.cfg)
+            .field("js", &self.js)
+            .field("test", &self.test)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The out-of-process work one mutation run needs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct MutateRequest {
+    /// The git the real runner reads the checkout with.
+    pub(super) git: Arc<dyn Git>,
     /// The lead's project root (the `.coding` side-car lives there).
     pub(super) main_root: PathBuf,
     /// The worker checkout; the tool copies the tree beside it.
@@ -172,6 +190,19 @@ pub(crate) struct MutateRequest {
     pub(super) cfg: MutationCfg,
     /// The worker id, which names the tool's output folder.
     pub(super) worker_id: String,
+}
+
+impl std::fmt::Debug for MutateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MutateRequest")
+            .field("main_root", &self.main_root)
+            .field("checkout", &self.checkout)
+            .field("base", &self.base)
+            .field("tip", &self.tip)
+            .field("cfg", &self.cfg)
+            .field("worker_id", &self.worker_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The two proof commands, behind a seam so a test can answer without a real
@@ -218,6 +249,7 @@ impl ProofRunner for RealProofs {
     async fn prove(&self, request: ProveRequest) -> Result<RedOutcome, String> {
         let slots = self.heavy_slots();
         proof::prove_regression(
+            &*request.git,
             request.checkout,
             request.base,
             request.tip,
@@ -232,6 +264,7 @@ impl ProofRunner for RealProofs {
     async fn mutate(&self, request: MutateRequest) -> Result<Vec<Mutant>, String> {
         let slots = self.heavy_slots();
         proof::run_mutation(
+            &*request.git,
             request.main_root,
             request.checkout,
             request.base,
@@ -443,6 +476,8 @@ pub(crate) struct ProofCtx {
     /// The remote-worker seam: the shadow sync and the node calls a remote
     /// worker's proofs need. A local worker never touches it.
     pub(super) remote: Arc<RemoteWorkers>,
+    /// The team's git (plan 347f4f78).
+    pub(super) git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
 impl ProofCtx {
@@ -518,7 +553,7 @@ impl ProofCtx {
         // kill interrupts the proof (finding restartWhileProving). A claim
         // that cannot write it is refused: without the marker the repair hook
         // below has nothing to repair from.
-        let tip = match phase3::git_value(&worktree, &["rev-parse", "HEAD"]).await {
+        let tip = match self.git.head(&worktree).await {
             Ok(tip) => tip,
             Err(error) => {
                 return Err(format!("worker '{worker_id}': {error}"));
@@ -837,13 +872,14 @@ impl ProofCtx {
         };
         let tip = match &remote_sync {
             Some(sync) => sync.tip.clone(),
-            None => phase3::tip(&worker.worktree).await?,
+            None => phase3::tip(&*self.git, &worker.worktree).await?,
         };
-        let base = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", &tip]).await?;
+        let base = phase3::merge_base_value(&*self.git, &self.workspace_root, "HEAD", &tip).await?;
         if let Some(remote) = worker.remote.as_ref() {
             push_base(&self.remote, remote, &base).await?;
         }
         let request = ProveRequest {
+            git: self.git.clone(),
             checkout: worker.worktree.clone(),
             base: base.clone(),
             tip: tip.clone(),
@@ -878,14 +914,14 @@ impl ProofCtx {
                 .await
                 .map(|answer| answer.tip == tip)
                 .unwrap_or(false),
-            None => checkout_at(&worker.worktree, &tip).await,
+            None => checkout_at(&*self.git, &worker.worktree, &tip).await,
         };
         if !on_tip {
             return Ok(format!(
                 "regression proof for {worker_id} discarded: the tip moved while it ran"
             ));
         }
-        let file = match diff_text(&self.workspace_root, &base, &tip)
+        let file = match diff_text(&*self.git, &self.workspace_root, &base, &tip)
             .await
             .ok()
             .and_then(|diff| added_line_file(&diff, &test))
@@ -1005,13 +1041,14 @@ impl ProofCtx {
         };
         let tip = match &remote_sync {
             Some(sync) => sync.tip.clone(),
-            None => phase3::tip(&worker.worktree).await?,
+            None => phase3::tip(&*self.git, &worker.worktree).await?,
         };
-        let base = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", &tip]).await?;
+        let base = phase3::merge_base_value(&*self.git, &self.workspace_root, "HEAD", &tip).await?;
         if let Some(remote) = worker.remote.as_ref() {
             push_base(&self.remote, remote, &base).await?;
         }
         let request = MutateRequest {
+            git: self.git.clone(),
             main_root: self.workspace_root.clone(),
             checkout: worker.worktree.clone(),
             base,
@@ -1060,7 +1097,7 @@ impl ProofCtx {
                 .await
                 .map(|answer| answer.tip == tip)
                 .unwrap_or(false),
-            None => checkout_at(&worker.worktree, &tip).await,
+            None => checkout_at(&*self.git, &worker.worktree, &tip).await,
         };
         if !on_tip {
             return Ok(Some(format!(
@@ -1125,10 +1162,9 @@ impl ProofCtx {
                 .map(|answer| answer.tip == tip && answer.dirty.is_empty())
                 .unwrap_or(false),
             None => {
-                checkout_at(&worker.worktree, tip).await
+                checkout_at(&*self.git, &worker.worktree, tip).await
                     && matches!(
-                        phase3::git_value(&worker.worktree, &["status", "--porcelain", "-uall"])
-                            .await,
+                        self.git.status(&worker.worktree, Untracked::All).await,
                         Ok(status) if status.is_empty()
                     )
             }
@@ -1196,7 +1232,7 @@ impl ProofCtx {
         let Some((PlanKind::BugFixing, Some(test))) = self.worker_plan(worker).await else {
             return false;
         };
-        let Ok(tip) = phase3::tip(&worker.worktree).await else {
+        let Ok(tip) = phase3::tip(&*self.git, &worker.worktree).await else {
             return false;
         };
         if Self::tip_proven(worker, &tip) {
@@ -1217,7 +1253,7 @@ impl ProofCtx {
         {
             return false;
         }
-        let Ok(tip) = phase3::tip(&worker.worktree).await else {
+        let Ok(tip) = phase3::tip(&*self.git, &worker.worktree).await else {
             return false;
         };
         if self.last_mutated_tip(&worker.id).as_deref() == Some(tip.as_str()) {
@@ -1232,17 +1268,15 @@ impl ProofCtx {
     /// Whether the change from the worker's merge base to `tip` touches a file
     /// that is not a test file ([`proof::is_test_path`]).
     async fn change_touches_source(&self, checkout: &Path, tip: &str) -> bool {
-        let Ok(base) = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", tip]).await
-        else {
+        let Ok(Some(base)) = self.git.merge_base(&self.workspace_root, "HEAD", tip).await else {
             return false;
         };
-        let args = ["diff", "--name-only", &base, tip];
-        match phase3::git(checkout, &args).await {
-            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
+        match self.git.diff_names(checkout, &base, tip).await {
+            Ok(paths) => paths
+                .iter()
+                .map(|path| path.trim())
                 .any(|path| !path.is_empty() && !proof::is_test_path(path)),
-            _ => false,
+            Err(_) => false,
         }
     }
 
@@ -1266,11 +1300,10 @@ impl ProofCtx {
 
     /// Whether the worker's diff from its base adds a line carrying `test`.
     async fn diff_adds(&self, tip: &str, test: &str) -> bool {
-        let Ok(base) = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", tip]).await
-        else {
+        let Ok(Some(base)) = self.git.merge_base(&self.workspace_root, "HEAD", tip).await else {
             return false;
         };
-        match diff_text(&self.workspace_root, &base, tip).await {
+        match diff_text(&*self.git, &self.workspace_root, &base, tip).await {
             Ok(diff) => added_line_file(&diff, test).is_some(),
             Err(_) => false,
         }
@@ -1427,7 +1460,11 @@ pub(super) async fn spawn_turn_proofs(ctx: &ProofCtx, worker_id: String) {
 /// onto its branch tip, which is the only state a later run accepts.
 ///
 /// The marker is deleted once processed.
-pub(super) async fn repair_interrupted_proofs(workspace_root: &Path, workers: &[WorkerRecord]) {
+pub(super) async fn repair_interrupted_proofs(
+    git: &dyn Git,
+    workspace_root: &Path,
+    workers: &[WorkerRecord],
+) {
     let Ok(entries) = std::fs::read_dir(workspace_root.join(MARKER_DIR)) else {
         return;
     };
@@ -1459,15 +1496,14 @@ pub(super) async fn repair_interrupted_proofs(workspace_root: &Path, workers: &[
             let _ = std::fs::remove_file(&path);
             continue;
         };
-        let head = phase3::git_value(&checkout, &["rev-parse", "HEAD"])
-            .await
-            .unwrap_or_default();
-        let dirty = phase3::git_value(&checkout, &["status", "--porcelain", "-uall"])
+        let head = git.head(&checkout).await.unwrap_or_default();
+        let dirty = git
+            .status(&checkout, Untracked::All)
             .await
             .unwrap_or_default();
         if head == tip && !dirty.is_empty() {
             let id = &worker.id;
-            match proof::restore_checkout(&checkout, tip).await {
+            match proof::restore_checkout(git, &checkout, tip).await {
                 Ok(()) => eprintln!(
                     "mnemo2: repaired the checkout of {id}, left reverse-applied by a proof a hard kill interrupted (back to {tip})"
                 ),
@@ -1606,9 +1642,9 @@ fn mutant_findings(mutants: &[Mutant], tip: &str, fallback: &str) -> Vec<Finding
 }
 
 /// The `git diff --no-color --no-ext-diff -U0 <base> <tip>` text of a change.
-async fn diff_text(root: &Path, base: &str, tip: &str) -> Result<String, String> {
+async fn diff_text(git: &dyn Git, root: &Path, base: &str, tip: &str) -> Result<String, String> {
     let args = ["diff", "--no-color", "--no-ext-diff", "-U0", base, tip];
-    let output = phase3::git(root, &args).await?;
+    let output = git.run(root, &args).await?;
     if !output.status.success() {
         return Err(phase3::git_error(&args, &output));
     }
@@ -1637,8 +1673,8 @@ fn added_line_file(diff: &str, needle: &str) -> Option<String> {
 }
 
 /// Whether the checkout sits exactly at `tip`.
-async fn checkout_at(checkout: &Path, tip: &str) -> bool {
-    phase3::git_value(checkout, &["rev-parse", "HEAD"])
+async fn checkout_at(git: &dyn Git, checkout: &Path, tip: &str) -> bool {
+    git.head(checkout)
         .await
         .map(|head| head == tip)
         .unwrap_or(false)
@@ -1812,7 +1848,9 @@ mod tests {
                 state.to_path_buf(),
                 records,
                 live,
+                mnemo::project::git_seam::cli_git(),
             )),
+            git: mnemo::project::git_seam::cli_git(),
         }
     }
 

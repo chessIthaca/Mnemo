@@ -192,7 +192,7 @@ pub(super) async fn merge_record_from_git(
         deletions,
         worker_model: merge_worker_model(worker),
         worker_tokens: worker.total_tokens,
-        cost_micros: worker.cost_micros,
+        cost_micros: worker.total_cost_micros(),
         merged_at_ms: phase3::now_ms(),
         revert_commit: None,
     })

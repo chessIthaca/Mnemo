@@ -322,6 +322,7 @@ impl TeamRuntime {
             cached_tokens: 0,
             requests: 0,
             cost_micros: None,
+            agent_cost_micros: None,
             cost_notified_micros: 0,
             created_at_ms: millis,
             elapsed_ms: 0,

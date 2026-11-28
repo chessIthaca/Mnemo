@@ -2082,9 +2082,7 @@ impl TeamRuntime {
             if let Some(view) = &view {
                 agents.insert(worker.id.clone(), view.to_json());
                 // The record was copied before this look priced it.
-                if view.cost.micros.is_some() {
-                    worker.cost_micros = view.cost.micros;
-                }
+                worker.agent_cost_micros = view.cost.micros;
             }
             if let Some(phase) = agent_watch::agent_phase(worker, view.as_ref()) {
                 agent_phases.insert(worker.id.clone(), phase);

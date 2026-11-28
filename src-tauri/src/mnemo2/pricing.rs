@@ -186,7 +186,12 @@ pub struct TokenSums {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    /// Every cache write, 5-minute and 1-hour.
     pub cache_write_tokens: u64,
+    /// The part of `cache_write_tokens` written to the 1-hour cache, which
+    /// costs more than a 5-minute write.
+    #[serde(default)]
+    pub cache_write_1h_tokens: u64,
 }
 
 impl TokenSums {
@@ -196,6 +201,8 @@ impl TokenSums {
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
         self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.cache_write_1h_tokens =
+            self.cache_write_1h_tokens.saturating_add(other.cache_write_1h_tokens);
     }
 
     /// These sums less `other`, saturating at zero.
@@ -205,6 +212,9 @@ impl TokenSums {
             output_tokens: self.output_tokens.saturating_sub(other.output_tokens),
             cache_read_tokens: self.cache_read_tokens.saturating_sub(other.cache_read_tokens),
             cache_write_tokens: self.cache_write_tokens.saturating_sub(other.cache_write_tokens),
+            cache_write_1h_tokens: self
+                .cache_write_1h_tokens
+                .saturating_sub(other.cache_write_1h_tokens),
         }
     }
 
@@ -256,27 +266,38 @@ pub struct ClaudeRates {
     pub input: f64,
     /// A write to the 5-minute prompt cache.
     pub cache_write: f64,
+    /// A write to the 1-hour prompt cache.
+    pub cache_write_1h: f64,
     /// A cache hit or refresh.
     pub cache_read: f64,
     pub output: f64,
 }
 
 impl ClaudeRates {
-    const fn new(input: f64, cache_write: f64, cache_read: f64, output: f64) -> Self {
+    const fn new(
+        input: f64,
+        cache_write: f64,
+        cache_write_1h: f64,
+        cache_read: f64,
+        output: f64,
+    ) -> Self {
         Self {
             input,
             cache_write,
+            cache_write_1h,
             cache_read,
             output,
         }
     }
 
-    /// A user's `[[pricing]]` row. It has no cache-write rate, so that one is
-    /// the input rate times 1.25, Anthropic's 5-minute cache-write multiplier.
+    /// A user's `[[pricing]]` row. It has no cache-write rates, so those are
+    /// the input rate times Anthropic's multipliers: 1.25 for a 5-minute
+    /// write, 2 for a 1-hour write.
     fn from_entry(entry: &PricingEntry) -> Self {
         Self::new(
             entry.input_per_1m,
             entry.input_per_1m * 1.25,
+            entry.input_per_1m * 2.0,
             entry.cached_per_1m,
             entry.output_per_1m,
         )
@@ -284,8 +305,11 @@ impl ClaudeRates {
 
     /// The cost of `sums` at these rates, in micro-USD (unrounded).
     fn micros(&self, sums: &TokenSums) -> f64 {
+        let write_1h = sums.cache_write_1h_tokens.min(sums.cache_write_tokens);
+        let write_5m = sums.cache_write_tokens - write_1h;
         sums.input_tokens as f64 * self.input
-            + sums.cache_write_tokens as f64 * self.cache_write
+            + write_5m as f64 * self.cache_write
+            + write_1h as f64 * self.cache_write_1h
             + sums.cache_read_tokens as f64 * self.cache_read
             + sums.output_tokens as f64 * self.output
     }
@@ -311,57 +335,60 @@ fn claude_lookup_key(model: &str) -> &str {
 }
 
 /// Built-in Claude prices (USD per 1M tokens: input, 5-minute cache write,
-/// cache read, output), copied from Anthropic's official pricing page,
+/// 1-hour cache write, cache read, output), copied from Anthropic's official
+/// pricing page's "Model pricing" table,
 /// https://platform.claude.com/docs/en/about-claude/pricing (where
 /// https://docs.anthropic.com/en/docs/about-claude/pricing redirects), read
 /// on 2026-11-28. The ids follow the page's model names and the ids on
 /// https://platform.claude.com/docs/en/about-claude/models/overview. Never
 /// add a rate that is not on the page; a model left out stays unpriced.
 ///
-/// | model             | input | cache write 5m | cache read | output |
-/// |-------------------|-------|----------------|------------|--------|
-/// | claude-fable-5-2  | 8     | 10             | 0.20       | 40     |
-/// | claude-fable-5-1  | 10    | 12.50          | 0.25       | 50     |
-/// | claude-fable-5    | 10    | 12.50          | 1          | 50     |
-/// | claude-opus-5-5   | 4     | 5              | 0.20       | 20     |
-/// | claude-opus-5     | 5     | 6.25           | 0.50       | 25     |
-/// | claude-opus-4-8   | 5     | 6.25           | 0.50       | 25     |
-/// | claude-opus-4-7   | 5     | 6.25           | 0.50       | 25     |
-/// | claude-opus-4-6   | 5     | 6.25           | 0.50       | 25     |
-/// | claude-opus-4-5   | 5     | 6.25           | 0.50       | 25     |
-/// | claude-opus-4-1   | 15    | 18.75          | 1.50       | 75     |
-/// | claude-opus-4     | 15    | 18.75          | 1.50       | 75     |
-/// | claude-sonnet-5-5 | 2     | 2.50           | 0.10       | 10     |
-/// | claude-sonnet-5   | 2     | 2.50           | 0.20       | 10     |
-/// | claude-sonnet-4-6 | 3     | 3.75           | 0.30       | 15     |
-/// | claude-sonnet-4-5 | 3     | 3.75           | 0.30       | 15     |
-/// | claude-sonnet-4   | 3     | 3.75           | 0.30       | 15     |
-/// | claude-haiku-5-5  | 0.10  | 0.125          | 0.01       | 0.50   |
-/// | (prompt > 100k)   | 0.50  | 0.625          | 0.05       | 2.50   |
-/// | claude-haiku-4-5  | 1     | 1.25           | 0.10       | 5      |
+/// | model             | input | write 5m | write 1h | cache read | output |
+/// |-------------------|-------|----------|----------|------------|--------|
+/// | claude-fable-5-2  | 8     | 10       | 16       | 0.20       | 40     |
+/// | claude-fable-5-1  | 10    | 12.50    | 20       | 0.25       | 50     |
+/// | claude-fable-5    | 10    | 12.50    | 20       | 1          | 50     |
+/// | claude-opus-5-5   | 4     | 5        | 8        | 0.20       | 20     |
+/// | claude-opus-5     | 5     | 6.25     | 10       | 0.50       | 25     |
+/// | claude-opus-4-8   | 5     | 6.25     | 10       | 0.50       | 25     |
+/// | claude-opus-4-7   | 5     | 6.25     | 10       | 0.50       | 25     |
+/// | claude-opus-4-6   | 5     | 6.25     | 10       | 0.50       | 25     |
+/// | claude-opus-4-5   | 5     | 6.25     | 10       | 0.50       | 25     |
+/// | claude-opus-4-1   | 15    | 18.75    | 30       | 1.50       | 75     |
+/// | claude-opus-4     | 15    | 18.75    | 30       | 1.50       | 75     |
+/// | claude-sonnet-5-5 | 2     | 2.50     | 4        | 0.10       | 10     |
+/// | claude-sonnet-5   | 2     | 2.50     | 4        | 0.20       | 10     |
+/// | claude-sonnet-4-6 | 3     | 3.75     | 6        | 0.30       | 15     |
+/// | claude-sonnet-4-5 | 3     | 3.75     | 6        | 0.30       | 15     |
+/// | claude-sonnet-4   | 3     | 3.75     | 6        | 0.30       | 15     |
+/// | claude-haiku-5-5  | 0.10  | 0.125    | 0.20     | 0.01       | 0.50   |
+/// | (prompt > 100k)   | 0.50  | 0.625    | 1        | 0.05       | 2.50   |
+/// | claude-haiku-4-5  | 1     | 1.25     | 2        | 0.10       | 5      |
 pub fn builtin_claude_price(model: &str) -> Option<ClaudePrice> {
     let base = |rates: ClaudeRates| ClaudePrice {
         base: rates,
         long_prompt: None,
     };
     let price = match claude_lookup_key(model) {
-        "claude-fable-5-2" => base(ClaudeRates::new(8.0, 10.0, 0.20, 40.0)),
-        "claude-fable-5-1" => base(ClaudeRates::new(10.0, 12.50, 0.25, 50.0)),
-        "claude-fable-5" => base(ClaudeRates::new(10.0, 12.50, 1.0, 50.0)),
-        "claude-opus-5-5" => base(ClaudeRates::new(4.0, 5.0, 0.20, 20.0)),
+        "claude-fable-5-2" => base(ClaudeRates::new(8.0, 10.0, 16.0, 0.20, 40.0)),
+        "claude-fable-5-1" => base(ClaudeRates::new(10.0, 12.50, 20.0, 0.25, 50.0)),
+        "claude-fable-5" => base(ClaudeRates::new(10.0, 12.50, 20.0, 1.0, 50.0)),
+        "claude-opus-5-5" => base(ClaudeRates::new(4.0, 5.0, 8.0, 0.20, 20.0)),
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
-        | "claude-opus-4-5" => base(ClaudeRates::new(5.0, 6.25, 0.50, 25.0)),
-        "claude-opus-4-1" | "claude-opus-4" => base(ClaudeRates::new(15.0, 18.75, 1.50, 75.0)),
-        "claude-sonnet-5-5" => base(ClaudeRates::new(2.0, 2.50, 0.10, 10.0)),
-        "claude-sonnet-5" => base(ClaudeRates::new(2.0, 2.50, 0.20, 10.0)),
+        | "claude-opus-4-5" => base(ClaudeRates::new(5.0, 6.25, 10.0, 0.50, 25.0)),
+        "claude-opus-4-1" | "claude-opus-4" => {
+            base(ClaudeRates::new(15.0, 18.75, 30.0, 1.50, 75.0))
+        }
+        "claude-sonnet-5-5" => base(ClaudeRates::new(2.0, 2.50, 4.0, 0.10, 10.0)),
+        "claude-sonnet-5" => base(ClaudeRates::new(2.0, 2.50, 4.0, 0.20, 10.0)),
         "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" => {
-            base(ClaudeRates::new(3.0, 3.75, 0.30, 15.0))
+            base(ClaudeRates::new(3.0, 3.75, 6.0, 0.30, 15.0))
         }
         "claude-haiku-5-5" => ClaudePrice {
-            base: ClaudeRates::new(0.10, 0.125, 0.01, 0.50),
-            long_prompt: Some(ClaudeRates::new(0.50, 0.625, 0.05, 2.50)),
+            base: ClaudeRates::new(0.10, 0.125, 0.20, 0.01, 0.50),
+            long_prompt: Some(ClaudeRates::new(0.50, 0.625, 1.0, 0.05, 2.50)),
         },
-        "claude-haiku-4-5" => base(ClaudeRates::new(1.0, 1.25, 0.10, 5.0)),
+        "claude-haiku-4-5" => base(ClaudeRates::new(1.0, 1.25, 2.0, 0.10, 5.0)),
         _ => return None,
     };
     Some(price)
@@ -442,7 +469,27 @@ mod tests {
             output_tokens: output,
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
+            cache_write_1h_tokens: 0,
         }
+    }
+
+    #[test]
+    fn one_hour_cache_writes_pay_their_own_rate() {
+        // 4000 cache writes, 1000 of them to the 1-hour cache.
+        let usage = TokenSums {
+            cache_write_1h_tokens: 1_000,
+            ..sums(0, 0, 0, 4_000)
+        };
+        let mut opus = ModelTokens::default();
+        opus.add_request(&usage);
+        let mut by_model = BTreeMap::new();
+        by_model.insert("claude-opus-5-5".to_string(), opus);
+        // 3000 x 5 (5-minute) + 1000 x 8 (1-hour).
+        assert_eq!(agent_cost(&by_model, &[]).micros, Some(23_000));
+        // A user's row: 1-hour writes at 2x its input rate, 5-minute at 1.25x.
+        let pricing = vec![entry("claude-opus-5-5", 10.0, 1.0, 50.0)];
+        // 3000 x 12.5 + 1000 x 20.
+        assert_eq!(agent_cost(&by_model, &pricing).micros, Some(57_500));
     }
 
     #[test]

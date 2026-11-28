@@ -1894,6 +1894,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         cached_tokens: 0,
         requests: 0,
         cost_micros: None,
+        agent_cost_micros: None,
         cost_notified_micros: 0,
         created_at_ms: 0,
         elapsed_ms: 0,
@@ -19120,20 +19121,30 @@ async fn agent_watch_prices_an_opus_agent_in_team_status() {
         ),
     );
     assert!(start_agent(team, "agentCost01", serde_json::json!({})).await.success);
-    let result = team
-        .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": "agentCost01"}))
-        .await;
-    assert!(result.success, "{}", result.output);
-    let parsed: serde_json::Value = serde_json::from_str(&result.output).expect("status json");
-    let worker = &parsed["result"][0];
-    let agent = &worker["agent"];
-    // 1000 x 4 + 2000 x 20 + 30000 x 0.20 + 4000 x 5 micro-USD.
-    assert_eq!(agent["cost_micros"], 70_000, "{agent}");
-    assert!(agent["cost_note"].is_null(), "{agent}");
-    assert_eq!(worker["cost_micros"], 70_000, "{worker}");
-    assert_eq!(agent["started_ms"], 1_795_770_000_000_u64, "{agent}");
+    // Spend from a Mnemo session before the worker ran as an agent.
+    if let Some(record) = team.records.lock().await.iter_mut().find(|r| r.id == "agentCost01") {
+        record.cost_micros = Some(5_000);
+    }
+    // Looked at twice: the agent's part never counts twice.
+    for _ in 0..2 {
+        let result = team
+            .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": "agentCost01"}))
+            .await;
+        assert!(result.success, "{}", result.output);
+        let parsed: serde_json::Value = serde_json::from_str(&result.output).expect("status json");
+        let worker = &parsed["result"][0];
+        let agent = &worker["agent"];
+        // 1000 x 4 + 2000 x 20 + 30000 x 0.20 + 4000 x 5 micro-USD.
+        assert_eq!(agent["cost_micros"], 70_000, "{agent}");
+        assert!(agent["cost_note"].is_null(), "{agent}");
+        // The session's spend plus the agent's.
+        assert_eq!(worker["cost_micros"], 75_000, "{worker}");
+        assert_eq!(agent["started_ms"], 1_795_770_000_000_u64, "{agent}");
+    }
     let record = team.worker("agentCost01").await.expect("the worker");
-    assert_eq!(record.cost_micros, Some(70_000));
+    assert_eq!(record.cost_micros, Some(5_000), "the session's spend is kept");
+    assert_eq!(record.agent_cost_micros, Some(70_000));
+    assert_eq!(record.total_cost_micros(), Some(75_000));
     team.shutdown().await;
 }
 

@@ -654,11 +654,21 @@ fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
             observed.last_message_id = Some(id.to_string());
         }
         let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let cache_write_tokens = count("cache_creation_input_tokens");
+        // The 1-hour part of the cache writes, when the usage splits them;
+        // without a split every write counts as a 5-minute one.
+        let cache_write_1h_tokens = usage
+            .get("cache_creation")
+            .and_then(|split| split.get("ephemeral_1h_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(cache_write_tokens);
         let sums = TokenSums {
             input_tokens: count("input_tokens"),
             output_tokens: count("output_tokens"),
             cache_read_tokens: count("cache_read_input_tokens"),
-            cache_write_tokens: count("cache_creation_input_tokens"),
+            cache_write_tokens,
+            cache_write_1h_tokens,
         };
         observed.tokens = observed.tokens.saturating_add(sums.total());
         observed.usage.add(&sums);
@@ -1179,7 +1189,7 @@ async fn refresh(
     let found = looked.found.clone();
     let last = looked.view.last_activity_ms;
     let cost = looked.view.cost.micros;
-    if found.is_some() || last.is_some() || cost.is_some() {
+    {
         let mut records = records.lock().await;
         if let Some(record) = records.iter_mut().find(|record| record.id == worker.id) {
             // Only while it is still the same agent.
@@ -1190,11 +1200,10 @@ async fn refresh(
                 if let Some(last) = last {
                     record.last_activity_ms = record.last_activity_ms.max(last);
                 }
-                // The agent's cost is the worker's, as a session worker's
-                // usage reports make theirs.
-                if cost.is_some() {
-                    record.cost_micros = cost;
-                }
+                // The agent's whole cost as priced now, replacing the last
+                // look's: kept apart from the sessions' `cost_micros`, so a
+                // worker that ran both keeps both and no look counts twice.
+                record.agent_cost_micros = cost;
             }
         }
     }
@@ -2404,6 +2413,7 @@ mod tests {
             output_tokens: 124,
             cache_read_tokens: 39_675,
             cache_write_tokens: 17_402,
+            cache_write_1h_tokens: 0,
         };
         assert_eq!(observed.usage, once, "the repeated message counts once");
         assert_eq!(observed.tokens, once.total());
@@ -2435,6 +2445,27 @@ mod tests {
         read_all(&mut again, &path);
         assert_eq!(again.usage, observed.usage);
         assert_eq!(again.usage_by_model, observed.usage_by_model);
+    }
+
+    #[test]
+    fn usage_sums_keep_the_one_hour_cache_writes_apart() {
+        let dir = fixture_dir();
+        let path = dir.path().join("agent-a3.jsonl");
+        let text = assistant_line(
+            "msg_1",
+            "claude-opus-5-5",
+            "2026-11-27T09:43:06.362Z",
+            "{\"type\":\"text\",\"text\":\"ok\"}",
+            "{\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}",
+        );
+        std::fs::write(&path, &text).expect("write");
+        let mut observed = Observed::starting("a3", 0, None);
+        read_all(&mut observed, &path);
+        assert_eq!(observed.usage.cache_write_tokens, 4_000);
+        assert_eq!(observed.usage.cache_write_1h_tokens, 1_000);
+        // 1 x 4 + 1 x 20 + 3000 x 5 (5-minute) + 1000 x 8 (1-hour).
+        let cost = agent_cost(&observed.usage_by_model, &[]);
+        assert_eq!(cost.micros, Some(23_024));
     }
 
     #[test]

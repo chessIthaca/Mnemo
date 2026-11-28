@@ -166,7 +166,10 @@ export interface TeamWorkerRecord {
   completion_tokens: number;
   cached_tokens: number;
   requests: number;
+  /** The Mnemo sessions' spend; the agent's is `agent_cost_micros`. */
   cost_micros: number | null;
+  /** What the worker's Claude Code agent cost; absent from an older host. */
+  agent_cost_micros?: number | null;
   created_at_ms: number;
   elapsed_ms: number;
   turns: number;
@@ -438,6 +441,17 @@ export interface TeamViewState {
   messages: TeamMessage[];
 }
 
+/**
+ * Everything a worker spent: its Mnemo sessions' cost plus its Claude Code
+ * agent's; null when neither is known.
+ */
+export function totalCostMicros(record: Pick<TeamWorkerRecord, "cost_micros" | "agent_cost_micros">): number | null {
+  const session = record.cost_micros ?? null;
+  const agent = record.agent_cost_micros ?? null;
+  if (session === null && agent === null) return null;
+  return (session ?? 0) + (agent ?? 0);
+}
+
 /** A zeroed usage aggregate for a project that has recorded nothing yet. */
 export function emptyProjectUsage(): ProjectUsage {
   return {
@@ -661,7 +675,7 @@ function toView(record: TeamWorkerRecord): TeamWorkerView {
     completionTokens: record.completion_tokens,
     cachedTokens: record.cached_tokens,
     requests: record.requests,
-    costMicros: record.cost_micros,
+    costMicros: totalCostMicros(record),
     elapsedMs: record.elapsed_ms,
     turns: record.turns,
     lastActivityMs: record.last_activity_ms,

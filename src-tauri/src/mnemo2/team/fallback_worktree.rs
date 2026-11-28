@@ -38,17 +38,13 @@ pub(super) fn transcript_cwd(path: &Path) -> Option<PathBuf> {
         })
 }
 
-/// One spelling of a folder to compare by: canonical when it exists, with
-/// separators and (on Windows) letter case made uniform.
+/// One spelling of a folder to compare by: canonical when it exists (which
+/// also settles letter case where the file system ignores it), with uniform
+/// separators. A folder that does not exist never equals one that does.
 fn comparable(path: &Path) -> String {
     let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = path.to_string_lossy().replace('\\', "/");
-    let text = text.trim_end_matches('/').to_string();
-    if cfg!(windows) {
-        text.to_lowercase()
-    } else {
-        text
-    }
+    text.trim_end_matches('/').to_string()
 }
 
 /// The folder the worker's agent runs in when it is not the worker's pool,

@@ -20221,7 +20221,7 @@ async fn fallback_agent(
     worker_id: &str,
     commits: &[&str],
 ) -> (RoutingFixture, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
-    let (fixture, projects, transcript) = agent_watch_fixture(worker_id).await;
+    let (fixture, projects, transcript) = agent_watch_fixture_on(TestGit::Real, worker_id).await;
     let pool = fixture.team.worker(worker_id).await.expect("worker").worktree;
     let repo = fixture._root.path().to_path_buf();
     let stray = repo.join(".claude").join("worktrees").join("agent-a1b2c3");
@@ -20244,7 +20244,9 @@ async fn fallback_agent(
     (fixture, projects, pool, stray)
 }
 
+// Real-git tier: folding drives a real Claude Code worktree (rev-parse --git-common-dir, merge --ff-only, worktree remove) through the run passthrough, which the fake does not model.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_fallback_agent_worktree_is_folded_into_the_worker_branch() {
     let (fixture, _projects, pool, stray) = fallback_agent("agentFold01", &["fold-a.txt", "fold-b.txt"]).await;
     let team = &fixture.team;
@@ -20281,7 +20283,9 @@ async fn a_fallback_agent_worktree_is_folded_into_the_worker_branch() {
     team.shutdown().await;
 }
 
+// Real-git tier: folding drives a real Claude Code worktree (rev-parse --git-common-dir, merge --ff-only, worktree remove) through the run passthrough, which the fake does not model.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_non_fast_forward_fallback_is_reported_not_forced() {
     let (fixture, _projects, pool, stray) = fallback_agent("agentFold02", &["fold-c.txt"]).await;
     let team = &fixture.team;
@@ -23394,60 +23398,64 @@ async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
 /// gets the pool, not a worktree of Claude Code's own.
 #[tokio::test]
 async fn a_relaunch_after_a_refused_launch_gets_the_pool() {
-    let (fixture, projects, _transcript) = agent_watch_fixture("claimAgain01").await;
-    let team = &fixture.team;
-    let pool = team.worker("claimAgain01").await.expect("worker").worktree;
-    let claimed = team
-        .claim_agent_checkout("agent-a1b2c3", None)
-        .await
-        .expect("A's claim");
-    assert_eq!(claimed, Some((pool.clone(), "claimAgain01".to_string())));
-    // A's transcript never appears.
-    let again = team
-        .claim_agent_checkout("agent-bbbb02", None)
-        .await
-        .expect("B's claim");
-    assert_eq!(again, Some((pool.clone(), "claimAgain01".to_string())));
-    let worker = team.worker("claimAgain01").await.expect("worker");
-    assert_eq!(worker.claude_agent_id.as_deref(), Some("bbbb02"));
-    // B's transcript exists but holds no line: B never ran either, so C
-    // gets the pool too.
-    let b_transcript = std::fs::canonicalize(projects.path())
-        .expect("canonical projects folder")
-        .join("D--proj")
-        .join("session1")
-        .join("subagents")
-        .join("agent-bbbb02.jsonl");
-    write_agent_transcript(&b_transcript, "\n");
-    let third = team
-        .claim_agent_checkout("agent-cccc03", None)
-        .await
-        .expect("C's claim");
-    assert_eq!(third, Some((pool, "claimAgain01".to_string())));
-    let worker = team.worker("claimAgain01").await.expect("worker");
-    assert_eq!(worker.claude_agent_id.as_deref(), Some("cccc03"));
-    team.shutdown().await;
+    crate::mnemo2::test_budget::within_budget("a_relaunch_after_a_refused_launch_gets_the_pool", async move {
+        let (fixture, projects, _transcript) = agent_watch_fixture("claimAgain01").await;
+        let team = &fixture.team;
+        let pool = team.worker("claimAgain01").await.expect("worker").worktree;
+        let claimed = team
+            .claim_agent_checkout("agent-a1b2c3", None)
+            .await
+            .expect("A's claim");
+        assert_eq!(claimed, Some((pool.clone(), "claimAgain01".to_string())));
+        // A's transcript never appears.
+        let again = team
+            .claim_agent_checkout("agent-bbbb02", None)
+            .await
+            .expect("B's claim");
+        assert_eq!(again, Some((pool.clone(), "claimAgain01".to_string())));
+        let worker = team.worker("claimAgain01").await.expect("worker");
+        assert_eq!(worker.claude_agent_id.as_deref(), Some("bbbb02"));
+        // B's transcript exists but holds no line: B never ran either, so C
+        // gets the pool too.
+        let b_transcript = std::fs::canonicalize(projects.path())
+            .expect("canonical projects folder")
+            .join("D--proj")
+            .join("session1")
+            .join("subagents")
+            .join("agent-bbbb02.jsonl");
+        write_agent_transcript(&b_transcript, "\n");
+        let third = team
+            .claim_agent_checkout("agent-cccc03", None)
+            .await
+            .expect("C's claim");
+        assert_eq!(third, Some((pool, "claimAgain01".to_string())));
+        let worker = team.worker("claimAgain01").await.expect("worker");
+        assert_eq!(worker.claude_agent_id.as_deref(), Some("cccc03"));
+        team.shutdown().await;
+    }).await;
 }
 
 /// An agent that has written its transcript keeps its pool: a second
 /// launch falls back, so two agents never share one.
 #[tokio::test]
 async fn a_second_launch_while_the_agent_runs_falls_back() {
-    let (fixture, _projects, transcript) = agent_watch_fixture("claimAgain02").await;
-    let team = &fixture.team;
-    assert!(team
-        .claim_agent_checkout("agent-a1b2c3", None)
-        .await
-        .expect("A's claim")
-        .is_some());
-    write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
-    assert_eq!(
-        team.claim_agent_checkout("agent-bbbb02", None).await.expect("B's claim"),
-        None
-    );
-    let worker = team.worker("claimAgain02").await.expect("worker");
-    assert_eq!(worker.claude_agent_id.as_deref(), Some("a1b2c3"));
-    team.shutdown().await;
+    crate::mnemo2::test_budget::within_budget("a_second_launch_while_the_agent_runs_falls_back", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("claimAgain02").await;
+        let team = &fixture.team;
+        assert!(team
+            .claim_agent_checkout("agent-a1b2c3", None)
+            .await
+            .expect("A's claim")
+            .is_some());
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        assert_eq!(
+            team.claim_agent_checkout("agent-bbbb02", None).await.expect("B's claim"),
+            None
+        );
+        let worker = team.worker("claimAgain02").await.expect("worker");
+        assert_eq!(worker.claude_agent_id.as_deref(), Some("a1b2c3"));
+        team.shutdown().await;
+    }).await;
 }
 
 #[tokio::test]

@@ -269,27 +269,31 @@ mod tests {
 
     #[test]
     fn transcript_cwd_reads_the_first_recorded_folder() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("agent-a.jsonl");
-        std::fs::write(
-            &path,
-            "not json\n{\"type\":\"user\"}\n{\"type\":\"user\",\"cwd\":\"D:\\\\proj\\\\.claude\\\\worktrees\\\\agent-a\"}\n{\"cwd\":\"D:\\\\other\"}\n",
-        )
-        .expect("write");
-        assert_eq!(
-            transcript_cwd(&path),
-            Some(PathBuf::from(r"D:\proj\.claude\worktrees\agent-a"))
-        );
+        crate::mnemo2::test_budget::within_budget_sync("transcript_cwd_reads_the_first_recorded_folder", move || {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("agent-a.jsonl");
+            std::fs::write(
+                &path,
+                "not json\n{\"type\":\"user\"}\n{\"type\":\"user\",\"cwd\":\"D:\\\\proj\\\\.claude\\\\worktrees\\\\agent-a\"}\n{\"cwd\":\"D:\\\\other\"}\n",
+            )
+            .expect("write");
+            assert_eq!(
+                transcript_cwd(&path),
+                Some(PathBuf::from(r"D:\proj\.claude\worktrees\agent-a"))
+            );
+        });
     }
 
     #[test]
     fn only_claude_code_worktree_folders_are_folded() {
-        assert!(claude_worktree_shape(Path::new(
-            "D:/proj/.claude/worktrees/agent-a"
-        )));
-        assert!(!claude_worktree_shape(Path::new(
-            "D:/proj/.worktrees/pool-1"
-        )));
-        assert!(!claude_worktree_shape(Path::new("D:/proj")));
+        crate::mnemo2::test_budget::within_budget_sync("only_claude_code_worktree_folders_are_folded", move || {
+            assert!(claude_worktree_shape(Path::new(
+                "D:/proj/.claude/worktrees/agent-a"
+            )));
+            assert!(!claude_worktree_shape(Path::new(
+                "D:/proj/.worktrees/pool-1"
+            )));
+            assert!(!claude_worktree_shape(Path::new("D:/proj")));
+        });
     }
 }

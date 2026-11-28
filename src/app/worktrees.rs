@@ -34,16 +34,31 @@
 //! never touched, and an exclude only covers untracked paths — a tracked
 //! screenshot stays tracked.
 //!
-//! All functions run blocking git subprocesses on the blocking thread
-//! pool (see `git_ops` for why). Unlike the rest of `git_ops`, the tests
-//! here use REAL git in tempdir repos — worktrees are filesystem-level
-//! (a linked worktree is a real directory with a real checkout + `.git`
-//! file), which the in-memory `MockGit` cannot represent.
+//! Every git call goes through the [`Git`] seam the caller passes (plan
+//! 347f4f78): production passes [`crate::project::git_seam::CliGit`], logic
+//! tests an in-memory fake. Unlike the rest of `git_ops`, the tests here use
+//! REAL git in tempdir repos — worktrees are filesystem-level (a linked
+//! worktree is a real directory with a real checkout + `.git` file), and
+//! these tests are the pool semantics the fake is checked against.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::project::git_ops::git_raw;
+use crate::project::git_seam::{Clean, Git, MergeOutcome, Untracked};
+
+/// `git rev-parse --verify <rev>^{commit}`: the commit `rev` names, or an
+/// error naming the unknown revision.
+async fn verify_commit(git: &dyn Git, root: &Path, rev: &str) -> Result<String, String> {
+    git.resolve(root, rev)
+        .await?
+        .ok_or_else(|| format!("git rev-parse --verify {rev} failed: unknown revision"))
+}
+
+/// Whether `checkout` has uncommitted or untracked work (`git status
+/// --porcelain`, with `-uall` for [`Untracked::All`]).
+async fn is_dirty(git: &dyn Git, checkout: &Path, untracked: Untracked) -> Result<bool, String> {
+    Ok(!git.status(checkout, untracked).await?.is_empty())
+}
 
 /// The worktree root: `<main_root>/.worktrees` (gitignored — see the
 /// `.gitignore` entry).
@@ -67,50 +82,36 @@ pub fn agent_branch(agent_id: &str) -> String {
 /// The current branch of `main_root` — the lead's working-branch tip that a
 /// new worker forks from. A detached HEAD is refused: a worker must have a
 /// branch to fork and to land back onto.
-pub fn current_branch(main_root: &Path) -> Result<String, String> {
-    let branch = git_raw(main_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let branch = branch.trim().to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        return Err("the project is on a detached HEAD; check out a branch first".to_string());
+pub async fn current_branch(git: &dyn Git, main_root: &Path) -> Result<String, String> {
+    match git.current_branch(main_root).await? {
+        Some(branch) if !branch.is_empty() => Ok(branch),
+        _ => Err("the project is on a detached HEAD; check out a branch first".to_string()),
     }
-    Ok(branch)
 }
 
 /// Provision a linked worktree for one Mnemo2 team worker, on its own branch
 /// forked from `base_ref` (the lead branch tip). Returns
 /// `(worktree_root, branch)` at `<main_root>/.worktrees/agent-<id8>`.
 ///
-/// Runs the blocking git subprocess on the blocking thread pool (see the
-/// module doc). Owns its arguments so the closure is `'static + Send`.
 pub async fn provision_agent_worktree(
+    git: &dyn Git,
     main_root: PathBuf,
     agent_id: String,
     base_ref: String,
 ) -> Result<(PathBuf, String), String> {
-    tokio::task::spawn_blocking(move || {
-        provision_agent_worktree_impl(&main_root, &agent_id, &base_ref)
-    })
-    .await
-    .map_err(|e| format!("worktree provision task failed: {e}"))?
-}
-
-/// The synchronous core of [`provision_agent_worktree`].
-fn provision_agent_worktree_impl(
-    main_root: &Path,
-    agent_id: &str,
-    base_ref: &str,
-) -> Result<(PathBuf, String), String> {
-    let short = agent_short_id(agent_id);
-    let branch = agent_branch(agent_id);
+    let short = agent_short_id(&agent_id);
+    let branch = agent_branch(&agent_id);
     let worktree =
-        provision_worktree_impl(main_root, &format!("agent-{short}"), &branch, base_ref)?;
+        provision_worktree_impl(git, &main_root, &format!("agent-{short}"), &branch, &base_ref)
+            .await?;
     Ok((worktree, branch))
 }
 
 /// Shared worktree provisioning: create `<main_root>/.worktrees/<dir_name>`
 /// on a new `branch` forked from `base_ref`. `-b` refuses an existing branch
 /// name, so two agents can never share a branch.
-fn provision_worktree_impl(
+async fn provision_worktree_impl(
+    git: &dyn Git,
     main_root: &Path,
     dir_name: &str,
     branch: &str,
@@ -121,23 +122,12 @@ fn provision_worktree_impl(
     }
     // Fail before creating the worktree when the base ref is unknown — the
     // caller gets a clear base-ref error instead of a half-provisioned tree.
-    git_raw(
-        main_root,
-        &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
-    )?;
+    verify_commit(git, main_root, base_ref).await?;
     let worktree = worktrees_dir(main_root).join(dir_name);
-    git_raw(
-        main_root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            worktree.to_str().ok_or("non-UTF-8 worktree path")?,
-            base_ref,
-        ],
-    )?;
-    ignore_screenshots(&worktree);
+    worktree.to_str().ok_or("non-UTF-8 worktree path")?;
+    git.worktree_add(main_root, &worktree, Some(branch), base_ref)
+        .await?;
+    ignore_screenshots(git, &worktree).await;
     Ok(worktree)
 }
 
@@ -162,22 +152,18 @@ const SCREENSHOT_EXCLUDE_LINE: &str = "/.coding/browser/screenshots/";
 /// trimming, and it never glues itself onto a file without a trailing
 /// newline. A tracked screenshot stays tracked — an exclude only covers
 /// untracked paths.
-pub(crate) fn ensure_screenshot_exclude(checkout_or_root: &Path) -> Result<(), String> {
-    let common = git_raw(checkout_or_root, &["rev-parse", "--git-common-dir"])?;
-    let common = common.trim();
-    if common.is_empty() {
+pub(crate) async fn ensure_screenshot_exclude(
+    git: &dyn Git,
+    checkout_or_root: &Path,
+) -> Result<(), String> {
+    // `common_dir` answers an absolute path.
+    let common = git.common_dir(checkout_or_root).await?;
+    if common.as_os_str().is_empty() {
         return Err(format!(
             "git reported no common directory for {}",
             checkout_or_root.display()
         ));
     }
-    let common = PathBuf::from(common);
-    // A relative answer is relative to the directory git ran in.
-    let common = if common.is_absolute() {
-        common
-    } else {
-        checkout_or_root.join(common)
-    };
     let info = common.join("info");
     std::fs::create_dir_all(&info)
         .map_err(|error| format!("cannot create {}: {error}", info.display()))?;
@@ -216,8 +202,8 @@ pub(crate) fn ensure_screenshot_exclude(checkout_or_root: &Path) -> Result<(), S
 /// Best-effort wrapper for checkout provisioning: the exclude is a
 /// convenience for the worker's clean-checkout gates, never a reason to refuse
 /// a dispatch — a failure is logged and swallowed.
-fn ignore_screenshots(checkout_or_root: &Path) {
-    if let Err(error) = ensure_screenshot_exclude(checkout_or_root) {
+async fn ignore_screenshots(git: &dyn Git, checkout_or_root: &Path) {
+    if let Err(error) = ensure_screenshot_exclude(git, checkout_or_root).await {
         eprintln!(
             "mnemo: could not make Git ignore the browser screenshots in {}: {error}",
             checkout_or_root.display()
@@ -228,61 +214,58 @@ fn ignore_screenshots(checkout_or_root: &Path) {
 /// Remove a worker's worktree WITHOUT deleting its branch — the branch
 /// is the audit trail of what the worker did and the head the lead
 /// reviewed or merged. Used by [`remove_agent_worktree`].
-pub async fn remove_worktree_only(main_root: PathBuf, worktree: PathBuf) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || remove_worktree_only_impl(&main_root, &worktree))
-        .await
-        .map_err(|e| format!("worktree remove task failed: {e}"))?
+pub async fn remove_worktree_only(
+    git: &dyn Git,
+    main_root: PathBuf,
+    worktree: PathBuf,
+) -> Result<(), String> {
+    remove_worktree_only_impl(git, &main_root, &worktree).await
 }
 
 /// Remove a Mnemo2 worker's worktree but KEEP its `wt/agent-*` branch: the
 /// branch is the audit trail of what the worker did and the head the lead
 /// reviewed or merged. Reuses [`remove_worktree_only`] so the branch survives
 /// cleanup after integration.
-pub async fn remove_agent_worktree(main_root: PathBuf, agent_id: String) -> Result<(), String> {
+pub async fn remove_agent_worktree(
+    git: &dyn Git,
+    main_root: PathBuf,
+    agent_id: String,
+) -> Result<(), String> {
     let worktree = worktrees_dir(&main_root).join(format!("agent-{}", agent_short_id(&agent_id)));
-    remove_worktree_only(main_root, worktree).await
+    remove_worktree_only(git, main_root, worktree).await
 }
 
 /// Roll back only a newly provisioned, untouched Mnemo2 worker checkout.
 /// The caller must have created this exact worker ID during this dispatch.
 pub async fn rollback_agent_worktree(
+    git: &dyn Git,
     main_root: PathBuf,
     agent_id: String,
     base_tip: String,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        if agent_id.is_empty()
-            || !agent_id.chars().all(|character| character.is_ascii_alphanumeric())
-        {
-            return Err("invalid worker identity; branch retained".to_string());
-        }
-        let branch = agent_branch(&agent_id);
-        let worktree = worktrees_dir(&main_root).join(format!("agent-{}", agent_short_id(&agent_id)));
-        if current_branch(&worktree)? != branch {
-            return Err("worker checkout is on an unexpected branch; branch retained".to_string());
-        }
-        let dirty = git_raw(&worktree, &["status", "--porcelain", "-uall"])?;
-        if !dirty.trim().is_empty() {
-            return Err("worker checkout has uncommitted work; branch retained".to_string());
-        }
-        let revision = format!("refs/heads/{branch}^{{commit}}");
-        let tip = git_raw(&main_root, &["rev-parse", "--verify", &revision])?;
-        if tip.trim() != base_tip {
-            return Err("worker branch advanced after dispatch; branch retained".to_string());
-        }
-        remove_worktree_only_impl(&main_root, &worktree)?;
-        let tip = git_raw(&main_root, &["rev-parse", "--verify", &revision])?;
-        if tip.trim() != base_tip {
-            return Err("worker branch advanced during rollback; branch retained".to_string());
-        }
-        git_raw(
-            &main_root,
-            &["update-ref", "-d", &format!("refs/heads/{branch}"), &base_tip],
-        )?;
-        Ok(())
-    })
-    .await
-    .map_err(|error| format!("worker rollback task failed: {error}"))?
+    if agent_id.is_empty() || !agent_id.chars().all(|character| character.is_ascii_alphanumeric())
+    {
+        return Err("invalid worker identity; branch retained".to_string());
+    }
+    let branch = agent_branch(&agent_id);
+    let worktree = worktrees_dir(&main_root).join(format!("agent-{}", agent_short_id(&agent_id)));
+    if current_branch(git, &worktree).await? != branch {
+        return Err("worker checkout is on an unexpected branch; branch retained".to_string());
+    }
+    if is_dirty(git, &worktree, Untracked::All).await? {
+        return Err("worker checkout has uncommitted work; branch retained".to_string());
+    }
+    let reference = format!("refs/heads/{branch}");
+    if verify_commit(git, &main_root, &reference).await? != base_tip {
+        return Err("worker branch advanced after dispatch; branch retained".to_string());
+    }
+    remove_worktree_only_impl(git, &main_root, &worktree).await?;
+    if verify_commit(git, &main_root, &reference).await? != base_tip {
+        return Err("worker branch advanced during rollback; branch retained".to_string());
+    }
+    git.delete_ref(&main_root, &reference, Some(&base_tip))
+        .await?;
+    Ok(())
 }
 
 /// The synchronous core of [`remove_worktree_only`]. Prunes stale
@@ -290,13 +273,14 @@ pub async fn rollback_agent_worktree(
 /// is already gone (deleted manually) leaves stale metadata that makes
 /// the remove (and any branch delete) fail ("cannot delete branch used
 /// by worktree").
-fn remove_worktree_only_impl(main_root: &Path, worktree: &Path) -> Result<(), String> {
-    let worktree_str = worktree
-        .to_str()
-        .ok_or("non-UTF-8 worktree path")?
-        .to_string();
-    let _ = git_raw(main_root, &["worktree", "prune"]);
-    git_raw(main_root, &["worktree", "remove", "--force", &worktree_str]).map(|_| ())
+async fn remove_worktree_only_impl(
+    git: &dyn Git,
+    main_root: &Path,
+    worktree: &Path,
+) -> Result<(), String> {
+    worktree.to_str().ok_or("non-UTF-8 worktree path")?;
+    let _ = git.worktree_prune(main_root).await;
+    Ok(git.worktree_remove(main_root, worktree).await?)
 }
 
 // ===========================================================================
@@ -404,12 +388,12 @@ pub fn is_link_or_junction(metadata: &std::fs::Metadata) -> bool {
 /// Every checkout git has registered for the main repo — one
 /// `git worktree list --porcelain -z` run, NUL-delimited (paths may contain
 /// newlines, so the line-oriented form is not safe).
-fn registered_worktrees(main_root: &Path) -> Result<Vec<PathBuf>, String> {
-    let list = git_raw(main_root, &["worktree", "list", "--porcelain", "-z"])?;
-    Ok(list
-        .split('\0')
-        .filter_map(|entry| entry.strip_prefix("worktree "))
-        .map(PathBuf::from)
+async fn registered_worktrees(git: &dyn Git, main_root: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(git
+        .worktrees(main_root)
+        .await?
+        .into_iter()
+        .map(|entry| entry.path)
         .collect())
 }
 
@@ -557,14 +541,12 @@ fn existing_pool_entries(main_root: &Path) -> Result<Vec<(u32, PathBuf, bool)>, 
 /// its HEAD is detached, and it carries no uncommitted or untracked work.
 /// Ignored build caches — the point of a pool — do not count as work. `Err`
 /// names the first precondition that failed.
-fn pool_is_free(main_root: &Path, pool: &Path) -> Result<(), String> {
-    ensure_registered_pool_checkout(main_root, pool)?;
-    let head = git_raw(pool, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if head.trim() != "HEAD" {
-        return Err(format!("pool is on branch {}", head.trim()));
+async fn pool_is_free(git: &dyn Git, main_root: &Path, pool: &Path) -> Result<(), String> {
+    ensure_registered_pool_checkout(git, main_root, pool).await?;
+    if let Some(branch) = git.current_branch(pool).await? {
+        return Err(format!("pool is on branch {branch}"));
     }
-    let dirty = git_raw(pool, &["status", "--porcelain", "-uall"])?;
-    if !dirty.trim().is_empty() {
+    if is_dirty(git, pool, Untracked::All).await? {
         return Err("pool has uncommitted work".to_string());
     }
     Ok(())
@@ -586,24 +568,19 @@ fn pool_is_free(main_root: &Path, pool: &Path) -> Result<(), String> {
 /// (`.coding/tmp/`, logs, nested `target/` folders) is removed. A pool that
 /// fails any of the reuse commands is left detached, reported on stderr and
 /// skipped — the next free pool, or a new one, is used instead.
-///
-/// Runs the blocking git subprocesses on the blocking thread pool (see the
-/// module doc). Owns its arguments so the closure is `'static + Send`.
 pub async fn provision_pool_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     branch: String,
     base_ref: String,
     held: Vec<PathBuf>,
 ) -> Result<PathBuf, String> {
-    tokio::task::spawn_blocking(move || {
-        provision_pool_checkout_impl(&main_root, &branch, &base_ref, &held)
-    })
-    .await
-    .map_err(|e| format!("pool checkout provision task failed: {e}"))?
+    provision_pool_checkout_impl(git, &main_root, &branch, &base_ref, &held).await
 }
 
-/// The synchronous core of [`provision_pool_checkout`].
-fn provision_pool_checkout_impl(
+/// The core of [`provision_pool_checkout`].
+async fn provision_pool_checkout_impl(
+    git: &dyn Git,
     main_root: &Path,
     branch: &str,
     base_ref: &str,
@@ -615,14 +592,11 @@ fn provision_pool_checkout_impl(
     // Fail before touching any pool when the base ref is unknown — the
     // caller gets a clear base-ref error, not a half-provisioned pool
     // (mirrors `provision_worktree_impl`).
-    git_raw(
-        main_root,
-        &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
-    )?;
+    verify_commit(git, main_root, base_ref).await?;
     // Drop registrations for worktree directories that are already gone —
     // stale metadata would make `git worktree add` refuse to create the
     // next pool folder (same hygiene as `remove_worktree_only_impl`).
-    let _ = git_raw(main_root, &["worktree", "prune"]);
+    let _ = git.worktree_prune(main_root).await;
     let pools = existing_pool_entries(main_root)?;
     for (_, pool, is_dir) in &pools {
         if let Err(error) = ensure_pool_checkout(main_root, pool) {
@@ -639,7 +613,7 @@ fn provision_pool_checkout_impl(
         if held.iter().any(|held_path| same_checkout_path(held_path, pool)) {
             continue; // held by a live worker record — the expected case
         }
-        if let Err(error) = pool_is_free(main_root, pool) {
+        if let Err(error) = pool_is_free(git, main_root, pool).await {
             eprintln!(
                 "mnemo: pool checkout {} is not free: {error}; skipped",
                 pool.display()
@@ -664,14 +638,14 @@ fn provision_pool_checkout_impl(
             }
         };
         // Another instance may have changed the checkout before our claim.
-        if let Err(error) = pool_is_free(main_root, pool) {
+        if let Err(error) = pool_is_free(git, main_root, pool).await {
             eprintln!(
                 "mnemo: pool checkout {} changed after claiming: {error}; skipped",
                 pool.display()
             );
             continue;
         }
-        if let Err(error) = reuse_pool_checkout(main_root, pool, branch, base_ref) {
+        if let Err(error) = reuse_pool_checkout(git, main_root, pool, branch, base_ref).await {
             eprintln!(
                 "mnemo: reusing pool checkout {} failed: {error}; skipped",
                 pool.display()
@@ -697,7 +671,7 @@ fn provision_pool_checkout_impl(
     for _ in 0..5 {
         let name = pool_checkout_name(next);
         let path = worktrees_dir(main_root).join(&name);
-        match provision_worktree_impl(main_root, &name, branch, base_ref) {
+        match provision_worktree_impl(git, main_root, &name, branch, base_ref).await {
             Ok(checkout) => return Ok(checkout),
             Err(error) => {
                 if std::fs::symlink_metadata(&path).is_err() {
@@ -744,21 +718,18 @@ fn provision_pool_checkout_impl(
 /// sweeps the `trash-pool-*` folders an earlier delete did not finish. One
 /// failed removal is reported and skipped; only a failure to LIST the pools is
 /// an error.
-///
-/// Runs the blocking git subprocesses on the blocking thread pool (see the
-/// module doc). Owns its arguments so the closure is `'static + Send`.
 pub async fn trim_pool_checkouts(
+    git: &dyn Git,
     main_root: PathBuf,
     keep: u32,
     held: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, String> {
-    tokio::task::spawn_blocking(move || trim_pool_checkouts_impl(&main_root, keep, &held))
-        .await
-        .map_err(|e| format!("pool checkout trim task failed: {e}"))?
+    trim_pool_checkouts_impl(git, &main_root, keep, &held).await
 }
 
-/// The synchronous core of [`trim_pool_checkouts`].
-fn trim_pool_checkouts_impl(
+/// The core of [`trim_pool_checkouts`].
+async fn trim_pool_checkouts_impl(
+    git: &dyn Git,
     main_root: &Path,
     keep: u32,
     held: &[PathBuf],
@@ -790,7 +761,7 @@ fn trim_pool_checkouts_impl(
             );
             continue;
         }
-        if let Err(error) = pool_is_free(main_root, pool) {
+        if let Err(error) = pool_is_free(git, main_root, pool).await {
             eprintln!(
                 "mnemo: idle pool checkout {} stays: it is not free: {error}",
                 pool.display()
@@ -815,14 +786,14 @@ fn trim_pool_checkouts_impl(
             }
         };
         // Another instance may have changed the checkout before our claim.
-        if let Err(error) = pool_is_free(main_root, pool) {
+        if let Err(error) = pool_is_free(git, main_root, pool).await {
             eprintln!(
                 "mnemo: idle pool checkout {} stays: it changed after claiming: {error}",
                 pool.display()
             );
             continue;
         }
-        match remove_pool_checkout(main_root, *index, pool) {
+        match remove_pool_checkout(git, main_root, *index, pool).await {
             Ok(()) => removed.push(pool.clone()),
             Err(error) => eprintln!(
                 "mnemo: could not remove idle pool checkout {}: {error}; skipped",
@@ -851,11 +822,16 @@ fn pool_trash_path(main_root: &Path, index: u32) -> PathBuf {
 /// caller's thread: rename the folder to [`pool_trash_path`] (fast, and a failed
 /// rename leaves the pool untouched), prune the registration the moved folder
 /// left dangling, then hand the trash to [`delete_pool_trash_in_background`].
-fn remove_pool_checkout(main_root: &Path, index: u32, pool: &Path) -> Result<(), String> {
+async fn remove_pool_checkout(
+    git: &dyn Git,
+    main_root: &Path,
+    index: u32,
+    pool: &Path,
+) -> Result<(), String> {
     let trash = pool_trash_path(main_root, index);
     std::fs::rename(pool, &trash)
         .map_err(|error| format!("could not move it to {}: {error}", trash.display()))?;
-    if let Err(error) = git_raw(main_root, &["worktree", "prune"]) {
+    if let Err(error) = git.worktree_prune(main_root).await {
         eprintln!(
             "mnemo: could not prune the moved pool checkout {}: {error}",
             trash.display()
@@ -918,29 +894,25 @@ fn sweep_pool_trash(main_root: &Path) {
 /// `base_ref`, sweep the previous worker's ignored leftovers (keeping the
 /// warm caches) and create `branch` there. The caller has already checked
 /// the pool is free.
-fn reuse_pool_checkout(
+async fn reuse_pool_checkout(
+    git: &dyn Git,
     main_root: &Path,
     pool: &Path,
     branch: &str,
     base_ref: &str,
 ) -> Result<(), String> {
-    ensure_registered_pool_checkout(main_root, pool)?;
-    ignore_screenshots(pool);
-    git_raw(pool, &["switch", "--detach", base_ref])?;
-    git_raw(
+    ensure_registered_pool_checkout(git, main_root, pool).await?;
+    ignore_screenshots(git, pool).await;
+    git.switch_detach(pool, Some(base_ref)).await?;
+    git.clean(
         pool,
-        &[
-            "clean",
-            "-ffdx",
-            "-e",
-            "/target/",
-            "-e",
-            "node_modules/",
-            "-e",
-            "/.coding/codegraph.db*",
-        ],
-    )?;
-    git_raw(pool, &["switch", "-c", branch])?;
+        Clean {
+            ignored: true,
+            excludes: &["/target/", "node_modules/", "/.coding/codegraph.db*"],
+        },
+    )
+    .await?;
+    git.switch_create(pool, branch).await?;
     Ok(())
 }
 
@@ -950,17 +922,16 @@ fn reuse_pool_checkout(
 /// `(checkout, branch)`.
 ///
 /// `held` lists the pool paths that live worker records still hold — those
-/// pools are never handed out again until released. Runs the blocking git
-/// subprocesses on the blocking thread pool (see the module doc). Owns its
-/// arguments so the closure is `'static + Send`.
+/// pools are never handed out again until released.
 pub async fn provision_agent_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     agent_id: String,
     base_ref: String,
     held: Vec<PathBuf>,
 ) -> Result<(PathBuf, String), String> {
     let branch = agent_branch(&agent_id);
-    let checkout = provision_pool_checkout(main_root, branch.clone(), base_ref, held).await?;
+    let checkout = provision_pool_checkout(git, main_root, branch.clone(), base_ref, held).await?;
     Ok((checkout, branch))
 }
 
@@ -1007,9 +978,13 @@ fn ensure_pool_checkout(main_root: &Path, checkout: &Path) -> Result<(), String>
 /// register this exact path, and `rev-parse --show-toplevel` inside it must
 /// canonicalize back to itself rather than to the main checkout or another
 /// worktree. The registry check always precedes the pool-local Git command.
-fn ensure_registered_pool_checkout(main_root: &Path, checkout: &Path) -> Result<(), String> {
+async fn ensure_registered_pool_checkout(
+    git: &dyn Git,
+    main_root: &Path,
+    checkout: &Path,
+) -> Result<(), String> {
     ensure_pool_checkout(main_root, checkout)?;
-    let registered = registered_worktrees(main_root)?;
+    let registered = registered_worktrees(git, main_root).await?;
     if !registered
         .iter()
         .any(|known| same_checkout_path(known, checkout))
@@ -1019,8 +994,8 @@ fn ensure_registered_pool_checkout(main_root: &Path, checkout: &Path) -> Result<
             checkout.display()
         ));
     }
-    let top = git_raw(checkout, &["rev-parse", "--show-toplevel"])?;
-    let canonical_top = std::fs::canonicalize(top.trim())
+    let top = git.top_level(checkout).await?;
+    let canonical_top = std::fs::canonicalize(&top)
         .map_err(|error| format!("cannot resolve the checkout top level: {error}"))?;
     let canonical_checkout = std::fs::canonicalize(checkout)
         .map_err(|error| format!("cannot resolve {}: {error}", checkout.display()))?;
@@ -1033,17 +1008,14 @@ fn ensure_registered_pool_checkout(main_root: &Path, checkout: &Path) -> Result<
     Ok(())
 }
 
-/// Run the complete pool registration/self-resolution guard on the blocking
-/// thread pool before an asynchronous caller issues any other pool Git command.
+/// Run the complete pool registration/self-resolution guard before an
+/// asynchronous caller issues any other pool Git command.
 pub async fn ensure_pool_checkout_registered(
+    git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        ensure_registered_pool_checkout(&main_root, &checkout)
-    })
-    .await
-    .map_err(|error| format!("pool checkout guard task failed: {error}"))?
+    ensure_registered_pool_checkout(git, &main_root, &checkout).await
 }
 
 /// Fast-forward a worker's pool `checkout` to `lead_ref` (the lead branch).
@@ -1055,31 +1027,22 @@ pub async fn ensure_pool_checkout_registered(
 /// merges non-fast-forward. The pool registration guard runs first; a git
 /// failure is an `Err` and leaves the checkout as git left it.
 pub async fn fast_forward_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
     lead_ref: String,
 ) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || {
-        ensure_registered_pool_checkout(&main_root, &checkout)?;
-        if !git_raw(&checkout, &["status", "--porcelain"])?.trim().is_empty() {
-            return Ok(false);
-        }
-        let behind = git_raw(
-            &checkout,
-            &["rev-list", "--count", &format!("HEAD..{lead_ref}")],
-        )?;
-        let ahead = git_raw(
-            &checkout,
-            &["rev-list", "--count", &format!("{lead_ref}..HEAD")],
-        )?;
-        if behind.trim() == "0" || ahead.trim() != "0" {
-            return Ok(false);
-        }
-        git_raw(&checkout, &["merge", "--ff-only", &lead_ref])?;
-        Ok(true)
-    })
-    .await
-    .map_err(|error| format!("fast-forward task failed: {error}"))?
+    ensure_registered_pool_checkout(git, &main_root, &checkout).await?;
+    if is_dirty(git, &checkout, Untracked::Normal).await? {
+        return Ok(false);
+    }
+    let behind = git.count_commits(&checkout, "HEAD", &lead_ref).await?;
+    let ahead = git.count_commits(&checkout, &lead_ref, "HEAD").await?;
+    if behind == 0 || ahead != 0 {
+        return Ok(false);
+    }
+    git.merge_ff_only(&checkout, &lead_ref).await?;
+    Ok(true)
 }
 
 /// Merge `branch` into a worker's pool `checkout` with a merge commit
@@ -1092,71 +1055,42 @@ pub async fn fast_forward_checkout(
 /// guard, and any other git failure (a merge that stopped without conflicts
 /// is aborted first). The pool registration guard runs first.
 pub async fn merge_branch_into_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
     branch: String,
     message: String,
 ) -> Result<Result<String, Vec<String>>, String> {
-    tokio::task::spawn_blocking(move || {
-        ensure_registered_pool_checkout(&main_root, &checkout)?;
-        if !git_raw(&checkout, &["status", "--porcelain"])?.trim().is_empty() {
-            return Err("the worker's checkout has uncommitted changes".to_string());
+    ensure_registered_pool_checkout(git, &main_root, &checkout).await?;
+    if is_dirty(git, &checkout, Untracked::Normal).await? {
+        return Err("the worker's checkout has uncommitted changes".to_string());
+    }
+    if git.count_commits(&checkout, "HEAD", &branch).await? == 0 {
+        return Err(format!("the worker's branch already contains {branch}"));
+    }
+    match git.merge_no_ff(&checkout, &branch, &message).await {
+        Ok(MergeOutcome::Merged { head }) => Ok(Ok(head)),
+        Ok(MergeOutcome::Conflict { paths }) => {
+            git.merge_abort(&checkout).await?;
+            Ok(Err(paths))
         }
-        let missing = git_raw(
-            &checkout,
-            &["rev-list", "--count", &format!("HEAD..{branch}")],
-        )?;
-        if missing.trim() == "0" {
-            return Err(format!("the worker's branch already contains {branch}"));
+        Err(error) => {
+            // A merge that stopped without conflicts is aborted first.
+            let _ = git.merge_abort(&checkout).await;
+            Err(error.into())
         }
-        match git_raw(
-            &checkout,
-            &["merge", "--no-ff", "--no-edit", "-m", &message, &branch],
-        ) {
-            Ok(_) => Ok(Ok(git_raw(&checkout, &["rev-parse", "HEAD"])?
-                .trim()
-                .to_string())),
-            Err(error) => {
-                let conflicted: Vec<String> =
-                    git_raw(&checkout, &["diff", "--name-only", "--diff-filter=U"])
-                        .unwrap_or_default()
-                        .lines()
-                        .map(str::trim)
-                        .filter(|path| !path.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                let aborted = git_raw(&checkout, &["merge", "--abort"]);
-                if conflicted.is_empty() {
-                    return Err(error);
-                }
-                aborted?;
-                Ok(Err(conflicted))
-            }
-        }
-    })
-    .await
-    .map_err(|error| format!("merge task failed: {error}"))?
+    }
 }
 
 /// How many commits of `lead_ref` the worker `branch` does not contain
 /// (`git rev-list --count <branch>..<lead_ref>`, run in `main_root`).
 pub async fn commits_missing(
+    git: &dyn Git,
     main_root: PathBuf,
     branch: String,
     lead_ref: String,
 ) -> Result<u64, String> {
-    tokio::task::spawn_blocking(move || {
-        let count = git_raw(
-            &main_root,
-            &["rev-list", "--count", &format!("{branch}..{lead_ref}")],
-        )?;
-        count
-            .trim()
-            .parse::<u64>()
-            .map_err(|error| format!("unreadable commit count '{}': {error}", count.trim()))
-    })
-    .await
-    .map_err(|error| format!("commit count task failed: {error}"))?
+    Ok(git.count_commits(&main_root, &branch, &lead_ref).await?)
 }
 
 /// Release a finished worker's pool checkout back to the pool WITHOUT
@@ -1167,36 +1101,31 @@ pub async fn commits_missing(
 /// whose HEAD is already detached is already released and returns `Ok(())`
 /// unchanged, so retrying after a lost ledger save is safe. Detached but dirty
 /// still refuses. Every refusal leaves the checkout and branch as they were.
-///
-/// Runs the blocking git subprocesses on the blocking thread pool (see the
-/// module doc). Owns its arguments so the closure is `'static + Send`.
 pub async fn release_pool_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
     branch: String,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || release_pool_checkout_impl(&main_root, &checkout, &branch))
-        .await
-        .map_err(|e| format!("pool checkout release task failed: {e}"))?
+    release_pool_checkout_impl(git, &main_root, &checkout, &branch).await
 }
 
-/// The synchronous core of [`release_pool_checkout`].
-fn release_pool_checkout_impl(
+/// The core of [`release_pool_checkout`].
+async fn release_pool_checkout_impl(
+    git: &dyn Git,
     main_root: &Path,
     checkout: &Path,
     branch: &str,
 ) -> Result<(), String> {
-    ensure_registered_pool_checkout(main_root, checkout)?;
-    let current = git_raw(checkout, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let current = current.trim();
-    let already_detached = current == "HEAD";
-    if !already_detached && current != branch {
+    ensure_registered_pool_checkout(git, main_root, checkout).await?;
+    let current = git.current_branch(checkout).await?;
+    let already_detached = current.is_none();
+    if let Some(current) = current.as_deref().filter(|current| *current != branch) {
         return Err(format!(
             "checkout is on an unexpected branch; retained (expected {branch}, found {current})"
         ));
     }
-    let dirty = git_raw(checkout, &["status", "--porcelain", "-uall"])?;
-    if !dirty.trim().is_empty() {
+    if is_dirty(git, checkout, Untracked::All).await? {
         return Err(format!(
             "uncommitted work is retained in the pool checkout {}",
             checkout.display()
@@ -1205,7 +1134,7 @@ fn release_pool_checkout_impl(
     if already_detached {
         return Ok(());
     }
-    git_raw(checkout, &["switch", "--detach"]).map(|_| ())
+    Ok(git.switch_detach(checkout, None).await?)
 }
 
 /// Discard a confirmed-dead worker's uncommitted work, then release its pool
@@ -1214,31 +1143,18 @@ fn release_pool_checkout_impl(
 /// — no `-x`, the ignored build caches are the point of the pool), because
 /// the user has already confirmed the deletion. The folder itself is never
 /// removed.
-///
-/// Runs the blocking git subprocesses on the blocking thread pool (see the
-/// module doc). Owns its arguments so the closure is `'static + Send`.
 pub async fn discard_and_release_pool_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
     branch: String,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        discard_and_release_pool_checkout_impl(&main_root, &checkout, &branch)
-    })
-    .await
-    .map_err(|e| format!("pool checkout discard task failed: {e}"))?
-}
-
-/// The synchronous core of [`discard_and_release_pool_checkout`].
-fn discard_and_release_pool_checkout_impl(
-    main_root: &Path,
-    checkout: &Path,
-    branch: &str,
-) -> Result<(), String> {
-    ensure_registered_pool_checkout(main_root, checkout)?;
-    let current = git_raw(checkout, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let current = current.trim();
-    if current != "HEAD" && current != branch {
+    ensure_registered_pool_checkout(git, &main_root, &checkout).await?;
+    if let Some(current) = git
+        .current_branch(&checkout)
+        .await?
+        .filter(|current| *current != branch)
+    {
         return Err(format!(
             "checkout is on an unexpected branch; retained (expected {branch}, found {current})"
         ));
@@ -1246,9 +1162,16 @@ fn discard_and_release_pool_checkout_impl(
     // A detached pool was already released before a lost ledger save. The
     // confirmed discard still resets tracked and untracked work; the final
     // release is idempotent and leaves HEAD detached.
-    git_raw(checkout, &["reset", "--hard"])?;
-    git_raw(checkout, &["clean", "-ffd"])?;
-    release_pool_checkout_impl(main_root, checkout, branch)
+    git.reset_hard(&checkout, None).await?;
+    git.clean(
+        &checkout,
+        Clean {
+            ignored: false,
+            excludes: &[],
+        },
+    )
+    .await?;
+    release_pool_checkout_impl(git, &main_root, &checkout, &branch).await
 }
 
 /// Roll back only a newly provisioned, untouched Mnemo2 worker's POOL
@@ -1258,64 +1181,45 @@ fn discard_and_release_pool_checkout_impl(
 /// branch is then deleted. The caller must have created this exact worker
 /// ID during this dispatch, and `checkout` must be the pool that dispatch
 /// provisioned.
-///
-/// Runs the blocking git subprocesses on the blocking thread pool (see the
-/// module doc). Owns its arguments so the closure is `'static + Send`.
 pub async fn rollback_agent_checkout(
+    git: &dyn Git,
     main_root: PathBuf,
     agent_id: String,
     checkout: PathBuf,
     base_tip: String,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        rollback_agent_checkout_impl(&main_root, &agent_id, &checkout, &base_tip)
-    })
-    .await
-    .map_err(|error| format!("pool rollback task failed: {error}"))?
-}
-
-/// The synchronous core of [`rollback_agent_checkout`].
-fn rollback_agent_checkout_impl(
-    main_root: &Path,
-    agent_id: &str,
-    checkout: &Path,
-    base_tip: &str,
-) -> Result<(), String> {
     if agent_id.is_empty() || !agent_id.chars().all(|character| character.is_ascii_alphanumeric())
     {
         return Err("invalid worker identity; branch retained".to_string());
     }
-    let branch = agent_branch(agent_id);
-    ensure_registered_pool_checkout(main_root, checkout)?;
-    if current_branch(checkout)? != branch {
+    let branch = agent_branch(&agent_id);
+    ensure_registered_pool_checkout(git, &main_root, &checkout).await?;
+    if current_branch(git, &checkout).await? != branch {
         return Err("worker checkout is on an unexpected branch; branch retained".to_string());
     }
-    let dirty = git_raw(checkout, &["status", "--porcelain", "-uall"])?;
-    if !dirty.trim().is_empty() {
+    if is_dirty(git, &checkout, Untracked::All).await? {
         return Err("worker checkout has uncommitted work; branch retained".to_string());
     }
-    let revision = format!("refs/heads/{branch}^{{commit}}");
-    let tip = git_raw(main_root, &["rev-parse", "--verify", &revision])?;
-    if tip.trim() != base_tip {
+    let reference = format!("refs/heads/{branch}");
+    if verify_commit(git, &main_root, &reference).await? != base_tip {
         return Err("worker branch advanced after dispatch; branch retained".to_string());
     }
     // Detach instead of removing: the pool folder and its warm caches
     // survive for the next dispatch.
-    git_raw(checkout, &["switch", "--detach"])?;
-    let tip = git_raw(main_root, &["rev-parse", "--verify", &revision])?;
-    if tip.trim() != base_tip {
+    git.switch_detach(&checkout, None).await?;
+    if verify_commit(git, &main_root, &reference).await? != base_tip {
         return Err("worker branch advanced during rollback; branch retained".to_string());
     }
-    git_raw(
-        main_root,
-        &["update-ref", "-d", &format!("refs/heads/{branch}"), base_tip],
-    )?;
+    git.delete_ref(&main_root, &reference, Some(&base_tip))
+        .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::git_ops::git_raw;
+    use crate::project::git_seam::CliGit;
 
     /// Init a tiny REAL git repo with a `main` branch and one commit.
     /// Worktrees are filesystem-level (a linked worktree is a real
@@ -1421,11 +1325,11 @@ mod tests {
         path
     }
 
-    #[test]
-    fn screenshot_exclude_is_added_once() {
+    #[tokio::test]
+    async fn screenshot_exclude_is_added_once() {
         let repo = init_repo();
-        ensure_screenshot_exclude(repo.path()).expect("first ensure");
-        ensure_screenshot_exclude(repo.path()).expect("second ensure");
+        ensure_screenshot_exclude(&CliGit, repo.path()).await.expect("first ensure");
+        ensure_screenshot_exclude(&CliGit, repo.path()).await.expect("second ensure");
         let exclude = repo.path().join(".git").join("info").join("exclude");
         let text = std::fs::read_to_string(&exclude).expect("the exclude file exists");
         assert_eq!(
@@ -1446,15 +1350,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn screenshot_exclude_keeps_existing_lines() {
+    #[tokio::test]
+    async fn screenshot_exclude_keeps_existing_lines() {
         let repo = init_repo();
         let info = repo.path().join(".git").join("info");
         std::fs::create_dir_all(&info).unwrap();
         let exclude = info.join("exclude");
         // No trailing newline — the appended line must start its own line.
         std::fs::write(&exclude, "foo").unwrap();
-        ensure_screenshot_exclude(repo.path()).expect("ensure");
+        ensure_screenshot_exclude(&CliGit, repo.path()).await.expect("ensure");
         let text = std::fs::read_to_string(&exclude).unwrap();
         assert!(
             text.starts_with("foo\n"),
@@ -1467,7 +1371,7 @@ mod tests {
             1,
             "{text:?}"
         );
-        ensure_screenshot_exclude(repo.path()).expect("second ensure");
+        ensure_screenshot_exclude(&CliGit, repo.path()).await.expect("second ensure");
         let text = std::fs::read_to_string(&exclude).unwrap();
         assert!(
             text.starts_with("foo\n"),
@@ -1482,8 +1386,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn screenshot_exclude_works_from_a_linked_worktree() {
+    #[tokio::test]
+    async fn screenshot_exclude_works_from_a_linked_worktree() {
         let repo = init_repo();
         let holder = tempfile::tempdir().unwrap();
         let linked = holder.path().join("linked");
@@ -1499,7 +1403,7 @@ mod tests {
             ],
         )
         .expect("linked worktree");
-        ensure_screenshot_exclude(&linked).expect("ensure from a linked worktree");
+        ensure_screenshot_exclude(&CliGit, &linked).await.expect("ensure from a linked worktree");
         let exclude = repo.path().join(".git").join("info").join("exclude");
         let text = std::fs::read_to_string(&exclude).expect("the main repo's exclude file");
         assert_eq!(
@@ -1527,6 +1431,7 @@ mod tests {
         // (check run, merge, release) refused it until someone deleted them.
         let repo = init_repo();
         let (checkout, _branch) = provision_agent_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -1551,6 +1456,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -1567,11 +1473,12 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect();
         std::fs::write(&exclude, stripped).expect("strip the exclude line");
-        release_pool_checkout(main.clone(), pool.clone(), branch)
+        release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch)
             .await
             .expect("release");
         // No record holds it: the next worker gets the SAME pool.
         let (reused, _branch) = provision_agent_checkout(
+            &CliGit,
             main,
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -1604,13 +1511,14 @@ mod tests {
         // reviewed/merged — removing the checkout must leave it in place.
         let repo = init_repo();
         let (worktree, branch) = provision_agent_worktree(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
         )
         .await
         .unwrap();
-        remove_worktree_only(repo.path().to_path_buf(), worktree.clone())
+        remove_worktree_only(&CliGit, repo.path().to_path_buf(), worktree.clone())
             .await
             .unwrap();
         assert!(!worktree.exists(), "the worktree directory is gone");
@@ -1631,6 +1539,7 @@ mod tests {
         git_raw(repo.path(), &["commit", "-m", "lead work"]).unwrap();
 
         let (worktree, branch) = provision_agent_worktree(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "wt/lead".to_string(),
@@ -1654,6 +1563,7 @@ mod tests {
     async fn provision_agent_worktree_refuses_a_duplicate_branch() {
         let repo = init_repo();
         provision_agent_worktree(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -1661,6 +1571,7 @@ mod tests {
         .await
         .expect("first provision");
         let err = provision_agent_worktree(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -1674,13 +1585,14 @@ mod tests {
     async fn remove_agent_worktree_keeps_the_branch() {
         let repo = init_repo();
         let (worktree, branch) = provision_agent_worktree(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
         )
         .await
         .expect("provision");
-        remove_agent_worktree(repo.path().to_path_buf(), "abcdef123456".to_string())
+        remove_agent_worktree(&CliGit, repo.path().to_path_buf(), "abcdef123456".to_string())
             .await
             .expect("cleanup");
         assert!(!worktree.exists(), "the worker checkout is gone");
@@ -1724,6 +1636,7 @@ mod tests {
     async fn first_provision_creates_pool_1_on_the_new_branch() {
         let repo = init_repo();
         let (checkout, branch) = provision_agent_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -1737,7 +1650,7 @@ mod tests {
             repo.path().join(".worktrees").join("pool-1"),
             "the first provision creates pool-1"
         );
-        assert_eq!(current_branch(&checkout).expect("branch"), branch);
+        assert_eq!(current_branch(&CliGit, &checkout).await.expect("branch"), branch);
         let head = git_raw(&checkout, &["rev-parse", "HEAD"]).expect("head");
         let base = git_raw(repo.path(), &["rev-parse", "main^{commit}"]).expect("base");
         assert_eq!(head.trim(), base.trim(), "the branch starts at base_ref");
@@ -1748,6 +1661,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool_a, branch_a) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "aaaaaaaa1111".to_string(),
             "main".to_string(),
@@ -1756,12 +1670,13 @@ mod tests {
         .await
         .expect("first provision");
         assert_eq!(pool_index(&pool_a), Some(1));
-        release_pool_checkout(main.clone(), pool_a.clone(), branch_a)
+        release_pool_checkout(&CliGit, main.clone(), pool_a.clone(), branch_a)
             .await
             .expect("release");
         // pool-1 now satisfies EVERY free-pool precondition — only the
         // held entry (a live record's worktree) keeps it from being reused.
         let (pool_b, branch_b) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -1777,7 +1692,7 @@ mod tests {
             "HEAD",
             "the held pool stays detached and untouched"
         );
-        assert_eq!(current_branch(&pool_b).expect("branch b"), branch_b);
+        assert_eq!(current_branch(&CliGit, &pool_b).await.expect("branch b"), branch_b);
     }
 
     #[tokio::test]
@@ -1785,6 +1700,7 @@ mod tests {
         let repo = init_repo_ignoring_pool_caches();
         let main = repo.path().to_path_buf();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -1805,7 +1721,7 @@ mod tests {
             (pool.join(".coding/tmp/t"), "t"),
             (pool.join("a.log"), "log"),
         ]);
-        release_pool_checkout(main.clone(), pool.clone(), branch)
+        release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch)
             .await
             .expect("release");
         assert_eq!(
@@ -1817,6 +1733,7 @@ mod tests {
         );
         // No record holds it: the next worker gets the SAME pool.
         let (reused, reused_branch) = provision_agent_checkout(
+            &CliGit,
             main,
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -1841,7 +1758,7 @@ mod tests {
         assert!(!reused.join("sub/target/w").exists(), "a nested target/ is swept");
         assert!(!reused.join(".coding/tmp/t").exists(), ".coding/tmp/ is swept");
         assert!(!reused.join("a.log").exists(), "logs are swept");
-        assert_eq!(current_branch(&reused).expect("branch"), reused_branch);
+        assert_eq!(current_branch(&CliGit, &reused).await.expect("branch"), reused_branch);
         let head = git_raw(&reused, &["rev-parse", "HEAD"]).expect("head");
         let base = git_raw(repo.path(), &["rev-parse", "main^{commit}"]).expect("base");
         assert_eq!(head.trim(), base.trim(), "HEAD is on the new branch at base_ref");
@@ -1852,6 +1769,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool_a, branch_a) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "aaaaaaaa1111".to_string(),
             "main".to_string(),
@@ -1860,6 +1778,7 @@ mod tests {
         .await
         .expect("provision a"); // pool-1: on its branch, skipped for reuse
         let (pool_b, branch_b) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -1869,13 +1788,14 @@ mod tests {
         .expect("provision b"); // pool-2: pool-1 was attached
         // pool-1: released (detached), then dirtied with an uncommitted
         // tracked edit. pool-2: still on its worker's branch, clean.
-        release_pool_checkout(main.clone(), pool_a.clone(), branch_a.clone())
+        release_pool_checkout(&CliGit, main.clone(), pool_a.clone(), branch_a.clone())
             .await
             .expect("release a");
         std::fs::write(pool_a.join("a.txt"), "dirty edit\n").unwrap();
         // Neither is reusable → a new pool is created, and both pools are
         // left exactly as they were.
         let (pool_c, branch_c) = provision_agent_checkout(
+            &CliGit,
             main,
             "cccccccc3333".to_string(),
             "main".to_string(),
@@ -1897,11 +1817,11 @@ mod tests {
             "the dirty pool stays detached and untouched"
         );
         assert_eq!(
-            current_branch(&pool_b).expect("branch"),
+            current_branch(&CliGit, &pool_b).await.expect("branch"),
             branch_b,
             "the attached pool keeps its branch"
         );
-        assert_eq!(current_branch(&pool_c).expect("branch c"), branch_c);
+        assert_eq!(current_branch(&CliGit, &pool_c).await.expect("branch c"), branch_c);
     }
 
     #[tokio::test]
@@ -1928,6 +1848,7 @@ mod tests {
         std::fs::write(target.join("marker.txt"), "untouched\n").expect("target marker");
 
         let checkout = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-linked".to_string(),
             "main".to_string(),
@@ -1956,6 +1877,7 @@ mod tests {
     async fn a_fresh_claim_skips_the_pool_and_creates_the_next_index() {
         let repo = init_repo();
         let pool = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-old".to_string(),
             "main".to_string(),
@@ -1963,12 +1885,13 @@ mod tests {
         )
         .await
         .expect("provision pool-1");
-        release_pool_checkout(repo.path().to_path_buf(), pool.clone(), "wt/agent-old".to_string())
+        release_pool_checkout(&CliGit, repo.path().to_path_buf(), pool.clone(), "wt/agent-old".to_string())
             .await
             .expect("release pool-1");
         let claim = pool.with_file_name("pool-1.claim");
         std::fs::write(&claim, "12345\n").expect("fresh claim");
         let checkout = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-new".to_string(),
             "main".to_string(),
@@ -1984,6 +1907,7 @@ mod tests {
     async fn a_stale_claim_is_taken_over_and_removed() {
         let repo = init_repo();
         let pool = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-old".to_string(),
             "main".to_string(),
@@ -1991,7 +1915,7 @@ mod tests {
         )
         .await
         .expect("provision pool-1");
-        release_pool_checkout(repo.path().to_path_buf(), pool.clone(), "wt/agent-old".to_string())
+        release_pool_checkout(&CliGit, repo.path().to_path_buf(), pool.clone(), "wt/agent-old".to_string())
             .await
             .expect("release pool-1");
         let claim = pool.with_file_name("pool-1.claim");
@@ -2008,6 +1932,7 @@ mod tests {
         )
         .expect("age the claim");
         let checkout = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-new".to_string(),
             "main".to_string(),
@@ -2023,6 +1948,7 @@ mod tests {
     async fn an_old_claim_with_a_live_owner_is_never_taken_over() {
         let repo = init_repo();
         let pool = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-old".to_string(),
             "main".to_string(),
@@ -2030,7 +1956,7 @@ mod tests {
         )
         .await
         .expect("provision pool-1");
-        release_pool_checkout(repo.path().to_path_buf(), pool.clone(), "wt/agent-old".to_string())
+        release_pool_checkout(&CliGit, repo.path().to_path_buf(), pool.clone(), "wt/agent-old".to_string())
             .await
             .expect("release pool-1");
         let claim = pool.with_file_name("pool-1.claim");
@@ -2048,6 +1974,7 @@ mod tests {
         .expect("age the live claim");
 
         let checkout = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-new".to_string(),
             "main".to_string(),
@@ -2066,6 +1993,7 @@ mod tests {
         std::fs::create_dir_all(&worktrees).expect("worktrees folder");
         std::fs::write(worktrees.join("pool-9.claim"), "12345\n").expect("orphan claim");
         let checkout = provision_pool_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "wt/agent-new".to_string(),
             "main".to_string(),
@@ -2086,6 +2014,7 @@ mod tests {
         // reused, and its index is never handed out again: the first
         // provision creates pool-4 and leaves pool-3 untouched.
         let (checkout, branch) = provision_agent_checkout(
+            &CliGit,
             repo.path().to_path_buf(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -2094,7 +2023,7 @@ mod tests {
         .await
         .expect("provision");
         assert_eq!(pool_index(&checkout), Some(4));
-        assert_eq!(current_branch(&checkout).expect("branch"), branch);
+        assert_eq!(current_branch(&CliGit, &checkout).await.expect("branch"), branch);
         assert!(
             worktrees.join("pool-3").is_dir(),
             "the unregistered folder is left untouched"
@@ -2106,6 +2035,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -2115,7 +2045,7 @@ mod tests {
         .expect("provision");
         // Uncommitted work: refused, and everything is retained.
         std::fs::write(pool.join("a.txt"), "dirty\n").unwrap();
-        let error = release_pool_checkout(main.clone(), pool.clone(), branch.clone())
+        let error = release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch.clone())
             .await
             .expect_err("dirty checkouts are refused");
         assert!(error.contains("uncommitted work"), "{error}");
@@ -2123,10 +2053,11 @@ mod tests {
             std::fs::read_to_string(pool.join("a.txt")).expect("edit"),
             "dirty\n"
         );
-        assert_eq!(current_branch(&pool).expect("branch"), branch);
+        assert_eq!(current_branch(&CliGit, &pool).await.expect("branch"), branch);
         // Restore the edit, then ask for someone else's branch: refused.
         std::fs::write(pool.join("a.txt"), "one\n").unwrap();
         let error = release_pool_checkout(
+            &CliGit,
             main.clone(),
             pool.clone(),
             "wt/agent-somebody".to_string(),
@@ -2134,9 +2065,9 @@ mod tests {
         .await
         .expect_err("foreign-branch releases are refused");
         assert!(error.contains("unexpected branch"), "{error}");
-        assert_eq!(current_branch(&pool).expect("branch"), branch);
+        assert_eq!(current_branch(&CliGit, &pool).await.expect("branch"), branch);
         // A path that is not a pool checkout is refused outright.
-        let error = release_pool_checkout(main, repo.path().join("a.txt"), branch)
+        let error = release_pool_checkout(&CliGit, main, repo.path().join("a.txt"), branch)
             .await
             .expect_err("non-pool paths are refused");
         assert!(error.contains("not a pool checkout"), "{error}");
@@ -2147,6 +2078,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -2154,7 +2086,7 @@ mod tests {
         )
         .await
         .expect("provision");
-        release_pool_checkout(main, pool.clone(), branch.clone())
+        release_pool_checkout(&CliGit, main, pool.clone(), branch.clone())
             .await
             .expect("release");
         // The folder survives, detached.
@@ -2187,6 +2119,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -2194,19 +2127,19 @@ mod tests {
         )
         .await
         .expect("provision");
-        release_pool_checkout(main.clone(), pool.clone(), branch.clone())
+        release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch.clone())
             .await
             .expect("first release");
         let released_head = git_raw(&pool, &["rev-parse", "HEAD"]).expect("released HEAD");
 
         std::fs::write(pool.join("a.txt"), "dirty\n").expect("dirty detached pool");
-        let error = release_pool_checkout(main.clone(), pool.clone(), branch.clone())
+        let error = release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch.clone())
             .await
             .expect_err("a dirty detached pool is not released");
         assert!(error.contains("uncommitted"), "{error}");
         git_raw(&pool, &["restore", "a.txt"]).expect("restore clean detached pool");
 
-        release_pool_checkout(main, pool.clone(), branch)
+        release_pool_checkout(&CliGit, main, pool.clone(), branch)
             .await
             .expect("a clean detached pool is already released");
         assert_eq!(
@@ -2220,6 +2153,7 @@ mod tests {
         let repo = init_repo_ignoring_pool_caches();
         let main = repo.path().to_path_buf();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -2234,7 +2168,7 @@ mod tests {
             (pool.join("target/x"), "warm"),
         ]);
         std::fs::write(pool.join("a.txt"), "dirty\n").unwrap();
-        discard_and_release_pool_checkout(main.clone(), pool.clone(), branch.clone())
+        discard_and_release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch.clone())
             .await
             .expect("discard and release");
         assert_eq!(
@@ -2263,6 +2197,7 @@ mod tests {
         );
         // The freed pool is reused by the next dispatch.
         let (reused, _) = provision_agent_checkout(
+            &CliGit,
             main,
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -2282,6 +2217,7 @@ mod tests {
             .trim()
             .to_string();
         let (pool, branch) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             "main".to_string(),
@@ -2292,6 +2228,7 @@ mod tests {
         // Uncommitted work blocks the rollback (the branch is retained).
         std::fs::write(pool.join("a.txt"), "dirty\n").unwrap();
         let error = rollback_agent_checkout(
+            &CliGit,
             main.clone(),
             "abcdef123456".to_string(),
             pool.clone(),
@@ -2300,10 +2237,10 @@ mod tests {
         .await
         .expect_err("dirty checkouts are refused");
         assert!(error.contains("uncommitted work"), "{error}");
-        assert_eq!(current_branch(&pool).expect("branch"), branch);
+        assert_eq!(current_branch(&CliGit, &pool).await.expect("branch"), branch);
         // An untouched checkout rolls back: detached, branch deleted.
         std::fs::write(pool.join("a.txt"), "one\n").unwrap();
-        rollback_agent_checkout(main.clone(), "abcdef123456".to_string(), pool.clone(), base_tip)
+        rollback_agent_checkout(&CliGit, main.clone(), "abcdef123456".to_string(), pool.clone(), base_tip)
             .await
             .expect("rollback");
         assert!(pool.is_dir(), "the pool folder is never removed");
@@ -2322,6 +2259,7 @@ mod tests {
         );
         // The freed pool is handed to the next dispatch.
         let (reused, _) = provision_agent_checkout(
+            &CliGit,
             main,
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -2371,6 +2309,7 @@ mod tests {
         let mut pools = Vec::new();
         for id in ["aaaaaaaa1111", "bbbbbbbb2222", "cccccccc3333"] {
             let (pool, branch) = provision_agent_checkout(
+                &CliGit,
                 main.clone(),
                 id.to_string(),
                 "main".to_string(),
@@ -2384,11 +2323,11 @@ mod tests {
         // pool-1 keeps the previous worker's warm, ignored build cache.
         write_all(&[(pools[0].0.join("target/x"), "x")]);
         for (pool, branch) in &pools {
-            release_pool_checkout(main.clone(), pool.clone(), branch.clone())
+            release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch.clone())
                 .await
                 .expect("release");
         }
-        let removed = trim_pool_checkouts(main.clone(), 1, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
             .await
             .expect("trim");
         assert_eq!(
@@ -2403,7 +2342,7 @@ mod tests {
             pools[0].0.join("target/x").exists(),
             "its warm build cache stays"
         );
-        let listed = registered_worktrees(repo.path()).expect("registered worktrees");
+        let listed = registered_worktrees(&CliGit, repo.path()).await.expect("registered worktrees");
         for (pool, _) in &pools[1..] {
             assert!(
                 !listed
@@ -2432,6 +2371,7 @@ mod tests {
         let mut pools = Vec::new();
         for id in ["aaaaaaaa1111", "bbbbbbbb2222", "cccccccc3333", "dddddddd4444"] {
             let (pool, branch) = provision_agent_checkout(
+                &CliGit,
                 main.clone(),
                 id.to_string(),
                 "main".to_string(),
@@ -2443,14 +2383,14 @@ mod tests {
         }
         // pool-2 is free but held by a record; pool-3 is free but dirty;
         // pool-4 still belongs to a worker on its branch.
-        release_pool_checkout(main.clone(), pools[1].0.clone(), pools[1].1.clone())
+        release_pool_checkout(&CliGit, main.clone(), pools[1].0.clone(), pools[1].1.clone())
             .await
             .expect("release pool-2");
-        release_pool_checkout(main.clone(), pools[2].0.clone(), pools[2].1.clone())
+        release_pool_checkout(&CliGit, main.clone(), pools[2].0.clone(), pools[2].1.clone())
             .await
             .expect("release pool-3");
         std::fs::write(pools[2].0.join("untracked.txt"), "keep\n").expect("untracked work");
-        let removed = trim_pool_checkouts(main.clone(), 1, vec![pools[1].0.clone()])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![pools[1].0.clone()])
             .await
             .expect("trim");
         assert!(removed.is_empty(), "nothing is removed: {removed:?}");
@@ -2458,7 +2398,7 @@ mod tests {
             assert!(pool.is_dir(), "{} stays", pool.display());
         }
         assert_eq!(
-            current_branch(&pools[3].0).expect("branch"),
+            current_branch(&CliGit, &pools[3].0).await.expect("branch"),
             pools[3].1,
             "the attached pool is untouched"
         );
@@ -2469,6 +2409,7 @@ mod tests {
         let repo = init_repo();
         let main = repo.path().to_path_buf();
         let (pool_1, _) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "aaaaaaaa1111".to_string(),
             "main".to_string(),
@@ -2477,6 +2418,7 @@ mod tests {
         .await
         .expect("first provision");
         let (pool_2, branch_2) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -2484,14 +2426,14 @@ mod tests {
         )
         .await
         .expect("second provision");
-        release_pool_checkout(main.clone(), pool_2.clone(), branch_2)
+        release_pool_checkout(&CliGit, main.clone(), pool_2.clone(), branch_2)
             .await
             .expect("release");
         // Another instance holds the claim: a fresh claim owned by this live
         // process must keep the trim away from the pool.
         let claim = pool_2.with_file_name("pool-2.claim");
         std::fs::write(&claim, format!("{}\n", std::process::id())).expect("claim file");
-        let removed = trim_pool_checkouts(main.clone(), 1, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
             .await
             .expect("trim");
         assert!(removed.is_empty(), "nothing is removed: {removed:?}");
@@ -2505,6 +2447,7 @@ mod tests {
         let repo = init_repo_ignoring_pool_caches();
         let main = repo.path().to_path_buf();
         let (pool_1, _) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "aaaaaaaa1111".to_string(),
             "main".to_string(),
@@ -2513,6 +2456,7 @@ mod tests {
         .await
         .expect("first provision");
         let (pool_2, branch_2) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -2527,16 +2471,16 @@ mod tests {
         let link = pool_2.join("node_modules").join("linked");
         std::fs::create_dir_all(link.parent().expect("link parent")).expect("node_modules");
         create_directory_link(&link, outside.path()).expect("directory link");
-        release_pool_checkout(main.clone(), pool_2.clone(), branch_2)
+        release_pool_checkout(&CliGit, main.clone(), pool_2.clone(), branch_2)
             .await
             .expect("release");
-        let removed = trim_pool_checkouts(main.clone(), 1, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
             .await
             .expect("trim");
         assert_eq!(removed, vec![pool_2.clone()]);
         assert!(!pool_2.exists(), "the pool folder is gone, link included");
         assert!(
-            !registered_worktrees(repo.path())
+            !registered_worktrees(&CliGit, repo.path()).await
                 .expect("registered worktrees")
                 .iter()
                 .any(|path| same_checkout_path(path, &pool_2)),
@@ -2559,6 +2503,7 @@ mod tests {
         let mut pools = Vec::new();
         for id in ["aaaaaaaa1111", "bbbbbbbb2222"] {
             let (pool, branch) = provision_agent_checkout(
+                &CliGit,
                 main.clone(),
                 id.to_string(),
                 "main".to_string(),
@@ -2566,19 +2511,19 @@ mod tests {
             )
             .await
             .expect("provision");
-            release_pool_checkout(main.clone(), pool.clone(), branch)
+            release_pool_checkout(&CliGit, main.clone(), pool.clone(), branch)
                 .await
                 .expect("release");
             pools.push(pool);
         }
-        let removed = trim_pool_checkouts(main.clone(), 5, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 5, vec![])
             .await
             .expect("trim");
         assert!(removed.is_empty(), "nothing is removed: {removed:?}");
         for pool in &pools {
             assert!(pool.is_dir(), "{} stays below a higher keep", pool.display());
         }
-        let removed = trim_pool_checkouts(main.clone(), 2, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 2, vec![])
             .await
             .expect("trim");
         assert!(removed.is_empty(), "keep == the highest index: {removed:?}");
@@ -2595,7 +2540,7 @@ mod tests {
         // finished leaves a trash folder behind.
         let leftover = worktrees_dir(&main).join("trash-pool-9-1");
         write_all(&[(leftover.join("leftover"), "x")]);
-        let removed = trim_pool_checkouts(main.clone(), 1, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
             .await
             .expect("trim");
         assert!(removed.is_empty(), "no pool is removed: {removed:?}");
@@ -2614,6 +2559,7 @@ mod tests {
         let repo = init_repo_ignoring_pool_caches();
         let main = repo.path().to_path_buf();
         let (pool_1, _) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "aaaaaaaa1111".to_string(),
             "main".to_string(),
@@ -2622,6 +2568,7 @@ mod tests {
         .await
         .expect("first provision");
         let (pool_2, branch_2) = provision_agent_checkout(
+            &CliGit,
             main.clone(),
             "bbbbbbbb2222".to_string(),
             "main".to_string(),
@@ -2629,7 +2576,7 @@ mod tests {
         )
         .await
         .expect("second provision");
-        release_pool_checkout(main.clone(), pool_2.clone(), branch_2)
+        release_pool_checkout(&CliGit, main.clone(), pool_2.clone(), branch_2)
             .await
             .expect("release");
         // An ignored file (a target/ cache) held open without sharing blocks
@@ -2641,14 +2588,14 @@ mod tests {
             .share_mode(0)
             .open(&held)
             .expect("hold the cache file open");
-        let removed = trim_pool_checkouts(main.clone(), 1, vec![])
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
             .await
             .expect("trim");
         assert!(removed.is_empty(), "the pool is skipped: {removed:?}");
         assert!(pool_2.is_dir(), "the pool stays intact");
         assert!(held.exists(), "its files stay");
         assert!(
-            registered_worktrees(repo.path())
+            registered_worktrees(&CliGit, repo.path()).await
                 .expect("registered worktrees")
                 .iter()
                 .any(|path| same_checkout_path(path, &pool_2)),

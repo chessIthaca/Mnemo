@@ -541,6 +541,7 @@ pub async fn project_cleanup(
         }
     };
     let result = crate::mnemo2::team::cleanup_workspace(
+        &mnemo::project::git_seam::CliGit,
         &root,
         &state_dir,
         &crate::mnemo2::dispatch_routing::dispatch_routing_log_path(),
@@ -628,6 +629,7 @@ pub async fn lead_open(
         config_dir: config_dir.map(PathBuf::from),
         state_dir: project_state,
         model,
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     {

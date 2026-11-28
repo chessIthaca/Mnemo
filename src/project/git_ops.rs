@@ -118,6 +118,22 @@ pub async fn restore_head(checkout: &Path, state: &HeadState) -> Result<(), Stri
     .map_err(|err| format!("head restore task failed: {err}"))?
 }
 
+/// An async `git <args>` command in `root` for the git seam
+/// ([`crate::project::git_seam::CliGit`]): the working directory and, on
+/// Windows, `CREATE_NO_WINDOW` so no console pops up — nothing else. It lives
+/// here, not in `git_seam.rs`, because this file is already on the policy's
+/// `WINDOWS_CFG_FILES` list.
+pub(crate) fn tokio_git_command(root: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command.args(args).current_dir(root);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Hash a checkout's full content tree without touching its real index.
 ///
 /// Git receives a temporary copy of the checkout's own index for `add -A` and

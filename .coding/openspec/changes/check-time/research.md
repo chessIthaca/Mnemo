@@ -473,6 +473,179 @@ breakdown says only 6 % is test code: the money is in per-file worker startup an
 transform. Two levers for the follow-up: `isolate: false` (vitest's own number:
 ~17 s) and a transform cache. `npm run check` is cheap.
 
+## (e) The 10 s budget for team and runtime tests (plan f8088ffd step 24)
+
+Goal: no non-`#[ignore]` test in `src-tauri/src/mnemo2/team/**` or
+`src-tauri/src/mnemo2/runtime/**` takes over 10 s of real time inside the normal
+parallel run `cargo test -p mnemo-app --features mnemo2 --lib mnemo2::`
+(32 threads on this machine).
+
+Method: per-test times from the built test binary run directly with cargo's test
+environment (`TMP`/`TEMP`/`TMPDIR` = `target`, `GIT_CEILING_DIRECTORIES` = the
+checkout, as `.cargo/config.toml` sets them) and
+`RUSTC_BOOTSTRAP=1 <binary> mnemo2:: -Z unstable-options --format json --report-time`;
+the binary is not rebuilt, only libtest's unstable reporter is unlocked. Other
+workers' test runs shared the machine during every measurement.
+
+### Before (branch tip 1727c08c, after the git-seam merge)
+
+- `mnemo2::` filter: **221 s wall** (suite 219.7 s), 1142 passed, 206 ignored.
+- **54** team/runtime tests over 10 s. The slowest: the remote-rig check-run tests
+  (113–121 s), `a_clean_review_starts_the_missing_checks` (117 s),
+  `vendor_default_pricing_prices_configured_models_without_explicit_rows` (112 s,
+  three fixtures in one test on real git), `a_test_that_passes_on_rerun_records_a_flake_and_a_backlog_item`
+  (109 s), `restart_reconstructs_a_completed_merge_from_git_evidence` (106 s),
+  `a_merged_workers_pool_is_reused_by_the_next_dispatch` (105 s),
+  `merge_refuses_dirty_remote_worker` (102 s),
+  `a_merged_workers_screenshot_still_opens` (95 s), then the check-run family
+  (55–85 s), the worker-check fixtures (32–41 s), the path-filter check runs
+  (10–20 s) and `a_slow_dirty_read_is_not_paid_twice_before_the_notice` (24.5 s).
+- The (b) top 20 had mostly moved already (the git-seam groups C–E put
+  `routing_fixture`, `check_run_fixture`, `nudge_fixture_with` and
+  `open_git_team` on `TestGit::fake()` by default); what remained was real git in
+  test bodies and helpers, real processes, and three real waits.
+
+### After (9f9085bb)
+
+- `cargo test -p mnemo-app --features mnemo2 --lib mnemo2::`: **82 s wall**
+  (suite 78.9 s), 1129 passed, 0 failed, 233 ignored, no budget panic.
+- Slowest team/runtime test in the timed run: 6.9 s
+  (`a_reopened_lead_answers_a_new_prompt`); 6 tests over 5 s, none over 10 s.
+- Enforcement: `mnemo2/test_budget.rs` — `TEST_BUDGET` (10 s), `within_budget`
+  (boxes the body and races it with `tokio::select!` against a oneshot that a
+  `std::thread` fires after `TEST_BUDGET`, so `start_paused` tests are measured in
+  real time; a plain `fn` returning a future, because an `async fn` holding the
+  large body inline overflowed the debug test-thread stack) and
+  `within_budget_sync` (runs the body on its own thread; the caller never waits
+  past the budget). All 488 non-ignored tests wrap their body; the policy test
+  `every_team_and_runtime_test_runs_within_the_budget` names any that does not and
+  allows `// test-budget: exempt <reason>` above the attribute — **0 exemptions**.
+
+### Moved to the fake git
+
+- Pool and agent tests whose only real git was the fixture (10 left the real-git
+  tier): `concurrent_dispatches_never_share_a_pool`,
+  `two_live_workers_get_different_pool_checkouts`,
+  `a_missing_held_pool_still_reserves_its_index`,
+  `remote_agent_workers_use_host_slots_not_local`,
+  `remote_agent_worker_is_not_the_waiting_local_worker`,
+  `a_detached_lead_hands_back_an_unlaunched_agent_worker`,
+  `team_status_hides_host_offline_for_finished_workers`,
+  `the_trash_sweep_removes_renamed_checkouts`,
+  `a_stopped_worker_on_an_open_step_keeps_its_pool`,
+  `a_stopped_worker_on_a_done_step_releases_its_pool`,
+  `worktree_claim_hands_the_waiting_agent_worker_its_pool`,
+  `merge_detaches_the_live_session_before_worktree_cleanup`.
+- `a_merged_workers_pool_is_reused_by_the_next_dispatch` (new
+  `TestGit::write_exclude` for `info/exclude`), the three vendor-pricing tests.
+- `a_merged_workers_screenshot_still_opens`,
+  `deleting_a_worker_removes_its_screenshot_archive`: the screenshot clean lists
+  tracked screenshots through `Git::run` instead of spawning `git ls-files`
+  (`keep_worker_screenshots` takes the team's git).
+- The deletion family, unlocked by `FakeGit::run` answering
+  `worktree list --porcelain -z` from its registry (covered by
+  `contract_worktrees`): `deleting_a_failed_worker_discards_and_frees_its_pool`,
+  `leftover_removal_never_leaves_the_worker_folder`,
+  `a_deleted_checkout_is_renamed_to_trash_and_deregistered`,
+  `deleting_a_target_stops_its_audit`,
+  `a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it`,
+  `a_pool_held_by_another_record_is_blocked_in_preview_and_deletion`, both
+  detached-pool tests, `cleaned_branch_can_be_reviewed_but_not_merged`,
+  `deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes_its_branch`,
+  `deleting_unmerged_worker_work_requires_confirmation`.
+- Merge tests that only used `run_git` for setup:
+  `merge_closes_a_live_session_before_finishing_its_checkout`,
+  `merge_deletes_the_merged_branch_and_keeps_the_work`,
+  `a_merge_conflict_halts_with_the_conflicted_files_named`.
+
+### Split (every assertion kept)
+
+- `detached_failed_worker_pools_can_be_deleted_clean_or_dirty_and_reused` →
+  `a_detached_failed_worker_pool_can_be_deleted_clean_and_reused` and
+  `…_dirty_and_reused` (both on the fake now).
+- `dispatch_uses_every_ladder_tier_and_refuses_legacy_ids` →
+  `dispatch_uses_the_trivial_ladder_tier`, `…_routine_ladder_tier`,
+  `dispatch_folds_the_empty_medium_tier_onto_routine`,
+  `dispatch_uses_the_high_ladder_tier`,
+  `dispatch_refuses_legacy_tier_ids_and_escalate_as_a_first_pick`.
+- `vendor_default_pricing_prices_configured_models_without_explicit_rows` →
+  `vendor_default_pricing_prices_a_configured_model_without_explicit_rows`,
+  `vendor_default_pricing_resolves_a_tagged_model_after_stripping_the_tag`,
+  `a_model_without_any_pricing_is_unpriced_but_keeps_its_tokens`.
+
+### Shortened waits
+
+- `a_slow_dirty_read_is_not_paid_twice_before_the_notice`: a 2 s read in a 3.5 s
+  window (was 10 s in 15 s; the same once-fits / twice-does-not ratio).
+- `lead_ignores_the_per_state_models_across_a_state_change` (8.4 s → 2.1 s
+  isolated): it dropped its own handle on the lead loop before shutdown, which
+  had made `Engine::shutdown` wait out its whole loop-release grace.
+
+### Real-git tier (`#[ignore = "real-git tier: …"]`, assertions intact, a
+`// Real-git tier: <reason>` line above each)
+
+- Real processes — Mnemo's check run spawns its commands (PowerShell on Windows)
+  and hashes trees with `git_ops::content_tree`: `team_run_checks_records_every_command_on_the_tip`,
+  `a_clean_review_starts_the_missing_checks`,
+  `team_run_checks_without_a_worker_runs_in_the_lead_checkout`,
+  `team_run_checks_does_not_count_a_command_that_changes_files`,
+  `mnemo_check_run_refuses_a_configured_core_operation`,
+  `the_lead_check_run_reports_a_moved_tip`, `two_check_runs_run_one_after_the_other`,
+  `a_queued_worker_still_refuses_merge`, `a_panicking_run_frees_the_queue`,
+  `a_check_run_leaves_a_heavy_slot_for_workers`; on the fake but still over the
+  budget from the command spawns: `team_run_checks_discards_results_when_the_tip_moves`,
+  `queued_runs_start_in_arrival_order`, and the path-filter runs
+  `a_worker_with_one_code_file_runs_every_check`,
+  `a_frontend_only_change_skips_the_cargo_commands`,
+  `a_rust_only_change_skips_the_npm_commands`, `an_unknown_file_runs_every_command`,
+  `a_command_without_paths_always_runs`, `a_lead_run_ignores_paths`,
+  `a_malformed_paths_table_runs_everything_and_says_so`, `an_empty_diff_runs_the_checks`;
+  `check_run.rs`' own runs: `a_check_command_that_changes_head_fails_the_run`,
+  `a_test_that_passes_on_rerun_records_a_flake_and_a_backlog_item`,
+  `a_test_that_fails_again_fails_the_check`, `a_compile_error_is_not_rerun`,
+  `a_doctest_plus_unit_failure_is_not_rerun`, `a_command_without_no_fail_fast_is_not_rerun`,
+  `a_lead_check_reports_its_snapshot_even_when_the_branch_moves`,
+  `a_lead_check_runs_in_the_snapshot_not_the_lead_checkout`,
+  `a_lead_check_reports_a_snapshot_it_cannot_prepare`.
+- `phase3::content_tree` comparisons (worker-check fixture):
+  `a_worker_run_check_on_the_committed_tree_is_recorded`,
+  `a_check_run_before_a_later_edit_is_not_recorded`,
+  `a_failed_foreign_or_unmeasured_run_is_not_recorded`,
+  `a_lead_check_with_the_same_name_still_replaces_it`; the worker's shell /
+  run_checks tools: `a_real_shell_check_run_records_a_check_at_turn_end`,
+  `a_real_run_checks_run_records_every_passing_check_at_turn_end`.
+- Proof runs (a real regression command): `a_proof_run_that_fails_its_check_leaves_the_finding_open`,
+  `red_outcome_records_a_passed_check_and_notice`.
+- The remote rig (a real hub and node; the node's repository work is real git):
+  `remote_check_run_records_at_node_tip`,
+  `a_remote_worker_run_does_not_wait_for_the_local_lock`,
+  `review_reports_the_dirty_remote_refusal`,
+  `remote_check_run_marks_the_host_failed_on_a_missing_command`,
+  `watch_over_link_uses_extension`, `merge_refuses_dirty_remote_worker`.
+- The worker's git tool runs the git binary:
+  `a_dirty_finished_mnemo_worker_is_sent_back_once`,
+  `executor_advertises_and_executes_coding_tools`.
+- `git mv` renames and `checkout --` in a real status:
+  `the_lead_clean_check_ignores_plans_but_the_worker_check_does_not`.
+- A stale `.git/MERGE_HEAD` on disk: `restart_reconstructs_a_completed_merge_from_git_evidence`.
+- Log and unified diff through the run passthrough:
+  `audit_workers_are_read_only_and_unanchored_from_implementer_claims`.
+
+### Found on the way
+
+- A `Parked` event that lands after the lead already reviewed a worker demoted it
+  to `NeedsYou` (`team/pump.rs`). On the fake the review races ahead of the park,
+  which failed `lead_merges_from_inside_its_own_turn` 1–2 times in 3 runs of
+  `mnemo2::runtime::`. The park now leaves InReview, Merging, Conflict and
+  Cancelled alone; 3 of 3 runs then passed.
+
+### Open
+
+- The check-run family returns to the fast tier only if Mnemo's check run takes
+  its tree probe and HEAD guard through the git seam (`RunChecksTool` →
+  `run_all`/`check_tool`, including the `merge_train.rs` call) and the commands
+  stop needing a PowerShell process per command — a product change not made here.
+
 ## Static slow patterns (candidates until the JUnit ranking lands)
 
 Rough scan of all non-vendor Rust (`#[cfg(test)]` blocks and `tests/` files): 34

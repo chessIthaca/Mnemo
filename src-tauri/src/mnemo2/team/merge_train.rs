@@ -27,10 +27,10 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
+use mnemo::project::git_seam::Git;
 use tokio::sync::oneshot;
 
 use crate::mnemo2::phase3;
@@ -212,29 +212,15 @@ impl Drop for SeatHandle {
     }
 }
 
-/// Run git in the train checkout with the train's fixed author and committer.
-async fn train_git(checkout: &Path, args: &[&str]) -> Result<Output, String> {
-    phase3::git_with_env(
-        checkout,
-        args,
-        &[
-            ("GIT_AUTHOR_NAME", TRAIN_NAME),
-            ("GIT_AUTHOR_EMAIL", TRAIN_EMAIL),
-            ("GIT_COMMITTER_NAME", TRAIN_NAME),
-            ("GIT_COMMITTER_EMAIL", TRAIN_EMAIL),
-        ],
-    )
-    .await
-}
-
-/// [`train_git`], failing on a non-zero exit.
-async fn train_git_ok(checkout: &Path, args: &[&str]) -> Result<(), String> {
-    let output = train_git(checkout, args).await?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(phase3::git_error(args, &output))
-    }
+/// The `-c` options that give the train's merge commits a fixed author and
+/// committer, so no git identity is needed.
+fn train_identity() -> [String; 4] {
+    [
+        "-c".to_string(),
+        format!("user.name={TRAIN_NAME}"),
+        "-c".to_string(),
+        format!("user.email={TRAIN_EMAIL}"),
+    ]
 }
 
 /// Put the reused detached checkout `<workspace>/.worktrees/<dir>` on `tip`:
@@ -249,16 +235,17 @@ async fn train_git_ok(checkout: &Path, args: &[&str]) -> Result<(), String> {
 /// the folder is re-created with `worktree add --detach`, and its `target/` is
 /// moved aside and back so the build cache survives.
 pub(super) async fn prepare_checkout(
+    git: &dyn Git,
     workspace_root: &Path,
     dir: &str,
     tip: &str,
 ) -> Result<PathBuf, String> {
     let checkout = workspace_root.join(".worktrees").join(dir);
-    match reuse_checkout(workspace_root, &checkout, tip).await {
+    match reuse_checkout(git, workspace_root, &checkout, tip).await {
         Ok(()) => Ok(checkout),
         Err(error) => {
             eprintln!("team: repairing the {dir} checkout: {error}");
-            repair_checkout(workspace_root, dir, &checkout, tip)
+            repair_checkout(git, workspace_root, dir, &checkout, tip)
                 .await
                 .map_err(|repair| format!("{error}; the repair failed too: {repair}"))?;
             Ok(checkout)
@@ -267,19 +254,30 @@ pub(super) async fn prepare_checkout(
 }
 
 /// Create the checkout, or put the existing one on `tip`.
-async fn reuse_checkout(workspace_root: &Path, checkout: &Path, tip: &str) -> Result<(), String> {
+async fn reuse_checkout(
+    git: &dyn Git,
+    workspace_root: &Path,
+    checkout: &Path,
+    tip: &str,
+) -> Result<(), String> {
     if checkout.join(".git").exists() {
-        train_git_ok(checkout, &["checkout", "--detach", "--force", tip]).await?;
-        train_git_ok(checkout, &["clean", "-fdx", "-e", "target/"]).await
+        phase3::run_ok(git, checkout, &["checkout", "--detach", "--force", tip]).await?;
+        // `run`, not `Git::clean`: that one passes `-ff`, which would also
+        // delete nested repositories the checks created.
+        phase3::run_ok(git, checkout, &["clean", "-fdx", "-e", "target/"]).await
     } else {
-        add_checkout(workspace_root, checkout, tip).await
+        add_checkout(git, workspace_root, checkout, tip).await
     }
 }
 
 /// `git worktree add --detach <checkout> <tip>` from the workspace.
-async fn add_checkout(workspace_root: &Path, checkout: &Path, tip: &str) -> Result<(), String> {
-    let path = checkout.to_string_lossy().into_owned();
-    train_git_ok(workspace_root, &["worktree", "add", "--detach", &path, tip]).await
+async fn add_checkout(
+    git: &dyn Git,
+    workspace_root: &Path,
+    checkout: &Path,
+    tip: &str,
+) -> Result<(), String> {
+    Ok(git.worktree_add(workspace_root, checkout, None, tip).await?)
 }
 
 /// Where the `dir` checkout's `target/` waits while the checkout is re-created.
@@ -289,6 +287,7 @@ fn parked_target(workspace_root: &Path, dir: &str) -> PathBuf {
 
 /// Re-create the `dir` checkout once, keeping its `target/`.
 async fn repair_checkout(
+    git: &dyn Git,
     workspace_root: &Path,
     dir: &str,
     checkout: &Path,
@@ -309,8 +308,8 @@ async fn repair_checkout(
             .map_err(|error| format!("cannot remove {}: {error}", checkout.display()))?;
     }
     // With the folder gone, its registration is stale and the prune drops it.
-    train_git_ok(workspace_root, &["worktree", "prune"]).await?;
-    add_checkout(workspace_root, checkout, tip).await?;
+    git.worktree_prune(workspace_root).await?;
+    add_checkout(git, workspace_root, checkout, tip).await?;
     if parked.is_dir() && !target.exists() {
         std::fs::rename(&parked, &target)
             .map_err(|error| format!("cannot move {} back: {error}", target.display()))?;
@@ -320,17 +319,21 @@ async fn repair_checkout(
 
 /// Merge `tip` into the train checkout. A merge that fails is aborted; the
 /// error is the reason the worker leaves the train.
-async fn merge_into(checkout: &Path, tip: &str) -> Result<(), String> {
-    let output = train_git(checkout, &["merge", "--no-ff", "--no-edit", tip])
+async fn merge_into(git: &dyn Git, checkout: &Path, tip: &str) -> Result<(), String> {
+    let identity = train_identity();
+    let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
+    args.extend(["merge", "--no-ff", "--no-edit", tip]);
+    let output = git
+        .run(checkout, &args)
         .await
         .map_err(|error| format!("could not be merged into it: {error}"))?;
     if output.status.success() {
         return Ok(());
     }
-    if train_git_ok(checkout, &["merge", "--abort"]).await.is_err() {
+    if git.merge_abort(checkout).await.is_err() {
         // No merge in progress to abort, or a broken one: put the tree back on
         // the train's last commit either way.
-        let _ = train_git(checkout, &["reset", "--hard", "-q", "HEAD"]).await;
+        let _ = git.reset_hard(checkout, None).await;
     }
     let text = format!(
         "{}{}",
@@ -389,7 +392,7 @@ impl CheckCtx {
     /// change, or `[paths]` matching nothing): such a run never waits in line.
     async fn skips_everything(&self, tip: &str, commands: &[String]) -> bool {
         let paths = load_check_paths(&self.workspace_root);
-        let changes = worker_changes(&self.workspace_root, tip).await;
+        let changes = worker_changes(&*self.git, &self.workspace_root, tip).await;
         skip_reasons(commands, &paths, changes.as_deref())
             .iter()
             .all(Option::is_some)
@@ -422,8 +425,8 @@ impl CheckCtx {
             self.run_singles(queue, ticket, &mut watch).await;
             return;
         }
-        let prepared = match phase3::tip(&self.workspace_root).await {
-            Ok(lead_tip) => prepare_checkout(&self.workspace_root, TRAIN_DIR, &lead_tip)
+        let prepared = match phase3::tip(&*self.git, &self.workspace_root).await {
+            Ok(lead_tip) => prepare_checkout(&*self.git, &self.workspace_root, TRAIN_DIR, &lead_tip)
                 .await
                 .map(|checkout| (lead_tip, checkout)),
             Err(error) => Err(error),
@@ -452,7 +455,7 @@ impl CheckCtx {
                 self.leave_line(seat, &reason);
                 continue;
             }
-            match merge_into(&checkout, &seat.tip).await {
+            match merge_into(&*self.git, &checkout, &seat.tip).await {
                 Ok(()) => {
                     train.members.push((seat.worker_id.clone(), seat.tip.clone()));
                     seats.push((seat, true));
@@ -469,7 +472,7 @@ impl CheckCtx {
             self.run_singles(alone, ticket, &mut watch).await;
             return;
         }
-        train.train_tip = match phase3::tip(&checkout).await {
+        train.train_tip = match phase3::tip(&*self.git, &checkout).await {
             Ok(tip) => tip,
             Err(error) => {
                 eprintln!("team: the merge train tip could not be read: {error}");
@@ -601,10 +604,10 @@ impl CheckCtx {
         if busy {
             return Some("it is busy".to_string());
         }
-        if phase3::require_clean(&seat.worktree, "worker").await.is_err() {
+        if phase3::require_clean(&*self.git, &seat.worktree, "worker").await.is_err() {
             return Some("its checkout has uncommitted changes".to_string());
         }
-        match phase3::tip(&seat.worktree).await {
+        match phase3::tip(&*self.git, &seat.worktree).await {
             Ok(now) if now == seat.tip => None,
             Ok(now) => Some(format!(
                 "its tip moved from {} to {}",
@@ -638,7 +641,7 @@ impl CheckCtx {
             ..
         } = seat;
         let header = format!("worker_id={worker_id}");
-        let now = phase3::tip(&worktree).await.unwrap_or_default();
+        let now = phase3::tip(&*self.git, &worktree).await.unwrap_or_default();
         let text = if now != tip {
             format!(
                 "{header}\nMerge train {} passed, but {worker_id}'s tip moved from {} to {} while it ran, so nothing was recorded. Run team_run_checks again.",

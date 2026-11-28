@@ -418,9 +418,9 @@ fn skipped_report(
 /// The files a worker diff at `tip` changes, against the merge-base of the lead
 /// HEAD and `tip` (the base the review lane uses). `None` on any git error:
 /// then nothing is skipped.
-pub(super) async fn worker_changes(root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
-    let base = phase3::git_value(root, &["merge-base", "HEAD", tip]).await.ok()?;
-    phase3::changed_paths(root, base.trim(), tip).await.ok()
+pub(super) async fn worker_changes(git: &dyn mnemo::project::git_seam::Git, root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
+    let base = git.merge_base(root, "HEAD", tip).await.ok()??;
+    phase3::changed_paths(git, root, &base, tip).await.ok()
 }
 
 /// Per command, why it is skipped for a worker whose diff is `changes`
@@ -1160,6 +1160,8 @@ pub(super) struct CheckCtx {
     pub(super) check_runs: CheckRuns,
     /// The remote-worker seam: the node check run and the host measurement.
     remote: Arc<RemoteWorkers>,
+    /// The team's git (plan 347f4f78).
+    pub(super) git: Arc<dyn mnemo::project::git_seam::Git>,
     /// Tests only: this run panics at its start.
     #[cfg(test)]
     pub(super) inject_panic: bool,
@@ -1261,7 +1263,7 @@ impl CheckCtx {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
         let notes = path_notes(&paths);
-        let changes = worker_changes(&self.workspace_root, &tip).await;
+        let changes = worker_changes(&*self.git, &self.workspace_root, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
         let mut outcomes = if reasons.iter().all(Option::is_some) {
             // Nothing runs, so the skip leaves the machine's line at once.
@@ -1293,7 +1295,7 @@ impl CheckCtx {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
                 let outcomes = &report.outcomes;
-                let now = phase3::tip(&worktree).await.unwrap_or_default();
+                let now = phase3::tip(&*self.git, &worktree).await.unwrap_or_default();
                 if now != tip {
                     format!(
                         "{header}\nMnemo ran the checks for {worker_id} but its tip moved from {} to {} while they ran, so nothing was recorded. Run team_run_checks again.",
@@ -1403,8 +1405,8 @@ impl CheckCtx {
         let record = record?;
         // The start of the run synced the shadow onto the node's tip; anything
         // else (a stale shadow) is not a diff the hub can read.
-        match phase3::tip(&record.worktree).await {
-            Ok(shadow) if shadow == tip => worker_changes(&self.workspace_root, tip).await,
+        match phase3::tip(&*self.git, &record.worktree).await {
+            Ok(shadow) if shadow == tip => worker_changes(&*self.git, &self.workspace_root, tip).await,
             _ => None,
         }
     }
@@ -1563,7 +1565,7 @@ impl CheckCtx {
     ) {
         let waited = ticket.wait(&self.config_dir).await;
         let snapshot =
-            super::merge_train::prepare_checkout(&self.workspace_root, LEAD_SNAPSHOT_DIR, &tip)
+            super::merge_train::prepare_checkout(&*self.git, &self.workspace_root, LEAD_SNAPSHOT_DIR, &tip)
                 .await;
         let text = match snapshot {
             Err(error) => format!(
@@ -1576,7 +1578,7 @@ impl CheckCtx {
                     short(&tip)
                 ),
                 Ok(mut report) => {
-                    let now = phase3::tip(&self.workspace_root).await.unwrap_or_default();
+                    let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
                     if now != tip {
                         report.notes.push(format!(
                             "The result is for {}: the lead branch has since moved to {}.",
@@ -1614,6 +1616,7 @@ impl TeamRuntime {
             live: self.live.clone(),
             check_runs: self.check_runs.clone(),
             remote: self.remote.clone(),
+            git: self.git.clone(),
             #[cfg(test)]
             inject_panic: self
                 .check_runs
@@ -1626,15 +1629,38 @@ impl TeamRuntime {
     /// lead checkout when it is `None`. It returns at once; the run's notice
     /// follows. Boxed because the lead tool dispatcher awaits it and its
     /// future must stay small.
+    ///
+    /// A worker reviewed at its current tip with no open finding takes a seat
+    /// a merge train may fill, like a missing-check run; any other worker
+    /// runs alone, and a lead run never trains.
     pub(super) fn run_checks_tool<'a>(
         &'a self,
         worker_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            self.start_checks(worker_id, false)
+            let train = match worker_id {
+                Some(worker_id) => self.reviewed_at_tip(worker_id).await,
+                None => false,
+            };
+            self.start_checks(worker_id, train)
                 .await
                 .map(|(answer, _ahead)| answer)
         })
+    }
+
+    /// Whether `worker_id` is reviewed at its current tip with no open
+    /// finding: the review state a merge train requires of its members.
+    async fn reviewed_at_tip(&self, worker_id: &str) -> bool {
+        let Ok(worker) = self.worker(worker_id).await else {
+            return false;
+        };
+        if worker.findings.iter().any(|finding| finding.status == "open") {
+            return false;
+        }
+        let Some(reviewed) = worker.review.as_ref().map(|review| review.tip.clone()) else {
+            return false;
+        };
+        self.worker_tip(&worker).await.is_ok_and(|tip| tip == reviewed)
     }
 
     /// Start the run and answer with the tool's text and the number of local
@@ -1644,7 +1670,8 @@ impl TeamRuntime {
     /// its run waits.
     ///
     /// `train` marks a worker's run for its missing checks
-    /// ([`TeamRuntime::start_missing_checks`]): a local one takes a seat that a
+    /// ([`TeamRuntime::start_missing_checks`]) or an explicit run of a reviewed
+    /// worker ([`TeamRuntime::run_checks_tool`]): a local one takes a seat that a
     /// merge train may fill ([`super::merge_train`]); remote runs never do.
     fn start_checks<'a>(
         &'a self,
@@ -1660,8 +1687,8 @@ impl TeamRuntime {
                 let Some(guard) = self.check_runs.claim(LEAD_KEY) else {
                     return Err("Mnemo is already running the checks on the lead branch; wait for its notice.".to_string());
                 };
-                let tip = phase3::tip(&self.workspace_root).await?;
-                let branch = current_branch(&self.workspace_root)
+                let tip = phase3::tip(&*self.git, &self.workspace_root).await?;
+                let branch = current_branch(&*self.git, &self.workspace_root).await
                     .map_err(|error| format!("cannot read the lead branch: {error}"))?;
                 let ctx = self.check_ctx();
                 let started = format!("{branch} at {}", short(&tip));
@@ -1747,7 +1774,7 @@ impl TeamRuntime {
                     0,
                 ));
             }
-            if phase3::require_clean(&worker.worktree, "worker").await.is_err() {
+            if phase3::require_clean(&*self.git, &worker.worktree, "worker").await.is_err() {
                 return Err(dirty_error(worker_id));
             }
             let tip = self.worker_tip(&worker).await?;
@@ -1873,7 +1900,9 @@ mod tests {
     /// enclosing repository did on 2026-11-28) fails the whole run with the
     /// HEAD error, records no outcome, skips the later commands, and leaves the
     /// checkout back where it was.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_check_command_that_changes_head_fails_the_run() {
         let parent = flake_target_dir();
         let make = || tempfile::tempdir_in(&parent).expect("fixture folder");
@@ -1919,53 +1948,57 @@ mod tests {
     /// ever all-passed, so the notice never says to merge.
     #[test]
     fn cut_off_and_missing_results_never_say_merge() {
-        let dir = tempfile::tempdir().expect("checkout");
-        let commands: Vec<String> = ["git --version", "git status", "git log"]
-            .iter()
-            .map(|command| command.to_string())
-            .collect();
-        // The text carries the first command's block only; the data carries
-        // the first two commands; the third has no entry at all.
-        let result = ToolResult {
-            success: true,
-            output: "PASS git --version (exit 0, 0.1s)\n\n1 passed, 0 failed".to_string(),
-            data: Some(json!({"checks": [
-                entry("git --version", dir.path()),
-                entry("git status", dir.path()),
-            ]})),
-        };
-        let report = build_report(dir.path(), &commands, &json!({}), &result).expect("a report");
-        assert_eq!(report.outcomes.len(), 2, "{:?}", report.outcomes);
-        assert!(report.outcomes[0].passed);
-        let cut = &report.outcomes[1];
-        assert_eq!(cut.command, "git status");
-        assert_eq!(cut.detail(), "run by Mnemo: exit 0; its output was cut off");
-        assert_eq!(report.missing, vec!["git log".to_string()]);
-        assert!(!report.all_passed(), "a missing command is never a pass");
-        let notice = CheckCtx::notice_text(None, "subject", &report, "NEXT");
-        assert!(
-            notice.contains("NO RESULT git log (the tool returned no entry)"),
-            "{notice}"
-        );
-        // All three entries present and counted: only then does it pass.
-        let complete = RunReport {
-            outcomes: report.outcomes.clone(),
-            missing: Vec::new(),
-            notes: Vec::new(),
-        };
-        assert!(complete.all_passed());
-        let empty = RunReport {
-            outcomes: Vec::new(),
-            missing: Vec::new(),
-            notes: Vec::new(),
-        };
-        assert!(!empty.all_passed(), "an empty list is never a pass");
+        crate::mnemo2::test_budget::within_budget_sync("cut_off_and_missing_results_never_say_merge", move || {
+            let dir = tempfile::tempdir().expect("checkout");
+            let commands: Vec<String> = ["git --version", "git status", "git log"]
+                .iter()
+                .map(|command| command.to_string())
+                .collect();
+            // The text carries the first command's block only; the data carries
+            // the first two commands; the third has no entry at all.
+            let result = ToolResult {
+                success: true,
+                output: "PASS git --version (exit 0, 0.1s)\n\n1 passed, 0 failed".to_string(),
+                data: Some(json!({"checks": [
+                    entry("git --version", dir.path()),
+                    entry("git status", dir.path()),
+                ]})),
+            };
+            let report = build_report(dir.path(), &commands, &json!({}), &result).expect("a report");
+            assert_eq!(report.outcomes.len(), 2, "{:?}", report.outcomes);
+            assert!(report.outcomes[0].passed);
+            let cut = &report.outcomes[1];
+            assert_eq!(cut.command, "git status");
+            assert_eq!(cut.detail(), "run by Mnemo: exit 0; its output was cut off");
+            assert_eq!(report.missing, vec!["git log".to_string()]);
+            assert!(!report.all_passed(), "a missing command is never a pass");
+            let notice = CheckCtx::notice_text(None, "subject", &report, "NEXT");
+            assert!(
+                notice.contains("NO RESULT git log (the tool returned no entry)"),
+                "{notice}"
+            );
+            // All three entries present and counted: only then does it pass.
+            let complete = RunReport {
+                outcomes: report.outcomes.clone(),
+                missing: Vec::new(),
+                notes: Vec::new(),
+            };
+            assert!(complete.all_passed());
+            let empty = RunReport {
+                outcomes: Vec::new(),
+                missing: Vec::new(),
+                notes: Vec::new(),
+            };
+            assert!(!empty.all_passed(), "an empty list is never a pass");
+        });
     }
 
     /// A remote worker's checks run on its node, are recorded at the NODE's tip,
     /// and leave the hub shadow on that same tip — the checkout review, diff and
     /// merge read.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_check_run_records_at_node_tip() {
         let rig = remote_testkit::Rig::start().await;
         let (record, remote, tip) = rig.worker_on_node("abcd1234", true).await;
@@ -2021,13 +2054,13 @@ mod tests {
 
         let shadow = record.worktree.clone();
         assert_eq!(
-            phase3::tip(&shadow).await.expect("the shadow tip"),
+            phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("the shadow tip"),
             tip,
             "the hub shadow holds the tip the checks measured"
         );
         let node_checkout = std::path::PathBuf::from(&remote.path);
         assert_eq!(
-            super::super::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
                 .await
                 .expect("the node tip"),
             tip,
@@ -2037,7 +2070,9 @@ mod tests {
 
     /// A remote worker's checks cost its node's CPU, so its run never waits in
     /// this machine's line of check runs, even while a local run holds it.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_remote_worker_run_does_not_wait_for_the_local_lock() {
         let rig = remote_testkit::Rig::start().await;
         let (record, _remote, _tip) = rig.worker_on_node("abcd1235", true).await;
@@ -2085,27 +2120,31 @@ mod tests {
     /// right after the worker header.
     #[test]
     fn the_wait_note_follows_the_header() {
-        let text = "worker_id=w1\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed.".to_string();
-        assert_eq!(
-            with_wait_note(text.clone(), Some("worker_id=w1"), Duration::from_secs(1)),
-            text
-        );
-        assert_eq!(
-            with_wait_note(text, Some("worker_id=w1"), Duration::from_secs(80)),
-            "worker_id=w1\nMnemo waited 1m20s for the machine's check run.\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed."
-        );
-        assert_eq!(
-            with_wait_note("lead text".to_string(), None, Duration::from_secs(5)),
-            "Mnemo waited 5s for the machine's check run.\nlead text"
-        );
-        assert_eq!(check_run_heavy_slots(1), 1);
-        assert_eq!(check_run_heavy_slots(2), 1);
-        assert_eq!(check_run_heavy_slots(4), 3);
+        crate::mnemo2::test_budget::within_budget_sync("the_wait_note_follows_the_header", move || {
+            let text = "worker_id=w1\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed.".to_string();
+            assert_eq!(
+                with_wait_note(text.clone(), Some("worker_id=w1"), Duration::from_secs(1)),
+                text
+            );
+            assert_eq!(
+                with_wait_note(text, Some("worker_id=w1"), Duration::from_secs(80)),
+                "worker_id=w1\nMnemo waited 1m20s for the machine's check run.\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed."
+            );
+            assert_eq!(
+                with_wait_note("lead text".to_string(), None, Duration::from_secs(5)),
+                "Mnemo waited 5s for the machine's check run.\nlead text"
+            );
+            assert_eq!(check_run_heavy_slots(1), 1);
+            assert_eq!(check_run_heavy_slots(2), 1);
+            assert_eq!(check_run_heavy_slots(4), 3);
+        });
     }
 
     /// A remote worker whose node checkout is dirty: the review result carries
     /// the refusal (naming host and files), not a silent skip.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn review_reports_the_dirty_remote_refusal() {
         let rig = remote_testkit::Rig::start().await;
         let (mut record, remote, tip) = rig.worker_on_node("abcd1234", true).await;
@@ -2144,7 +2183,9 @@ mod tests {
 
     /// A remote check run of a command the host lacks marks the host Failed,
     /// with a reason that names the missing tool.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_check_run_marks_the_host_failed_on_a_missing_command() {
         let rig = remote_testkit::Rig::start().await;
         let (record, _remote, _tip) = rig.worker_on_node("abcd1234", true).await;
@@ -2294,7 +2335,9 @@ mod tests {
     /// A test that fails on the first run and passes on the rerun is recorded as
     /// a pass that says so, in the detail and the notice, and leaves one backlog
     /// item (not a second one on a later flake of the same test).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_test_that_passes_on_rerun_records_a_flake_and_a_backlog_item() {
         let rig = FlakeRig::new(FLAKY_LIB);
         let mut report = rig.first_run().await;
@@ -2343,7 +2386,9 @@ mod tests {
 
     /// A test that fails again on the rerun keeps the check failed, records no
     /// backlog item, and still shows the rerun's output.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_test_that_fails_again_fails_the_check() {
         let rig =
             FlakeRig::new("#[test]\nfn always_fails() {\n    panic!(\"still broken\");\n}\n");
@@ -2363,7 +2408,9 @@ mod tests {
     }
 
     /// A build error names no test: the command is not rerun and stays failed.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_compile_error_is_not_rerun() {
         let rig = FlakeRig::new("#[test]\nfn broken() {\n    let x: u32 = \"text\";\n}\n");
         let mut report = rig.first_run().await;
@@ -2383,7 +2430,9 @@ mod tests {
     /// A unit test and a doctest both fail: the doctest's name has whitespace and
     /// is not parsed, so a rerun of the unit test alone could not vouch for the
     /// check. The failed counts (2) do not match the parsed names (1): no rerun.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_doctest_plus_unit_failure_is_not_rerun() {
         let rig = FlakeRig::new(
             "/// ```\n/// panic!(\"doctest\");\n/// ```\npub fn documented() {}\n\n#[test]\nfn unit_fails() {\n    panic!(\"unit\");\n}\n",
@@ -2401,7 +2450,9 @@ mod tests {
 
     /// Without `--no-fail-fast` cargo stops at the first failing binary, so a
     /// passing filtered rerun could hide tests that never ran: not rerun.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_command_without_no_fail_fast_is_not_rerun() {
         let rig = FlakeRig::new(FLAKY_LIB);
         let mut report = rig.first_run_of(&rig.command_with("")).await;
@@ -2418,48 +2469,52 @@ mod tests {
     /// match the names, and the rerun must have run exactly those tests.
     #[test]
     fn rerun_names_counts_and_scope_are_checked() {
-        for name in ["a", "_a1", "module::a_test", "a::b::c"] {
-            assert!(is_valid_test_name(name), "{name}");
-        }
-        for name in ["", "1a", "a::", "::a", "a b", "a;b", "a&&b", "a$(x)", "a-b", "a::b c", "a|b", "a\"b"] {
-            assert!(!is_valid_test_name(name), "{name}");
-        }
-        assert!(is_rerunnable_command("cargo test --workspace --no-fail-fast"));
-        assert!(!is_rerunnable_command("cargo test --workspace"));
-        assert!(!is_rerunnable_command("cargo clippy --no-fail-fast"));
+        crate::mnemo2::test_budget::within_budget_sync("rerun_names_counts_and_scope_are_checked", move || {
+            for name in ["a", "_a1", "module::a_test", "a::b::c"] {
+                assert!(is_valid_test_name(name), "{name}");
+            }
+            for name in ["", "1a", "a::", "::a", "a b", "a;b", "a&&b", "a$(x)", "a-b", "a::b c", "a|b", "a\"b"] {
+                assert!(!is_valid_test_name(name), "{name}");
+            }
+            assert!(is_rerunnable_command("cargo test --workspace --no-fail-fast"));
+            assert!(!is_rerunnable_command("cargo test --workspace"));
+            assert!(!is_rerunnable_command("cargo clippy --no-fail-fast"));
 
-        let result = "test result: FAILED. 3 passed; 1 failed; 0 ignored\ntest result: FAILED. 0 passed; 2 failed; 0 ignored";
-        assert_eq!(failed_count_sum(result), Some(3));
-        assert_eq!(failed_count_sum("test a ... FAILED"), None);
+            let result = "test result: FAILED. 3 passed; 1 failed; 0 ignored\ntest result: FAILED. 0 passed; 2 failed; 0 ignored";
+            assert_eq!(failed_count_sum(result), Some(3));
+            assert_eq!(failed_count_sum("test a ... FAILED"), None);
 
-        let names = vec!["a".to_string(), "b::c".to_string()];
-        let good = json!({"ok": ["a", "b::c"], "passed": 2, "failed": 0});
-        assert!(rerun_ran_exactly(Some(&good), &names));
-        for bad in [
-            json!({"ok": ["a", "b::c"], "passed": 3, "failed": 0}),
-            json!({"ok": ["a"], "passed": 2, "failed": 0}),
-            json!({"ok": ["a", "x"], "passed": 2, "failed": 0}),
-            json!({"ok": ["a", "b::c"], "passed": 2, "failed": 1}),
-        ] {
-            assert!(!rerun_ran_exactly(Some(&bad), &names), "{bad}");
-        }
-        assert!(!rerun_ran_exactly(None, &names));
+            let names = vec!["a".to_string(), "b::c".to_string()];
+            let good = json!({"ok": ["a", "b::c"], "passed": 2, "failed": 0});
+            assert!(rerun_ran_exactly(Some(&good), &names));
+            for bad in [
+                json!({"ok": ["a", "b::c"], "passed": 3, "failed": 0}),
+                json!({"ok": ["a"], "passed": 2, "failed": 0}),
+                json!({"ok": ["a", "x"], "passed": 2, "failed": 0}),
+                json!({"ok": ["a", "b::c"], "passed": 2, "failed": 1}),
+            ] {
+                assert!(!rerun_ran_exactly(Some(&bad), &names), "{bad}");
+            }
+            assert!(!rerun_ran_exactly(None, &names));
+        });
     }
 
     /// The failing names come from the `test ... FAILED` lines and the
     /// `failures:` list, each once; only a `cargo test` command is rerun.
     #[test]
     fn failing_names_are_parsed_and_only_cargo_test_is_rerun() {
-        let text = "test a::one ... FAILED\ntest two ... ok\nfailures:\n    a::one\n    b::two\n\ntest result: FAILED. 1 passed";
-        assert_eq!(failing_test_names(text), vec!["a::one", "b::two"]);
-        assert!(is_cargo_test("cargo test --lib"));
-        assert!(is_cargo_test("cargo test"));
-        assert!(!is_cargo_test("cargo testing"));
-        assert!(!is_cargo_test("cargo clippy"));
-        assert!(is_build_or_harness_error("error[E0308]: mismatched types"));
-        assert!(!is_build_or_harness_error(
-            "error: test failed, to rerun pass `--lib`"
-        ));
+        crate::mnemo2::test_budget::within_budget_sync("failing_names_are_parsed_and_only_cargo_test_is_rerun", move || {
+            let text = "test a::one ... FAILED\ntest two ... ok\nfailures:\n    a::one\n    b::two\n\ntest result: FAILED. 1 passed";
+            assert_eq!(failing_test_names(text), vec!["a::one", "b::two"]);
+            assert!(is_cargo_test("cargo test --lib"));
+            assert!(is_cargo_test("cargo test"));
+            assert!(!is_cargo_test("cargo testing"));
+            assert!(!is_cargo_test("cargo clippy"));
+            assert!(is_build_or_harness_error("error[E0308]: mismatched types"));
+            assert!(!is_build_or_harness_error(
+                "error: test failed, to rerun pass `--lib`"
+            ));
+        });
     }
 
     /// A lead project under `target/` on branch `wt/mnemo`, its checks set to
@@ -2526,7 +2581,9 @@ mod tests {
     /// A merge moves the lead branch while the lead's run is under way: the run
     /// still reports its result for the snapshot tip and names where the branch
     /// moved, instead of discarding the run.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_lead_check_reports_its_snapshot_even_when_the_branch_moves() {
         let (_dirs, root, team) = lead_fixture(&["git rev-parse HEAD"]).await;
         let tip = git_in(&root, &["rev-parse", "HEAD"]);
@@ -2563,7 +2620,9 @@ mod tests {
     /// The commands run in the snapshot, never in the lead checkout: a file the
     /// check writes lands in the snapshot. A second run reuses the snapshot,
     /// moved onto the new tip.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_lead_check_runs_in_the_snapshot_not_the_lead_checkout() {
         let (_dirs, root, team) = lead_fixture(&["git init -q marker-repo"]).await;
         let tip = git_in(&root, &["rev-parse", "HEAD"]);
@@ -2589,7 +2648,9 @@ mod tests {
     }
 
     /// A snapshot that cannot be prepared is a clear error, and nothing runs.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_lead_check_reports_a_snapshot_it_cannot_prepare() {
         let (_dirs, root, team) = lead_fixture(&["git init -q marker-repo"]).await;
         // A plain file where the snapshot folder belongs: neither `worktree

@@ -22011,6 +22011,67 @@ async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
     team.shutdown().await;
 }
 
+/// Bug 471525a2: Claude Code refused agent A's launch after the claim had
+/// registered it, so A never ran and wrote no transcript. The relaunch B
+/// gets the pool, not a worktree of Claude Code's own.
+#[tokio::test]
+async fn a_relaunch_after_a_refused_launch_gets_the_pool() {
+    let (fixture, projects, _transcript) = agent_watch_fixture("claimAgain01").await;
+    let team = &fixture.team;
+    let pool = team.worker("claimAgain01").await.expect("worker").worktree;
+    let claimed = team
+        .claim_agent_checkout("agent-a1b2c3", None)
+        .await
+        .expect("A's claim");
+    assert_eq!(claimed, Some((pool.clone(), "claimAgain01".to_string())));
+    // A's transcript never appears.
+    let again = team
+        .claim_agent_checkout("agent-bbbb02", None)
+        .await
+        .expect("B's claim");
+    assert_eq!(again, Some((pool.clone(), "claimAgain01".to_string())));
+    let worker = team.worker("claimAgain01").await.expect("worker");
+    assert_eq!(worker.claude_agent_id.as_deref(), Some("bbbb02"));
+    // B's transcript exists but holds no line: B never ran either, so C
+    // gets the pool too.
+    let b_transcript = std::fs::canonicalize(projects.path())
+        .expect("canonical projects folder")
+        .join("D--proj")
+        .join("session1")
+        .join("subagents")
+        .join("agent-bbbb02.jsonl");
+    write_agent_transcript(&b_transcript, "\n");
+    let third = team
+        .claim_agent_checkout("agent-cccc03", None)
+        .await
+        .expect("C's claim");
+    assert_eq!(third, Some((pool, "claimAgain01".to_string())));
+    let worker = team.worker("claimAgain01").await.expect("worker");
+    assert_eq!(worker.claude_agent_id.as_deref(), Some("cccc03"));
+    team.shutdown().await;
+}
+
+/// An agent that has written its transcript keeps its pool: a second
+/// launch falls back, so two agents never share one.
+#[tokio::test]
+async fn a_second_launch_while_the_agent_runs_falls_back() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("claimAgain02").await;
+    let team = &fixture.team;
+    assert!(team
+        .claim_agent_checkout("agent-a1b2c3", None)
+        .await
+        .expect("A's claim")
+        .is_some());
+    write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+    assert_eq!(
+        team.claim_agent_checkout("agent-bbbb02", None).await.expect("B's claim"),
+        None
+    );
+    let worker = team.worker("claimAgain02").await.expect("worker");
+    assert_eq!(worker.claude_agent_id.as_deref(), Some("a1b2c3"));
+    team.shutdown().await;
+}
+
 #[tokio::test]
 async fn worktree_claim_without_a_waiting_worker_falls_back() {
     let fixture = agent_fixture(

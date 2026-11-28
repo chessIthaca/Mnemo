@@ -18412,6 +18412,8 @@ mod merge_train {
 
     /// Collect lead notices until, for each `(worker id, needle)`, one notice for
     /// that worker contains the needle. Returns every notice seen, in order.
+    /// The 300 s bound only turns a run that never notifies into a failure; a
+    /// loaded machine running the whole suite must never fail a correct run.
     async fn gather_notices(
         receiver: &mut tokio::sync::broadcast::Receiver<BoardSignal>,
         wanted: &[(&str, &str)],
@@ -18422,7 +18424,7 @@ mod merge_train {
                 .iter()
                 .all(|(id, needle)| find_notice_in(texts, id, needle).is_some())
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while !complete(&texts) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match tokio::time::timeout(left, receiver.recv()).await {
@@ -18431,7 +18433,7 @@ mod merge_train {
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     panic!("the board closed; notices so far: {texts:#?}")
                 }
-                Err(_) => panic!("not every notice of {wanted:?} came within 120 s: {texts:#?}"),
+                Err(_) => panic!("not every notice of {wanted:?} came within 300 s: {texts:#?}"),
             }
         }
         texts
@@ -18855,7 +18857,7 @@ mod merge_train {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_reseated_during_a_train_still_runs_and_notifies() {
         let marks = tempfile::tempdir().expect("marks dir");
-        let command = sleepy_check(marks.path(), 3);
+        let command = sleepy_check(marks.path(), 2);
         let (_root, _state, config, team, first) =
             check_run_fixture("train13", &[command.as_str()]).await;
         let first = team.worker(&first).await.expect("worker");

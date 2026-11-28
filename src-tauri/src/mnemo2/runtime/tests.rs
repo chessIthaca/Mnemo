@@ -1,4 +1,5 @@
 use super::*;
+use mnemo::project::git_seam::CliGit;
 
 macro_rules! tiers_dto {
     (simple: $simple:expr, average: $average:expr, difficult: $difficult:expr $(,)?) => {{
@@ -4031,6 +4032,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     std::fs::write(root.path().join("lead-note.txt"), "keep lead work\n").expect("lead work");
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         "wt/lead".into(),
@@ -4041,6 +4043,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
         .await
         .expect("base tip");
     mnemo::app::worktrees::rollback_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         base_tip.clone(),
@@ -4055,6 +4058,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     );
 
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         "wt/lead".into(),
@@ -4065,6 +4069,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     run_git(&checkout, &["add", "feature.txt"]);
     run_git(&checkout, &["commit", "-m", "useful worker commit"]);
     let preserved = mnemo::app::worktrees::rollback_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         base_tip.clone(),
@@ -4083,6 +4088,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     );
 
     let (dirty, _) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "dirty00002".into(),
         "wt/lead".into(),
@@ -4094,6 +4100,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
         .expect("dirty base");
     std::fs::write(dirty.join("untracked.txt"), "keep worker work\n").expect("dirty work");
     let preserved = mnemo::app::worktrees::rollback_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "dirty00002".into(),
         dirty_tip,
@@ -7514,6 +7521,7 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     write_config(config.path(), &["scripted-a"]);
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "sharedab0001".into(),
         "wt/lead".into(),

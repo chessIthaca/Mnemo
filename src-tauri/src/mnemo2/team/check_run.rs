@@ -1656,7 +1656,7 @@ impl TeamRuntime {
                     return Err("Mnemo is already running the checks on the lead branch; wait for its notice.".to_string());
                 };
                 let tip = phase3::tip(&self.workspace_root).await?;
-                let branch = current_branch(&self.workspace_root)
+                let branch = current_branch(&*self.git, &self.workspace_root).await
                     .map_err(|error| format!("cannot read the lead branch: {error}"))?;
                 let ctx = self.check_ctx();
                 let started = format!("{branch} at {}", short(&tip));

@@ -6,6 +6,7 @@
 //! the merge lock, the lead's branch and worktree cleanups with their retries,
 //! and the board notices a merge or a revert posts back to the plan.
 
+use mnemo::project::git_seam::Git;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -83,6 +84,7 @@ fn is_worktree_cleanup_error(error: &str) -> bool {
 }
 
 pub(super) async fn cleanup_agent_worktree(
+    git: &dyn Git,
     root: &Path,
     worker: &WorkerRecord,
     other_worktrees: &[PathBuf],
@@ -96,7 +98,7 @@ pub(super) async fn cleanup_agent_worktree(
                     // Keep the screenshots before the checkout goes back to the
                     // pool: the next dispatch's clean would otherwise wipe them.
                     keep_worker_screenshots(&worker.id, &canonical, state_dir).await;
-                    release_pool_checkout(root.to_path_buf(), canonical, worker.branch.clone())
+                    release_pool_checkout(git, root.to_path_buf(), canonical, worker.branch.clone())
                         .await
                 }
                 Some(CheckoutKind::Legacy(_)) => unreachable!("pool record changed kind"),
@@ -117,13 +119,13 @@ pub(super) async fn cleanup_agent_worktree(
     if !checkout_is_registered(root, &worktree).await? {
         return remove_leftover_checkout(root, worker).await;
     }
-    if current_branch(&worktree)? != agent_branch(&worker.id) {
+    if current_branch(git, &worktree).await? != agent_branch(&worker.id) {
         return Err("worker checkout is on an unexpected branch; checkout retained".to_string());
     }
     let mut last_error = String::new();
     for _ in 0..12 {
         phase3::require_clean(&worktree, "worker before worktree cleanup").await?;
-        match remove_agent_worktree(root.to_path_buf(), worker.id.clone()).await {
+        match remove_agent_worktree(git, root.to_path_buf(), worker.id.clone()).await {
             Ok(()) if !worktree.exists() => return Ok(()),
             Ok(()) => last_error = "Git deregistered the checkout but left its folder".to_string(),
             Err(_) if !worktree.exists() => return Ok(()),
@@ -355,7 +357,7 @@ impl TeamRuntime {
         if self.worker_is_busy(worker_id).await {
             return Err("the worker must be idle before merge".to_string());
         }
-        let target = current_branch(&self.workspace_root)
+        let target = current_branch(&*self.git, &self.workspace_root).await
             .map_err(|err| format!("could not resolve the lead branch: {err}"))?;
         if target == "main" {
             return Err("Mnemo2 never merges a worker directly into main".to_string());
@@ -369,6 +371,7 @@ impl TeamRuntime {
             // This must precede require_clean/tip: an unregistered folder can
             // otherwise make those probes walk up and operate on the lead.
             ensure_pool_checkout_registered(
+                &*self.git,
                 self.workspace_root.clone(),
                 worker.worktree.clone(),
             )
@@ -391,7 +394,7 @@ impl TeamRuntime {
         phase3::require_clean(&worker.worktree, "worker").await?;
         let tip = phase3::tip(&worker.worktree).await?;
         if pool {
-            let on_branch = current_branch(&worker.worktree)
+            let on_branch = current_branch(&*self.git, &worker.worktree).await
                 .is_ok_and(|branch| branch == worker.branch)
                 && phase3::git_value(
                     &worker.worktree,
@@ -538,6 +541,7 @@ impl TeamRuntime {
         );
         let other_worktrees = self.other_held_checkouts(&worker.id).await;
         match cleanup_agent_worktree(
+            &*self.git,
             &self.workspace_root,
             &worker,
             &other_worktrees,
@@ -649,6 +653,7 @@ impl TeamRuntime {
             );
             let other_worktrees = self.other_held_checkouts(&candidate.id).await;
             if cleanup_agent_worktree(
+                &*self.git,
                 &self.workspace_root,
                 &candidate,
                 &other_worktrees,
@@ -769,7 +774,7 @@ impl TeamRuntime {
         if merge.revert_commit.is_some() {
             return Err("this worker merge was already reverted".to_string());
         }
-        let target = current_branch(&self.workspace_root)?;
+        let target = current_branch(&*self.git, &self.workspace_root).await?;
         if target == "main" || target != merge.target {
             return Err("revert requires the original non-main lead branch".to_string());
         }

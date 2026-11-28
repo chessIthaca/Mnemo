@@ -265,7 +265,7 @@ impl TeamRuntime {
         tier: Option<String>,
         plan: Option<PlanRef>,
     ) -> Result<WorkerRecord, String> {
-        let base_ref = current_branch(&self.workspace_root).map_err(|err| {
+        let base_ref = current_branch(&*self.git, &self.workspace_root).await.map_err(|err| {
             format!(
                 "cannot dispatch a tracked worker: the selected project is not a usable Git checkout. Open the repository root (the folder containing .git), then retry. Git reported: {err}"
             )
@@ -287,6 +287,7 @@ impl TeamRuntime {
         self.release_idle_checkouts().await;
         let held = self.held_checkouts().await;
         let (worktree, branch) = provision_agent_checkout(
+            &*self.git,
             self.workspace_root.clone(),
             id.clone(),
             base_ref,
@@ -370,6 +371,7 @@ impl TeamRuntime {
         if let Err(err) = self.persist().await {
             self.records.lock().await.retain(|worker| worker.id != id);
             let rollback = rollback_agent_checkout(
+                &*self.git,
                 self.workspace_root.clone(),
                 id.clone(),
                 record.worktree.clone(),

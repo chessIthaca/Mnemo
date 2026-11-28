@@ -608,6 +608,7 @@ impl TeamRuntime {
             }
             let outcome = if discard {
                 mnemo::app::worktrees::discard_and_release_pool_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     checkout.clone(),
                     branch,
@@ -615,6 +616,7 @@ impl TeamRuntime {
                 .await
             } else {
                 mnemo::app::worktrees::release_pool_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     checkout.clone(),
                     branch,
@@ -663,6 +665,7 @@ impl TeamRuntime {
         let keep = self.persistence.slots.load(Ordering::SeqCst);
         let held = self.held_checkouts().await;
         match mnemo::app::worktrees::trim_pool_checkouts(
+            &*self.git,
             self.workspace_root.clone(),
             keep as u32,
             held,
@@ -736,6 +739,7 @@ impl TeamRuntime {
                 .map(|(_, checkout)| checkout.clone())
                 .collect();
             recover_worker(
+                &*options.git,
                 &options.workspace_root,
                 worker,
                 &other_worktrees,
@@ -1982,6 +1986,7 @@ impl TeamRuntime {
                 .collect()
         };
         let report = cleanup_workspace(
+            &*self.git,
             &self.workspace_root,
             &state_dir,
             &self.routing_log_path,

@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use mnemo::app::worktrees::{agent_branch, agent_short_id, current_branch, is_pool_checkout};
+use mnemo::project::git_seam::CliGit;
 use serde::Serialize;
 
 use crate::mnemo2::phase3::{git_value, tip};
@@ -581,7 +582,7 @@ pub async fn worker_diff(root: &Path, worker: &WorkerRecord) -> Result<DiffSnaps
         } else {
             Some(checkout_path(root, worker)?)
         };
-        let target = current_branch(root)?;
+        let target = current_branch(&CliGit, root).await?;
         let worker_tip = match &checkout {
             Some(checkout) => tip(checkout).await?,
             None => {

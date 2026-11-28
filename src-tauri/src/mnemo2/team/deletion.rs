@@ -6,6 +6,7 @@
 //! remove, the per-worker Git checks, the deletion itself, and the trash that
 //! holds a checkout Git would not let go yet.
 
+use mnemo::project::git_seam::Git;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -635,12 +636,13 @@ pub struct CleanupReport {
 /// and this check are serialized; the start-screen cleanup passes an empty
 /// list — no runtime is open, so no proof can be running in this instance.
 pub async fn cleanup_workspace(
+    git: &dyn Git,
     root: &Path,
     state_dir: &Path,
     routing_log_path: &Path,
     proving: &[String],
 ) -> Result<CleanupReport, String> {
-    current_branch(root)?;
+    current_branch(git, root).await?;
     let persistence = TeamPersistence::new(state_dir);
     let Some(mut ledger) = persistence.load()? else {
         return Ok(CleanupReport::default());
@@ -763,13 +765,14 @@ pub async fn cleanup_workspace(
                 }
                 let result = if pool {
                     release_pool_checkout(
+                        git,
                         root.to_path_buf(),
                         checkout.clone(),
                         branch.clone(),
                     )
                     .await
                 } else {
-                    remove_agent_worktree(root.to_path_buf(), id.clone()).await
+                    remove_agent_worktree(git, root.to_path_buf(), id.clone()).await
                 };
                 if let Err(error) = result {
                     removal_error = Some(error);
@@ -1243,6 +1246,7 @@ impl TeamRuntime {
                     return Ok(());
                 }
                 return discard_and_release_pool_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     canonical,
                     worker.branch.clone(),
@@ -1294,7 +1298,7 @@ impl TeamRuntime {
                 remove_leftover_checkout(&self.workspace_root, worker).await?;
                 break;
             }
-            match remove_agent_worktree(self.workspace_root.clone(), worker.id.clone()).await {
+            match remove_agent_worktree(&*self.git, self.workspace_root.clone(), worker.id.clone()).await {
                 Ok(()) if !checkout.exists() => break,
                 Ok(()) => {
                     last_error =

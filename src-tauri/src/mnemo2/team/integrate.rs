@@ -85,6 +85,7 @@ impl TeamRuntime {
             worker.branch
         );
         let commit = match merge_branch_into_checkout(
+            &*self.git,
             self.workspace_root.clone(),
             worker.worktree.clone(),
             branch.to_string(),

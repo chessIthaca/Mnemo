@@ -502,6 +502,7 @@ impl TeamRuntime {
         self.release_idle_checkouts().await;
         let held = self.held_checkouts().await;
         let (worktree, branch_created) = provision_agent_checkout(
+            &*self.git,
             self.workspace_root.clone(),
             reviewer_id.to_string(),
             target.branch.clone(),
@@ -514,6 +515,7 @@ impl TeamRuntime {
         // unchanged-checkout check at its end compares HEAD with that tip.
         if base_tip != tip {
             let rollback = rollback_agent_checkout(
+                &*self.git,
                 self.workspace_root.clone(),
                 reviewer_id.to_string(),
                 worktree.clone(),
@@ -776,6 +778,7 @@ impl TeamRuntime {
         if let Err(err) = self.persist().await {
             self.records.lock().await.retain(|worker| worker.id != id);
             let rollback = rollback_agent_checkout(
+                &*self.git,
                 self.workspace_root.clone(),
                 id.clone(),
                 record.worktree.clone(),
@@ -891,7 +894,7 @@ impl TeamRuntime {
             if self.live.lock().await.contains_key(audit_id) {
                 return;
             }
-            match release_pool_checkout(self.workspace_root.clone(), checkout.clone(), branch).await
+            match release_pool_checkout(&*self.git, self.workspace_root.clone(), checkout.clone(), branch).await
             {
                 Ok(()) => {
                     self.update_worker(audit_id, |worker| worker.worktree = PathBuf::new())

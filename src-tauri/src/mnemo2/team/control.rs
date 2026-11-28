@@ -6,6 +6,7 @@
 //! resume, model changes and compaction - everything that drives a live
 //! worker session from the outside.
 
+use mnemo::project::git_seam::Git;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1647,6 +1648,7 @@ impl TeamRuntime {
     }
 }
 pub(super) async fn recover_worker(
+    git: &dyn Git,
     root: &std::path::Path,
     worker: &mut WorkerRecord,
     other_worktrees: &[PathBuf],
@@ -1682,6 +1684,7 @@ pub(super) async fn recover_worker(
             Some(CheckoutKind::Pool(_)) => match validated_checkout(root, worker, other_worktrees) {
                 Ok(Some(CheckoutKind::Pool(canonical))) => {
                     ensure_pool_checkout_registered(
+                        git,
                         root.to_path_buf(),
                         canonical.clone(),
                     )
@@ -1719,7 +1722,7 @@ pub(super) async fn recover_worker(
         let reviewed_tip = worker.review.as_ref().map(|review| review.tip.clone());
         let completed = reviewed_tip.is_some() && second_parent == reviewed_tip;
         if completed {
-            let target = current_branch(root)?;
+            let target = current_branch(git, root).await?;
             if target == "main" {
                 return Err(
                     "an interrupted worker merge appears on main; inspect it before continuing"
@@ -1739,7 +1742,7 @@ pub(super) async fn recover_worker(
             worker.merge = Some(record);
             worker.error = None;
             let pool = matches!(worker_checkout(root, worker), Some(CheckoutKind::Pool(_)));
-            match cleanup_agent_worktree(root, worker, other_worktrees, state_dir).await {
+            match cleanup_agent_worktree(git, root, worker, other_worktrees, state_dir).await {
                 Ok(()) if pool => worker.worktree = PathBuf::new(),
                 Ok(()) => {}
                 Err(err) => {

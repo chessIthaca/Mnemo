@@ -541,6 +541,7 @@ pub async fn project_cleanup(
         }
     };
     let result = crate::mnemo2::team::cleanup_workspace(
+        &mnemo::project::git_seam::CliGit,
         &root,
         &state_dir,
         &crate::mnemo2::dispatch_routing::dispatch_routing_log_path(),

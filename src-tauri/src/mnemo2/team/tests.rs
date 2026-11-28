@@ -6,6 +6,7 @@ use mnemo::app::worktrees::{
     agent_branch, agent_short_id, discard_and_release_pool_checkout, provision_agent_worktree,
     release_pool_checkout,
 };
+use mnemo::project::git_seam::CliGit;
 use mnemo::headless::{GateVerdict, SessionCommand, Transcript};
 use mnemo::SerializableAgentEvent;
 use mnemo::tool::{SafetyLevel, ToolResult};
@@ -104,6 +105,7 @@ async fn phase_two_ledgers_load_with_phase_three_defaults() {
     // Legacy ledgers predate review risk: they decode as standard.
     assert_eq!(worker.review_risk, "standard");
     recover_worker(
+        &CliGit,
         std::path::Path::new("unused"),
         &mut persisted.workers[0],
         &[],
@@ -1685,6 +1687,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
     lifecycle_git(root, &["add", "file.txt"]);
     lifecycle_git(root, &["commit", "-m", "base"]);
     let (clean_path, clean_branch) = provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         "clean001".to_string(),
         "wt/test".to_string(),
@@ -1692,6 +1695,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
     .await
     .expect("clean worktree");
     let (dirty_path, dirty_branch) = provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         "dirty002".to_string(),
         "wt/test".to_string(),
@@ -1724,6 +1728,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
         .expect("ledger");
 
     let report = cleanup_workspace(
+        &CliGit,
         root,
         state.path(),
         &state.path().join("dispatch_routing.jsonl"),
@@ -2013,6 +2018,7 @@ async fn worker_check_fixture(
     run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
     let worker = worker(root.path(), id);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         id.to_string(),
         "wt/mnemo".to_string(),
@@ -2703,6 +2709,7 @@ async fn a_half_removed_checkout_is_finished_after_merge() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -2712,7 +2719,7 @@ async fn a_half_removed_checkout_is_finished_after_merge() {
     deregister_worktree(root.path(), &worker.id);
     assert!(worker.worktree.join(".git").is_file());
 
-    cleanup_agent_worktree(root.path(), &worker, &[], state.path())
+    cleanup_agent_worktree(&CliGit, root.path(), &worker, &[], state.path())
         .await
         .expect("finish removing the half-removed checkout");
 
@@ -2727,6 +2734,7 @@ async fn a_leftover_checkout_does_not_block_deleting_its_worker() {
     init_git(root.path());
     let dangling = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         dangling.id.clone(),
         "main".to_string(),
@@ -2861,6 +2869,7 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
     init_git(root.path());
     let first = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         first.id.clone(),
         "main".to_string(),
@@ -2973,6 +2982,7 @@ async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
     let other = worker(root.path(), "00000002000000000002");
     for record in [&held, &other] {
         provision_agent_worktree(
+            &CliGit,
             root.path().to_path_buf(),
             record.id.clone(),
             "main".to_string(),
@@ -3034,7 +3044,7 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
     let main_marker = root.path().join("README.md");
     let original_main = std::fs::read(&main_marker).expect("main checkout marker");
 
-    cleanup_agent_worktree(root.path(), &leftover, &[], state.path())
+    cleanup_agent_worktree(&CliGit, root.path(), &leftover, &[], state.path())
         .await
         .expect("remove only the leftover checkout");
     assert!(!leftover.worktree.exists());
@@ -3048,7 +3058,7 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
     let outside_marker = outside.path().join("keep.txt");
     std::fs::write(&outside_marker, "outside\n").expect("outside marker");
     create_directory_link(&linked.worktree, outside.path());
-    let error = cleanup_agent_worktree(root.path(), &linked, &[], state.path())
+    let error = cleanup_agent_worktree(&CliGit, root.path(), &linked, &[], state.path())
         .await
         .expect_err("a junction or symlink at the checkout path is refused");
     assert!(error.contains("refus"), "unexpected error: {error}");
@@ -3066,6 +3076,7 @@ async fn stop_close_error_is_persisted_and_retryable() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -3180,6 +3191,7 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3245,6 +3257,7 @@ async fn merge_closes_a_live_session_before_finishing_its_checkout() {
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3328,6 +3341,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3446,6 +3460,7 @@ async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
     let mut worker = worker(root.path(), "00000002000000000002");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3513,6 +3528,7 @@ async fn the_sweep_keeps_reverted_held_and_unmerged_branches() {
     let mut worker = worker(root.path(), "00000002000000000002");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3567,6 +3583,7 @@ async fn ready_to_merge(root: &std::path::Path, id: &str) -> WorkerRecord {
     let mut worker = worker(root, id);
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3784,6 +3801,7 @@ async fn audit_merge_is_refused_even_while_the_audit_is_busy() {
     audit.audit_target = Some("00000001000000000001".to_string());
     audit.status = WorkerStatus::Working;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         audit.id.clone(),
         "wt/mnemo".to_string(),
@@ -3872,6 +3890,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
     );
     let runall_branch = "wt/runall-abcd1234".to_string();
     let (agent_path, agent_branch) = provision_agent_worktree(
+        &CliGit,
         root.to_path_buf(),
         "agent001".to_string(),
         "wt/lead".to_string(),
@@ -3900,6 +3919,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
         .expect("ledger");
 
     let report = cleanup_workspace(
+        &CliGit,
         root,
         state.path(),
         &state.path().join("dispatch_routing.jsonl"),
@@ -4224,6 +4244,7 @@ async fn lane_fixture(
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     let record = worker(root.path(), id);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "wt/lead".to_string(),
@@ -5010,6 +5031,7 @@ async fn review_fixture(
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -5161,6 +5183,7 @@ async fn third_worker_with_category_proposes_a_guard() {
     for id in ["thrdwkr1", "thrdwkr2", "thrdwkr3", "thrdwkr4"] {
         let record = worker(root.path(), id);
         provision_agent_worktree(
+            &CliGit,
             root.path().to_path_buf(),
             record.id.clone(),
             "main".to_string(),
@@ -5245,6 +5268,7 @@ async fn review_and_fix_rounds_are_counted() {
     init_git(root.path());
     let record = worker(root.path(), "rounds000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -5313,6 +5337,7 @@ async fn audit_dispatch_counts_on_the_target() {
     record.plan_id = Some(plan.id.clone());
     record.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -5372,6 +5397,7 @@ async fn finished_audit_releases_its_slot() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5446,6 +5472,7 @@ async fn an_audit_ending_with_plain_text_delivers_it_as_its_report() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5539,6 +5566,7 @@ async fn an_audit_ending_silently_is_asked_for_its_report_once() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -5677,6 +5705,7 @@ async fn audit_that_failed_before_reporting_can_still_be_resumed() {
     audit.status = WorkerStatus::Failed;
     audit.error = Some("the audit's turn failed before any report".to_string());
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         audit.id.clone(),
         "main".to_string(),
@@ -5718,6 +5747,7 @@ async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
     record.plan_id = Some(plan.id.clone());
     record.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -7534,6 +7564,7 @@ async fn resume_still_refuses_a_running_worker() {
     let mut busy = worker(root.path(), "00000001000000000005");
     busy.status = WorkerStatus::Working;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         busy.id.clone(),
         "main".to_string(),
@@ -8463,6 +8494,7 @@ async fn second_high_finding_review_nudges() {
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -8574,6 +8606,7 @@ async fn ignored_nudge_is_logged_at_merge() {
         nudged: Some("high".into()),
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -8699,6 +8732,7 @@ async fn nudges_off_disables_all_three() {
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -9350,6 +9384,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9441,6 +9476,7 @@ async fn revert_merge_appends_a_reverted_row() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9555,6 +9591,7 @@ async fn a_merge_refreshes_the_project_learnings() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9641,6 +9678,7 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9697,6 +9735,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
     worker.tier = Some("routine".into());
     worker.model = Some("test/scripted-average".into());
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9958,6 +9997,7 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
     // calibration log.
     worker.routing = None;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -10023,6 +10063,7 @@ async fn off_mode_rerouted_merge_writes_the_outcome_row() {
         nudged: false,
     }];
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -10958,6 +10999,7 @@ async fn audit_defaults_to_high_and_unreported_audits_switch_tiers() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(1);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -12391,6 +12433,7 @@ async fn plan_edit_notifies_only_working_workers() {
     completed.plan_id = Some(plan.id.clone());
     completed.plan_step = Some(1);
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         working.id.clone(),
         "main".to_string(),
@@ -12607,6 +12650,7 @@ async fn repeated_finding_fixture(mode: RoutingMode, id: &str) -> ReviewFixture 
         nudged: None,
     });
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -13100,7 +13144,7 @@ async fn a_merged_workers_pool_is_reused_by_the_next_dispatch() {
     );
     assert!(!pool.join(".coding/tmp/stale.txt").exists());
     assert_eq!(
-        mnemo::app::worktrees::current_branch(&pool).expect("reused pool branch"),
+        mnemo::app::worktrees::current_branch(&CliGit, &pool).await.expect("reused pool branch"),
         second.branch
     );
     team.shutdown().await;
@@ -13370,7 +13414,7 @@ async fn a_pool_held_by_another_record_is_blocked_in_preview_and_deletion() {
     assert!(team.worker(&first.id).await.is_ok());
     assert!(branch_exists(root.path(), &first.branch).await);
     assert_eq!(
-        mnemo::app::worktrees::current_branch(&first.worktree).expect("unchanged pool branch"),
+        mnemo::app::worktrees::current_branch(&CliGit, &first.worktree).await.expect("unchanged pool branch"),
         first.branch
     );
     team.shutdown().await;
@@ -13409,7 +13453,7 @@ async fn retry_after_a_lost_detach_save_persists_and_reuses_the_pool() {
             "main",
         ],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach before the lost save");
     stale.worktree = pool.clone();
@@ -13454,7 +13498,7 @@ async fn merging_recovery_after_a_lost_detach_save_persists_and_reuses_the_pool(
         root.path(),
         &["merge", "--no-ff", &stale.branch, "-m", "merge worker"],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach before the lost save");
     stale.worktree = pool.clone();
@@ -13504,7 +13548,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
             "main",
         ],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach before the lost save");
     stale.worktree = pool.clone();
@@ -13519,6 +13563,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
         .expect("save stale cleanup record");
 
     let report = cleanup_workspace(
+        &CliGit,
         root.path(),
         state.path(),
         &state.path().join("dispatch_routing.jsonl"),
@@ -13601,7 +13646,7 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
     team.update_worker(&failed.id, |worker| worker.status = WorkerStatus::Failed)
         .await;
     let pool = failed.worktree.clone();
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), failed.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), failed.branch.clone())
         .await
         .expect("detach before the lost deletion save");
     if dirty {
@@ -13664,7 +13709,7 @@ async fn retry_save_failure_is_best_effort_for_the_merge_caller() {
             "main",
         ],
     );
-    release_pool_checkout(root.path().to_path_buf(), pool.clone(), stale.branch.clone())
+    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), stale.branch.clone())
         .await
         .expect("detach the retry candidate");
     stale.worktree = pool.clone();
@@ -13734,6 +13779,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
     assert!(preview[0].blocked.is_none());
     assert!(preview[0].pool && preview[0].checkout);
     let release = release_pool_checkout(
+        &CliGit,
         root.path().to_path_buf(),
         pool.clone(),
         failed.branch.clone(),
@@ -13742,6 +13788,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
     .expect_err("unregistered release refuses");
     assert!(release.contains("registered"), "{release}");
     let discard = discard_and_release_pool_checkout(
+        &CliGit,
         root.path().to_path_buf(),
         pool.clone(),
         failed.branch.clone(),
@@ -17469,6 +17516,7 @@ async fn agent_workers_count_against_audit_slots() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -22253,6 +22301,7 @@ async fn mergeable_with_audits(
     let mut target = worker(root.path(), "00000001000000000001");
     target.status = WorkerStatus::InReview;
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         target.id.clone(),
         "wt/mnemo".to_string(),
@@ -22295,7 +22344,7 @@ async fn an_adjudicated_audit_is_closed_and_frees_its_slot() {
     let (fixture, pool) = stopped_pool_worker().await;
     let root = fixture._root.path();
     let target = worker(root, "auditTarget01");
-    provision_agent_worktree(root.to_path_buf(), target.id.clone(), "main".to_string())
+    provision_agent_worktree(&CliGit, root.to_path_buf(), target.id.clone(), "main".to_string())
         .await
         .expect("provision the target checkout");
     fixture.team.records.lock().await.push(target.clone());
@@ -22406,7 +22455,7 @@ async fn deleting_a_target_stops_its_audit() {
     let state = tempfile::tempdir().expect("state");
     init_git(root.path());
     let target = worker(root.path(), "00000001000000000001");
-    provision_agent_worktree(root.path().to_path_buf(), target.id.clone(), "main".to_string())
+    provision_agent_worktree(&CliGit, root.path().to_path_buf(), target.id.clone(), "main".to_string())
         .await
         .expect("provision the worker checkout");
     let tip = phase3::tip(&target.worktree).await.expect("tip");
@@ -22490,6 +22539,7 @@ async fn local_worker_session_reports_closed_after_close() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -22532,6 +22582,7 @@ async fn local_worker_session_is_open_until_closed() {
     init_git(root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
@@ -25041,6 +25092,7 @@ async fn audit_target_in(fixture: &RoutingFixture, id: &str) -> WorkerRecord {
     target.plan_step = Some(0);
     target.report = Some("IMPLEMENTER SUMMARY: everything is perfect".to_string());
     provision_agent_worktree(
+        &CliGit,
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),

@@ -1128,7 +1128,7 @@ impl TeamRuntime {
         sha: &'a str,
     ) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            let lead = match current_branch(&self.workspace_root) {
+            let lead = match current_branch(&*self.git, &self.workspace_root).await {
                 Ok(lead) => lead,
                 Err(err) => {
                     eprintln!("team: base line skipped, no lead branch: {err}");
@@ -1173,7 +1173,7 @@ impl TeamRuntime {
                 return None;
             }
             let outcome: Result<Option<(String, String)>, String> = async {
-                let lead = current_branch(&self.workspace_root)?;
+                let lead = current_branch(&*self.git, &self.workspace_root).await?;
                 if phase3::tip(&worker.worktree).await? != base {
                     return Ok(None);
                 }
@@ -1181,6 +1181,7 @@ impl TeamRuntime {
                     return Ok(None);
                 }
                 let moved = fast_forward_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     worker.worktree.clone(),
                     lead,
@@ -1341,8 +1342,8 @@ impl TeamRuntime {
         {
             return None;
         }
-        let lead = current_branch(&self.workspace_root).ok()?;
-        match commits_missing(self.workspace_root.clone(), worker.branch.clone(), lead).await {
+        let lead = current_branch(&*self.git, &self.workspace_root).await.ok()?;
+        match commits_missing(&*self.git, self.workspace_root.clone(), worker.branch.clone(), lead).await {
             Ok(0) => None,
             Ok(missing) => Some(missing),
             Err(err) => {

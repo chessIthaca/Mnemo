@@ -11877,7 +11877,21 @@ async fn auto_escalation_skips_an_unavailable_model() {
 /// The worker a usage-limited failure left Failed (shadow mode, so nothing
 /// resumed it), with its failed generation.
 async fn usage_limited_failed_worker() -> (RoutingFixture, broadcast::Receiver<BoardSignal>, u64) {
-    let (fixture, notices) = nudge_fixture(vec![glm_weekly_limit_turn()]).await;
+    // nudge_fixture's shadow settings and classifier, on the fake.
+    let (fixture, notices) = nudge_fixture_on(
+        TestGit::fake(),
+        crate::mnemo2::dispatch_routing::RoutingSettings {
+            mode: RoutingMode::Shadow,
+            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
+        },
+        NUDGE_STEP_TEXT,
+        StubDispatchClassifier::slow(
+            routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.62),
+            std::time::Duration::ZERO,
+        ),
+        vec![glm_weekly_limit_turn()],
+    )
+    .await;
     let dispatched = fixture.dispatch(Some("high"), None).await;
     assert!(dispatched.success, "{}", dispatched.output);
     let failed = eventually(|| async {
@@ -16023,8 +16037,50 @@ async fn agent_fixture_with_settings(
     claude_model: &str,
     high_models: Vec<String>,
 ) -> RoutingFixture {
-    let fixture = routing_fixture_on(
+    agent_fixture_on(
+        TestGit::fake(),
+        settings,
+        answer,
+        install_classifier,
+        claude_model,
+        high_models,
+    )
+    .await
+}
+
+/// [`agent_fixture`] on real git, for the real-git tier.
+async fn agent_fixture_real(
+    mode: RoutingMode,
+    answer: Option<mnemo::memory::Answer>,
+    install_classifier: bool,
+    claude_model: &str,
+    high_models: Vec<String>,
+) -> RoutingFixture {
+    agent_fixture_on(
         TestGit::Real,
+        crate::mnemo2::dispatch_routing::RoutingSettings {
+            mode,
+            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
+        },
+        answer,
+        install_classifier,
+        claude_model,
+        high_models,
+    )
+    .await
+}
+
+/// [`agent_fixture_with_settings`] on the given git.
+async fn agent_fixture_on(
+    git: TestGit,
+    settings: crate::mnemo2::dispatch_routing::RoutingSettings,
+    answer: Option<mnemo::memory::Answer>,
+    install_classifier: bool,
+    claude_model: &str,
+    high_models: Vec<String>,
+) -> RoutingFixture {
+    let fixture = routing_fixture_on(
+        git,
         settings,
         answer,
         install_classifier,
@@ -16402,7 +16458,7 @@ async fn team_agent_done_finishes_the_worker_and_notifies_the_lead() {
     )
     .await;
     // The merge lands on the lead branch, not main.
-    run_git(fixture._root.path(), &["checkout", "-b", "wt/mnemo"]);
+    fixture.git.create_branch(fixture._root.path(), "wt/mnemo");
     assert!(fixture.team.attach_external_lead());
     let (record, _, _) = fixture
         .team
@@ -16417,8 +16473,7 @@ async fn team_agent_done_finishes_the_worker_and_notifies_the_lead() {
 
     // The lead's own agent commits in the prepared worktree.
     std::fs::write(worktree.join("agent-work.txt"), "done\n").expect("write in the worktree");
-    run_git(&worktree, &["add", "."]);
-    run_git(&worktree, &["commit", "-m", "the agent's work"]);
+    fixture.git.commit_all(&worktree, "the agent's work");
 
     // With no live entry, the session-free agent must still be closed by
     // team_agent_done before checks, review or merge can start.
@@ -17045,7 +17100,7 @@ async fn agent_merge_and_outcome_use_the_claude_code_model() {
         vec!["test/scripted-difficult".into()],
     )
     .await;
-    run_git(fixture._root.path(), &["checkout", "-b", "wt/mnemo"]);
+    fixture.git.create_branch(fixture._root.path(), "wt/mnemo");
     assert!(fixture.team.attach_external_lead());
     let (record, _, _) = fixture
         .team
@@ -17058,8 +17113,7 @@ async fn agent_merge_and_outcome_use_the_claude_code_model() {
         .expect("the agent dispatch");
     let worktree = std::path::PathBuf::from(&record.worktree);
     std::fs::write(worktree.join("attribution.txt"), "done\n").expect("agent work");
-    run_git(&worktree, &["add", "."]);
-    run_git(&worktree, &["commit", "-m", "agent attribution"]);
+    fixture.git.commit_all(&worktree, "agent attribution");
     fixture
         .team
         .agent_done("agenttier14", "finished".into(), false)
@@ -17165,7 +17219,7 @@ async fn dispatch_after_a_lead_commit_gets_the_new_tip() {
     .await;
     let root = fixture._root.path();
     assert!(fixture.team.attach_external_lead());
-    let first_tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    let first_tip = fixture.git.tip(root);
     let (first, _, _) = fixture
         .team
         .dispatch_request(agent_dispatch_request(
@@ -17181,7 +17235,7 @@ async fn dispatch_after_a_lead_commit_gets_the_new_tip() {
         .team
         .update_worker("alphabase1", |worker| worker.claude_agent_id = Some("a1".into()))
         .await;
-    let second_tip = lead_commit(&TestGit::Real, root, "lead.txt", "lead moves on");
+    let second_tip = lead_commit(&fixture.git, root, "lead.txt", "lead moves on");
     let (second, _, _) = fixture
         .team
         .dispatch_request(agent_dispatch_request(
@@ -17192,7 +17246,7 @@ async fn dispatch_after_a_lead_commit_gets_the_new_tip() {
         .await
         .expect("second dispatch");
     assert_eq!(second.base_commit.as_deref(), Some(second_tip.as_str()));
-    assert_eq!(git_stdout(&second.worktree, &["rev-parse", "HEAD"]), second_tip);
+    assert_eq!(fixture.git.tip(&second.worktree), second_tip);
     let prompt = second.opening_prompt.as_deref().expect("opening prompt");
     assert!(
         prompt.ends_with(&format!(
@@ -17555,7 +17609,7 @@ async fn agent_workers_count_against_audit_slots() {
     target.plan_id = Some(fixture.plan_id.clone());
     target.plan_step = Some(0);
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -19139,8 +19193,20 @@ const AGENT_TRANSCRIPT: &str = concat!(
 async fn agent_watch_fixture(
     worker_id: &str,
 ) -> (RoutingFixture, tempfile::TempDir, std::path::PathBuf) {
-    let fixture = agent_fixture(
-        RoutingMode::Off,
+    agent_watch_fixture_on(TestGit::fake(), worker_id).await
+}
+
+/// [`agent_watch_fixture`] on the given git.
+async fn agent_watch_fixture_on(
+    git: TestGit,
+    worker_id: &str,
+) -> (RoutingFixture, tempfile::TempDir, std::path::PathBuf) {
+    let fixture = agent_fixture_on(
+        git,
+        crate::mnemo2::dispatch_routing::RoutingSettings {
+            mode: RoutingMode::Off,
+            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
+        },
         None,
         false,
         "opus",
@@ -20175,7 +20241,7 @@ async fn restart_with_agent(
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
     let projects = tempfile::tempdir().expect("projects");
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     init_git(&git, root.path());
     let projects_root = ThreadProjectsRoot::set(projects.path());
     let transcript = std::fs::canonicalize(projects.path())
@@ -20376,7 +20442,7 @@ async fn agent_phase_is_not_written_to_team_json() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_detached_lead_hands_back_an_unlaunched_agent_worker() {
-    let (fixture, _projects, _transcript) = agent_watch_fixture("handBack01").await;
+    let (fixture, _projects, _transcript) = agent_watch_fixture_on(TestGit::Real, "handBack01").await;
     let team = &fixture.team;
     set_hand_back_grace(team, 0);
     let before = team.worker("handBack01").await.expect("worker");
@@ -21070,7 +21136,7 @@ async fn handed_back_survives_a_restart_and_stays_reclaimable() {
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
     let _projects_root = ThreadProjectsRoot::set(projects.path());
-    let reopened = open_test_team_with_config(&TestGit::Real, &root, state.path(), vec![record], config.path()).await;
+    let reopened = open_test_team_with_config(&fixture.git, &root, state.path(), vec![record], config.path()).await;
     let worker = reopened.worker("restartBack01").await.expect("worker");
     assert_eq!(worker.status, WorkerStatus::Interrupted);
     assert_eq!(worker.handed_back.as_ref(), Some(&handed));
@@ -22118,7 +22184,7 @@ async fn integrating_the_lead_branch_clears_stale_base() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
-    let (fixture, projects, transcript) = agent_watch_fixture("claimOne01").await;
+    let (fixture, projects, transcript) = agent_watch_fixture_on(TestGit::Real, "claimOne01").await;
     let team = &fixture.team;
     write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
     let lead_transcript = std::fs::canonicalize(projects.path())
@@ -22153,7 +22219,7 @@ async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn worktree_claim_without_a_waiting_worker_falls_back() {
-    let fixture = agent_fixture(
+    let fixture = agent_fixture_real(
         RoutingMode::Off,
         None,
         false,
@@ -22292,7 +22358,22 @@ async fn a_hand_off_counts_toward_the_waiting_rule() {
 
 /// A routine Mnemo worker, stopped, in its pool checkout.
 async fn stopped_pool_worker() -> (RoutingFixture, std::path::PathBuf) {
-    let fixture = routing_fixture(RoutingMode::Off, None, false).await;
+    stopped_pool_worker_on(TestGit::fake()).await
+}
+
+/// [`stopped_pool_worker`] on the given git.
+async fn stopped_pool_worker_on(git: TestGit) -> (RoutingFixture, std::path::PathBuf) {
+    let fixture = routing_fixture_on(
+        git,
+        crate::mnemo2::dispatch_routing::RoutingSettings {
+            mode: RoutingMode::Off,
+            ..crate::mnemo2::dispatch_routing::RoutingSettings::default()
+        },
+        None,
+        false,
+        std::time::Duration::ZERO,
+    )
+    .await;
     let result = fixture.dispatch(Some("routine"), None).await;
     assert!(result.success, "{}", result.output);
     fixture.team.stop("routingworker").await.expect("stop");
@@ -22304,7 +22385,7 @@ async fn stopped_pool_worker() -> (RoutingFixture, std::path::PathBuf) {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_reported_audit_releases_its_pool() {
-    let (fixture, pool) = stopped_pool_worker().await;
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
     fixture
         .team
         .update_worker("routingworker", |worker| {
@@ -22325,7 +22406,7 @@ async fn a_reported_audit_releases_its_pool() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stopped_worker_on_a_done_step_releases_its_pool() {
-    let (fixture, pool) = stopped_pool_worker().await;
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
     let board = fixture.team.board().expect("board");
     board.tick(&fixture.plan_id, 0, "done by the lead").expect("tick");
     fixture.team.release_idle_checkouts().await;
@@ -22338,7 +22419,7 @@ async fn a_stopped_worker_on_a_done_step_releases_its_pool() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stopped_worker_on_an_open_step_keeps_its_pool() {
-    let (fixture, pool) = stopped_pool_worker().await;
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
     fixture.team.release_idle_checkouts().await;
     let worker = fixture.team.worker("routingworker").await.expect("worker");
     assert_eq!(worker.worktree, pool, "it may still be resumed");
@@ -22348,7 +22429,7 @@ async fn a_stopped_worker_on_an_open_step_keeps_its_pool() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_released_audit_pool_is_reused_warm() {
-    let (fixture, pool) = stopped_pool_worker().await;
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
     let root = fixture._root.path().to_path_buf();
     let exclude = root.join(".git").join("info").join("exclude");
     let mut ignored = std::fs::read_to_string(&exclude).unwrap_or_default();
@@ -22442,7 +22523,7 @@ async fn an_adjudicated_audit_is_closed_and_frees_its_slot() {
     let (fixture, pool) = stopped_pool_worker().await;
     let root = fixture._root.path();
     let target = worker(root, "auditTarget01");
-    provision_agent_worktree(&CliGit, root.to_path_buf(), target.id.clone(), "main".to_string())
+    provision_agent_worktree(fixture.git.as_git(), root.to_path_buf(), target.id.clone(), "main".to_string())
         .await
         .expect("provision the target checkout");
     fixture.team.records.lock().await.push(target.clone());
@@ -25191,7 +25272,7 @@ async fn audit_target_in(fixture: &RoutingFixture, id: &str) -> WorkerRecord {
     target.plan_step = Some(0);
     target.report = Some("IMPLEMENTER SUMMARY: everything is perfect".to_string());
     provision_agent_worktree(
-        &CliGit,
+        fixture.git.as_git(),
         fixture._root.path().to_path_buf(),
         target.id.clone(),
         "main".to_string(),
@@ -25320,7 +25401,7 @@ async fn a_mnemo_led_audit_keeps_the_tier_model() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_claude_audit_checkout_fails_the_audit() {
-    let fixture = agent_fixture(
+    let fixture = agent_fixture_real(
         RoutingMode::Off,
         None,
         false,
@@ -25985,7 +26066,7 @@ async fn a_restart_keeps_the_run_floor_so_an_old_handback_does_not_finish() {
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
     let _projects_root = ThreadProjectsRoot::set(projects.path());
-    let reopened = open_test_team_with_config(&TestGit::Real, &root, state.path(), vec![record], config.path()).await;
+    let reopened = open_test_team_with_config(&fixture.git, &root, state.path(), vec![record], config.path()).await;
     assert!(reopened.attach_external_lead());
     // The previous run's hand-back is still in the transcript and the meta
     // flag still says finished: the current run is not finished by either.

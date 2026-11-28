@@ -98,6 +98,22 @@ impl TestGit {
         }
     }
 
+    /// `add -A` and commit everything in `checkout`; returns the new tip.
+    pub(crate) fn commit_all(&self, checkout: &Path, message: &str) -> String {
+        match self {
+            TestGit::Real => {
+                run_real(checkout, &["add", "-A"]);
+                run_real(checkout, &["commit", "-m", message]);
+                self.tip(checkout)
+            }
+            TestGit::Fake(fake) => {
+                // The fake's futures never wait, so blocking on them is instant.
+                futures::executor::block_on(fake.stage(checkout, &[])).expect("fake stage");
+                futures::executor::block_on(fake.commit(checkout, message)).expect("fake commit")
+            }
+        }
+    }
+
     /// Stage and commit the files already written at `paths`; returns the
     /// new tip.
     pub(crate) fn commit_paths(&self, checkout: &Path, message: &str, paths: &[&str]) -> String {

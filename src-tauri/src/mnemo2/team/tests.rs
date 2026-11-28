@@ -18465,42 +18465,6 @@ mod merge_train {
             .success()
     }
 
-    /// A check command that appends its checkout folder's name to `<dir>/order`
-    /// and fails only in the train checkout.
-    fn fails_in_train_check(dir: &std::path::Path) -> String {
-        let shown = dir.display();
-        if cfg!(windows) {
-            let script = dir.join("train.ps1");
-            std::fs::write(
-                &script,
-                format!(
-                    "$n = Split-Path -Leaf (Get-Location)\n\
-                     Add-Content -LiteralPath '{shown}\\order' -Value $n\n\
-                     if ($n -eq 'check-train') {{ Write-Output 'the train breaks'; exit 1 }}\n\
-                     exit 0\n"
-                ),
-            )
-            .expect("train.ps1");
-            format!(
-                "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-                script.display()
-            )
-        } else {
-            let script = dir.join("train.sh");
-            std::fs::write(
-                &script,
-                format!(
-                    "n=$(basename \"$PWD\")\n\
-                     echo \"$n\" >> \"{shown}/order\"\n\
-                     if [ \"$n\" = check-train ]; then echo 'the train breaks'; exit 1; fi\n\
-                     exit 0\n"
-                ),
-            )
-            .expect("train.sh");
-            format!("sh \"{}\"", script.display())
-        }
-    }
-
     /// Two reviewed workers waiting behind a held machine are checked together:
     /// each one's checks carry its own tip and the train detail, and team_merge
     /// accepts both.
@@ -18630,10 +18594,14 @@ mod merge_train {
 
     /// A train that fails records nothing on its members, names the train sha and
     /// the failed command, and every member then runs alone, in queue order.
+    ///
+    /// The command is one fast git call that fails only in the train checkout:
+    /// the train is a detached HEAD, every worker checkout is on its branch. No
+    /// script interpreter starts, so a loaded machine does not stretch the
+    /// three runs past the notice budget.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_train_records_nothing_and_falls_back_to_single_runs() {
-        let marks = tempfile::tempdir().expect("marks dir");
-        let command = fails_in_train_check(marks.path());
+        let command = "git symbolic-ref -q HEAD".to_string();
         let (root, _state, config, team, first) =
             check_run_fixture("train06", &[command.as_str()]).await;
         let first = team.worker(&first).await.expect("worker");
@@ -18683,16 +18651,13 @@ mod merge_train {
             assert!(detail.starts_with("run by Mnemo: exit 0"), "{detail}");
             assert!(!detail.contains("merge train"), "{detail}");
         }
-        let order = std::fs::read_to_string(marks.path().join("order")).expect("order");
-        let order: Vec<&str> = order.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-        assert_eq!(
-            order,
-            vec![
-                "check-train",
-                checkout_name(&first).as_str(),
-                checkout_name(&second).as_str()
-            ]
-        );
+        // The train ran first, then the single runs in queue order.
+        let index = |worker: &WorkerRecord, needle: &str| {
+            find_notice_in(&texts, &worker.id, needle).expect("notice")
+        };
+        let last_train = index(&first, "Merge train ").max(index(&second, "Merge train "));
+        let (first_ran, second_ran) = (index(&first, &first_single), index(&second, &second_single));
+        assert!(last_train < first_ran && first_ran < second_ran, "{texts:#?}");
         team.shutdown().await;
     }
 

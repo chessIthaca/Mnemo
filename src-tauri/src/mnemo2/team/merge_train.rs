@@ -213,23 +213,17 @@ impl Drop for SeatHandle {
 
 /// Run git in the train checkout with the train's fixed author and committer.
 async fn train_git(checkout: &Path, args: &[&str]) -> Result<Output, String> {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .args(args)
-        .current_dir(checkout)
-        .env("GIT_AUTHOR_NAME", TRAIN_NAME)
-        .env("GIT_AUTHOR_EMAIL", TRAIN_EMAIL)
-        .env("GIT_COMMITTER_NAME", TRAIN_NAME)
-        .env("GIT_COMMITTER_EMAIL", TRAIN_EMAIL);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-        .output()
-        .await
-        .map_err(|err| format!("could not run git in {}: {err}", checkout.display()))
+    phase3::git_with_env(
+        checkout,
+        args,
+        &[
+            ("GIT_AUTHOR_NAME", TRAIN_NAME),
+            ("GIT_AUTHOR_EMAIL", TRAIN_EMAIL),
+            ("GIT_COMMITTER_NAME", TRAIN_NAME),
+            ("GIT_COMMITTER_EMAIL", TRAIN_EMAIL),
+        ],
+    )
+    .await
 }
 
 /// [`train_git`], failing on a non-zero exit.

@@ -29,6 +29,7 @@
 //! so each pass asks the host (`claude.watch`) instead and keeps the answer
 //! ([`RemoteSeen`]); the same finish and stall rules then apply to it.
 
+use mnemo::project::git_seam::{Git, Untracked};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1568,12 +1569,12 @@ pub(super) fn hand_back(worker: &mut WorkerRecord, at_ms: u64) {
 /// untracked, ignored files excluded (the pool check's rule). A checkout
 /// Git cannot read counts as dirty, which only ever refuses a takeover; a
 /// worker without a checkout has nothing to overwrite.
-pub(super) async fn checkout_dirty(worktree: &Path) -> bool {
+pub(super) async fn checkout_dirty(git: &dyn Git, worktree: &Path) -> bool {
     if worktree.as_os_str().is_empty() || !worktree.is_dir() {
         return false;
     }
-    match phase3::git_value(worktree, &["status", "--porcelain", "-uall"]).await {
-        Ok(status) => !status.trim().is_empty(),
+    match git.status(worktree, Untracked::All).await {
+        Ok(status) => !status.is_empty(),
         Err(_) => true,
     }
 }
@@ -1592,7 +1593,7 @@ impl TeamRuntime {
                     Ok(tip) => !tip.dirty.is_empty(),
                     Err(_) => true,
                 },
-                None => checkout_dirty(&worker.worktree).await,
+                None => checkout_dirty(&*self.git, &worker.worktree).await,
             }
         })
     }

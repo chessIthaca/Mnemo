@@ -5,6 +5,7 @@ use super::*;
 use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerSessionSpec};
 use mnemo::headless::{Engine, EngineOptions, SessionCommand, TraceApi};
 use mnemo::provider::trace::{TraceActorKind, TraceIdentity, LlmRequestSummary};
+use crate::mnemo2::test_git::{TestGit, TEAM_SEED};
 
 /// A minimal worker identity for tests that spawn worker sessions
 /// without a full WorkerRecord (the tool-profile tests reuse it).
@@ -20,28 +21,8 @@ pub(super) fn worker_identity(name: &str) -> TraceIdentity {
     }
 }
 
-fn run_git(root: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn init_git(root: &Path) {
-    run_git(root, &["init", "-b", "main"]);
-    run_git(root, &["config", "user.name", "Mnemo2 Test"]);
-    run_git(root, &["config", "user.email", "mnemo2@example.invalid"]);
-    std::fs::write(root.join("README.md"), "seed\n").expect("seed file");
-    std::fs::write(root.join(".gitignore"), ".worktrees/\n.coding/\n")
-        .expect("ignore worktrees and state");
-    run_git(root, &["add", "README.md", ".gitignore"]);
-    run_git(root, &["commit", "-m", "seed"]);
+fn init_git(git: &TestGit, root: &Path) {
+    git.init(root, "main", TEAM_SEED);
 }
 
 /// A config whose only endpoint is unreachable (port 9), so the first
@@ -83,13 +64,15 @@ async fn lead_calls_carry_the_lead_identity() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    let git = TestGit::fake();
+    init_git(&git, root.path());
     write_unreachable_config(config.path());
     let lead = LeadRuntime::open(LeadRuntimeOptions {
         workspace_root: root.path().to_path_buf(),
         config_dir: Some(config.path().to_path_buf()),
         state_dir: state.path().to_path_buf(),
         model: None,
+        git: git.handle(),
     })
     .await
     .expect("open the lead");
@@ -128,7 +111,8 @@ async fn worker_calls_carry_worker_plan_and_step() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    let git = TestGit::fake();
+    init_git(&git, root.path());
     write_unreachable_config(config.path());
     let engine = Engine::start(EngineOptions {
         workspace: mnemo::workspace::Workspace::new(root.path()),
@@ -152,6 +136,7 @@ async fn worker_calls_carry_worker_plan_and_step() {
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("open the team runtime");

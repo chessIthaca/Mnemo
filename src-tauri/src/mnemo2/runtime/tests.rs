@@ -1,4 +1,6 @@
 use super::*;
+use mnemo::project::git_seam::CliGit;
+use crate::mnemo2::test_git::{TestGit, RUNTIME_SEED};
 
 macro_rules! tiers_dto {
     (simple: $simple:expr, average: $average:expr, difficult: $difficult:expr $(,)?) => {{
@@ -453,35 +455,39 @@ fn doctor_installed_laya(dir: &Path) {
     std::fs::write(&serve, b"not a real executable").expect("fake laya-serve");
 }
 
-fn options(root: &TempDir, config: &TempDir, state: &TempDir) -> LeadRuntimeOptions {
+fn options(git: &TestGit, root: &TempDir, config: &TempDir, state: &TempDir) -> LeadRuntimeOptions {
     LeadRuntimeOptions {
         workspace_root: root.path().to_path_buf(),
         config_dir: Some(config.path().to_path_buf()),
         state_dir: state.path().to_path_buf(),
         model: None,
+        git: git.handle(),
     }
 }
 
 async fn open_git_team(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
     llm: Arc<dyn LlmClient>,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    open_git_team_with_pricing(root, config, state, llm, Vec::new()).await
+    open_git_team_with_pricing(git, root, config, state, llm, Vec::new()).await
 }
 
 async fn open_git_team_with_pricing(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
     llm: Arc<dyn LlmClient>,
     pricing: Vec<mnemo::config::PricingEntry>,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    open_git_team_slots(root, config, state, llm, pricing, 1).await
+    open_git_team_slots(git, root, config, state, llm, pricing, 1).await
 }
 
 async fn open_git_team_slots(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
@@ -489,10 +495,10 @@ async fn open_git_team_slots(
     pricing: Vec<mnemo::config::PricingEntry>,
     slots: usize,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
-    let lead = LeadRuntime::open_inner(options(root, config, state), Some(llm))
+    let lead = LeadRuntime::open_inner(options(git, root, config, state), Some(llm))
         .await
         .expect("lead opens");
     let team =
@@ -506,6 +512,7 @@ async fn open_git_team_slots(
             slots: Some(slots),
             models: lead.models(),
             pricing,
+            git: git.handle(),
         })
         .await
         .expect("team opens");
@@ -517,16 +524,17 @@ async fn open_git_team_slots(
 /// [`open_git_team`] with configurable concurrency: audit flows need
 /// more than one concurrent worker.
 async fn open_git_team_spawns(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
     llm: Arc<dyn LlmClient>,
     slots: usize,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
-    let lead = LeadRuntime::open_inner(options(root, config, state), Some(llm))
+    let lead = LeadRuntime::open_inner(options(git, root, config, state), Some(llm))
         .await
         .expect("lead opens");
     let team =
@@ -540,6 +548,7 @@ async fn open_git_team_spawns(
             slots: Some(slots),
             models: lead.models(),
             pricing: Vec::new(),
+            git: git.handle(),
         })
         .await
         .expect("team opens");
@@ -573,14 +582,15 @@ fn write_config_with_pricing(
 /// TeamRuntime the IPC layer drives in production — on a fresh git root.
 /// The config must already be written (see [`write_config`]).
 async fn open_git_lead(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
     llm: Arc<dyn LlmClient>,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
-    let lead = LeadRuntime::open_inner(options(root, config, state), Some(llm))
+    init_git(git, root.path());
+    git.create_branch(root.path(), "wt/lead");
+    let lead = LeadRuntime::open_inner(options(git, root, config, state), Some(llm))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("team handle");
@@ -626,6 +636,7 @@ fn new_audited_plan(lead: &LeadRuntime, goal: &str, scenario: &str) -> String {
 /// Dispatch through the lead tool under `plan`/`step`, then make the
 /// worker mergeable: stopped, one committed file, reviewed, checked.
 async fn mergeable_worker(
+    git: &TestGit,
     team: &crate::mnemo2::team::TeamRuntime,
     worker_id: &str,
     plan: &str,
@@ -649,7 +660,7 @@ async fn mergeable_worker(
     let worker = team.worker(worker_id).await.expect("tracked worker");
     assert_eq!(worker.name, worker_id, "a worker the lead names keeps that name");
     team.stop(worker_id).await.expect("stop");
-    commit_worker_file(&worker, file, "pub fn f() {}\n", "work");
+    commit_worker_file(git, &worker, file, "pub fn f() {}\n", "work");
     team.review(
         worker_id,
         "reviewed and fine".into(),
@@ -684,10 +695,11 @@ impl mnemo::memory::Classifier for DispatchRoutingClassifier {
 
 #[tokio::test]
 async fn dispatch_routing_survives_a_real_worker_start() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
-    init_git(root.path());
+    init_git(&git, root.path());
     crate::mnemo2::dispatch_routing::save_routing_settings(
         config.path(),
         &crate::mnemo2::dispatch_routing::RoutingSettings {
@@ -725,6 +737,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
         slots: Some(1),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("open the team runtime");
@@ -824,18 +837,13 @@ fn drain_notices(
 }
 
 fn commit_worker_file(
+    git: &TestGit,
     worker: &crate::mnemo2::team::WorkerRecord,
     relative: &str,
     contents: &str,
     message: &str,
 ) {
-    let path = worker.worktree.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("worker file directory");
-    }
-    std::fs::write(path, contents).expect("worker file");
-    run_git(&worker.worktree, &["add", "--", relative]);
-    run_git(&worker.worktree, &["commit", "-m", message]);
+    git.commit_files(&worker.worktree, message, &[(relative, contents)]);
 }
 
 async fn wait_for_worker_status(
@@ -1018,11 +1026,13 @@ async fn wait_for_persisted(path: &Path) -> PersistedLead {
 
 #[tokio::test]
 async fn shutdown_completes_with_an_open_project_and_team() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, _team) = open_git_lead(
+        &git,
         &root,
         &config,
         &state,
@@ -1042,11 +1052,13 @@ async fn shutdown_completes_with_an_open_project_and_team() {
 /// project folder can be removed.
 #[tokio::test]
 async fn memory_store_is_released_after_lead_runtime_shutdown() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, team) = open_git_lead(
+        &git,
         &root,
         &config,
         &state,
@@ -1079,6 +1091,7 @@ async fn memory_store_is_released_after_lead_runtime_shutdown() {
 /// holds no manager: a byte-identical pre-Laya startup.
 #[tokio::test]
 async fn laya_disabled_leaves_the_classifier_slot_empty() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -1086,7 +1099,7 @@ async fn laya_disabled_leaves_the_classifier_slot_empty() {
     // The install alone must not attach anything — only the flag does.
     doctor_installed_laya(config.path());
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1133,6 +1146,7 @@ async fn laya_disabled_leaves_the_classifier_slot_empty() {
 /// reads Starting or Failed — never its creation state.
 #[tokio::test]
 async fn laya_enabled_and_installed_fills_the_slot_and_shutdown_stops_it() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -1140,7 +1154,7 @@ async fn laya_enabled_and_installed_fills_the_slot_and_shutdown_stops_it() {
     enable_laya_in_config(config.path());
     doctor_installed_laya(config.path());
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1184,6 +1198,7 @@ async fn laya_enabled_and_installed_fills_the_slot_and_shutdown_stops_it() {
 
 #[tokio::test]
 async fn production_lead_open_wires_the_live_classifier_slot() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -1199,7 +1214,7 @@ async fn production_lead_open_wires_the_live_classifier_slot() {
     )
     .expect("save the lead's Mnemo2 routing settings");
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1226,12 +1241,13 @@ async fn production_lead_open_wires_the_live_classifier_slot() {
 
 #[tokio::test]
 async fn streams_a_real_engine_turn_and_persists_the_transcript() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["hello ", "world"])]));
-    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let runtime = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead opens");
     let mut rx = runtime.subscribe();
@@ -1264,12 +1280,13 @@ async fn streams_a_real_engine_turn_and_persists_the_transcript() {
 
 #[tokio::test]
 async fn restores_the_saved_transcript_and_model_on_reopen() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let first = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["saved"])]))),
     )
     .await
@@ -1284,7 +1301,7 @@ async fn restores_the_saved_transcript_and_model_on_reopen() {
     first.shutdown().await;
 
     let second = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1300,12 +1317,13 @@ async fn restores_the_saved_transcript_and_model_on_reopen() {
 
 #[tokio::test]
 async fn a_reopened_lead_answers_a_new_prompt() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let first = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["saved"])]))),
     )
     .await
@@ -1321,7 +1339,7 @@ async fn a_reopened_lead_answers_a_new_prompt() {
     first.shutdown().await;
 
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["after ", "reopen"])]));
-    let second = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let second = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead reopens");
     let mut rx = second.subscribe();
@@ -1366,6 +1384,7 @@ async fn a_reopened_lead_answers_a_new_prompt() {
 
 #[tokio::test]
 async fn a_new_project_holds_until_its_first_code_index_ends() {
+    let git = TestGit::fake();
     use crate::mnemo2::indexing::PassState;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -1375,7 +1394,7 @@ async fn a_new_project_holds_until_its_first_code_index_ends() {
     std::fs::write(root.path().join("src/lib.rs"), "pub fn indexed() {}\n").expect("source");
     write_config(config.path(), &["scripted-a"]);
     let runtime = LeadRuntime::open_inner_without_code_embedder(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1396,7 +1415,7 @@ async fn a_new_project_holds_until_its_first_code_index_ends() {
 
     // The index now exists: reopening never holds the project.
     let reopened = LeadRuntime::open_inner_without_code_embedder(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1419,12 +1438,13 @@ async fn a_new_project_holds_until_its_first_code_index_ends() {
 
 #[tokio::test]
 async fn changes_model_only_while_idle_and_resumes_the_transcript() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["first"])]))),
     )
     .await
@@ -1459,12 +1479,13 @@ async fn changes_model_only_while_idle_and_resumes_the_transcript() {
 /// and writes the empty transcript to `lead.json`.
 #[tokio::test]
 async fn new_conversation_empties_the_transcript_and_keeps_the_model() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["first"])]))),
     )
     .await
@@ -1534,13 +1555,14 @@ async fn new_conversation_empties_the_transcript_and_keeps_the_model() {
 /// approval or question it waits on) must be stopped first.
 #[tokio::test]
 async fn new_conversation_is_refused_while_the_lead_works() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new_gated(
             vec!["scripted-a"],
             vec![(Some(gate_rx), text_turn(&["turn one"]))],
@@ -1577,12 +1599,13 @@ async fn new_conversation_is_refused_while_the_lead_works() {
 /// that same default.
 #[tokio::test]
 async fn new_conversation_after_reopen_keeps_the_default_model() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1607,7 +1630,7 @@ async fn new_conversation_after_reopen_keeps_the_default_model() {
     runtime.shutdown().await;
 
     let reopened = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1639,6 +1662,7 @@ async fn new_conversation_after_reopen_keeps_the_default_model() {
 /// if per-state routing ever returns for the lead, this goes red.
 #[tokio::test]
 async fn lead_ignores_the_per_state_models_across_a_state_change() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -1665,7 +1689,7 @@ async fn lead_ignores_the_per_state_models_across_a_state_change() {
         text_turn(&["second"]),
     ]));
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(scripted.clone()),
     )
     .await
@@ -1733,12 +1757,13 @@ async fn lead_ignores_the_per_state_models_across_a_state_change() {
 /// the reasoning efforts it accepts, so the picker is never ambiguous.
 #[tokio::test]
 async fn models_carry_their_reasoning_efforts_and_default() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1765,12 +1790,13 @@ async fn models_carry_their_reasoning_efforts_and_default() {
 
 #[tokio::test]
 async fn lead_reasoning_effort_is_validated_persisted_and_restored() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1798,7 +1824,7 @@ async fn lead_reasoning_effort_is_validated_persisted_and_restored() {
     runtime.shutdown().await;
 
     let reopened = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -1811,6 +1837,7 @@ async fn lead_reasoning_effort_is_validated_persisted_and_restored() {
 
 #[tokio::test]
 async fn busy_submission_becomes_a_queued_steer_with_images() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -1824,7 +1851,7 @@ async fn busy_submission_becomes_a_queued_steer_with_images() {
         ],
     )
     .multimodal());
-    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let runtime = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead opens");
     let mut rx = runtime.subscribe();
@@ -1899,10 +1926,12 @@ async fn busy_submission_becomes_a_queued_steer_with_images() {
 
 #[tokio::test]
 async fn a_failed_idle_prompt_reopens_the_merge_gate() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (runtime, team) = open_git_team_spawns(
+        &git,
         &root,
         &config,
         &state,
@@ -1955,6 +1984,7 @@ async fn a_failed_idle_prompt_reopens_the_merge_gate() {
 
 #[tokio::test]
 async fn a_successful_busy_steer_keeps_the_merge_gate_closed() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -1966,7 +1996,7 @@ async fn a_successful_busy_steer_keeps_the_merge_gate_closed() {
             (None, text_turn(&["turn two"])),
         ],
     ));
-    let (runtime, team) = open_git_team_spawns(&root, &config, &state, llm, 1).await;
+    let (runtime, team) = open_git_team_spawns(&git, &root, &config, &state, llm, 1).await;
     // The production pump keeps its original TeamRuntime handle; this
     // replacement isolates send_prompt's arms and the test's gate writes.
     *runtime.team.lock().await = Some(team.clone());
@@ -2008,12 +2038,13 @@ async fn a_successful_busy_steer_keeps_the_merge_gate_closed() {
 
 #[tokio::test]
 async fn image_only_prompt_is_accepted_and_rides_the_request() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["saw it"])]).multimodal());
-    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let runtime = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead opens");
     let mut rx = runtime.subscribe();
@@ -2051,12 +2082,13 @@ async fn image_only_prompt_is_accepted_and_rides_the_request() {
 /// held open by the runaway turn.
 #[tokio::test]
 async fn shutdown_cancels_an_in_flight_turn_and_emits_a_terminal_event() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (llm, probe) = HangingLlm::new();
-    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(Arc::new(llm)))
+    let runtime = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(Arc::new(llm)))
         .await
         .expect("the lead opens");
     // The session's own stream, subscribed BEFORE the prompt: shutdown aborts
@@ -2111,12 +2143,13 @@ async fn shutdown_cancels_an_in_flight_turn_and_emits_a_terminal_event() {
 
 #[tokio::test]
 async fn a_wholly_empty_submission_is_rejected_without_starting_a_turn() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let runtime = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead opens");
     let err = runtime
@@ -2131,6 +2164,7 @@ async fn a_wholly_empty_submission_is_rejected_without_starting_a_turn() {
 
 #[tokio::test]
 async fn stop_remains_independently_available_with_a_queued_steer() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -2144,7 +2178,7 @@ async fn stop_remains_independently_available_with_a_queued_steer() {
             (None, text_turn(&["after the stop"])),
         ],
     ));
-    let runtime = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm))
+    let runtime = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm))
         .await
         .expect("the lead opens");
     let mut rx = runtime.subscribe();
@@ -2206,12 +2240,13 @@ async fn stop_remains_independently_available_with_a_queued_steer() {
 
 #[tokio::test]
 async fn approval_turn_surfaces_and_resolves_by_tool_call_id() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let runtime = LeadRuntime::open_inner_with_policy(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![
             tool_turn("shell", r#"{"command":"echo approved"}"#),
             text_turn(&["done"]),
@@ -2271,12 +2306,13 @@ async fn approval_turn_surfaces_and_resolves_by_tool_call_id() {
 
 #[tokio::test]
 async fn question_turn_surfaces_and_resolves_by_question_id() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![
             tool_turn(
                 "ask_user",
@@ -2353,12 +2389,13 @@ async fn question_turn_surfaces_and_resolves_by_question_id() {
 
 #[tokio::test]
 async fn interrupt_stops_a_slow_turn() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let runtime = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(SlowLlm::new())),
     )
     .await
@@ -2400,43 +2437,29 @@ fn run_git(root: &std::path::Path, args: &[&str]) {
     );
 }
 
-fn git_status(root: &std::path::Path) -> String {
-    let output = std::process::Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
-        .current_dir(root)
-        .output()
-        .expect("git runs");
-    String::from_utf8_lossy(&output.stdout).to_string()
+fn git_status(git: &TestGit, root: &std::path::Path) -> String {
+    git.status_text(root)
 }
 
-fn init_git(root: &std::path::Path) {
-    run_git(root, &["init", "-b", "main"]);
-    run_git(root, &["config", "user.email", "test@example.com"]);
-    run_git(root, &["config", "user.name", "Mnemo2 Test"]);
-    std::fs::write(root.join("README.md"), "seed\n").expect("seed file");
-    std::fs::write(
-        root.join(".gitignore"),
-        ".worktrees/\n.coding/memory.db*\n.coding/codegraph.db*\n.coding/logs/\n.coding/plans/stack.json\n.coding/instance.json\n.coding/tmp/\n",
-    )
-    .expect("worktree ignore");
-    run_git(root, &["add", "."]);
-    run_git(root, &["commit", "-m", "seed"]);
+fn init_git(git: &TestGit, root: &std::path::Path) {
+    git.init(root, "main", RUNTIME_SEED);
 }
 
 #[tokio::test]
 async fn team_runs_two_workers_concurrently_without_cross_talk() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&git, root.path());
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         text_turn(&["first worker done"]),
         text_turn(&["second worker done"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead opens");
     let team = TeamRuntime::open(TeamRuntimeOptions {
@@ -2449,6 +2472,7 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
         slots: Some(2),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("the team opens");
@@ -2552,6 +2576,7 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
         slots: Some(2),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("the team ledger reopens");
@@ -2569,6 +2594,7 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
 
 #[tokio::test]
 async fn project_usage_records_lead_and_worker_usage_and_survives_restart_and_resume() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
     use crate::mnemo2::usage::ProjectUsageView;
 
@@ -2581,6 +2607,7 @@ async fn project_usage_records_lead_and_worker_usage_and_survives_restart_and_re
         &[("scripted-a", 2.0, 1.0, 10.0)],
     );
     let (lead, team) = open_git_lead(
+        &git,
         &root,
         &config,
         &state,
@@ -2654,7 +2681,7 @@ async fn project_usage_records_lead_and_worker_usage_and_survives_restart_and_re
     // the resumed transcripts do NOT replay their historical usage.
     lead.shutdown().await;
     let reopened = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![usage_turn(
             10_000, 2_000, 3_000,
         )]))),
@@ -2692,7 +2719,7 @@ async fn project_usage_records_lead_and_worker_usage_and_survives_restart_and_re
     // A second restart persists the same totals.
     reopened.shutdown().await;
     let reopened_again = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -2712,6 +2739,7 @@ async fn project_usage_records_lead_and_worker_usage_and_survives_restart_and_re
 
 #[tokio::test]
 async fn project_usage_is_isolated_per_project_and_survives_worker_record_pruning() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
     use crate::mnemo2::usage::ProjectUsageView;
 
@@ -2729,6 +2757,7 @@ async fn project_usage_is_isolated_per_project_and_survives_worker_record_prunin
     write_config(config_b.path(), &["scripted-a"]);
 
     let (lead_a, team_a) = open_git_lead(
+        &git,
         &root_a,
         &config_a,
         &state_a,
@@ -2736,6 +2765,7 @@ async fn project_usage_is_isolated_per_project_and_survives_worker_record_prunin
     )
     .await;
     let (lead_b, team_b) = open_git_lead(
+        &git,
         &root_b,
         &config_b,
         &state_b,
@@ -2774,7 +2804,7 @@ async fn project_usage_is_isolated_per_project_and_survives_worker_record_prunin
     ledger["workers"] = serde_json::json!([]);
     std::fs::write(&ledger_path, ledger.to_string()).expect("pruned ledger");
     let reopened =
-        LeadRuntime::open_inner(options(&root_a, &config_a, &state_a), Some(Arc::new(ScriptedLlm::new(Vec::new()))))
+        LeadRuntime::open_inner(options(&git, &root_a, &config_a, &state_a), Some(Arc::new(ScriptedLlm::new(Vec::new()))))
             .await
             .expect("reopen");
     let reopened_team = reopened.team_handle().await.expect("team handle");
@@ -2802,6 +2832,7 @@ async fn dispatch_usage_under_model(
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), config_models);
     let (lead, team) = open_git_lead(
+        &TestGit::Real,
         &root,
         &config,
         &state,
@@ -2878,6 +2909,7 @@ async fn vendor_default_pricing_prices_configured_models_without_explicit_rows()
 
 #[tokio::test]
 async fn interleaved_model_changes_stay_with_their_own_session() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -2913,7 +2945,7 @@ async fn interleaved_model_changes_stay_with_their_own_session() {
             (None, usage_turn(50_000, 10_000, 20_000)),
         ],
     ));
-    let (lead, team) = open_git_lead(&root, &config, &state, llm.clone()).await;
+    let (lead, team) = open_git_lead(&git, &root, &config, &state, llm.clone()).await;
 
     // A starts under deepseek (seeded and served — suppressed), then
     // holds inside its first request.
@@ -2975,15 +3007,16 @@ async fn interleaved_model_changes_stay_with_their_own_session() {
 
 #[tokio::test]
 async fn team_preserves_distinct_model_specs_on_dispatch() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&git, root.path());
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -2998,6 +3031,7 @@ async fn team_preserves_distinct_model_specs_on_dispatch() {
         slots: Some(2),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("the team opens");
@@ -3027,15 +3061,16 @@ async fn team_preserves_distinct_model_specs_on_dispatch() {
 
 #[tokio::test]
 async fn dispatch_has_no_per_turn_cap_and_slots_limit_concurrency() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&git, root.path());
     write_config(config.path(), &["scripted-a"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(
             (0..5).map(|_| text_turn(&["done"])).collect(),
         ))),
@@ -3052,6 +3087,7 @@ async fn dispatch_has_no_per_turn_cap_and_slots_limit_concurrency() {
         slots: Some(5),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("the team opens");
@@ -3087,6 +3123,7 @@ async fn dispatch_has_no_per_turn_cap_and_slots_limit_concurrency() {
 
 #[tokio::test]
 async fn non_git_project_explains_how_to_enable_tracked_dispatch() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions};
 
     let root = tempfile::tempdir().expect("workspace");
@@ -3094,7 +3131,7 @@ async fn non_git_project_explains_how_to_enable_tracked_dispatch() {
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -3109,6 +3146,7 @@ async fn non_git_project_explains_how_to_enable_tracked_dispatch() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("team opens");
@@ -3127,15 +3165,16 @@ async fn non_git_project_explains_how_to_enable_tracked_dispatch() {
 
 #[tokio::test]
 async fn restart_downgrades_a_live_worker_to_interrupted() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&git, root.path());
     write_config(config.path(), &["scripted-a"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(SlowLlm::new())),
     )
     .await
@@ -3150,6 +3189,7 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("team opens");
@@ -3170,6 +3210,7 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("team reopens");
@@ -3187,17 +3228,18 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
 
 #[tokio::test]
 async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
+    let git = TestGit::fake();
     use crate::mnemo2::phase3::Finding;
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]))),
     )
     .await
@@ -3212,6 +3254,7 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("team opens");
@@ -3222,8 +3265,7 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
     team.stop(&worker.id).await.expect("stop");
     std::fs::create_dir_all(worker.worktree.join("src")).expect("source dir");
     std::fs::write(worker.worktree.join("src/lib.rs"), "pub fn old() {}\n").expect("source");
-    run_git(&worker.worktree, &["add", "src/lib.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "implementation"]);
+    git.commit_paths(&worker.worktree, "implementation", &["src/lib.rs"]);
     let finding = Finding {
         id: "F-1".into(),
         severity: "low".into(),
@@ -3255,20 +3297,20 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
         "pub fn unrelated() {}\n",
     )
     .expect("unrelated source");
-    run_git(&worker.worktree, &["add", "unrelated.rs"]);
+    git.stage(&worker.worktree, &["unrelated.rs"]);
     let dirty = team
         .review_fix(&worker.id, "F-1", "src/lib.rs", "old", "new")
         .await
         .expect_err("a dirty worker cannot be review-fixed");
     assert!(dirty.contains("clean"), "{dirty}");
-    run_git(&worker.worktree, &["reset", "--", "unrelated.rs"]);
+    git.unstage(&worker.worktree, &["unrelated.rs"]);
     std::fs::remove_file(worker.worktree.join("unrelated.rs")).expect("remove fixture");
 
     let fixed = team
         .review_fix(&worker.id, "F-1", "src/lib.rs", "old", "new")
         .await
         .expect("review fix");
-    let fix_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let fix_tip = crate::mnemo2::phase3::tip(git.as_git(), &worker.worktree)
         .await
         .expect("fix tip");
     assert_eq!(fixed.findings[0].status, "fixed");
@@ -3309,6 +3351,7 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
 
 #[tokio::test]
 async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
+    let git = TestGit::fake();
     use crate::mnemo2::phase3::Finding;
     use crate::mnemo2::team::{
         InboxKind, MessageSender, TeamRuntime, TeamRuntimeOptions, WorkerStatus,
@@ -3317,14 +3360,14 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         text_turn(&["implementation done"]),
         text_turn(&["fix done"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = TeamRuntime::open(TeamRuntimeOptions {
@@ -3337,6 +3380,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("team opens");
@@ -3350,8 +3394,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
     .await;
     std::fs::create_dir_all(worker.worktree.join("src")).expect("source dir");
     std::fs::write(worker.worktree.join("src/lib.rs"), "pub fn old() {}\n").expect("source");
-    run_git(&worker.worktree, &["add", "src/lib.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "implementation"]);
+    git.commit_paths(&worker.worktree, "implementation", &["src/lib.rs"]);
     let finding = Finding {
         id: "F-large".into(),
         severity: "high".into(),
@@ -3407,8 +3450,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
     .await;
     std::fs::write(worker.worktree.join("src/lib.rs"), "pub fn new() {}\n")
         .expect("fixed source");
-    run_git(&worker.worktree, &["add", "src/lib.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "fix review finding"]);
+    git.commit_paths(&worker.worktree, "fix review finding", &["src/lib.rs"]);
     let resolved = team
         .resolve_finding(
             &worker.id,
@@ -3419,7 +3461,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
         )
         .await
         .expect("close with evidence");
-    let fix_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let fix_tip = crate::mnemo2::phase3::tip(git.as_git(), &worker.worktree)
         .await
         .expect("tip");
     assert_eq!(
@@ -3452,6 +3494,7 @@ fn mark_merge_interrupted_for_test(state: &TempDir) {
 
 #[tokio::test]
 async fn worker_inbox_persists_senders_before_a_busy_turn_ends() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{InboxKind, MessageSender, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
@@ -3465,7 +3508,7 @@ async fn worker_inbox_persists_senders_before_a_busy_turn_ends() {
             (None, text_turn(&["after all three steers"])),
         ],
     ));
-    let (lead, team) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, llm.clone()).await;
     let worker = team
         .dispatch("wait for the sender test".into(), None)
         .await
@@ -3574,16 +3617,17 @@ async fn worker_inbox_persists_senders_before_a_busy_turn_ends() {
 
 #[tokio::test]
 async fn merge_requires_an_idle_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    let (lead, team) = open_git_team(&root, &config, &state, Arc::new(SlowLlm::new())).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, Arc::new(SlowLlm::new())).await;
     let worker = team
         .dispatch("implement".into(), None)
         .await
         .expect("dispatch");
     team.stop(&worker.id).await.expect("stop initial turn");
-    commit_worker_file(&worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
+    commit_worker_file(&git, &worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
     team.review(&worker.id, "reviewed".into(), Vec::new(), review_evidence())
         .await
         .expect("review");
@@ -3608,19 +3652,20 @@ async fn merge_requires_an_idle_worker() {
 
 #[tokio::test]
 async fn lead_merges_from_inside_its_own_turn() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
     let worker = team
         .dispatch("implement".into(), None)
         .await
         .expect("dispatch");
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    commit_worker_file(&worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
+    commit_worker_file(&git, &worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
     team.review(
         &worker.id,
         "reviewed".into(),
@@ -3663,13 +3708,13 @@ async fn merge_detaches_the_live_session_before_worktree_cleanup() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let worker = team
         .dispatch("implement".into(), None)
         .await
         .expect("dispatch");
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    commit_worker_file(&worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
+    commit_worker_file(&TestGit::Real, &worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
     team.review(&worker.id, "reviewed".into(), Vec::new(), review_evidence())
         .await
         .expect("review");
@@ -3700,13 +3745,13 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let worker = team
         .dispatch("implement".into(), None)
         .await
         .expect("dispatch");
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    commit_worker_file(&worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
+    commit_worker_file(&TestGit::Real, &worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
     team.review(&worker.id, "reviewed".into(), Vec::new(), review_evidence())
         .await
         .expect("review");
@@ -3724,7 +3769,7 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
             "completed before crash",
         ],
     );
-    let worker_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let worker_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("worker tip");
     std::fs::write(
@@ -3744,18 +3789,19 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens");
     let recovered = reopened.worker(&worker.id).await.expect("recovered worker");
-    let lead_tip = crate::mnemo2::phase3::tip(root.path())
+    let lead_tip = crate::mnemo2::phase3::tip(&CliGit, root.path())
         .await
         .expect("lead tip");
     assert_eq!(recovered.status, WorkerStatus::Merged);
     assert_eq!(recovered.merge.expect("merge record").commit, lead_tip);
     assert!(worker.worktree.exists());
     assert!(recovered.worktree.as_os_str().is_empty());
-    crate::mnemo2::phase3::require_clean(root.path(), "lead")
+    crate::mnemo2::phase3::require_clean(&CliGit, root.path(), "lead")
         .await
         .expect("clean lead");
 
@@ -3772,13 +3818,13 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let worker = team
         .dispatch("implement".into(), None)
         .await
         .expect("dispatch");
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    commit_worker_file(&worker, "README.md", "worker\n", "worker edit");
+    commit_worker_file(&TestGit::Real, &worker, "README.md", "worker\n", "worker edit");
     std::fs::write(root.path().join("README.md"), "lead\n").expect("lead edit");
     run_git(root.path(), &["add", "README.md"]);
     run_git(root.path(), &["commit", "-m", "lead edit"]);
@@ -3807,6 +3853,7 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens");
@@ -3824,7 +3871,7 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
             &format!("refs/heads/{}", worker.branch),
         ],
     );
-    crate::mnemo2::phase3::require_clean(root.path(), "lead")
+    crate::mnemo2::phase3::require_clean(&CliGit, root.path(), "lead")
         .await
         .expect("clean lead");
     let merge_head =
@@ -3846,6 +3893,7 @@ async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &TestGit::Real,
         &root,
         &config,
         &state,
@@ -3857,7 +3905,7 @@ async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
         .await
         .expect("dispatch");
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    commit_worker_file(&worker, "README.md", "worker\n", "worker edit");
+    commit_worker_file(&TestGit::Real, &worker, "README.md", "worker\n", "worker edit");
     std::fs::write(root.path().join("README.md"), "lead\n").expect("lead edit");
     run_git(root.path(), &["add", "README.md"]);
     run_git(root.path(), &["commit", "-m", "lead edit"]);
@@ -3893,6 +3941,7 @@ async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens without changing the lead");
@@ -3922,16 +3971,17 @@ async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
 
 #[tokio::test]
 async fn pre_delivery_spawn_failure_retries_the_same_tracked_worker() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = TeamRuntime::open(TeamRuntimeOptions {
@@ -3955,6 +4005,7 @@ async fn pre_delivery_spawn_failure_retries_the_same_tracked_worker() {
             models
         },
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("team opens");
@@ -3992,16 +4043,7 @@ async fn pre_delivery_spawn_failure_retries_the_same_tracked_worker() {
     assert_eq!(retried.worktree, failed.worktree);
     assert_eq!(team.snapshot().await.workers.len(), 1);
     assert_eq!(llm.calls(), 0, "no provider turn was delivered");
-    assert!(crate::mnemo2::phase3::git_value(
-        root.path(),
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{}", failed.branch)
-        ],
-    )
-    .await
-    .is_ok());
+    assert!(branch_exists(&git, root.path(), &failed.branch));
 
     team.shutdown().await;
     lead.shutdown().await;
@@ -4009,21 +4051,24 @@ async fn pre_delivery_spawn_failure_retries_the_same_tracked_worker() {
 
 #[tokio::test]
 async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     std::fs::write(root.path().join("lead-note.txt"), "keep lead work\n").expect("lead work");
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        git.as_git(),
         root.path().to_path_buf(),
         "rollback001".into(),
         "wt/lead".into(),
     )
     .await
     .expect("fresh checkout");
-    let base_tip = crate::mnemo2::phase3::tip(&checkout)
+    let base_tip = crate::mnemo2::phase3::tip(git.as_git(), &checkout)
         .await
         .expect("base tip");
     mnemo::app::worktrees::rollback_agent_worktree(
+        git.as_git(),
         root.path().to_path_buf(),
         "rollback001".into(),
         base_tip.clone(),
@@ -4032,12 +4077,11 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     .expect("untouched fresh checkout rolls back");
     assert!(!checkout.exists());
     assert!(
-        crate::mnemo2::phase3::git_value(root.path(), &["rev-parse", &branch])
-            .await
-            .is_err()
+        !branch_exists(&git, root.path(), &branch)
     );
 
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        git.as_git(),
         root.path().to_path_buf(),
         "rollback001".into(),
         "wt/lead".into(),
@@ -4045,9 +4089,9 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     .await
     .expect("new checkout after rollback");
     std::fs::write(checkout.join("feature.txt"), "useful commit\n").expect("feature");
-    run_git(&checkout, &["add", "feature.txt"]);
-    run_git(&checkout, &["commit", "-m", "useful worker commit"]);
+    git.commit_paths(&checkout, "useful worker commit", &["feature.txt"]);
     let preserved = mnemo::app::worktrees::rollback_agent_worktree(
+        git.as_git(),
         root.path().to_path_buf(),
         "rollback001".into(),
         base_tip.clone(),
@@ -4056,9 +4100,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     .expect_err("advanced worker commits are never deleted");
     assert!(preserved.contains("advanced"), "{preserved}");
     assert!(
-        crate::mnemo2::phase3::git_value(root.path(), &["rev-parse", &branch])
-            .await
-            .is_ok()
+        branch_exists(&git, root.path(), &branch)
     );
     assert_eq!(
         std::fs::read_to_string(checkout.join("feature.txt")).expect("worker file"),
@@ -4066,17 +4108,19 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     );
 
     let (dirty, _) = mnemo::app::worktrees::provision_agent_worktree(
+        git.as_git(),
         root.path().to_path_buf(),
         "dirty00002".into(),
         "wt/lead".into(),
     )
     .await
     .expect("dirty-test checkout");
-    let dirty_tip = crate::mnemo2::phase3::tip(&dirty)
+    let dirty_tip = crate::mnemo2::phase3::tip(git.as_git(), &dirty)
         .await
         .expect("dirty base");
     std::fs::write(dirty.join("untracked.txt"), "keep worker work\n").expect("dirty work");
     let preserved = mnemo::app::worktrees::rollback_agent_worktree(
+        git.as_git(),
         root.path().to_path_buf(),
         "dirty00002".into(),
         dirty_tip,
@@ -4102,11 +4146,11 @@ async fn merge_requires_tip_checks_and_supports_local_revert() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&TestGit::Real, root.path());
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     write_config(config.path(), &["scripted-a"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&TestGit::Real, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]))),
     )
     .await
@@ -4121,6 +4165,7 @@ async fn merge_requires_tip_checks_and_supports_local_revert() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -4168,7 +4213,7 @@ async fn merge_requires_tip_checks_and_supports_local_revert() {
         .replace("\r\n", "\n");
     assert_eq!(merged_source, "pub fn feature() {}\n");
     assert!(
-        !branch_exists(root.path(), &worker.branch),
+        !branch_exists(&TestGit::Real, root.path(), &worker.branch),
         "the merge deletes the worker branch; the merge commit keeps its tip"
     );
     let main_tip = crate::mnemo2::phase3::git_value(root.path(), &["rev-parse", "main"])
@@ -4195,6 +4240,7 @@ async fn merge_requires_tip_checks_and_supports_local_revert() {
 
 #[tokio::test]
 async fn usage_above_former_budget_never_pauses_and_survives_restart() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
@@ -4211,7 +4257,7 @@ async fn usage_above_former_budget_never_pauses_and_survives_restart() {
         usage_turn(50_000, 25_000, 40_000),
         text_turn(&["continued"]),
     ]));
-    let (lead, team) = open_git_team_with_pricing(&root, &config, &state, llm, pricing).await;
+    let (lead, team) = open_git_team_with_pricing(&git, &root, &config, &state, llm, pricing).await;
     let worker = team
         .dispatch("usage task".into(), None)
         .await
@@ -4261,6 +4307,7 @@ async fn usage_above_former_budget_never_pauses_and_survives_restart() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("reopen");
@@ -4278,11 +4325,12 @@ async fn usage_above_former_budget_never_pauses_and_survives_restart() {
 /// the worker, and the dispatch schema lists each tier with its prices.
 #[tokio::test]
 async fn dispatch_by_tier_resolves_first_model_and_lists_tiers() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a", "scripted-b", "scripted-c"]);
     let endpoints = config.path().join("endpoints.toml");
     let mut text = std::fs::read_to_string(&endpoints).expect("endpoints.toml");
@@ -4291,7 +4339,7 @@ async fn dispatch_by_tier_resolves_first_model_and_lists_tiers() {
     );
     std::fs::write(&endpoints, text).expect("write tiers");
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]))),
     )
     .await
@@ -4462,10 +4510,12 @@ async fn dispatch_by_tier_resolves_first_model_and_lists_tiers() {
 
 #[tokio::test]
 async fn dispatch_validates_models_and_retries_one_worker_id() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &git,
         &root,
         &config,
         &state,
@@ -4500,12 +4550,7 @@ async fn dispatch_validates_models_and_retries_one_worker_id() {
     );
     assert!(team.snapshot().await.workers.is_empty());
     assert!(!root.path().join(".worktrees/agent-worker00").exists());
-    assert!(crate::mnemo2::phase3::git_value(
-        root.path(),
-        &["rev-parse", "--verify", "refs/heads/wt/agent-worker00"],
-    )
-    .await
-    .is_err());
+    assert!(!branch_exists(&git, root.path(), "wt/agent-worker00"));
 
     let args = serde_json::json!({"worker_id": worker_id, "plan_id": plan, "step": 1, "brief": "retry this task"});
     let first = team
@@ -4591,12 +4636,14 @@ async fn dispatch_validates_models_and_retries_one_worker_id() {
 
 #[tokio::test]
 async fn high_risk_dispatch_and_review_require_substantive_evidence() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team_spawns(
+        &git,
         &root,
         &config,
         &state,
@@ -4698,8 +4745,7 @@ async fn high_risk_dispatch_and_review_require_substantive_evidence() {
     team.stop(&worker.id).await.expect("stop");
     std::fs::write(worker.worktree.join("feature.rs"), "pub fn feature() {}\n")
         .expect("worker source");
-    run_git(&worker.worktree, &["add", "feature.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "feature"]);
+    git.commit_paths(&worker.worktree, "feature", &["feature.rs"]);
 
     // team_review without an evidence object is refused.
     let unevidenced = team
@@ -4942,6 +4988,7 @@ async fn high_risk_dispatch_and_review_require_substantive_evidence() {
 /// and its scenarios survive a later `plan_update`.
 #[tokio::test]
 async fn high_risk_dispatch_and_audit_use_the_board_plan_without_stack_json() {
+    let git = TestGit::fake();
     use mnemo::app::tool::workflow::board::{PlanCreateTool, PlanUpdateTool};
     use mnemo::tool::Tool;
 
@@ -4949,6 +4996,7 @@ async fn high_risk_dispatch_and_audit_use_the_board_plan_without_stack_json() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team_spawns(
+        &git,
         &root,
         &config,
         &state,
@@ -5007,8 +5055,7 @@ async fn high_risk_dispatch_and_audit_use_the_board_plan_without_stack_json() {
     team.stop(&worker.id).await.expect("stop");
     std::fs::write(worker.worktree.join("feature.rs"), "pub fn feature() {}\n")
         .expect("worker source");
-    run_git(&worker.worktree, &["add", "feature.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "feature"]);
+    git.commit_paths(&worker.worktree, "feature", &["feature.rs"]);
 
     let audited = team
         .handle_lead_host_tool(
@@ -5030,12 +5077,14 @@ async fn high_risk_dispatch_and_audit_use_the_board_plan_without_stack_json() {
 
 #[tokio::test]
 async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team_spawns(
+        &git,
         &root,
         &config,
         &state,
@@ -5069,8 +5118,7 @@ async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
     team.stop(&worker.id).await.expect("stop");
     std::fs::write(worker.worktree.join("feature.rs"), "pub fn feature() {}\n")
         .expect("worker source");
-    run_git(&worker.worktree, &["add", "feature.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "feature"]);
+    git.commit_paths(&worker.worktree, "feature", &["feature.rs"]);
 
     // First audit at the first tip.
     team.audit_dispatch(&worker.id, "audita001", None, None, None)
@@ -5081,8 +5129,7 @@ async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
     // A fix commit moves the tip: the recorded audit is now stale.
     std::fs::write(worker.worktree.join("fix.rs"), "pub fn fix() {}\n")
         .expect("worker fix");
-    run_git(&worker.worktree, &["add", "fix.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "fix"]);
+    git.commit_paths(&worker.worktree, "fix", &["fix.rs"]);
 
     let stale = team
         .review(
@@ -5114,9 +5161,7 @@ async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
         .expect("fresh audit dispatch at the new tip");
     wait_for_worker_status(&team, "auditb002", WorkerStatus::Completed).await;
     let fresh = team.worker("auditb002").await.expect("fresh audit");
-    let tip = crate::mnemo2::phase3::git_value(&worker.worktree, &["rev-parse", "HEAD"])
-        .await
-        .expect("current tip");
+    let tip = git.tip(&worker.worktree);
     assert_eq!(fresh.audit_tip.as_deref(), Some(tip.as_str()));
 
     team.review(
@@ -5143,6 +5188,7 @@ async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
 
 #[tokio::test]
 async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
+    let git = TestGit::Real; // a run passthrough the fake does not model
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -5153,7 +5199,7 @@ async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
         text_turn(&["audit findings: none"]),
     ]));
     let (lead, team) =
-        open_git_team_spawns(&root, &config, &state, llm.clone(), 2).await;
+        open_git_team_spawns(&git, &root, &config, &state, llm.clone(), 2).await;
     let plan = new_audited_plan(
         &lead,
         "Ship PLANID03-GOAL-MARKER.",
@@ -5177,8 +5223,7 @@ async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
     std::fs::write(worker.worktree.join("feature.rs"), "pub fn feature() {}\n")
         .expect("worker source");
-    run_git(&worker.worktree, &["add", "feature.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "feature"]);
+    git.commit_paths(&worker.worktree, "feature", &["feature.rs"]);
 
     // A lead review whose summary and findings the audit must never see.
     team.review(
@@ -5217,9 +5262,7 @@ async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
     assert_eq!(audit.kind, "audit");
     assert_eq!(audit.name, "Audit ".to_string() + &audit.id[..8]);
     assert_eq!(audit.audit_target.as_deref(), Some(worker.id.as_str()));
-    let tip = crate::mnemo2::phase3::git_value(&worker.worktree, &["rev-parse", "HEAD"])
-        .await
-        .expect("worker tip");
+    let tip = git.tip(&worker.worktree);
     assert_eq!(audit.audit_tip.as_deref(), Some(tip.as_str()));
 
     // The audit brief carries plan, intent, diff, and effort — and
@@ -5291,18 +5334,19 @@ async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
 
 #[tokio::test]
 async fn worker_message_parent_round_trips_to_the_lead_inbox() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions};
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&git, root.path());
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         tool_turn("message_parent", r#"{"text":"need the API key"}"#),
         text_turn(&["done"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("the lead opens");
     let team = TeamRuntime::open(TeamRuntimeOptions {
@@ -5315,6 +5359,7 @@ async fn worker_message_parent_round_trips_to_the_lead_inbox() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: git.handle(),
     })
     .await
     .expect("the team opens");
@@ -5350,7 +5395,7 @@ async fn worker_events_stay_out_of_the_lead_stream_and_host_tools() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&TestGit::Real, root.path());
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
@@ -5358,7 +5403,7 @@ async fn worker_events_stay_out_of_the_lead_stream_and_host_tools() {
         text_turn(&["worker done"]),
         text_turn(&["lead acknowledged"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&TestGit::Real, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let mut lead_events = lead.subscribe();
@@ -5420,11 +5465,12 @@ async fn worker_events_stay_out_of_the_lead_stream_and_host_tools() {
 
 #[tokio::test]
 async fn blocked_worker_notice_reaches_the_actual_lead_once() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         tool_turn("message_parent", r#"{"text":"need the API key"}"#),
@@ -5432,7 +5478,7 @@ async fn blocked_worker_notice_reaches_the_actual_lead_once() {
         text_turn(&["lead acknowledged"]),
         text_turn(&["lead saw the finish"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("lead's actual team");
@@ -5484,10 +5530,12 @@ async fn blocked_worker_notice_reaches_the_actual_lead_once() {
 /// before any record, branch, or worktree exists.
 #[tokio::test]
 async fn dispatch_without_a_valid_plan_step_is_refused_before_provisioning() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &git,
         &root,
         &config,
         &state,
@@ -5538,12 +5586,7 @@ async fn dispatch_without_a_valid_plan_step_is_refused_before_provisioning() {
     );
     assert!(team.snapshot().await.workers.is_empty());
     assert!(!root.path().join(".worktrees/agent-refused0").exists());
-    assert!(crate::mnemo2::phase3::git_value(
-        root.path(),
-        &["rev-parse", "--verify", "refs/heads/wt/agent-refused0"],
-    )
-    .await
-    .is_err());
+    assert!(!branch_exists(&git, root.path(), "wt/agent-refused0"));
 
     team.shutdown().await;
     lead.shutdown().await;
@@ -5554,10 +5597,12 @@ async fn dispatch_without_a_valid_plan_step_is_refused_before_provisioning() {
 /// on the lead's own brief.
 #[tokio::test]
 async fn dispatch_composes_the_plan_brief_and_stamps_the_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &git,
         &root,
         &config,
         &state,
@@ -5639,10 +5684,12 @@ async fn dispatch_composes_the_plan_brief_and_stamps_the_worker() {
 /// worker, composes the header, and signals the board.
 #[tokio::test]
 async fn manual_dispatch_requires_a_plan_step_and_stamps_the_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &git,
         &root,
         &config,
         &state,
@@ -5716,10 +5763,12 @@ async fn manual_dispatch_requires_a_plan_step_and_stamps_the_worker() {
 /// team_status filters by plan.
 #[tokio::test]
 async fn parallel_dispatch_needs_contracts_and_adds_an_integration_step() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team_slots(
+        &git,
         &root,
         &config,
         &state,
@@ -5864,11 +5913,11 @@ async fn merge_ticks_and_closes_the_plan_then_a_revert_reopens_it() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["worker done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let board = lead.board_handle().expect("board");
     let plan = new_plan(&lead, &["**One** - edit src/lib.rs"]);
     let mut signals = team.subscribe_board();
-    let worker = mergeable_worker(&team, "ticker0001", &plan, 1, "feature.rs").await;
+    let worker = mergeable_worker(&TestGit::Real, &team, "ticker0001", &plan, 1, "feature.rs").await;
 
     let open = team.board_snapshot().await.expect("snapshot");
     let view = open.plans.iter().find(|p| p.id == plan).expect("plan");
@@ -5952,14 +6001,14 @@ async fn a_step_with_two_tasks_ticks_only_after_both_close() {
         text_turn(&["one done"]),
         text_turn(&["two done"]),
     ]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let board = lead.board_handle().expect("board");
     let plan = new_plan(
         &lead,
         &["**One** - edit src/lib.rs", "**Two** - edit src/main.rs"],
     );
-    let first = mergeable_worker(&team, "taskaaaa1", &plan, 1, "a.rs").await;
-    let second = mergeable_worker(&team, "taskbbbb1", &plan, 1, "b.rs").await;
+    let first = mergeable_worker(&TestGit::Real, &team, "taskaaaa1", &plan, 1, "a.rs").await;
+    let second = mergeable_worker(&TestGit::Real, &team, "taskbbbb1", &plan, 1, "b.rs").await;
     let mut signals = team.subscribe_board();
 
     team.merge(&first.id).await.expect("merge the first");
@@ -5995,11 +6044,12 @@ async fn a_step_with_two_tasks_ticks_only_after_both_close() {
 /// message, once.
 #[tokio::test]
 async fn the_board_notice_reaches_the_actual_lead() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         text_turn(&["worker done"]),
@@ -6007,12 +6057,12 @@ async fn the_board_notice_reaches_the_actual_lead() {
         text_turn(&["lead ack"]),
         text_turn(&["lead ack"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("lead's actual team");
     let plan = new_plan(&lead, &["**One** - edit src/lib.rs"]);
-    let worker = mergeable_worker(&team, "livenote01", &plan, 1, "feature.rs").await;
+    let worker = mergeable_worker(&git, &team, "livenote01", &plan, 1, "feature.rs").await;
     // Let any worker-finished notice turn settle before merging.
     let mut stable = 0;
     let mut last = usize::MAX;
@@ -6055,14 +6105,15 @@ async fn the_board_notice_reaches_the_actual_lead() {
 /// workflow policy factory.
 #[tokio::test]
 async fn the_lead_engine_shares_the_project_stores() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -6090,7 +6141,7 @@ async fn the_lead_engine_shares_the_project_stores() {
         coding.join("codegraph.db").is_file(),
         "the shared code graph"
     );
-    let ignored = git_status(root.path());
+    let ignored = git_status(&git, root.path());
     assert!(
         !ignored.contains("memory.db") && !ignored.contains("codegraph.db"),
         "{ignored}"
@@ -6101,12 +6152,13 @@ async fn the_lead_engine_shares_the_project_stores() {
 
 #[tokio::test]
 async fn external_lead_queue_attaches_pushes_drains_and_detaches() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, team) =
-        open_git_lead(&root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
+        open_git_lead(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
 
     assert!(!team.external_lead_attached());
     assert_eq!(team.external_lead_since_ms(), None);
@@ -6153,12 +6205,13 @@ async fn external_lead_queue_attaches_pushes_drains_and_detaches() {
 
 #[tokio::test]
 async fn requeued_external_notices_go_to_the_front_in_order() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, team) =
-        open_git_lead(&root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
+        open_git_lead(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
     team.attach_external_lead();
 
     assert!(team.push_external_notice("one".into()));
@@ -6182,6 +6235,7 @@ async fn requeued_external_notices_go_to_the_front_in_order() {
 
 #[tokio::test]
 async fn the_external_wait_says_how_it_ended() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::ExternalWaitStatus;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -6189,7 +6243,7 @@ async fn the_external_wait_says_how_it_ended() {
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, team) =
-        open_git_lead(&root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
+        open_git_lead(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
 
     // Not attached: nothing to wait for.
     let outcome = team.wait_external(Duration::from_secs(5)).await;
@@ -6236,12 +6290,13 @@ async fn lead_transcript_has(lead: &LeadRuntime, needles: &[&str]) -> bool {
 
 #[tokio::test]
 async fn releasing_the_external_lead_gives_its_unread_notices_to_the_in_app_lead() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["lead will review"])]));
-    let (lead, team) = open_git_lead(&root, &config, &state, llm.clone()).await;
+    let (lead, team) = open_git_lead(&git, &root, &config, &state, llm.clone()).await;
     team.attach_external_lead();
     assert!(team.push_external_notice(format!("{TEAM_NOTICE_PREFIX} worker_id=aaaa0001\nfirst-unread")));
     assert!(team.push_external_notice(format!("{TEAM_NOTICE_PREFIX} worker_id=bbbb0002\nsecond-unread")));
@@ -6264,12 +6319,13 @@ async fn releasing_the_external_lead_gives_its_unread_notices_to_the_in_app_lead
 
 #[tokio::test]
 async fn notices_the_in_app_lead_cannot_take_stay_queued_for_later() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["noted"])]));
-    let (lead, team) = open_git_lead(&root, &config, &state, llm.clone()).await;
+    let (lead, team) = open_git_lead(&git, &root, &config, &state, llm.clone()).await;
     team.attach_external_lead();
     assert!(team.push_external_notice(format!("{TEAM_NOTICE_PREFIX} worker_id=cccc0003\nparked-notice")));
 
@@ -6311,12 +6367,13 @@ async fn notices_the_in_app_lead_cannot_take_stay_queued_for_later() {
 /// in between stranded the notice in a queue nobody read.
 #[tokio::test]
 async fn a_notice_arriving_after_a_detach_reaches_the_in_app_lead() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["on it"])]));
-    let (lead, team) = open_git_lead(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_lead(&git, &root, &config, &state, llm).await;
     team.attach_external_lead();
     team.detach_external_lead();
     let session_id = lead.live.lock().await.as_ref().expect("live").session.id();
@@ -6340,12 +6397,13 @@ async fn a_notice_arriving_after_a_detach_reaches_the_in_app_lead() {
 
 #[tokio::test]
 async fn waiting_for_external_notices_wakes_on_a_push_and_times_out_empty() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, team) =
-        open_git_lead(&root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
+        open_git_lead(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
     team.attach_external_lead();
 
     // Nothing queued: the wait ends empty after its timeout.
@@ -6402,12 +6460,13 @@ async fn waiting_for_external_notices_wakes_on_a_push_and_times_out_empty() {
 
 #[tokio::test]
 async fn an_external_lead_idles_out_unless_a_waiter_is_blocked() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a"]);
     let (lead, team) =
-        open_git_lead(&root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
+        open_git_lead(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(Vec::new()))).await;
     let minutes = |n: u64| n * 60 * 1000;
     let now = crate::mnemo2::run_file::now_ms();
     let idle = crate::mnemo2::team::EXTERNAL_LEAD_IDLE_MS;
@@ -6443,11 +6502,12 @@ async fn an_external_lead_idles_out_unless_a_waiter_is_blocked() {
 
 #[tokio::test]
 async fn an_attached_external_lead_gets_worker_notices_instead_of_the_in_app_lead() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     // Worker one finishes; worker two finishes; then the in-app lead
     // answers the one notice it is sent after the external lead detaches.
@@ -6456,7 +6516,7 @@ async fn an_attached_external_lead_gets_worker_notices_instead_of_the_in_app_lea
         text_turn(&["worker two done"]),
         text_turn(&["lead will review"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("lead's actual team");
@@ -6514,11 +6574,12 @@ async fn an_attached_external_lead_gets_worker_notices_instead_of_the_in_app_lea
 /// the terminal error, so the lead can see what really went wrong.
 #[tokio::test]
 async fn the_failure_notice_names_the_tool_errors() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     // Five consecutive failing batches trip the session's doom guard
     // (agent::MAX_RETRIES, raised 3 → 5); keep this count in sync.
@@ -6529,7 +6590,7 @@ async fn the_failure_notice_names_the_tool_errors() {
             })
             .collect(),
     ));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("lead's actual team");
@@ -6563,6 +6624,7 @@ async fn the_failure_notice_names_the_tool_errors() {
 /// exactly once, after the follow-up really ends.
 #[tokio::test]
 async fn a_steered_turn_is_not_a_finished_turn() {
+    let git = TestGit::fake();
     use crate::mnemo2::notice_tag::{NoticeState, TurnTag};
     use crate::mnemo2::team::{MessageSender, WorkerStatus};
 
@@ -6578,7 +6640,7 @@ async fn a_steered_turn_is_not_a_finished_turn() {
             (Some(follow_up_rx), text_turn(&["follow-up done"])),
         ],
     ));
-    let (lead, _) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, _) = open_git_team(&git, &root, &config, &state, llm.clone()).await;
     let team = lead.team_handle().await.expect("lead's actual team");
     team.attach_external_lead();
     let mut events = team.subscribe();
@@ -6668,6 +6730,7 @@ async fn a_steered_turn_is_not_a_finished_turn() {
 /// Completed within the grace period: it can never hang in Working.
 #[tokio::test]
 async fn a_lost_follow_up_still_finishes() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -6678,7 +6741,7 @@ async fn a_lost_follow_up_still_finishes() {
         vec!["scripted-a"],
         vec![(Some(gate_rx), text_turn(&["only turn"]))],
     ));
-    let (lead, _) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, _) = open_git_team(&git, &root, &config, &state, llm.clone()).await;
     let team = lead.team_handle().await.expect("lead's actual team");
     team.attach_external_lead();
     let worker = team
@@ -6710,6 +6773,7 @@ async fn a_lost_follow_up_still_finishes() {
 /// arrives inside 15 s of the worker reading Completed.
 #[tokio::test]
 async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -6720,7 +6784,7 @@ async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
         vec!["scripted-a"],
         vec![(Some(gate_rx), text_turn(&["only turn"]))],
     ));
-    let (lead, _) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, _) = open_git_team(&git, &root, &config, &state, llm.clone()).await;
     let team = lead.team_handle().await.expect("lead's actual team");
     team.attach_external_lead();
     let worker = team
@@ -6751,6 +6815,7 @@ async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
 /// the worker starts another turn: it no longer describes that worker.
 #[tokio::test]
 async fn a_message_to_a_completed_worker_retracts_its_queued_notice() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::{MessageSender, WorkerStatus};
 
     let root = tempfile::tempdir().expect("workspace");
@@ -6764,7 +6829,7 @@ async fn a_message_to_a_completed_worker_retracts_its_queued_notice() {
             (Some(gate_rx), text_turn(&["second turn held"])),
         ],
     ));
-    let (lead, _) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, _) = open_git_team(&git, &root, &config, &state, llm.clone()).await;
     let team = lead.team_handle().await.expect("lead's actual team");
     team.attach_external_lead();
     let worker = team
@@ -6798,17 +6863,18 @@ async fn a_message_to_a_completed_worker_retracts_its_queued_notice() {
 
 #[tokio::test]
 async fn completed_worker_turn_sends_the_lead_one_review_notice() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         text_turn(&["worker done"]),
         text_turn(&["lead will review"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("lead's actual team");
@@ -6849,11 +6915,12 @@ async fn completed_worker_turn_sends_the_lead_one_review_notice() {
 
 #[tokio::test]
 async fn audit_completion_notice_asks_the_lead_to_adjudicate() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_config(config.path(), &["scripted-a"]);
     let llm = Arc::new(ScriptedLlm::new(vec![
         text_turn(&["worker done"]),
@@ -6862,7 +6929,7 @@ async fn audit_completion_notice_asks_the_lead_to_adjudicate() {
         text_turn(&["lead acknowledged the audit"]),
         text_turn(&["lead idle"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm.clone()))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm.clone()))
         .await
         .expect("lead opens");
     let team = lead.team_handle().await.expect("lead's actual team");
@@ -6942,10 +7009,11 @@ async fn audit_completion_notice_asks_the_lead_to_adjudicate() {
 
 #[tokio::test]
 async fn stopping_an_active_worker_preserves_its_brief() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    let (lead, team) = open_git_team(&root, &config, &state, Arc::new(SlowLlm::new())).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, Arc::new(SlowLlm::new())).await;
     let worker = team
         .dispatch("retain the running brief".into(), None)
         .await
@@ -6971,6 +7039,7 @@ async fn stopping_an_active_worker_preserves_its_brief() {
 
 #[tokio::test]
 async fn compact_resumes_one_stopped_worker_and_persists_the_real_outcome() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
@@ -6980,7 +7049,7 @@ async fn compact_resumes_one_stopped_worker_and_persists_the_real_outcome() {
         text_turn(&["implemented"]),
         text_turn(&["compact summary"]),
     ]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, llm.clone()).await;
     let mut events = team.subscribe();
     let worker = team
         .dispatch("retain this work".into(), None)
@@ -7030,6 +7099,7 @@ async fn compact_resumes_one_stopped_worker_and_persists_the_real_outcome() {
 
 #[tokio::test]
 async fn lead_compact_summarizes_history_and_reports_the_outcome() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -7045,7 +7115,7 @@ async fn lead_compact_summarizes_history_and_reports_the_outcome() {
         text_turn(&["fourth turn"]),
         text_turn(&["compact summary"]),
     ]));
-    let lead = LeadRuntime::open_inner(options(&root, &config, &state), Some(llm))
+    let lead = LeadRuntime::open_inner(options(&git, &root, &config, &state), Some(llm))
         .await
         .expect("the lead opens");
     let mut events = lead.subscribe();
@@ -7135,11 +7205,12 @@ fn lead_state_rejects_a_different_project_identity() {
 
 #[tokio::test]
 async fn slots_restore_from_the_ledger_without_an_explicit_override() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) =
-        open_git_team(&root, &config, &state, Arc::new(ScriptedLlm::new(vec![]))).await;
+        open_git_team(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(vec![]))).await;
     team.set_slots(5).await.expect("set slots");
     assert_eq!(team.snapshot().await.slots, 5);
     team.shutdown().await;
@@ -7154,6 +7225,7 @@ async fn slots_restore_from_the_ledger_without_an_explicit_override() {
             slots: None,
             models: lead.models(),
             pricing: Vec::new(),
+            git: git.handle(),
         })
         .await
         .expect("restore slots");
@@ -7164,10 +7236,12 @@ async fn slots_restore_from_the_ledger_without_an_explicit_override() {
 
 #[tokio::test]
 async fn cleaned_branch_can_be_reviewed_but_not_merged() {
+    let git = TestGit::Real; // a run passthrough the fake does not model
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &git,
         &root,
         &config,
         &state,
@@ -7179,12 +7253,13 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
         .await
         .expect("dispatch");
     commit_worker_file(
+        &git,
         &worker,
         "retained.txt",
         "retained work\n",
         "retained change",
     );
-    let worker_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let worker_tip = crate::mnemo2::phase3::tip(git.as_git(), &worker.worktree)
         .await
         .expect("worker tip");
     team.stop(&worker.id).await.expect("stop worker");
@@ -7226,12 +7301,12 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
         .expect("check retained branch");
     assert_eq!(checked.status, crate::mnemo2::team::WorkerStatus::Cancelled);
     assert_eq!(checked.checks[0].tip, worker_tip);
-    let lead_tip = crate::mnemo2::phase3::tip(root.path())
+    let lead_tip = crate::mnemo2::phase3::tip(git.as_git(), root.path())
         .await
         .expect("lead tip");
     assert!(team.merge(&worker.id).await.is_err());
     assert_eq!(
-        crate::mnemo2::phase3::tip(root.path())
+        crate::mnemo2::phase3::tip(git.as_git(), root.path())
             .await
             .expect("unchanged lead"),
         lead_tip
@@ -7240,19 +7315,10 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
     lead.shutdown().await;
 }
 
-fn branch_exists(root: &std::path::Path, branch: &str) -> bool {
-    std::process::Command::new("git")
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .current_dir(root)
-        .output()
-        .expect("git runs")
-        .status
-        .success()
+fn branch_exists(git: &TestGit, root: &std::path::Path, branch: &str) -> bool {
+    futures::executor::block_on(git.as_git().resolve(root, &format!("refs/heads/{branch}")))
+        .expect("resolve the branch")
+        .is_some()
 }
 
 #[tokio::test]
@@ -7264,7 +7330,7 @@ async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let worker = team
         .dispatch_with_id(
             "say done".into(),
@@ -7291,7 +7357,7 @@ async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes
     assert!(team.worker(&worker.id).await.is_err());
     assert!(worker.worktree.exists(), "the pool checkout is released");
     assert!(
-        !branch_exists(root.path(), &worker.branch),
+        !branch_exists(&TestGit::Real, root.path(), &worker.branch),
         "the branch is deleted"
     );
     let ledger = std::fs::read_to_string(state.path().join("team.json")).expect("ledger");
@@ -7313,7 +7379,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
     let worker = team
         .dispatch_with_id(
             "build it".into(),
@@ -7325,7 +7391,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
         .expect("dispatch");
     let worker = wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
     team.stop(&worker.id).await.expect("stop");
-    commit_worker_file(&worker, "feature.txt", "work\n", "worker work");
+    commit_worker_file(&TestGit::Real, &worker, "feature.txt", "work\n", "worker work");
     std::fs::write(worker.worktree.join("scratch.txt"), "draft\n").expect("dirty file");
 
     let ids = vec![worker.id.clone()];
@@ -7345,7 +7411,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
     assert!(refused.contains("confirm discarding"), "{refused}");
     assert!(team.worker(&worker.id).await.is_ok(), "nothing was deleted");
     assert!(worker.worktree.exists());
-    assert!(branch_exists(root.path(), &worker.branch));
+    assert!(branch_exists(&TestGit::Real, root.path(), &worker.branch));
 
     let confirmed = team
         .delete_workers(&ids, true)
@@ -7358,7 +7424,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
     );
     assert!(team.worker(&worker.id).await.is_err());
     assert!(worker.worktree.exists());
-    assert!(!branch_exists(root.path(), &worker.branch));
+    assert!(!branch_exists(&TestGit::Real, root.path(), &worker.branch));
 
     team.shutdown().await;
     lead.shutdown().await;
@@ -7376,7 +7442,7 @@ async fn deletion_preview_names_the_worker_that_landed_the_step() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&TestGit::Real, root.path());
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     write_config(config.path(), &["scripted-a"]);
     // One branch per stopped record, each with one commit the lead
@@ -7445,7 +7511,7 @@ async fn deletion_preview_names_the_worker_that_landed_the_step() {
     )
     .expect("ledger");
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&TestGit::Real, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -7489,10 +7555,11 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
-    init_git(root.path());
+    init_git(&TestGit::Real, root.path());
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     write_config(config.path(), &["scripted-a"]);
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "sharedab0001".into(),
         "wt/lead".into(),
@@ -7528,7 +7595,7 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
     )
     .expect("legacy ledger");
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&TestGit::Real, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -7544,7 +7611,7 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
         .expect("record-only delete");
     assert!(checkout.exists(), "the other record's checkout is kept");
     assert!(
-        branch_exists(root.path(), &branch),
+        branch_exists(&TestGit::Real, root.path(), &branch),
         "the other record's branch is kept"
     );
     assert!(team.worker("sharedab0002").await.is_ok());
@@ -7553,7 +7620,7 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
         .await
         .expect("last owner deletes the shared state");
     assert!(!checkout.exists());
-    assert!(!branch_exists(root.path(), &branch));
+    assert!(!branch_exists(&TestGit::Real, root.path(), &branch));
 
     lead.shutdown().await;
 }
@@ -7563,12 +7630,13 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
 /// recurring spawn failure) and describes workers as full executors.
 #[tokio::test]
 async fn team_dispatch_offers_the_configured_models_for_full_executors() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), &["scripted-a", "scripted-b"]);
     let lead = LeadRuntime::open_inner(
-        options(&root, &config, &state),
+        options(&git, &root, &config, &state),
         Some(Arc::new(ScriptedLlm::new(Vec::new()))),
     )
     .await
@@ -7598,10 +7666,12 @@ async fn team_dispatch_offers_the_configured_models_for_full_executors() {
 /// and kept on the record so every later session of the worker uses it.
 #[tokio::test]
 async fn worker_reasoning_effort_is_validated_and_recorded() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) = open_git_team(
+        &git,
         &root,
         &config,
         &state,
@@ -7697,7 +7767,7 @@ async fn executor_advertises_and_executes_coding_tools() {
         ),
         text_turn(&["done"]),
     ]));
-    let (lead, team) = open_git_team(&root, &config, &state, llm.clone()).await;
+    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm.clone()).await;
     let worker = team
         .dispatch("write and commit a proof file".into(), None)
         .await
@@ -7756,11 +7826,12 @@ async fn executor_advertises_and_executes_coding_tools() {
 
 #[tokio::test]
 async fn executor_profile_uses_mnemo2_tools_not_mnemo_workflow_reviewer() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let (lead, team) =
-        open_git_team(&root, &config, &state, Arc::new(ScriptedLlm::new(vec![]))).await;
+        open_git_team(&git, &root, &config, &state, Arc::new(ScriptedLlm::new(vec![]))).await;
     let session = team
         .spawn_worker_session(WorkerSessionSpec {
             model: None,
@@ -8104,16 +8175,17 @@ fn write_stub_config_windows(
 /// the stub server), so the live model-switch tests observe which model
 /// actually serves each worker request.
 async fn open_stub_team(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
     addr: std::net::SocketAddr,
     slots: usize,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_stub_config(config.path(), addr);
-    let lead = LeadRuntime::open_inner(options(root, config, state), None)
+    let lead = LeadRuntime::open_inner(options(git, root, config, state), None)
         .await
         .expect("lead opens");
     let team =
@@ -8127,6 +8199,7 @@ async fn open_stub_team(
             slots: Some(slots),
             models: lead.models(),
             pricing: Vec::new(),
+            git: git.handle(),
         })
         .await
         .expect("team opens");
@@ -8137,7 +8210,9 @@ async fn open_stub_team(
 
 /// [`open_stub_team`] over [`write_stub_config_windows`]: the worker's
 /// first model gets a large window, the switch target a small one.
+#[allow(clippy::too_many_arguments)]
 async fn open_stub_team_with_windows(
+    git: &TestGit,
     root: &TempDir,
     config: &TempDir,
     state: &TempDir,
@@ -8146,15 +8221,15 @@ async fn open_stub_team_with_windows(
     model_a_max_context: usize,
     model_b_max_context: usize,
 ) -> (LeadRuntime, Arc<crate::mnemo2::team::TeamRuntime>) {
-    init_git(root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/lead"]);
+    init_git(git, root.path());
+    git.create_branch(root.path(), "wt/lead");
     write_stub_config_windows(
         config.path(),
         addr,
         model_a_max_context,
         model_b_max_context,
     );
-    let lead = LeadRuntime::open_inner(options(root, config, state), None)
+    let lead = LeadRuntime::open_inner(options(git, root, config, state), None)
         .await
         .expect("lead opens");
     let team =
@@ -8168,6 +8243,7 @@ async fn open_stub_team_with_windows(
             slots: Some(slots),
             models: lead.models(),
             pricing: Vec::new(),
+            git: git.handle(),
         })
         .await
         .expect("team opens");
@@ -8184,6 +8260,7 @@ async fn open_stub_team_with_windows(
 /// model id once the new model serves.
 #[tokio::test]
 async fn change_model_switches_a_working_worker_live() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8199,7 +8276,7 @@ async fn change_model_switches_a_working_worker_live() {
         },
     ])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     let worker = team
         .dispatch_with_id(
             "implement the counting feature".into(),
@@ -8274,6 +8351,7 @@ async fn change_model_switches_a_working_worker_live() {
 /// the worker for a switch that had actually succeeded.
 #[tokio::test]
 async fn change_model_to_a_smaller_context_summarizes_without_failing_the_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8320,7 +8398,7 @@ async fn change_model_to_a_smaller_context_summarizes_without_failing_the_worker
     });
     let mut stub = StubServer::start(turns).await;
     let (lead, team) =
-        open_stub_team_with_windows(&root, &config, &state, stub.addr, 1, 200_000, 32_000)
+        open_stub_team_with_windows(&git, &root, &config, &state, stub.addr, 1, 200_000, 32_000)
             .await;
 
     // ~120K chars ≈ 30K tokens of brief: over model-b's 16K trigger.
@@ -8471,6 +8549,7 @@ async fn change_model_to_a_smaller_context_summarizes_without_failing_the_worker
 /// ADVANCES) — the live switch must not hijack a non-working worker.
 #[tokio::test]
 async fn change_model_still_restarts_idle_and_stopped_workers() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8479,7 +8558,7 @@ async fn change_model_still_restarts_idle_and_stopped_workers() {
         gate: None,
     }])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     let worker = team
         .dispatch_with_id(
             "implement the counting feature".into(),
@@ -8550,6 +8629,7 @@ async fn change_model_still_restarts_idle_and_stopped_workers() {
 /// routing.jsonl rows are written for the team's sessions.
 #[tokio::test]
 async fn mnemo2_worker_sessions_skip_turn_routing() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8558,7 +8638,7 @@ async fn mnemo2_worker_sessions_skip_turn_routing() {
         gate: None,
     }])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     team.dispatch_with_id(
         "implement the counting feature".into(),
         Some("test/model-a".into()),
@@ -8624,6 +8704,7 @@ async fn mnemo2_worker_sessions_skip_turn_routing() {
 /// the record without its correct id, with no later event to repair it.
 #[tokio::test]
 async fn change_model_keeps_the_already_observed_model_id() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8633,7 +8714,7 @@ async fn change_model_keeps_the_already_observed_model_id() {
         gate: Some(gate),
     }])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     // The worker runs ON the switch target from the start: its first
     // request is held in flight, so the new model's model_changed event
     // is pumped BEFORE the switch runs.
@@ -8688,6 +8769,7 @@ async fn change_model_keeps_the_already_observed_model_id() {
 /// the new one, and the session is not stopped or restarted.
 #[tokio::test]
 async fn change_model_switches_a_busy_unreported_audit() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8703,7 +8785,7 @@ async fn change_model_switches_a_busy_unreported_audit() {
         },
     ])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 2).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 2).await;
     let plan = new_audited_plan(
         &lead,
         "Ship the counting feature",
@@ -8735,8 +8817,7 @@ async fn change_model_switches_a_busy_unreported_audit() {
     team.stop("worker0001").await.expect("stop the worker");
     std::fs::write(worker.worktree.join("feature.rs"), "pub fn feature() {}\n")
         .expect("worker source");
-    run_git(&worker.worktree, &["add", "feature.rs"]);
-    run_git(&worker.worktree, &["commit", "-m", "feature"]);
+    git.commit_paths(&worker.worktree, "feature", &["feature.rs"]);
 
     // The audit worker runs on model-a with its request held in flight —
     // busy.
@@ -8795,6 +8876,7 @@ async fn change_model_switches_a_busy_unreported_audit() {
 /// and the first user message is the short kickoff instead of the task.
 #[tokio::test]
 async fn dispatch_pins_the_task_and_sends_the_kickoff() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8803,7 +8885,7 @@ async fn dispatch_pins_the_task_and_sends_the_kickoff() {
         gate: None,
     }])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     let plan = new_plan(&lead, &["**Change** - implement src/lib.rs"]);
     team.begin_lead_turn();
     team.set_lead_busy(false);
@@ -8859,6 +8941,7 @@ async fn dispatch_pins_the_task_and_sends_the_kickoff() {
 /// choice on the durable record.
 #[tokio::test]
 async fn read_back_dispatch_sends_the_read_back_kickoff() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8867,7 +8950,7 @@ async fn read_back_dispatch_sends_the_read_back_kickoff() {
         gate: None,
     }])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     let plan = new_plan(&lead, &["**Change** - implement src/lib.rs"]);
     team.begin_lead_turn();
     team.set_lead_busy(false);
@@ -8924,6 +9007,7 @@ async fn read_back_dispatch_sends_the_read_back_kickoff() {
 /// its new session's system head.
 #[tokio::test]
 async fn resumed_worker_keeps_its_pinned_task() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -8938,7 +9022,7 @@ async fn resumed_worker_keeps_its_pinned_task() {
         },
     ])
     .await;
-    let (lead, team) = open_stub_team(&root, &config, &state, stub.addr, 1).await;
+    let (lead, team) = open_stub_team(&git, &root, &config, &state, stub.addr, 1).await;
     let plan = new_plan(&lead, &["**Change** - implement src/lib.rs"]);
     team.begin_lead_turn();
     team.set_lead_busy(false);

@@ -54,7 +54,7 @@ const EVENT_BUFFER: usize = 512;
 const SETTINGS_NOTICE_BUFFER: usize = 8;
 
 /// Runtime startup options.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LeadRuntimeOptions {
     /// The selected project root.
     pub workspace_root: PathBuf,
@@ -65,6 +65,20 @@ pub struct LeadRuntimeOptions {
     /// An explicit lead model (`endpoint/model`); `None` restores the saved
     /// model, then the configured default, then the first configured model.
     pub model: Option<String>,
+    /// The git the team runs (plan 347f4f78): production passes
+    /// [`mnemo::project::git_seam::cli_git`]; logic tests pass the fake.
+    pub git: Arc<dyn mnemo::project::git_seam::Git>,
+}
+
+impl std::fmt::Debug for LeadRuntimeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeadRuntimeOptions")
+            .field("workspace_root", &self.workspace_root)
+            .field("config_dir", &self.config_dir)
+            .field("state_dir", &self.state_dir)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One configured model that the lead may run on.
@@ -312,6 +326,8 @@ pub struct LeadRuntime {
     /// (`open_inner_without_code_embedder`), so no test downloads the
     /// code model.
     code_embedder: mnemo::headless::CodeEmbedder,
+    /// The git handed to the team ([`LeadRuntimeOptions::git`]).
+    git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
 /// The project stores the engine wired into its own agent registries. The
@@ -468,6 +484,7 @@ impl LeadRuntime {
             laya: std::sync::Mutex::new(None),
             trace_support: std::sync::Mutex::new(None),
             code_embedder,
+            git: options.git,
         };
         runtime.start_engine(provider).await?;
         let engine = runtime.engine_handle().await?;
@@ -486,6 +503,7 @@ impl LeadRuntime {
             slots: None,
             models: runtime.models(),
             pricing: runtime.pricing()?,
+            git: runtime.git.clone(),
         })
         .await?;
         let team = Arc::new(team);
@@ -1715,7 +1733,7 @@ async fn pump_team_notifications(
                 // A Mnemo worker's pump already read them when the turn ended; only a
                 // Claude agent worker has no pump to do it.
                 let dirty = if worker.claude_agent.is_some() {
-                    crate::mnemo2::team::finished_dirty_paths(&worker).await
+                    crate::mnemo2::team::finished_dirty_paths(&**team.git(), &worker).await
                 } else {
                     worker.finish_dirty.clone()
                 };

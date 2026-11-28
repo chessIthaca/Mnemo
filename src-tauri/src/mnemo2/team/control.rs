@@ -6,6 +6,7 @@
 //! resume, model changes and compaction - everything that drives a live
 //! worker session from the outside.
 
+use mnemo::project::git_seam::{Git, Untracked};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1647,6 +1648,7 @@ impl TeamRuntime {
     }
 }
 pub(super) async fn recover_worker(
+    git: &dyn Git,
     root: &std::path::Path,
     worker: &mut WorkerRecord,
     other_worktrees: &[PathBuf],
@@ -1682,25 +1684,20 @@ pub(super) async fn recover_worker(
             Some(CheckoutKind::Pool(_)) => match validated_checkout(root, worker, other_worktrees) {
                 Ok(Some(CheckoutKind::Pool(canonical))) => {
                     ensure_pool_checkout_registered(
+                        git,
                         root.to_path_buf(),
                         canonical.clone(),
                     )
                     .await
                     .is_ok()
-                        && phase3::git_value(
-                        &canonical,
-                        &["rev-parse", "--abbrev-ref", "HEAD"],
-                    )
-                    .await
-                    .ok()
-                    .is_some_and(|head| head.trim() == "HEAD")
-                        && phase3::git_value(
-                            &canonical,
-                            &["status", "--porcelain", "-uall"],
-                        )
-                        .await
-                        .ok()
-                        .is_some_and(|status| status.trim().is_empty())
+                        && git
+                            .current_branch(&canonical)
+                            .await
+                            .is_ok_and(|branch| branch.is_none())
+                        && git
+                            .status(&canonical, Untracked::All)
+                            .await
+                            .is_ok_and(|status| status.is_empty())
                 }
                 _ => false,
             },
@@ -1711,35 +1708,34 @@ pub(super) async fn recover_worker(
         }
     }
     if worker.status == WorkerStatus::Merging {
-        let merge_head = phase3::git(root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await?;
-        let lead_tip = phase3::tip(root).await?;
-        let second_parent = phase3::git_value(root, &["rev-parse", &format!("{lead_tip}^2")])
+        let merge_head = git.merge_in_progress(root).await?;
+        let lead_tip = phase3::tip(git, root).await?;
+        let second_parent = git
+            .resolve(root, &format!("{lead_tip}^2"))
             .await
-            .ok();
+            .ok()
+            .flatten();
         let reviewed_tip = worker.review.as_ref().map(|review| review.tip.clone());
         let completed = reviewed_tip.is_some() && second_parent == reviewed_tip;
         if completed {
-            let target = current_branch(root)?;
+            let target = current_branch(git, root).await?;
             if target == "main" {
                 return Err(
                     "an interrupted worker merge appears on main; inspect it before continuing"
                         .to_string(),
                 );
             }
-            phase3::require_clean_lead(root, "lead after completed merge").await?;
-            if merge_head.status.success() {
-                let reset = phase3::git(root, &["reset", "--merge"]).await?;
-                if !reset.status.success() {
-                    return Err(phase3::git_error(&["reset", "--merge"], &reset));
-                }
-                phase3::require_clean_lead(root, "lead after stale merge cleanup").await?;
+            phase3::require_clean_lead(git, root, "lead after completed merge").await?;
+            if merge_head {
+                git.reset_merge(root).await?;
+                phase3::require_clean_lead(git, root, "lead after stale merge cleanup").await?;
             }
-            let record = merge_record_from_git(root, worker, lead_tip, target).await?;
+            let record = merge_record_from_git(git, root, worker, lead_tip, target).await?;
             worker.status = WorkerStatus::Merged;
             worker.merge = Some(record);
             worker.error = None;
             let pool = matches!(worker_checkout(root, worker), Some(CheckoutKind::Pool(_)));
-            match cleanup_agent_worktree(root, worker, other_worktrees, state_dir).await {
+            match cleanup_agent_worktree(git, root, worker, other_worktrees, state_dir).await {
                 Ok(()) if pool => worker.worktree = PathBuf::new(),
                 Ok(()) => {}
                 Err(err) => {
@@ -1749,8 +1745,8 @@ pub(super) async fn recover_worker(
             return Ok(());
         }
 
-        if merge_head.status.success() {
-            if !merge_conflicts_only(root).await? {
+        if merge_head {
+            if !merge_conflicts_only(git, root).await? {
                 worker.status = WorkerStatus::Conflict;
                 worker.error = Some(
                     "the interrupted merge is retained because the lead has unrelated changes or no verifiable conflict-only state; inspect it before recovery"
@@ -1758,18 +1754,15 @@ pub(super) async fn recover_worker(
                 );
                 return Ok(());
             }
-            let abort = phase3::git(root, &["merge", "--abort"]).await?;
-            if !abort.status.success() {
-                return Err(phase3::git_error(&["merge", "--abort"], &abort));
-            }
-            phase3::require_clean_lead(root, "lead after merge abort").await?;
+            git.merge_abort(root).await?;
+            phase3::require_clean_lead(git, root, "lead after merge abort").await?;
             worker.status = WorkerStatus::Conflict;
             worker.error = Some(
                 "the interrupted merge was aborted; resolve the conflict and review the worker tip again"
                     .to_string(),
             );
         } else {
-            phase3::require_clean_lead(root, "lead after interrupted merge").await?;
+            phase3::require_clean_lead(git, root, "lead after interrupted merge").await?;
             worker.status = WorkerStatus::Conflict;
             worker.error = Some(
                 "the interrupted merge left no verifiable merge commit; inspect the lead and worker before retrying"

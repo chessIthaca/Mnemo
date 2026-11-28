@@ -196,6 +196,15 @@ pub mod quality;
 /// step 5).
 pub mod edit_outcomes;
 
+/// The in-memory `Git` fake for logic tests and its contract tests against
+/// real git (plan 347f4f78).
+#[cfg(test)]
+mod git_fake;
+
+/// `TestGit`: the test fixtures' one API over real git and the fake.
+#[cfg(test)]
+mod test_git;
+
 /// A liveness command used by the frontend to distinguish the Mnemo2 host
 /// from any other Tauri WebView, which also exposes `__TAURI_INTERNALS__`.
 #[tauri::command]

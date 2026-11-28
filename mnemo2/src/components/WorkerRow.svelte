@@ -7,7 +7,9 @@
   import { hostAway, hostBadgeTitle } from "../lib/workerHost";
   import { workerAgentPhaseText, workerStatusText, type Worker } from "../lib/types";
   import { nudgeChipText, routingChipText } from "../lib/workerRouting";
+  import { agentRunning, formatCompactTokens, formatCostMicros } from "../lib/agentUsage";
   import ActivityStatus from "./ActivityStatus.svelte";
+  import AgentRunTime from "./AgentRunTime.svelte";
   import ElapsedTime from "./ElapsedTime.svelte";
   import ModelBadge from "./ModelBadge.svelte";
 
@@ -69,6 +71,8 @@
           truncate
         />
       </span>
+    {:else if worker.agent}
+      <small class="agent-meta">{#if worker.agent.costMicros != null}{formatCostMicros(worker.agent.costMicros)}{:else}{formatCompactTokens(worker.agent.tokens)} tokens{/if} · <AgentRunTime agent={worker.agent} running={agentRunning(worker.status)} /></small>
     {:else}
       <small>{#if worker.cost != null}${worker.cost.toFixed(2)}{:else}{worker.tokens} tokens{/if} · {worker.elapsed || "—"}</small>
     {/if}

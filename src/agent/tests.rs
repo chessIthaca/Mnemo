@@ -2817,7 +2817,7 @@ async fn create_plan_never_needs_approval() {
     // without an approval prompt (otherwise the agent is stuck unable to act).
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
@@ -8194,7 +8194,7 @@ async fn dispatch_allows_parallel_work_tools_while_descendants_running() {
     // wedged review while children run.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
@@ -8570,7 +8570,7 @@ async fn dispatch_allows_state_transition_when_no_descendants_running() {
     // state-transition gate does not fire and create_plan proceeds normally.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
@@ -8628,7 +8628,7 @@ async fn dispatch_no_tracker_allows_state_transition() {
     // path for tests that build a loop directly.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let (agent, fanin_tx, mut cmd_rx) = make_dispatch_fixture(workflow.clone(), sandbox);

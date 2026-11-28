@@ -144,8 +144,8 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_run_checks".to_string(),
-                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or in the lead checkout when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead checkout."}}}),
+                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or on a snapshot of the lead branch's tip when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead branch."}}}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },
@@ -1251,6 +1251,14 @@ impl TeamRuntime {
                 if let Some(object) = view.as_object_mut() {
                     if let Some(agent) = &agent {
                         object.insert("agent".to_string(), agent.to_json());
+                        // The record was read before this look priced it.
+                        let total = match (worker.cost_micros, agent.cost.micros) {
+                            (None, None) => None,
+                            (session, agent) => {
+                                Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0)))
+                            }
+                        };
+                        object.insert("cost_micros".to_string(), json!(total));
                     }
                     // Derived, never stored: the record has no such field.
                     if let Some(phase) = agent_watch::agent_phase(worker, agent.as_ref()) {
@@ -1545,7 +1553,7 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
         "pending": worker.pending,
         "findings": findings,
         "checks": checks,
-        "cost_micros": worker.cost_micros,
+        "cost_micros": worker.total_cost_micros(),
         "last_activity_ms": worker.last_activity_ms,
     });
     if let Some(routing) = &worker.routing {

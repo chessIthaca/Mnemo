@@ -1039,10 +1039,98 @@ fn worktree_input(cwd: &std::path::Path, name: &str) -> String {
     )
 }
 
+/// `sandbox.project` as a git repository with one commit and a linked
+/// worktree at `.worktrees/<pool>`: the shape of a Mnemo pool.
+fn project_with_pool(sandbox: &Sandbox, pool: &str) -> std::path::PathBuf {
+    let repo = sandbox.project.clone();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("file");
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let dir = repo.join(".worktrees").join(pool);
+    git(&repo, &["worktree", "add", "-q", "-b", &format!("wt/{pool}"), &dir.to_string_lossy()]);
+    dir
+}
+
+/// Bug 471525a2: Claude Code checks the folder the hook answers by running
+/// `git rev-parse` in it (and in the main checkout) with a 2 s limit, and
+/// refuses the launch when that fails. The hook must not answer a pool git
+/// cannot resolve yet: here the claimed pool is still being provisioned
+/// when the claim answers, and only becomes a worktree a moment later.
+#[test]
+fn worktree_create_answers_only_once_git_can_verify_the_pool() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.project.clone();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("file");
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let pool = repo.join(".worktrees").join("pool-5");
+    let _server = server_with(
+        &sandbox,
+        "/lead/worktree-claim",
+        json!({ "worktree": pool.to_string_lossy(), "worker_id": "agentWork05" }),
+    );
+    let provisioner = {
+        let (repo, pool) = (repo.clone(), pool.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            git(&repo, &["worktree", "add", "-q", "-b", "wt/pool-5", &pool.to_string_lossy()]);
+        })
+    };
+    let answer = worktree_create(&sandbox.env(), &worktree_input(&sandbox.deep, "agent-a1b2c5"))
+        .expect("the pool");
+    // What Claude Code runs right after the hook answers.
+    let verified = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&answer)
+        .args(["rev-parse", "--absolute-git-dir", "--show-toplevel", "--git-common-dir"])
+        .output()
+        .expect("git runs");
+    provisioner.join().expect("provisioned");
+    assert_eq!(std::path::PathBuf::from(&answer), pool);
+    assert!(
+        verified.status.success(),
+        "the hook answered {answer} before git could resolve it: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+}
+
+/// The hook's wait follows Claude Code's limit: a check that answers, but
+/// slower than the margin under Claude Code's 2 s, is tried again; checks
+/// that never settle give up at the budget instead of holding the launch.
+#[test]
+fn git_readiness_waits_out_slow_git_within_a_budget() {
+    let pool = std::path::Path::new("pool");
+    let main = std::path::Path::new("main");
+    let mut calls = Vec::new();
+    let mut probe = |dir: &std::path::Path| {
+        calls.push(dir.to_path_buf());
+        // The first two rounds are slow, as git is under load.
+        if calls.len() <= 4 {
+            Ok(Duration::from_millis(1900))
+        } else {
+            Ok(Duration::from_millis(80))
+        }
+    };
+    assert_eq!(
+        await_git_ready(&[pool, main], Duration::from_secs(10), Duration::ZERO, &mut probe),
+        Ok(())
+    );
+    assert_eq!(calls.len(), 6, "{calls:?}");
+
+    let mut failing = |_: &std::path::Path| -> Result<Duration, String> { Err("not a git repository".to_string()) };
+    let started = Instant::now();
+    let error = await_git_ready(&[pool], Duration::from_millis(200), Duration::from_millis(20), &mut failing)
+        .expect_err("never ready");
+    assert!(error.contains("not a git repository"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 #[test]
 fn worktree_create_hands_out_the_claimed_pool() {
     let sandbox = Sandbox::new();
-    let pool = sandbox.project.join(".worktrees").join("pool-3");
+    let pool = project_with_pool(&sandbox, "pool-3");
     let server = server_with(
         &sandbox,
         "/lead/worktree-claim",

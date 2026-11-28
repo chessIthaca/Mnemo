@@ -4,8 +4,8 @@
 
 //! Repository policy ratchets.
 //!
-//! Two rules that used to live only as prose in `agent.md` are enforced here
-//! by tests that freeze today's exceptions and fail on a new one:
+//! Rules that would otherwise live only as prose are enforced here by tests
+//! that freeze today's exceptions and fail on a new one:
 //!
 //! - `cfg_windows_stays_in_known_files`: library and app code must build and
 //!   behave on macOS too. The only sanctioned Windows-only feature is the
@@ -14,8 +14,12 @@
 //! - `allow_attributes_do_not_grow`: `#![deny(warnings)]` sits at the crate
 //!   roots, so `#[allow(...)]` may not spread. Existing attributes are frozen
 //!   per file; adding one fails, and removing one asks to tighten the entry.
+//! - `team_git_goes_through_the_seam`: Mnemo2's team code (and the pool code
+//!   in `src/app/worktrees.rs`) runs git only through the `Git` seam, so its
+//!   logic tests can run on the fake; the few files that must run git
+//!   directly are listed with the reason.
 //!
-//! Both ratchets are plain text scans over the Rust sources of the library and
+//! The ratchets are plain text scans over the Rust sources of the library and
 //! the app crates (std only, no new dependencies), so they run with every
 //! `cargo test` on every platform.
 
@@ -464,4 +468,140 @@ fn count_allow_attributes_on_line(line: &str) -> usize {
         .iter()
         .map(|needle| code.matches(needle).count())
         .sum()
+}
+
+/// Where team code lives for [`team_git_goes_through_the_seam`]: every file
+/// under these prefixes, plus the exact files listed.
+const SEAM_DIRS: &[&str] = &["src-tauri/src/mnemo2/team/"];
+const SEAM_FILES: &[&str] = &["src-tauri/src/mnemo2/team.rs", "src/app/worktrees.rs"];
+
+/// Raw git spellings team code may not use: its git goes through the
+/// `mnemo::project::git_seam::Git` handle the runtime carries (plan 347f4f78).
+const RAW_GIT: &[&str] = &[
+    "phase3::git(",
+    "git_value(",
+    "git_raw(",
+    "Command::new(\"git\")",
+];
+
+/// Team files allowed to run git directly, with the reason. Keep sorted.
+const RAW_GIT_FILES: &[(&str, &str)] = &[(
+    "src-tauri/src/mnemo2/team/proof.rs",
+    "RestoreGuard owns its git children to kill and reap them on drop, and \
+     restores synchronously on the drop path",
+)];
+
+/// Whether `path` is a test-only file: `tests.rs`, `*_tests.rs` or
+/// `*_testkit.rs`, which the crate includes only under `#[cfg(test)]`.
+fn is_test_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == "tests.rs" || name.ends_with("_tests.rs") || name.ends_with("_testkit.rs")
+}
+
+/// The production part of a source file: everything above its inline test
+/// module, the first `#[cfg(test)]` whose next line, past blank lines and
+/// other attributes, starts with `mod ` and opens a block. Comment lines are
+/// dropped, so prose that names a raw call does not count.
+fn production_lines(text: &str) -> Vec<(usize, &str)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut end = lines.len();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with("#[cfg(test)]") {
+            continue;
+        }
+        let next = lines[index + 1..]
+            .iter()
+            .map(|line| line.trim_start())
+            .find(|line| !line.is_empty() && !line.starts_with("#["));
+        if next.is_some_and(|line| {
+            let line = line.strip_prefix("pub(super) ").unwrap_or(line);
+            line.starts_with("mod ") && line.contains('{')
+        }) {
+            end = index;
+            break;
+        }
+    }
+    lines[..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with("//"))
+        .map(|(index, line)| (index + 1, *line))
+        .collect()
+}
+
+/// `path:line: spelling` for every raw git call in the production part of
+/// `text`.
+fn raw_git_calls(path: &str, text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (number, line) in production_lines(text) {
+        for spelling in RAW_GIT {
+            if line.contains(spelling) {
+                found.push(format!("{path}:{number}: {spelling}"));
+            }
+        }
+    }
+    found
+}
+
+/// Team code runs git only through the seam, so logic tests can hand it the
+/// fake. A raw call fails with the fix; a listed file that no longer runs git
+/// directly asks to be removed from [`RAW_GIT_FILES`].
+#[test]
+fn team_git_goes_through_the_seam() {
+    let files: Vec<(String, String)> = source_files()
+        .into_iter()
+        .filter(|(path, _)| {
+            SEAM_FILES.contains(&path.as_str())
+                || SEAM_DIRS.iter().any(|dir| path.starts_with(dir))
+        })
+        .collect();
+    assert!(
+        files.iter().any(|(path, _)| path.ends_with("team/merge.rs")),
+        "no team sources found — the seam scan is broken"
+    );
+
+    let mut findings = Vec::new();
+    for (path, text) in &files {
+        if is_test_file(path) {
+            continue;
+        }
+        let calls = raw_git_calls(path, text);
+        let listed = RAW_GIT_FILES.iter().any(|(known, _)| known == path);
+        if listed {
+            if calls.is_empty() {
+                findings.push(format!(
+                    "{path} no longer runs git directly; remove it from RAW_GIT_FILES."
+                ));
+            }
+            continue;
+        }
+        for call in calls {
+            findings.push(format!(
+                "{call} — team code runs git through the seam: use the runtime's \
+                 `git` handle (`mnemo::project::git_seam::Git`, its `run` \
+                 passthrough for commands it does not model), or, if git must \
+                 really run directly, add the file to RAW_GIT_FILES in \
+                 tests/integration/policy.rs with the reason."
+            ));
+        }
+    }
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// The seam scan sees raw calls in production code and ignores the inline
+/// test module and comments.
+#[test]
+fn raw_git_scan_skips_tests_and_comments() {
+    let text = "fn a() {\n    let _ = phase3::git(root, &[]);\n}\n\
+                // phase3::git_value(root, &[]) in prose\n\
+                #[cfg(test)]\nmod tests {\n    fn b() { let _ = git_value(root, &[]); }\n}\n";
+    assert_eq!(
+        raw_git_calls("x.rs", text),
+        vec!["x.rs:2: phase3::git(".to_string()]
+    );
+    let seam_item = "#[cfg(test)]\nconst SEAM: u32 = 1;\nfn c() { Command::new(\"git\"); }\n";
+    assert_eq!(raw_git_calls("y.rs", seam_item).len(), 1);
+    assert!(is_test_file("src-tauri/src/mnemo2/team/tests.rs"));
+    assert!(is_test_file("src-tauri/src/mnemo2/team/remote_testkit.rs"));
+    assert!(!is_test_file("src-tauri/src/mnemo2/team/merge.rs"));
 }

@@ -54,6 +54,86 @@ pub(crate) fn git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Where a checkout's HEAD points: the branch it is on (`None` when detached)
+/// and the commit. A check run compares it before and after every command, so
+/// a command that switches, detaches or moves the checkout is caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadState {
+    pub branch: Option<String>,
+    pub commit: String,
+}
+
+impl std::fmt::Display for HeadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short = self.commit.get(..8).unwrap_or(&self.commit);
+        match &self.branch {
+            Some(branch) => write!(f, "branch {branch} at {short}"),
+            None => write!(f, "a detached HEAD at {short}"),
+        }
+    }
+}
+
+/// Read `checkout`'s [`HeadState`]. An error means it is not a repository with
+/// a commit (an unborn HEAD included).
+pub async fn head_state(checkout: &Path) -> Result<HeadState, String> {
+    let checkout = checkout.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let commit = git_raw(&checkout, &["rev-parse", "--verify", "HEAD"])?
+            .trim()
+            .to_string();
+        // `symbolic-ref` fails on a detached HEAD: that is the detached state,
+        // not an error.
+        let branch = git_raw(&checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|branch| branch.trim().to_string())
+            .filter(|branch| !branch.is_empty());
+        Ok(HeadState { branch, commit })
+    })
+    .await
+    .map_err(|err| format!("head state task failed: {err}"))?
+}
+
+/// Put `checkout`'s HEAD back to `state`: back on its branch (and that branch
+/// back on its commit) or detached at its commit. Never forced: a checkout or
+/// reset that would overwrite local changes fails and says so.
+pub async fn restore_head(checkout: &Path, state: &HeadState) -> Result<(), String> {
+    let checkout = checkout.to_path_buf();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        match &state.branch {
+            Some(branch) => {
+                git_raw(&checkout, &["checkout", "--quiet", branch])?;
+                let now = git_raw(&checkout, &["rev-parse", "--verify", "HEAD"])?;
+                if now.trim() != state.commit {
+                    git_raw(&checkout, &["reset", "--quiet", "--keep", &state.commit])?;
+                }
+            }
+            None => {
+                git_raw(&checkout, &["checkout", "--quiet", "--detach", &state.commit])?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("head restore task failed: {err}"))?
+}
+
+/// An async `git <args>` command in `root` for the git seam
+/// ([`crate::project::git_seam::CliGit`]): the working directory and, on
+/// Windows, `CREATE_NO_WINDOW` so no console pops up — nothing else. It lives
+/// here, not in `git_seam.rs`, because this file is already on the policy's
+/// `WINDOWS_CFG_FILES` list.
+pub(crate) fn tokio_git_command(root: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command.args(args).current_dir(root);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Hash a checkout's full content tree without touching its real index.
 ///
 /// Git receives a temporary copy of the checkout's own index for `add -A` and
@@ -1921,6 +2001,48 @@ mod tests {
         // Too short to be a porcelain entry.
         assert!(parse_porcelain_line("").is_none());
         assert!(parse_porcelain_line(" M").is_none());
+    }
+
+    // ── the temp folder never reaches the enclosing checkout ───────────────
+
+    /// `git rev-parse --show-toplevel` in `dir`, ceiling and all from this
+    /// process's environment: `Ok(toplevel)` when git found a repository.
+    fn toplevel_seen_from(dir: &Path) -> Result<String, String> {
+        git_raw(dir, &["rev-parse", "--show-toplevel"]).map(|out| out.trim().to_string())
+    }
+
+    /// Plan 0855d667: `.cargo/config.toml` points TMP at `<checkout>/target`,
+    /// and a test whose plans dir is `<tempdir>/plans` gets `<checkout>/target`
+    /// as its project root, so `create_plan` ran git in `temp_dir()` itself.
+    /// A `GIT_CEILING_DIRECTORIES` of `target` did not stop that (git ignores a
+    /// ceiling equal to the folder it starts in), so git found the checkout
+    /// and switched a detached merge-train checkout to `main` and `wt/target`
+    /// mid-run. The ceiling is the checkout itself now: git started in the temp
+    /// folder, or in a folder inside it, finds no repository, while a
+    /// repository created inside the temp folder still works. Read-only probes
+    /// only, so even a regression cannot move this checkout.
+    #[test]
+    fn a_git_command_in_the_temp_dir_cannot_touch_the_enclosing_checkout() {
+        let temp = std::env::temp_dir();
+        assert!(
+            toplevel_seen_from(&temp).is_err(),
+            "git in the temp folder {temp:?} found the repository {:?}",
+            toplevel_seen_from(&temp)
+        );
+        let inner = tempfile::tempdir().expect("temp folder");
+        assert!(
+            toplevel_seen_from(inner.path()).is_err(),
+            "git in {:?} found the repository {:?}",
+            inner.path(),
+            toplevel_seen_from(inner.path())
+        );
+        let repo = tempfile::tempdir().expect("temp repository");
+        git_raw(repo.path(), &["init", "--quiet"]).expect("git init");
+        let toplevel = toplevel_seen_from(repo.path()).expect("the temp repository is found");
+        assert_eq!(
+            fs::canonicalize(&toplevel).expect("toplevel path"),
+            fs::canonicalize(repo.path()).expect("repository path"),
+        );
     }
 
     // ── work_branch_name: stable per-directory slug ────────────────────────

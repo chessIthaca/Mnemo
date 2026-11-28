@@ -53,7 +53,7 @@ use super::shell::{
 };
 use crate::config::MachineConfig;
 use crate::host::machine_slots::{wait_note, HeavySlots};
-use crate::project::git_ops::content_tree;
+use crate::project::git_ops::{content_tree, head_state, restore_head, HeadState};
 use crate::provider::ToolSchema;
 use crate::tool::agent::read_files::invalid_args_error;
 use crate::tool::agent::tool_contract;
@@ -130,6 +130,18 @@ pub struct RunChecksTool {
     /// Who hears each command start, its output and its end; `None` for a run
     /// nobody watches. Never changes the result.
     progress: Option<CheckProgressFn>,
+    /// Whether a command that changes the checkout's HEAD fails the whole run
+    /// (Mnemo's own check runs, plan 0855d667): see [`Self::with_head_guard`].
+    head_guard: bool,
+}
+
+/// The error a guarded run returns when a command moved the checkout's HEAD.
+fn head_moved_error(before: &HeadState, after: &str, command: &str, restore: &str) -> String {
+    format!(
+        "a check command changed the checkout's HEAD from {before} to {after} (a test is \
+         touching the enclosing repository); the last command was `{command}`; {restore}; \
+         nothing from this run is recorded as passed"
+    )
 }
 
 impl RunChecksTool {
@@ -147,6 +159,7 @@ impl RunChecksTool {
             machine: Arc::new(RwLock::new(MachineConfig::default())),
             slots_dir: None,
             progress: None,
+            head_guard: false,
         }
     }
 
@@ -171,6 +184,39 @@ impl RunChecksTool {
         Some(OutputSink::new(move |_stream, text| {
             progress(CheckProgress::Output(text));
         }))
+    }
+
+    /// Guard the checkout's HEAD: record its branch-or-detached state and
+    /// commit before the commands, compare after each one, and when a command
+    /// changed it, put the checkout back and fail the whole run with an error
+    /// (no per-command results), so nothing of it can be recorded as passed.
+    /// Mnemo's check runs (worker, merge train, lead snapshot) turn it on: a
+    /// test that runs git in an enclosing repository once switched a train
+    /// checkout to `main` mid-run, and the rest of the run tested main's tree.
+    pub fn with_head_guard(mut self) -> Self {
+        self.head_guard = true;
+        self
+    }
+
+    /// When the guard is on and `before` is known, the error for a command
+    /// that left HEAD anywhere else — after restoring it.
+    async fn head_guard_error(
+        &self,
+        cwd: &Path,
+        before: Option<&HeadState>,
+        command: &str,
+    ) -> Option<String> {
+        let before = before?;
+        let after = match head_state(cwd).await {
+            Ok(after) if &after == before => return None,
+            Ok(after) => after.to_string(),
+            Err(error) => format!("an unreadable HEAD ({error})"),
+        };
+        let restore = match restore_head(cwd, before).await {
+            Ok(()) => format!("the checkout was restored to {before}"),
+            Err(error) => format!("restoring the checkout to {before} failed: {error}"),
+        };
+        Some(head_moved_error(before, &after, command, &restore))
     }
 
     /// Wire the shared `[general.machine]` handle and the machine's slot
@@ -295,6 +341,13 @@ impl Tool for RunChecksTool {
         let mut entries: Vec<Value> = Vec::new();
         let mut passed = 0usize;
         let mut failed = 0usize;
+        // The guard's reference point: recorded before anything runs. A folder
+        // whose HEAD cannot be read (not a repository) has nothing to guard.
+        let head_before = if self.head_guard {
+            head_state(&cwd).await.ok()
+        } else {
+            None
+        };
         // A fresh pool checkout has no installed npm dependencies, so every npm
         // check would fail on a missing module, not on the change. Install them
         // first; the block reports the install only when it fails.
@@ -330,6 +383,12 @@ impl Tool for RunChecksTool {
                 blocks.push(format!(
                     "NOTE {NPM_INSTALL} (installing the missing npm dependencies failed: {detail})"
                 ));
+            }
+            if let Some(error) = self
+                .head_guard_error(&cwd, head_before.as_ref(), NPM_INSTALL)
+                .await
+            {
+                return ToolResult::error(error);
             }
         }
         for (index, command) in self.check_commands.iter().enumerate() {
@@ -376,6 +435,12 @@ impl Tool for RunChecksTool {
                 passed: matches!(outcome, RunOutcome::Exited { code: 0, .. }),
                 elapsed,
             });
+            if let Some(error) = self
+                .head_guard_error(&cwd, head_before.as_ref(), command)
+                .await
+            {
+                return ToolResult::error(error);
+            }
             let tree_after = content_tree(&cwd).await.unwrap_or_default();
             let (exit_code, headline, combined) = match outcome {
                 RunOutcome::Exited {

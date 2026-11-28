@@ -405,6 +405,17 @@ export interface WorkerAgent {
   lastActivityMs: number | null;
   toolCalls: number;
   tokens: number;
+  /** The tokens by kind, each assistant message counted once. */
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** When the current run's first transcript line was written (ms epoch); null before one. */
+  startedMs: number | null;
+  /** The run's cost in micro-USD; null when a model in it has no price. */
+  costMicros: number | null;
+  /** Why the cost is unknown ("claude-x not priced"); null when it is known. */
+  costNote: string | null;
   finished: boolean;
   /** Working with a silent transcript for ten minutes. */
   stalled: boolean;

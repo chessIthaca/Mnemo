@@ -320,90 +320,102 @@ not json at all
 
     #[test]
     fn converts_claude_records_to_worker_messages() {
-        let messages = convert(FIXTURE);
-        assert_eq!(messages.len(), 5);
-        assert_eq!(messages[0].role, Role::User);
-        assert_eq!(messages[0].content.as_text(), "Build the thing");
-        assert_eq!(messages[1].role, Role::Assistant);
-        assert_eq!(messages[1].content.as_text(), "Reading the code.");
-        assert_eq!(messages[1].tool_calls.len(), 1);
-        assert_eq!(messages[1].tool_calls[0].name, "Read");
-        assert_eq!(messages[1].tool_calls[0].arguments, r#"{"file_path":"a.rs"}"#);
-        assert_eq!(messages[2].role, Role::Tool);
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some("t1"));
-        assert_eq!(messages[2].name.as_deref(), Some("Read"));
-        assert_eq!(messages[2].content.as_text(), "fn main() {}");
-        assert!(!messages[2].tool_is_error);
-        assert!(messages[3].tool_is_error);
-        assert_eq!(messages[4].content.as_text(), "Done.");
+        crate::mnemo2::test_budget::within_budget_sync("converts_claude_records_to_worker_messages", move || {
+            let messages = convert(FIXTURE);
+            assert_eq!(messages.len(), 5);
+            assert_eq!(messages[0].role, Role::User);
+            assert_eq!(messages[0].content.as_text(), "Build the thing");
+            assert_eq!(messages[1].role, Role::Assistant);
+            assert_eq!(messages[1].content.as_text(), "Reading the code.");
+            assert_eq!(messages[1].tool_calls.len(), 1);
+            assert_eq!(messages[1].tool_calls[0].name, "Read");
+            assert_eq!(messages[1].tool_calls[0].arguments, r#"{"file_path":"a.rs"}"#);
+            assert_eq!(messages[2].role, Role::Tool);
+            assert_eq!(messages[2].tool_call_id.as_deref(), Some("t1"));
+            assert_eq!(messages[2].name.as_deref(), Some("Read"));
+            assert_eq!(messages[2].content.as_text(), "fn main() {}");
+            assert!(!messages[2].tool_is_error);
+            assert!(messages[3].tool_is_error);
+            assert_eq!(messages[4].content.as_text(), "Done.");
+        });
     }
 
     #[test]
     fn the_last_assistant_text_is_the_final_answer() {
-        assert_eq!(last_assistant_text(FIXTURE).as_deref(), Some("Done."));
-        let only_tools = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#;
-        assert_eq!(last_assistant_text(only_tools), None);
-        assert_eq!(last_assistant_text(""), None);
+        crate::mnemo2::test_budget::within_budget_sync("the_last_assistant_text_is_the_final_answer", move || {
+            assert_eq!(last_assistant_text(FIXTURE).as_deref(), Some("Done."));
+            let only_tools = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#;
+            assert_eq!(last_assistant_text(only_tools), None);
+            assert_eq!(last_assistant_text(""), None);
+        });
     }
 
     #[test]
     fn the_last_handback_message_is_the_report() {
-        let handback = |id: &str, text: &str| {
-            format!(
-                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"{id}","name":"SubagentHandback","input":{{"message":"{text}"}}}}],"stop_reason":"tool_use"}}}}"#
-            )
-        };
-        assert_eq!(last_handback_message(FIXTURE), None);
-        // A tool definition naming the tool is no hand-back.
-        let shape = r#"{"type":"api-request-shape","shape":{"tools":[{"name":"SubagentHandback"}]}}"#;
-        assert_eq!(last_handback_message(shape), None);
-        let jsonl = format!(
-            "{FIXTURE}{}\n{}\r\n{}\n",
-            handback("h1", "First report."),
-            handback("h2", "  Final report.  "),
-            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"h2","content":"ok"}]}}"#
-        );
-        assert_eq!(last_handback_message(&jsonl).as_deref(), Some("Final report."));
-        assert_eq!(last_handback_message(&handback("h3", "  ")), None);
+        crate::mnemo2::test_budget::within_budget_sync("the_last_handback_message_is_the_report", move || {
+            let handback = |id: &str, text: &str| {
+                format!(
+                    r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"{id}","name":"SubagentHandback","input":{{"message":"{text}"}}}}],"stop_reason":"tool_use"}}}}"#
+                )
+            };
+            assert_eq!(last_handback_message(FIXTURE), None);
+            // A tool definition naming the tool is no hand-back.
+            let shape = r#"{"type":"api-request-shape","shape":{"tools":[{"name":"SubagentHandback"}]}}"#;
+            assert_eq!(last_handback_message(shape), None);
+            let jsonl = format!(
+                "{FIXTURE}{}\n{}\r\n{}\n",
+                handback("h1", "First report."),
+                handback("h2", "  Final report.  "),
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"h2","content":"ok"}]}}"#
+            );
+            assert_eq!(last_handback_message(&jsonl).as_deref(), Some("Final report."));
+            assert_eq!(last_handback_message(&handback("h3", "  ")), None);
+        });
     }
 
     #[test]
     fn a_background_command_is_tracked_by_its_id() {
-        let started = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b8hmax7lr. Output is being written to: C:\\tasks\\b8hmax7lr.output."}]}}"#;
-        let record: Value = serde_json::from_str(started).expect("a record");
-        assert_eq!(background_start_id(&record).as_deref(), Some("b8hmax7lr"));
-        assert!(background_ended_ids(&record).is_empty());
-        let notice = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n<task-notification>\n<task-id>b8hmax7lr</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
-        let record: Value = serde_json::from_str(notice).expect("a record");
-        assert_eq!(background_ended_ids(&record), vec!["b8hmax7lr".to_string()]);
-        assert_eq!(background_start_id(&record), None);
-        // An ordinary tool result and a plain user turn start and end nothing.
-        let plain = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}"#;
-        let record: Value = serde_json::from_str(plain).expect("a record");
-        assert_eq!(background_start_id(&record), None);
-        assert!(background_ended_ids(&record).is_empty());
+        crate::mnemo2::test_budget::within_budget_sync("a_background_command_is_tracked_by_its_id", move || {
+            let started = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b8hmax7lr. Output is being written to: C:\\tasks\\b8hmax7lr.output."}]}}"#;
+            let record: Value = serde_json::from_str(started).expect("a record");
+            assert_eq!(background_start_id(&record).as_deref(), Some("b8hmax7lr"));
+            assert!(background_ended_ids(&record).is_empty());
+            let notice = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n<task-notification>\n<task-id>b8hmax7lr</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+            let record: Value = serde_json::from_str(notice).expect("a record");
+            assert_eq!(background_ended_ids(&record), vec!["b8hmax7lr".to_string()]);
+            assert_eq!(background_start_id(&record), None);
+            // An ordinary tool result and a plain user turn start and end nothing.
+            let plain = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}"#;
+            let record: Value = serde_json::from_str(plain).expect("a record");
+            assert_eq!(background_start_id(&record), None);
+            assert!(background_ended_ids(&record).is_empty());
+        });
     }
 
     #[test]
     fn long_tool_results_are_cut() {
-        let big = "x".repeat(RESULT_CAP * 2);
-        let line = format!(
-            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t","content":"{big}"}}]}}}}"#
-        );
-        let messages = convert(&line);
-        let text = messages[0].content.as_text();
-        assert!(text.chars().count() < RESULT_CAP + 40);
-        assert!(text.ends_with("[truncated]"));
+        crate::mnemo2::test_budget::within_budget_sync("long_tool_results_are_cut", move || {
+            let big = "x".repeat(RESULT_CAP * 2);
+            let line = format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t","content":"{big}"}}]}}}}"#
+            );
+            let messages = convert(&line);
+            let text = messages[0].content.as_text();
+            assert!(text.chars().count() < RESULT_CAP + 40);
+            assert!(text.ends_with("[truncated]"));
+        });
     }
 
     #[test]
     fn a_short_file_is_read_whole() {
-        let dir = std::env::temp_dir().join(format!("agentlog-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.jsonl");
-        std::fs::write(&path, FIXTURE).unwrap();
-        let len = std::fs::metadata(&path).unwrap().len();
-        assert_eq!(read_tail(&path, len).unwrap(), FIXTURE);
-        std::fs::remove_dir_all(&dir).ok();
+        crate::mnemo2::test_budget::within_budget_sync("a_short_file_is_read_whole", move || {
+            let dir = std::env::temp_dir().join(format!("agentlog-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.jsonl");
+            std::fs::write(&path, FIXTURE).unwrap();
+            let len = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(read_tail(&path, len).unwrap(), FIXTURE);
+            std::fs::remove_dir_all(&dir).ok();
+        });
     }
 }

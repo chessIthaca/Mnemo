@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { agentCostText } from "../lib/agentUsage";
   import { formatAgo } from "../lib/elapsed";
   import type { WorkerAgent } from "../lib/types";
 
@@ -16,7 +17,7 @@
   {#if agent.finished}<span class="finished-badge">finished</span>{/if}
   <span class="agent-activity">
     {#if agent.lastActivityMs != null}last activity {formatAgo(agent.lastActivityMs)}{:else}no activity yet{/if}
-    · {agent.toolCalls} tool calls · {agent.tokens.toLocaleString("en-US")} tokens
+    · {agent.toolCalls} tool calls · {agent.tokens.toLocaleString("en-US")} tokens · {agentCostText(agent)}
   </span>
   <code class="agent-path" title={agent.transcript ?? undefined}>{agent.transcript ?? "transcript not found yet"}</code>
 </div>

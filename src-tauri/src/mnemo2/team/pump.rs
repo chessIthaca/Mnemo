@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mnemo::{SerializableAgentEvent, route_question};
 use mnemo::app::plan_board::PlanBoard;
+use mnemo::project::git_seam::Git;
 use mnemo::headless::{
     EventReceiver, PendingInteraction, SessionCommand, SessionEvent, SessionId, Transcript,
 };
@@ -303,7 +304,7 @@ pub(crate) fn dirty_paths_text(paths: &[String]) -> String {
 /// f8088ffd step 16): `git status --porcelain`, gitignored paths excluded. An
 /// audit, a worker on a host (its hub copy is only a shadow) and a checkout
 /// Git cannot read have none to report.
-pub(crate) async fn finished_dirty_paths(worker: &WorkerRecord) -> Vec<String> {
+pub(crate) async fn finished_dirty_paths(git: &dyn Git, worker: &WorkerRecord) -> Vec<String> {
     if worker.kind == "audit" || worker.remote.is_some() || !worker.worktree.is_dir() {
         return Vec::new();
     }
@@ -319,7 +320,7 @@ pub(crate) async fn finished_dirty_paths(worker: &WorkerRecord) -> Vec<String> {
             tokio::time::sleep(delay).await;
         }
     }
-    crate::mnemo2::phase3::uncommitted_files(&worker.worktree)
+    crate::mnemo2::phase3::uncommitted_files(git, &worker.worktree)
         .await
         .unwrap_or_default()
 }
@@ -339,6 +340,7 @@ pub(crate) static DIRTY_READ_DELAY_FOR_TEST: std::sync::Mutex<
 /// worker was sent back, i.e. the turn is not finished and the lead must not
 /// be told it was.
 async fn send_back_dirty_checkout(
+    git: &dyn Git,
     session: &SharedWorkerSession,
     worker_id: &str,
     generation: u64,
@@ -363,7 +365,7 @@ async fn send_back_dirty_checkout(
     if worker.claude_agent.is_some() {
         return false;
     }
-    let paths = finished_dirty_paths(&worker).await;
+    let paths = finished_dirty_paths(git, &worker).await;
     // The finish that reaches the lead carries its paths on the record, so
     // the finished notice does not read the checkout again.
     let note_paths = |paths: Vec<String>| async {
@@ -753,7 +755,7 @@ async fn record_turn_checks(
         &ledger.save_lock,
         &ledger.persistence,
     )
-    .record_worker_checks(&ledger.merge_lock, worker_id, generation, observations)
+    .record_worker_checks(&*ledger.git, &ledger.merge_lock, worker_id, generation, observations)
     .await;
 }
 
@@ -843,6 +845,7 @@ pub(super) async fn pump_worker(
         save_lock: save_lock.clone(),
         persistence: persistence.clone(),
         merge_lock,
+        git: proof.git.clone(),
     };
     // The report streak (plan 9a6cffc1): consecutive `message_parent`
     // calls with no other tool call in between, within one worker turn.
@@ -922,6 +925,7 @@ pub(super) async fn pump_worker(
                         .await;
                         if completed {
                             sent_back_dirty = send_back_dirty_checkout(
+                                &*proof.git,
                                 &session,
                                 &worker_id,
                                 generation,
@@ -1238,7 +1242,7 @@ pub(super) async fn pump_worker(
                 .cloned();
             match worker {
                 Some(worker) if worker.claude_agent.is_none() => {
-                    finished_dirty_paths(&worker).await
+                    finished_dirty_paths(&*proof.git, &worker).await
                 }
                 _ => Vec::new(),
             }
@@ -1606,6 +1610,14 @@ pub(super) async fn pump_worker(
                                 | WorkerStatus::Stopped
                                 | WorkerStatus::Failed
                                 | WorkerStatus::Merged
+                                // The lead's states after the turn ended: a
+                                // park that lands after a review or merge
+                                // started (the fake git makes that fast enough
+                                // to race) must not demote the worker.
+                                | WorkerStatus::InReview
+                                | WorkerStatus::Merging
+                                | WorkerStatus::Conflict
+                                | WorkerStatus::Cancelled
                         ) {
                             worker.status = WorkerStatus::NeedsYou;
                         }
@@ -1762,6 +1774,7 @@ pub(super) async fn pump_worker(
                 // an ordinary finish was decided before its record changed.
                 if settled_parked_finish.is_some() {
                     sent_back_dirty = send_back_dirty_checkout(
+                        &*proof.git,
                         &session,
                         &worker_id,
                         generation,
@@ -1913,6 +1926,7 @@ pub(super) async fn pump_worker(
             let persistence = persistence.clone();
             let worker_id = worker_id.clone();
             let proofs = proof.remote.clone();
+            let git = proof.git.clone();
             // Tracked: the refresh runs `git rev-parse HEAD` in the checkout
             // and holds the session (and through it the engine), so the team's
             // shutdown waits for it.
@@ -1953,7 +1967,7 @@ pub(super) async fn pump_worker(
                 // while it ran (the lead reviewing the commit it just made) is newer
                 // than this observation and cannot be stale against it.
                 let tip_read_ms = phase3::now_ms();
-                let current_tip = phase3::tip(&record.worktree).await.ok();
+                let current_tip = phase3::tip(&*git, &record.worktree).await.ok();
                 {
                     let mut records = records.lock().await;
                     if let Some(worker) = records
@@ -1999,6 +2013,7 @@ struct PumpLedger {
     save_lock: Arc<Mutex<()>>,
     persistence: TeamPersistence,
     merge_lock: Arc<Mutex<()>>,
+    git: Arc<dyn Git>,
 }
 
 /// End a finished audit's live session from inside its own pump (plan
@@ -2206,72 +2221,76 @@ mod tests {
     /// a subfolder or another folder never is.
     #[test]
     fn counted_checks_at_remote_matches_node_path() {
-        let commands = vec!["cargo test --workspace".to_string()];
-        let checkout = CheckoutRoot::Remote(r"C:\Users\mnemo\checkouts\0123456789ab-1");
-        for cwd in [
-            r"C:\Users\mnemo\checkouts\0123456789ab-1",
-            r"\\?\C:\Users\mnemo\checkouts\0123456789ab-1",
-            "C:/Users/mnemo/checkouts/0123456789ab-1",
-            "c:/users/MNEMO/checkouts/0123456789ab-1/",
-            "",
-            ".",
-        ] {
-            assert_eq!(
-                counted_checks_at(
-                    "run_checks",
-                    &serde_json::json!({}),
-                    &result(cwd),
-                    &checkout,
-                    &commands
-                ),
-                vec![("cargo test --workspace".to_string(), "tree".to_string())],
-                "{cwd:?}"
-            );
-        }
-        for cwd in [r"D:\elsewhere", "src", "./sub"] {
-            assert!(
-                counted_checks_at(
-                    "run_checks",
-                    &serde_json::json!({}),
-                    &result(cwd),
-                    &checkout,
-                    &commands
-                )
-                .is_empty(),
-                "{cwd:?}"
-            );
-        }
+        crate::mnemo2::test_budget::within_budget_sync("counted_checks_at_remote_matches_node_path", move || {
+            let commands = vec!["cargo test --workspace".to_string()];
+            let checkout = CheckoutRoot::Remote(r"C:\Users\mnemo\checkouts\0123456789ab-1");
+            for cwd in [
+                r"C:\Users\mnemo\checkouts\0123456789ab-1",
+                r"\\?\C:\Users\mnemo\checkouts\0123456789ab-1",
+                "C:/Users/mnemo/checkouts/0123456789ab-1",
+                "c:/users/MNEMO/checkouts/0123456789ab-1/",
+                "",
+                ".",
+            ] {
+                assert_eq!(
+                    counted_checks_at(
+                        "run_checks",
+                        &serde_json::json!({}),
+                        &result(cwd),
+                        &checkout,
+                        &commands
+                    ),
+                    vec![("cargo test --workspace".to_string(), "tree".to_string())],
+                    "{cwd:?}"
+                );
+            }
+            for cwd in [r"D:\elsewhere", "src", "./sub"] {
+                assert!(
+                    counted_checks_at(
+                        "run_checks",
+                        &serde_json::json!({}),
+                        &result(cwd),
+                        &checkout,
+                        &commands
+                    )
+                    .is_empty(),
+                    "{cwd:?}"
+                );
+            }
+        });
     }
 
     /// The local wrapper still counts exactly the checkout it always did: the
     /// root counts, a subfolder does not.
     #[test]
     fn counted_checks_local_wrapper_unchanged() {
-        let dir = tempfile::tempdir().expect("checkout");
-        let checkout = dir.path();
-        let commands = vec!["cargo test --workspace".to_string()];
-        assert_eq!(
-            counted_checks(
-                "run_checks",
-                &serde_json::json!({}),
-                &result(&checkout.display().to_string()),
-                checkout,
-                &commands
-            ),
-            vec![("cargo test --workspace".to_string(), "tree".to_string())]
-        );
-        let sub = checkout.join("src");
-        std::fs::create_dir_all(&sub).expect("subfolder");
-        assert!(
-            counted_checks(
-                "run_checks",
-                &serde_json::json!({}),
-                &result(&sub.display().to_string()),
-                checkout,
-                &commands
-            )
-            .is_empty(),
-            "a subfolder is not the checkout"
-        );
+        crate::mnemo2::test_budget::within_budget_sync("counted_checks_local_wrapper_unchanged", move || {
+            let dir = tempfile::tempdir().expect("checkout");
+            let checkout = dir.path();
+            let commands = vec!["cargo test --workspace".to_string()];
+            assert_eq!(
+                counted_checks(
+                    "run_checks",
+                    &serde_json::json!({}),
+                    &result(&checkout.display().to_string()),
+                    checkout,
+                    &commands
+                ),
+                vec![("cargo test --workspace".to_string(), "tree".to_string())]
+            );
+            let sub = checkout.join("src");
+            std::fs::create_dir_all(&sub).expect("subfolder");
+            assert!(
+                counted_checks(
+                    "run_checks",
+                    &serde_json::json!({}),
+                    &result(&sub.display().to_string()),
+                    checkout,
+                    &commands
+                )
+                .is_empty(),
+                "a subfolder is not the checkout"
+            );
+        });
     }
 }

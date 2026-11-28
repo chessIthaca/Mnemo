@@ -24,6 +24,7 @@ use mnemo::headless::{
 use mnemo::EmbedderGetter;
 use mnemo::RouteKnn;
 use mnemo::memory::classifier::ClassifierSlot;
+use mnemo::project::git_seam::Git;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
@@ -45,6 +46,7 @@ mod deletion;
 mod dispatch;
 mod escalation;
 mod external_lead;
+mod fallback_worktree;
 pub(crate) mod findings_ledger;
 mod guardrails;
 mod integrate;
@@ -387,6 +389,9 @@ pub struct TeamRuntimeOptions {
     pub models: Vec<LeadModel>,
     /// Configured per-model prices used to estimate real worker cost.
     pub pricing: Vec<mnemo::config::PricingEntry>,
+    /// The git every team component runs (plan 347f4f78): production passes
+    /// [`mnemo::project::git_seam::cli_git`]; logic tests pass the fake.
+    pub git: Arc<dyn Git>,
 }
 
 struct LiveWorker {
@@ -533,6 +538,8 @@ pub struct TeamRuntime {
     external: std::sync::Mutex<ExternalLead>,
     /// Wakes [`TeamRuntime::wait_external_notices`] on a push or a detach.
     external_wake: tokio::sync::Notify,
+    /// The git every team component runs ([`TeamRuntimeOptions::git`]).
+    git: Arc<dyn Git>,
 }
 
 /// Upper bound for concurrently live worker sessions in one project.
@@ -608,6 +615,7 @@ impl TeamRuntime {
             }
             let outcome = if discard {
                 mnemo::app::worktrees::discard_and_release_pool_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     checkout.clone(),
                     branch,
@@ -615,6 +623,7 @@ impl TeamRuntime {
                 .await
             } else {
                 mnemo::app::worktrees::release_pool_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     checkout.clone(),
                     branch,
@@ -663,6 +672,7 @@ impl TeamRuntime {
         let keep = self.persistence.slots.load(Ordering::SeqCst);
         let held = self.held_checkouts().await;
         match mnemo::app::worktrees::trim_pool_checkouts(
+            &*self.git,
             self.workspace_root.clone(),
             keep as u32,
             held,
@@ -723,7 +733,8 @@ impl TeamRuntime {
         // never launched, or has stalled, goes back to Mnemo only once the
         // grace period has passed with no lead attached. Recovery keeps
         // agent workers at work, and the agent watch follows them.
-        let agent_watch = agent_watch::AgentWatch::default();
+        let pricing = Arc::new(std::sync::RwLock::new(options.pricing));
+        let agent_watch = agent_watch::AgentWatch::with_pricing(pricing.clone());
         let held: Vec<(String, PathBuf)> = workers
             .iter()
             .filter(|worker| !worker.worktree.as_os_str().is_empty())
@@ -736,6 +747,7 @@ impl TeamRuntime {
                 .map(|(_, checkout)| checkout.clone())
                 .collect();
             recover_worker(
+                &*options.git,
                 &options.workspace_root,
                 worker,
                 &other_worktrees,
@@ -747,7 +759,7 @@ impl TeamRuntime {
         // the claim marker names the tip to repair it back to (finding
         // restartWhileProving). Safe before anything else runs: no proof is
         // live at open.
-        proving::repair_interrupted_proofs(&options.workspace_root, &workers).await;
+        proving::repair_interrupted_proofs(&*options.git, &options.workspace_root, &workers).await;
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (signals, _) = broadcast::channel(EVENT_BUFFER);
         let routing_log_path = options.routing_log_path.clone().unwrap_or_else(
@@ -777,6 +789,7 @@ impl TeamRuntime {
             options.state_dir.clone(),
             records.clone(),
             live.clone(),
+            options.git.clone(),
         ));
         let runtime = Self {
             engine: std::sync::RwLock::new(Some(options.engine)),
@@ -792,7 +805,7 @@ impl TeamRuntime {
             lead_session: Mutex::new(None),
             merge_lock: Arc::new(Mutex::new(())),
             checkout_pool_lock: Mutex::new(()),
-            pricing: Arc::new(std::sync::RwLock::new(options.pricing)),
+            pricing,
             config_dir: config_dir.clone(),
             routing: Arc::new(std::sync::RwLock::new(load_routing_settings(&config_dir))),
             usage_limits: routing::UsageLimits::default(),
@@ -818,6 +831,7 @@ impl TeamRuntime {
             hosts: std::sync::RwLock::new(None),
             external: std::sync::Mutex::new(ExternalLead::away_since(unix_ms())),
             external_wake: tokio::sync::Notify::new(),
+            git: options.git,
         };
         runtime.persist().await?;
         // A grace of 0 hands back at once, as before the grace existed; the
@@ -840,6 +854,11 @@ impl TeamRuntime {
         // grace period an unlaunched or stalled one is handed back.
         runtime.ensure_agent_watch().await;
         Ok(runtime)
+    }
+
+    /// The git every team component runs.
+    pub(crate) fn git(&self) -> &Arc<dyn Git> {
+        &self.git
     }
 
     /// Subscribe to every worker event.
@@ -1624,13 +1643,8 @@ impl TeamRuntime {
     /// Delete the `refs/mnemo/remote/<id>` refs of workers that no longer
     /// exist.
     async fn drop_stale_remote_refs(&self) {
-        let listing = match remote::git_value(
-            &self.workspace_root,
-            &["for-each-ref", "--format=%(refname)", "refs/mnemo/remote/"],
-        )
-        .await
-        {
-            Ok(text) => text,
+        let listing = match self.git.refs(&self.workspace_root, "refs/mnemo/remote/").await {
+            Ok(refs) => refs,
             Err(_) => return,
         };
         if listing.is_empty() {
@@ -1643,19 +1657,14 @@ impl TeamRuntime {
             .iter()
             .map(|record| record.id.clone())
             .collect();
-        for reference in listing.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        for (reference, _) in &listing {
             let Some(id) = reference.strip_prefix("refs/mnemo/remote/") else {
                 continue;
             };
             if known.contains(id) {
                 continue;
             }
-            if let Err(error) = remote::git_value(
-                &self.workspace_root,
-                &["update-ref", "-d", reference],
-            )
-            .await
-            {
+            if let Err(error) = self.git.delete_ref(&self.workspace_root, reference, None).await {
                 eprintln!("team: could not drop {reference}: {error}");
             }
         }
@@ -1760,6 +1769,7 @@ impl TeamRuntime {
             merge_lock: self.merge_lock.clone(),
             live: self.live.clone(),
             remote: self.remote.clone(),
+            git: self.git.clone(),
         }
     }
 
@@ -1974,6 +1984,7 @@ impl TeamRuntime {
                 .collect()
         };
         let report = cleanup_workspace(
+            &*self.git,
             &self.workspace_root,
             &state_dir,
             &self.routing_log_path,
@@ -2075,9 +2086,10 @@ impl TeamRuntime {
             revisions.retain(|id, _| transcript_revs.contains_key(id));
             workers
         };
+        let mut workers = workers;
         let mut agents = HashMap::new();
         let mut agent_phases = HashMap::new();
-        for worker in workers.iter().filter(|worker| worker.claude_agent.is_some()) {
+        for worker in workers.iter_mut().filter(|worker| worker.claude_agent.is_some()) {
             let view = if worker.claude_agent_id.is_some() {
                 self.agent_view(worker).await
             } else {
@@ -2085,6 +2097,8 @@ impl TeamRuntime {
             };
             if let Some(view) = &view {
                 agents.insert(worker.id.clone(), view.to_json());
+                // The record was copied before this look priced it.
+                worker.agent_cost_micros = view.cost.micros;
             }
             if let Some(phase) = agent_watch::agent_phase(worker, view.as_ref()) {
                 agent_phases.insert(worker.id.clone(), phase);

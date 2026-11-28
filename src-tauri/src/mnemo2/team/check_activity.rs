@@ -322,7 +322,7 @@ impl CheckActivity {
         ActivityRun {
             activity: self.clone(),
             id,
-            done: false,
+            done: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -460,7 +460,7 @@ impl CheckActivity {
 pub(in super::super) struct ActivityRun {
     activity: CheckActivity,
     id: u64,
-    done: bool,
+    done: std::sync::atomic::AtomicBool,
 }
 
 impl ActivityRun {
@@ -472,15 +472,26 @@ impl ActivityRun {
     }
 
     /// The run ended with `report`, or without one for the reason in `Err`.
-    pub(in super::super) fn finish(mut self, report: Result<&RunReport, &str>) {
-        self.done = true;
-        self.activity.end(self.id, report);
+    /// Only the first call counts.
+    pub(in super::super) fn finish(&self, report: Result<&RunReport, &str>) {
+        if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.activity.end(self.id, report);
+        }
+    }
+
+    /// [`ActivityRun::finish`] with `outcome`, handing it back.
+    pub(in super::super) fn finished(
+        &self,
+        outcome: Result<RunReport, String>,
+    ) -> Result<RunReport, String> {
+        self.finish(outcome.as_ref().map_err(String::as_str));
+        outcome
     }
 }
 
 impl Drop for ActivityRun {
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
             self.activity.end(self.id, Err(STOPPED));
         }
     }
@@ -505,8 +516,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::mnemo2::test_budget::within_budget_sync;
+
     #[test]
     fn the_output_tail_is_capped() {
+        within_budget_sync("the_output_tail_is_capped", || {
         let mut tail = String::new();
         for line in 0..500 {
             push_tail(&mut tail, &format!("line {line}\n"));
@@ -521,10 +535,12 @@ mod tests {
         assert!(tail.len() <= TAIL_BYTES, "{}", tail.len());
         assert!(tail.len() >= TAIL_BYTES - 1);
         assert!(tail.chars().all(|c| c == 'é'));
+        });
     }
 
     #[test]
     fn the_queue_keeps_arrival_order_and_a_turn_takes_its_entry() {
+        within_budget_sync("the_queue_keeps_arrival_order_and_a_turn_takes_its_entry", || {
         let activity = CheckActivity::default();
         activity.queued("first");
         activity.queued(LEAD_KEY);
@@ -553,10 +569,12 @@ mod tests {
         assert_eq!(snapshot.recent[0].note.as_deref(), Some(STOPPED));
         activity.left_queue("first");
         assert_eq!(describe(&activity.snapshot())["queue"], json!(["third"]));
+        });
     }
 
     #[test]
     fn recent_keeps_the_last_twenty_newest_first() {
+        within_budget_sync("recent_keeps_the_last_twenty_newest_first", || {
         let activity = CheckActivity::default();
         for index in 0..25 {
             let run = activity.begin(
@@ -575,5 +593,6 @@ mod tests {
         assert_eq!(recent.len(), RECENT_RUNS);
         assert_eq!(recent[0].worker_ids, vec!["w24".to_string()]);
         assert_eq!(recent[0].result, "error");
+        });
     }
 }

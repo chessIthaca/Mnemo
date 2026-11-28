@@ -364,6 +364,16 @@ fn mcp_hook_pre_tool_use_grep_hints_memory_search_for_a_registered_project() {
 fn mcp_hook_worktree_create_prints_the_claimed_folder_and_rejects_bad_names() {
     let sandbox = Sandbox::new();
     let claimed = sandbox.project.join("claimed-worktree");
+    // A folder git resolves: the hook answers only once Claude Code's own
+    // git check will pass there (bug 471525a2).
+    std::fs::create_dir_all(&claimed).expect("claimed folder");
+    let init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&claimed)
+        .args(["init", "-q"])
+        .status()
+        .expect("git runs");
+    assert!(init.success(), "git init");
     let fake = FakeInstance::start(
         &[(
             "/lead/worktree-claim",

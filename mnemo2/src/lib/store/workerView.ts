@@ -5,6 +5,7 @@ import {
   inboxFromWire,
   reviewEvidenceFrom,
   reviewRiskFrom,
+  totalCostMicros,
   waitsOnUser,
   workerDisplayName,
   workerKindFrom,
@@ -188,7 +189,10 @@ export function buildWorker(
     host: hostFromRemote(record.remote),
     files: [],
     tokens: record.total_tokens,
-    cost: record.cost_micros == null ? null : record.cost_micros / 1_000_000,
+    cost: (() => {
+      const total = totalCostMicros(record);
+      return total == null ? null : total / 1_000_000;
+    })(),
     elapsed: elapsedFromMs(record.elapsed_ms),
     turns: record.turns,
     compacting: record.compacting === true,
@@ -234,6 +238,13 @@ export function buildWorker(
           lastActivityMs: record.agent.last_activity_ms,
           toolCalls: record.agent.tool_calls,
           tokens: record.agent.tokens,
+          inputTokens: record.agent.input_tokens ?? 0,
+          outputTokens: record.agent.output_tokens ?? 0,
+          cacheReadTokens: record.agent.cache_read_tokens ?? 0,
+          cacheWriteTokens: record.agent.cache_write_tokens ?? 0,
+          startedMs: record.agent.started_ms ?? null,
+          costMicros: record.agent.cost_micros ?? null,
+          costNote: record.agent.cost_note ?? null,
           finished: record.agent.finished,
           stalled: record.agent.stalled,
         }

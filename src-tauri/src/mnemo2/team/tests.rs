@@ -2911,10 +2911,10 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
 /// The trash sweep removes every renamed-away checkout folder, one
 /// locked folder never keeping the others.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn the_trash_sweep_removes_renamed_checkouts() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let record = worker(root.path(), "00000001000000000001");
     std::fs::create_dir_all(&record.worktree).expect("checkout folder");
     std::fs::write(record.worktree.join("note.txt"), "left\n").expect("checkout file");
@@ -13144,10 +13144,11 @@ async fn make_worker_reviewable(git: &TestGit, team: &TeamRuntime, worker: &Work
 
 #[tokio::test]
 async fn two_live_workers_get_different_pool_checkouts() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     let first = provision_pool_worker(&team, "poola0001").await;
     let second = provision_pool_worker(&team, "poolb0001").await;
@@ -13161,12 +13162,12 @@ async fn two_live_workers_get_different_pool_checkouts() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn concurrent_dispatches_never_share_a_pool() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     let (first, second) = tokio::join!(
         provision_pool_worker(&team, "conca0001"),
@@ -13744,17 +13745,17 @@ async fn a_dirty_detached_pool_keeps_its_merged_record() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_missing_held_pool_still_reserves_its_index() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     std::fs::create_dir_all(root.path().join(".worktrees/pool-1")).expect("pool-1 folder");
     let mut held = worker(root.path(), "heldpool01");
     held.worktree = root.path().join(".worktrees/pool-2");
     held.status = WorkerStatus::Failed;
     assert!(!held.worktree.exists());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![held.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![held.clone()]).await;
 
     let next = provision_pool_worker(&team, "nextpool01").await;
 
@@ -20508,9 +20509,8 @@ async fn agent_phase_is_not_written_to_team_json() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_detached_lead_hands_back_an_unlaunched_agent_worker() {
-    let (fixture, _projects, _transcript) = agent_watch_fixture_on(TestGit::Real, "handBack01").await;
+    let (fixture, _projects, _transcript) = agent_watch_fixture_on(TestGit::fake(), "handBack01").await;
     let team = &fixture.team;
     set_hand_back_grace(team, 0);
     let before = team.worker("handBack01").await.expect("worker");
@@ -22251,9 +22251,8 @@ async fn integrating_the_lead_branch_clears_stale_base() {
 // --- plan 4d920eec step 2: the WorktreeCreate hook's claim ---
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
-    let (fixture, projects, transcript) = agent_watch_fixture_on(TestGit::Real, "claimOne01").await;
+    let (fixture, projects, transcript) = agent_watch_fixture_on(TestGit::fake(), "claimOne01").await;
     let team = &fixture.team;
     write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
     let lead_transcript = std::fs::canonicalize(projects.path())
@@ -22473,9 +22472,8 @@ async fn a_reported_audit_releases_its_pool() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stopped_worker_on_a_done_step_releases_its_pool() {
-    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::fake()).await;
     let board = fixture.team.board().expect("board");
     board.tick(&fixture.plan_id, 0, "done by the lead").expect("tick");
     fixture.team.release_idle_checkouts().await;
@@ -22486,9 +22484,8 @@ async fn a_stopped_worker_on_a_done_step_releases_its_pool() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stopped_worker_on_an_open_step_keeps_its_pool() {
-    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::fake()).await;
     fixture.team.release_idle_checkouts().await;
     let worker = fixture.team.worker("routingworker").await.expect("worker");
     assert_eq!(worker.worktree, pool, "it may still be resumed");
@@ -23312,12 +23309,12 @@ async fn unlinked_agent_dispatch_keeps_claude_agent_block() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_worker_is_not_the_waiting_local_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     let mut remote = worker(root.path(), "remoteagent01");
     remote.claude_agent = Some("opus".into());
@@ -23359,12 +23356,12 @@ async fn remote_agent_worker_is_not_the_waiting_local_worker() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_workers_use_host_slots_not_local() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let node_id = "a".repeat(32);
 
     let mut remote = worker(root.path(), "remoteagent01");
@@ -25257,11 +25254,11 @@ async fn merged_remote_worker_has_no_offline_mark() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_status_hides_host_offline_for_finished_workers() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut finished = reviewed_worker(root.path(), "00000001000000000001");
     finished.status = WorkerStatus::Completed;
     let mut active = reviewed_worker(root.path(), "00000001000000000002");
@@ -25282,7 +25279,7 @@ async fn team_status_hides_host_offline_for_finished_workers() {
         });
     }
     let team = open_test_team(
-        &TestGit::Real,
+        &git,
         root.path(),
         state.path(),
         vec![finished, active, interrupted],

@@ -3700,21 +3700,21 @@ async fn lead_merges_from_inside_its_own_turn() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_detaches_the_live_session_before_worktree_cleanup() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
     let worker = team
         .dispatch("implement".into(), None)
         .await
         .expect("dispatch");
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    commit_worker_file(&TestGit::Real, &worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
+    commit_worker_file(&git, &worker, "src/lib.rs", "pub fn feature() {}\n", "feature");
     team.review(&worker.id, "reviewed".into(), Vec::new(), review_evidence())
         .await
         .expect("review");

@@ -3743,6 +3743,7 @@ async fn merge_detaches_the_live_session_before_worktree_cleanup() {
     lead.shutdown().await;
 }
 
+// Real-git tier: it plants a stale .git/MERGE_HEAD, which the fake keeps in memory.
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
@@ -5193,6 +5194,7 @@ async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
     lead.shutdown().await;
 }
 
+// Real-git tier: the audit brief reads log and diff through the run passthrough, which the fake does not model.
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
@@ -7757,6 +7759,7 @@ async fn worker_reasoning_effort_is_validated_and_recorded() {
     lead.shutdown().await;
 }
 
+// Real-git tier: the worker's git tool commits with the git binary.
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn executor_advertises_and_executes_coding_tools() {

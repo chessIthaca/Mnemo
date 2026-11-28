@@ -1858,7 +1858,9 @@ mod tests {
     /// not run records the error on the worker and leaves its open proof
     /// finding alone — only a red run closes one, so a failed run can never
     /// look like a resolution.
+    // Real-git tier: the proof run spawns its regression command in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_proof_run_that_fails_its_check_leaves_the_finding_open() {
         let scratch = scratch_dir("proof-failure");
         let root = scratch.join("workspace");

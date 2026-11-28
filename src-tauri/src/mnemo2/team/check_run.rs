@@ -1876,7 +1876,9 @@ mod tests {
     /// enclosing repository did on 2026-11-28) fails the whole run with the
     /// HEAD error, records no outcome, skips the later commands, and leaves the
     /// checkout back where it was.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_check_command_that_changes_head_fails_the_run() {
         let parent = flake_target_dir();
         let make = || tempfile::tempdir_in(&parent).expect("fixture folder");
@@ -1968,7 +1970,9 @@ mod tests {
     /// A remote worker's checks run on its node, are recorded at the NODE's tip,
     /// and leave the hub shadow on that same tip — the checkout review, diff and
     /// merge read.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_check_run_records_at_node_tip() {
         let rig = remote_testkit::Rig::start().await;
         let (record, remote, tip) = rig.worker_on_node("abcd1234", true).await;
@@ -2040,7 +2044,9 @@ mod tests {
 
     /// A remote worker's checks cost its node's CPU, so its run never waits in
     /// this machine's line of check runs, even while a local run holds it.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_remote_worker_run_does_not_wait_for_the_local_lock() {
         let rig = remote_testkit::Rig::start().await;
         let (record, _remote, _tip) = rig.worker_on_node("abcd1235", true).await;
@@ -2108,7 +2114,9 @@ mod tests {
 
     /// A remote worker whose node checkout is dirty: the review result carries
     /// the refusal (naming host and files), not a silent skip.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn review_reports_the_dirty_remote_refusal() {
         let rig = remote_testkit::Rig::start().await;
         let (mut record, remote, tip) = rig.worker_on_node("abcd1234", true).await;
@@ -2147,7 +2155,9 @@ mod tests {
 
     /// A remote check run of a command the host lacks marks the host Failed,
     /// with a reason that names the missing tool.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_check_run_marks_the_host_failed_on_a_missing_command() {
         let rig = remote_testkit::Rig::start().await;
         let (record, _remote, _tip) = rig.worker_on_node("abcd1234", true).await;
@@ -2297,7 +2307,9 @@ mod tests {
     /// A test that fails on the first run and passes on the rerun is recorded as
     /// a pass that says so, in the detail and the notice, and leaves one backlog
     /// item (not a second one on a later flake of the same test).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_test_that_passes_on_rerun_records_a_flake_and_a_backlog_item() {
         let rig = FlakeRig::new(FLAKY_LIB);
         let mut report = rig.first_run().await;
@@ -2346,7 +2358,9 @@ mod tests {
 
     /// A test that fails again on the rerun keeps the check failed, records no
     /// backlog item, and still shows the rerun's output.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_test_that_fails_again_fails_the_check() {
         let rig =
             FlakeRig::new("#[test]\nfn always_fails() {\n    panic!(\"still broken\");\n}\n");
@@ -2366,7 +2380,9 @@ mod tests {
     }
 
     /// A build error names no test: the command is not rerun and stays failed.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_compile_error_is_not_rerun() {
         let rig = FlakeRig::new("#[test]\nfn broken() {\n    let x: u32 = \"text\";\n}\n");
         let mut report = rig.first_run().await;
@@ -2386,7 +2402,9 @@ mod tests {
     /// A unit test and a doctest both fail: the doctest's name has whitespace and
     /// is not parsed, so a rerun of the unit test alone could not vouch for the
     /// check. The failed counts (2) do not match the parsed names (1): no rerun.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_doctest_plus_unit_failure_is_not_rerun() {
         let rig = FlakeRig::new(
             "/// ```\n/// panic!(\"doctest\");\n/// ```\npub fn documented() {}\n\n#[test]\nfn unit_fails() {\n    panic!(\"unit\");\n}\n",
@@ -2404,7 +2422,9 @@ mod tests {
 
     /// Without `--no-fail-fast` cargo stops at the first failing binary, so a
     /// passing filtered rerun could hide tests that never ran: not rerun.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_command_without_no_fail_fast_is_not_rerun() {
         let rig = FlakeRig::new(FLAKY_LIB);
         let mut report = rig.first_run_of(&rig.command_with("")).await;
@@ -2529,7 +2549,9 @@ mod tests {
     /// A merge moves the lead branch while the lead's run is under way: the run
     /// still reports its result for the snapshot tip and names where the branch
     /// moved, instead of discarding the run.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_lead_check_reports_its_snapshot_even_when_the_branch_moves() {
         let (_dirs, root, team) = lead_fixture(&["git rev-parse HEAD"]).await;
         let tip = git_in(&root, &["rev-parse", "HEAD"]);
@@ -2566,7 +2588,9 @@ mod tests {
     /// The commands run in the snapshot, never in the lead checkout: a file the
     /// check writes lands in the snapshot. A second run reuses the snapshot,
     /// moved onto the new tip.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_lead_check_runs_in_the_snapshot_not_the_lead_checkout() {
         let (_dirs, root, team) = lead_fixture(&["git init -q marker-repo"]).await;
         let tip = git_in(&root, &["rev-parse", "HEAD"]);
@@ -2592,7 +2616,9 @@ mod tests {
     }
 
     /// A snapshot that cannot be prepared is a clear error, and nothing runs.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_lead_check_reports_a_snapshot_it_cannot_prepare() {
         let (_dirs, root, team) = lead_fixture(&["git init -q marker-repo"]).await;
         // A plain file where the snapshot folder belongs: neither `worktree

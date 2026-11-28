@@ -772,7 +772,9 @@ mod tests {
 
     /// The extension over the real link: `claude.status` names the folder it
     /// reads and `claude.watch` finds the session in the node's checkout.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn watch_over_link_uses_extension() {
         use std::sync::Arc;
 

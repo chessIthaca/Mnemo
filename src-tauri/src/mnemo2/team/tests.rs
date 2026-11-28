@@ -1776,7 +1776,9 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
         .is_ok());
 }
 
+// Real-git tier: it needs git mv renames and checkout -- in a real status.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn the_lead_clean_check_ignores_plans_but_the_worker_check_does_not() {
     let repo = tempfile::tempdir().expect("repo");
     let root = repo.path();
@@ -2289,7 +2291,9 @@ fn counted_check_accepts_only_allow_listed_unchanging_runs() {
     );
 }
 
+// Real-git tier: it compares phase3::content_tree trees, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_worker_run_check_on_the_committed_tree_is_recorded() {
     let (_root, _state, team, worker, _git) = worker_check_fixture("workercheck1").await;
     std::fs::write(worker.worktree.join("checked.txt"), "checked\n").expect("worker edit");
@@ -2350,7 +2354,9 @@ async fn a_worker_run_check_on_the_committed_tree_is_recorded() {
     team.shutdown().await;
 }
 
+// Real-git tier: it compares phase3::content_tree trees, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_check_run_before_a_later_edit_is_not_recorded() {
     let (_root, _state, team, worker, _git) = worker_check_fixture("workercheck2").await;
     std::fs::write(worker.worktree.join("checked.txt"), "tested\n").expect("tested edit");
@@ -2382,7 +2388,9 @@ async fn a_check_run_before_a_later_edit_is_not_recorded() {
     team.shutdown().await;
 }
 
+// Real-git tier: it compares phase3::content_tree trees, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_failed_foreign_or_unmeasured_run_is_not_recorded() {
     let (_root, _state, team, worker, _git) = worker_check_fixture("workercheck3").await;
     let foreign = tempfile::tempdir().expect("foreign cwd");
@@ -2434,7 +2442,9 @@ async fn a_failed_foreign_or_unmeasured_run_is_not_recorded() {
     team.shutdown().await;
 }
 
+// Real-git tier: it compares phase3::content_tree trees, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_lead_check_with_the_same_name_still_replaces_it() {
     let (_root, _state, team, worker, _git) = worker_check_fixture("workercheck4").await;
     std::fs::write(worker.worktree.join("checked.txt"), "committed\n").expect("worker edit");
@@ -2477,7 +2487,9 @@ async fn a_lead_check_with_the_same_name_still_replaces_it() {
 /// the whole pump path: the worker session executes the command for real, the
 /// pump keeps the observation, and the finished turn records the check bound
 /// to the committed tip.
+// Real-git tier: the worker's shell and run_checks tools spawn real commands and hash the tree with real git.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_real_shell_check_run_records_a_check_at_turn_end() {
     let (root, _state, _config, team, mut events, _git) = report_streak_team_on(TestGit::Real, vec![tool_call_batch(
         "check-1",
@@ -2614,7 +2626,9 @@ fn run_checks_tree_change_is_not_counted() {
 /// A real `run_checks` tool call rides the whole pump path like a counted
 /// `shell` run: the worker session executes every allow-listed check for real,
 /// and the finished turn records each passing one against the committed tip.
+// Real-git tier: the worker's shell and run_checks tools spawn real commands and hash the tree with real git.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_real_run_checks_run_records_every_passing_check_at_turn_end() {
     let (root, _state, _config, team, mut events, _git) = report_streak_team_on(TestGit::Real, vec![tool_call_batch(
         "check-1",
@@ -14379,7 +14393,9 @@ async fn merge_requires_red_proof_for_bug_fix_adding_the_test() {
 }
 
 /// A red outcome records the passed check at the proved tip and tells the lead.
+// Real-git tier: the proof run spawns its regression command in a real checkout.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn red_outcome_records_a_passed_check_and_notice() {
     let (_root, _state, team, worker_id) = proof_fixture("proveRed01").await;
     let proofs = ScriptedProofs::new(proof::RedOutcome::Red {
@@ -17910,7 +17926,9 @@ fn hold_all_slots(config: &std::path::Path) -> Vec<mnemo::machine_slots::SlotGua
 /// Mnemo's check run records one check per command on the tip it started at,
 /// names the exit code and run time in the detail, and the notice reports
 /// each command and the next move.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_run_checks_records_every_command_on_the_tip() {
     let (_root, _state, _config, team, worker_id, _git) = check_run_fixture_on(TestGit::Real, 
         "runChecks01",
@@ -18000,7 +18018,9 @@ async fn team_run_checks_discards_results_when_the_tip_moves() {
 
 /// A review with no open findings at a tip without checks starts Mnemo's own
 /// run and says so; team_merge waits for it and succeeds after its notice.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_clean_review_starts_the_missing_checks() {
     let (_root, _state, config, team, worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "runChecks03", &["git --version", "git status"]).await;
@@ -18130,7 +18150,9 @@ async fn merge_waits_for_a_running_check_run() {
 
 /// Without a worker the run goes to the lead checkout: the notice names the
 /// lead branch and its tip, and nothing is recorded on any worker.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_run_checks_without_a_worker_runs_in_the_lead_checkout() {
     let (root, _state, _config, team, worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "runChecks05", &["git --version"]).await;
@@ -18179,7 +18201,9 @@ fn route_fix_brief_asks_for_narrow_tests() {
 /// A command that exits 0 but rewrites tracked files is not a passed check:
 /// the pump's counting rule rejects it, Mnemo records it failed with the
 /// reason, and the merge gate refuses because of it.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_run_checks_does_not_count_a_command_that_changes_files() {
     let (_root, _state, _config, team, worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "runChecks06", &["git mv change.txt moved.txt"]).await;
@@ -18252,7 +18276,9 @@ async fn a_proof_cannot_claim_during_a_check_run() {
 
 /// The run uses the configured core-operation list, like a worker session's
 /// tool: a check command that is one of them is refused, not run.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn mnemo_check_run_refuses_a_configured_core_operation() {
     let (_root, _state, config, team, worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "runChecks07", &["git --version", "git status"]).await;
@@ -18319,7 +18345,9 @@ async fn team_run_checks_refuses_a_dirty_checkout() {
 /// A lead branch that moves while the lead run waits for a slot keeps the
 /// run: the notice reports the snapshot tip's result and where the branch
 /// has moved since.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn the_lead_check_run_reports_a_moved_tip() {
     let (root, _state, config, team, _worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "runChecks09", &["git --version"]).await;
@@ -18483,7 +18511,9 @@ fn hold_check_run_lock(config: &std::path::Path) -> mnemo::machine_slots::SlotGu
 
 /// Two full check runs on one machine run one after the other, even with heavy
 /// slots to spare: the second waits for the first and says it is queued.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn two_check_runs_run_one_after_the_other() {
     let marks = tempfile::tempdir().expect("marks dir");
     let command = recording_check(marks.path());
@@ -18581,7 +18611,9 @@ async fn queued_runs_start_in_arrival_order() {
 
 /// A run that waits for the machine already holds its worker: team_merge
 /// refuses while it waits, and the waiting answers at once.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_queued_worker_still_refuses_merge() {
     let (_root, _state, config, team, worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "oneRun06", &["git --version"]).await;
@@ -18610,7 +18642,9 @@ async fn a_queued_worker_still_refuses_merge() {
 
 /// A run that panics leaves the machine's line: the next run is not queued
 /// behind it and finishes.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_panicking_run_frees_the_queue() {
     let (_root, _state, _config, team, worker_id, _git) =
         check_run_fixture_on(TestGit::Real, "oneRun07", &["git --version"]).await;
@@ -18637,7 +18671,9 @@ async fn a_panicking_run_frees_the_queue() {
 /// A full check run never takes the machine's last heavy slot: with a worker
 /// command on one of two slots, the run waits and the other slot stays free
 /// for the next worker or proof command.
+// Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_check_run_leaves_a_heavy_slot_for_workers() {
     let marks = tempfile::tempdir().expect("marks dir");
     let command = recording_check(marks.path());
@@ -26216,6 +26252,7 @@ fn finished_events(events: &[SerializableAgentEvent]) -> usize {
 /// The first turn writes an uncommitted file and ends. Mnemo sends the worker
 /// one message naming it and holds the finished event back; the worker commits
 /// in its next turn, and only that turn's end reaches the lead.
+// Real-git tier: the worker's git tool commits with the git binary.
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {

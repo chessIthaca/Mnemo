@@ -960,7 +960,9 @@ mod tests {
     /// A remote worker whose node checkout has uncommitted changes is refused
     /// before the merge reads anything: the merge would carry less than the
     /// worker has, and the refusal names the host and the files.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn merge_refuses_dirty_remote_worker() {
         let rig = remote_testkit::Rig::start().await;
         let (record, remote, _tip) = rig.worker_on_node("abcd1234", true).await;

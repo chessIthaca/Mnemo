@@ -591,6 +591,12 @@ pub(super) struct CommandOutcome {
     /// The rerun's own `run_checks` block, appended to the detail of a flaked
     /// command so the pass carries the evidence it stood on.
     rerun_output: String,
+    /// A failing command's whole output (both streams, at most
+    /// [`mnemo::tool::agent::run_checks::FULL_OUTPUT_TAIL_BYTES`]), which the
+    /// flake rerun reads its test names and counts from. `None` when the tool
+    /// gave none, or when the output was longer and its head was cut: then
+    /// failing names may be lost, and nothing is rerun.
+    full_output: Option<String>,
 }
 
 /// The detail of a command skipped for a documentation-only change.
@@ -610,6 +616,7 @@ fn skipped_outcome(command: &str, reason: &str) -> CommandOutcome {
         skipped: true,
         flaky: Vec::new(),
         rerun_output: String::new(),
+        full_output: None,
     }
 }
 
@@ -854,6 +861,26 @@ fn is_build_or_harness_error(text: &str) -> bool {
             || line.starts_with("error: unexpected argument")
             || line.starts_with("error: Couldn't parse")
     })
+}
+
+/// The failing tests one rerun may address for a failed `cargo test` command,
+/// read from its full output (plan f8088ffd step 21), never from the display
+/// excerpt, which is capped at a few diagnostic lines and may have lost names.
+/// `None` when no rerun may vouch for the command: there is no complete
+/// output, it names no test, a name is not a plain test path, the `test
+/// result: FAILED` counts differ from the names (a doctest or another unnamed
+/// failure), or it shows a build or harness error.
+fn rerun_candidates(outcome: &CommandOutcome) -> Option<Vec<String>> {
+    let full = outcome.full_output.as_deref()?;
+    let names = failing_test_names(full);
+    if names.is_empty()
+        || !names.iter().all(|name| is_valid_test_name(name))
+        || failed_count_sum(full) != Some(names.len())
+        || is_build_or_harness_error(full)
+    {
+        return None;
+    }
+    Some(names)
 }
 
 /// The headline of a command whose named tests all passed on a rerun.
@@ -1121,7 +1148,8 @@ fn check_tool(
     // remaining commands test another tree.
     let mut tool = RunChecksTool::new(sandbox)
         .with_check_commands(commands.to_vec())
-        .with_head_guard();
+        .with_head_guard()
+        .with_full_output();
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
         // find a free slot while the run goes on.
@@ -1170,9 +1198,10 @@ fn exact_filter(names: &[String]) -> String {
 /// command into a recorded flake when they all pass (plan f8088ffd step 2).
 ///
 /// At most ONE rerun happens per check run. It runs only when a command that
-/// actually ran (never a skipped one) starts with `cargo test`, failed, named at
-/// least one failing test in its extracted output, and shows no build or harness
-/// error — a compile error names no test a filter could re-address. The rerun is
+/// actually ran (never a skipped one) starts with `cargo test` with
+/// `--no-fail-fast`, failed, and whose full output names every failing test
+/// ([`rerun_candidates`]) with no build or harness error — a compile error names
+/// no test a filter could re-address. The rerun is
 /// the same allow-listed command with [`exact_filter`] appended, run through the
 /// same tool (so it waits for a machine heavy slot), while the run still holds
 /// the machine's check-run ticket.
@@ -1200,21 +1229,12 @@ async fn rerun_flakes(
     }) else {
         return;
     };
-    let failing = report.outcomes[index].failing.clone();
-    let names = failing_test_names(&failing);
-    // A diagnostics block cut at its line cap may have lost failing names: a
-    // rerun of the visible ones could not vouch for the rest.
-    // The rerun must cover every failure: the `test result: FAILED` lines count
-    // them (a doctest's name has whitespace and was not parsed), and a name
-    // that is not a plain test path never goes into a command.
-    if names.is_empty()
-        || !names.iter().all(|name| is_valid_test_name(name))
-        || failed_count_sum(&failing) != Some(names.len())
-        || is_build_or_harness_error(&failing)
-        || failing.contains("more diagnostic lines)")
-    {
+    // The rerun must cover every failure, so the names and counts come from
+    // the command's full output, not its capped excerpt.
+    let Some(names) = rerun_candidates(&report.outcomes[index]) else {
         return;
-    }
+    };
+    let failing = report.outcomes[index].failing.clone();
     let command = report.outcomes[index].command.clone();
     let rerun_commands = vec![format!("{command} {}", exact_filter(&names))];
     let Ok(tool) = check_tool(checkout, &rerun_commands, config_dir) else {
@@ -1321,6 +1341,12 @@ fn build_report_at(
             skipped: false,
             flaky: Vec::new(),
             rerun_output: String::new(),
+            // Only a complete output may feed the flake rerun.
+            full_output: entry
+                .get("output_tail")
+                .and_then(Value::as_str)
+                .filter(|_| entry.get("output_truncated").and_then(Value::as_bool) == Some(false))
+                .map(str::to_string),
         });
     }
     let missing = commands
@@ -2718,6 +2744,94 @@ mod tests {
         assert!(!outcome.passed, "{outcome:?}");
         assert!(outcome.rerun_output.is_empty(), "no rerun: {outcome:?}");
         assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// A failed `cargo test` outcome whose display excerpt is `failing` and
+    /// whose full output is `full`.
+    fn failed_cargo_test(failing: &str, full: Option<&str>) -> CommandOutcome {
+        CommandOutcome {
+            command: "cargo test --workspace --no-fail-fast".to_string(),
+            passed: false,
+            headline: "exit 101, 9.0s".to_string(),
+            failing: failing.to_string(),
+            changed_files: false,
+            skipped: false,
+            flaky: Vec::new(),
+            rerun_output: String::new(),
+            full_output: full.map(str::to_string),
+        }
+    }
+
+    /// The flake rerun reads the failing names and counts from the full
+    /// output (plan f8088ffd step 21): an excerpt cut at its line cap, which
+    /// lost names, still yields every named flake.
+    #[test]
+    fn a_truncated_excerpt_still_reruns_named_flakes() {
+        crate::mnemo2::test_budget::within_budget_sync("a_truncated_excerpt_still_reruns_named_flakes", move || {
+            let excerpt = "test a_lost_follow_up_still_finishes ... FAILED\nthread 'a_lost_follow_up_still_finishes' panicked at src/lib.rs:10:5:\n... (3 more diagnostic lines)";
+            let full = "running 3 tests\ntest a_lost_follow_up_still_finishes ... FAILED\ntest steady ... ok\ntest team::merge_requires_tip_checks ... FAILED\n\nfailures:\n\n---- a_lost_follow_up_still_finishes stdout ----\nthread 'a_lost_follow_up_still_finishes' panicked at src/lib.rs:10:5:\nload\n\n---- team::merge_requires_tip_checks stdout ----\nindex.lock exists\n\nfailures:\n    a_lost_follow_up_still_finishes\n    team::merge_requires_tip_checks\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n\nerror: test failed, to rerun pass `--lib`\n";
+            let outcome = failed_cargo_test(excerpt, Some(full));
+            assert_eq!(
+                rerun_candidates(&outcome),
+                Some(vec![
+                    "a_lost_follow_up_still_finishes".to_string(),
+                    "team::merge_requires_tip_checks".to_string()
+                ])
+            );
+        });
+    }
+
+    /// Every step-2 rule holds on the full output: an unnamed failure (a
+    /// doctest's name has whitespace) makes the counts differ, a build error
+    /// names no test, and an output whose head was cut (no full output) is
+    /// never rerun.
+    #[test]
+    fn a_full_output_with_an_unnamed_failure_is_not_rerun() {
+        crate::mnemo2::test_budget::within_budget_sync("a_full_output_with_an_unnamed_failure_is_not_rerun", move || {
+            let excerpt = "test unit_fails ... FAILED";
+            let doctest = "test unit_fails ... FAILED\n\nfailures:\n    unit_fails\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n\ntest src/lib.rs - documented (line 1) ... FAILED\n\nfailures:\n    src/lib.rs - documented (line 1)\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+            assert_eq!(rerun_candidates(&failed_cargo_test(excerpt, Some(doctest))), None);
+            let build = "error[E0308]: mismatched types\ntest unit_fails ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+            assert_eq!(rerun_candidates(&failed_cargo_test(excerpt, Some(build))), None);
+            let unsafe_name = "test a$(x) ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+            assert_eq!(rerun_candidates(&failed_cargo_test(excerpt, Some(unsafe_name))), None);
+            // The excerpt alone names the test and its count, but without a
+            // complete output nothing is rerun.
+            let counted = "test unit_fails ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored";
+            assert_eq!(rerun_candidates(&failed_cargo_test(counted, None)), None);
+        });
+    }
+
+    /// Many flaky tests fill the excerpt past its line cap; the rerun still
+    /// finds every one in the full output and records the check as a flake.
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_long_flaky_failure_list_is_rerun_end_to_end() {
+        let names: Vec<String> = (1..=8).map(|n| format!("flaky_{n}")).collect();
+        let lib: String = names
+            .iter()
+            .map(|name| {
+                format!(
+                    "#[test]\nfn {name}() {{\n    let counter = std::path::Path::new(\"{name}.txt\");\n    if !counter.exists() {{\n        std::fs::write(counter, \"1\").unwrap();\n        panic!(\"first run of {name}\");\n    }}\n}}\n\n"
+                )
+            })
+            .collect();
+        let rig = FlakeRig::new(&lib);
+        let mut report = rig.first_run().await;
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(
+            outcome.failing.contains("more diagnostic lines)"),
+            "the excerpt is cut at its cap: {}",
+            outcome.failing
+        );
+        rig.rerun(&mut report).await;
+        let outcome = &report.outcomes[0];
+        assert!(outcome.passed, "{outcome:?}");
+        let mut flaky = outcome.flaky.clone();
+        flaky.sort();
+        assert_eq!(flaky, names);
     }
 
     /// Only plain test paths go into a rerun command, the failed counts must

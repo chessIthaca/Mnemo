@@ -608,6 +608,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_without_hosts_is_local() {
         let root = tempfile::tempdir().expect("root");
         init_repo(root.path());
@@ -638,6 +639,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_pinned_local_stays_local() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -655,6 +657,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_pinned_claude_agent_needs_ssh_link() {
         let rig = Rig::start().await;
         let team = rig.team_unmeasured().await;
@@ -693,6 +696,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_agent_tier_without_link_stays_local() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -725,6 +729,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_agent_tier_prefers_linked_qualified_node() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -751,6 +756,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_prefers_a_qualified_idle_node() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -772,6 +778,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_skips_pending_and_starts_qualification() {
         let rig = Rig::start().await;
         let team = rig.team_unmeasured_without_monitor().await;
@@ -805,6 +812,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_pinned_node_takes_the_worker() {
         let rig = Rig::start().await;
         let team = rig.team_unmeasured().await;
@@ -825,6 +833,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn team_hosts_pairs_lists_and_revokes() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -912,6 +921,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn team_hosts_links_and_unlinks_ssh() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -967,6 +977,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_reserved_checkout_is_visible_until_released() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -979,6 +990,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn placement_windows_checks_skip_mac() {
         assert!(super::requires_windows(&[
             "powershell -File scripts/check.ps1".to_string()
@@ -991,6 +1003,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn placement_git_version_floor() {
         assert!(git_at_least("git version 2.43.0.windows.1", (2, 30)));
         assert!(git_at_least("git version 2.30.0", (2, 30)));

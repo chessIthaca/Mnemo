@@ -2280,6 +2280,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_vitest_title_runs_with_vitest_from_its_package() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2324,6 +2325,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_vitest_title_with_regex_characters_is_escaped_and_anchored() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2361,6 +2363,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_rust_test_name_still_runs_cargo() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2421,6 +2424,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_title_in_two_files_is_inconclusive() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2470,6 +2474,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_node_test_title_runs_with_node_test() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2511,6 +2516,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn a_node_test_summary_proves_the_test_ran() {
         // The real `node --test --test-name-pattern=...$` output of
         // `scripts/install-mnemo2-mcp.test.mjs` (node 24.15, spec reporter).
@@ -2566,6 +2572,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_vitest_file_keeps_the_vitest_runner() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2631,6 +2638,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn the_vitest_ran_check_reads_the_summary() {
         // Real vitest 5.1.1 summary lines.
         assert_eq!(vitest_executed_tests("Tests  1 passed | 2 skipped (3)"), Some(1));
@@ -2652,6 +2660,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn shell_quote_keeps_a_title_one_word() {
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("with space"), "'with space'");
@@ -2663,6 +2672,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn is_test_path_table() {
         assert!(is_test_path("src/memory/indexer/tests/openspec.rs"));
         assert!(is_test_path("mnemo2/src/lib/x.test.ts"));
@@ -2673,6 +2683,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn source_patch_drops_inline_test_module_hunks() {
         let diff = concat!(
             "diff --git a/src/host/brain.rs b/src/host/brain.rs\n",
@@ -2708,6 +2719,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn cfg_test_items_above_the_test_module_stay_source() {
         let diff = concat!(
             "diff --git a/src/host/brain.rs b/src/host/brain.rs
@@ -2749,6 +2761,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn source_patch_drops_test_files_and_binaries() {
         let diff = concat!(
             "diff --git a/src/memory/indexer/tests/openspec.rs ",
@@ -2784,6 +2797,7 @@ mod tests {
     /// dropped, not kept: see `source_patch_drops_test_files_and_binaries` —
     /// a binary change cannot be reverse-applied hunk-wise.)
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn a_mode_only_hunk_is_not_dropped() {
         let diff = concat!(
             "diff --git a/scripts/run.sh b/scripts/run.sh\n",
@@ -2800,6 +2814,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn parse_missed_mutants() {
         let missed = concat!(
             "src/memory/indexer.rs:12:5: replace + with - in add\n",
@@ -2830,6 +2845,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn prove_regression_red_on_real_repo() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2868,6 +2884,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn prove_regression_not_red_when_test_ignores_the_fix() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2896,6 +2913,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn prove_regression_restores_after_an_inconclusive_second_run() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2922,6 +2940,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn prove_regression_restores_after_a_failed_reverse_apply() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -2959,6 +2978,7 @@ mod tests {
     /// the run is left behind. (The "patch does not fit" branch is the
     /// scribbling test above; this is the spawn-error branch.)
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reversing_a_patch_that_does_not_apply_leaves_the_checkout_untouched() {
         let scratch = scratch_dir("reverse-apply-failure");
         let root = scratch.join("repo");
@@ -3003,6 +3023,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn prove_regression_refuses_a_dirty_checkout() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3035,6 +3056,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn prove_regression_mixed_file_reverts_only_source() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3066,6 +3088,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn crlf_repo_proves_red() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3096,6 +3119,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn restore_checkout_restores_the_tip_and_keeps_ignored_files() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3118,6 +3142,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn dropped_proof_restores_the_checkout() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3147,6 +3172,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn dropped_proof_mid_apply_restores_the_checkout() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3237,6 +3263,7 @@ Start-Sleep -Seconds 3
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn dropped_proof_mid_restore_leaves_the_checkout_clean() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3328,6 +3355,7 @@ $rest = $args[1..($args.Length-1)]
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reap_inflight_kills_and_reaps_a_running_child() {
         let dir = tempfile::tempdir().expect("dir");
         let guard = RestoreGuard::new(dir.path(), "tip");
@@ -3354,6 +3382,7 @@ $rest = $args[1..($args.Length-1)]
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn timed_out_proof_kills_child_tree() {
         let dir = tempfile::tempdir().expect("dir");
         let root = dir.path().to_path_buf();
@@ -3397,6 +3426,7 @@ $rest = $args[1..($args.Length-1)]
     }
 
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn run_mutation_refuses_a_dirty_checkout() {
         let dir = tempfile::tempdir().expect("repo");
         let root = dir.path().to_path_buf();
@@ -3438,6 +3468,7 @@ $rest = $args[1..($args.Length-1)]
     /// config dir makes the proof wait, and the real home directory is never
     /// touched.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_proof_takes_its_slot_in_the_runtime_config_dir() {
         let dir = tempfile::tempdir().expect("dir");
         let config_dir = dir.path().to_path_buf();
@@ -3474,6 +3505,7 @@ $rest = $args[1..($args.Length-1)]
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn load_proof_config_defaults_for_a_cargo_project() {
         let dir = tempfile::tempdir().expect("root");
         let root = dir.path();
@@ -3491,6 +3523,7 @@ $rest = $args[1..($args.Length-1)]
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn load_proof_config_reads_the_tables() {
         let dir = tempfile::tempdir().expect("root");
         let root = dir.path();
@@ -3526,6 +3559,7 @@ $rest = $args[1..($args.Length-1)]
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn load_proof_config_forgets_a_malformed_file() {
         let dir = tempfile::tempdir().expect("root");
         let root = dir.path();
@@ -3538,6 +3572,7 @@ $rest = $args[1..($args.Length-1)]
     /// The node's proof answers travel as JSON: every outcome and every mutant
     /// survives the hub→node→hub trip unchanged.
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn red_outcome_round_trips_serde() {
         for outcome in [
             RedOutcome::Red {
@@ -3575,6 +3610,7 @@ $rest = $args[1..($args.Length-1)]
     /// The node's proof surface refuses a checkout name it cannot resolve, and
     /// leaves a method it does not own to the node runtime.
     #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn proof_extension_rejects_unknown_checkout() {
         let home = tempfile::tempdir().expect("node home");
         let ctx = NodeCallCtx {

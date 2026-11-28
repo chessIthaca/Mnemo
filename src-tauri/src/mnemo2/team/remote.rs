@@ -1865,6 +1865,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn old_team_json_loads_without_remote() {
         let root = tempfile::tempdir().expect("root");
         let record = super::super::tests::worker(root.path(), "abcd1234");
@@ -1879,6 +1880,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn environmental_failure_classifies_not_found() {
         assert!(environmental_failure(Some(127), ""));
         assert!(environmental_failure(Some(9009), ""));
@@ -1895,6 +1897,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn requires_windows_detects_powershell() {
         assert!(requires_windows(&["powershell -NoProfile -Command x".into()]));
         assert!(requires_windows(&["pwsh -File build.ps1".into()]));
@@ -1923,6 +1926,7 @@ mod tests {
     /// repository or a busy node; the quick control calls keep the short
     /// timeout, so a dispatch does not hang on one.
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn git_node_calls_use_the_long_timeout() {
         use mnemo::remote::hub::{LONG_TIMEOUT, NODE_STATUS};
         use mnemo::remote::repo::{
@@ -1946,6 +1950,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn suitability_resets_when_checks_change() {
         let root = tempfile::tempdir().expect("root");
         let state = tempfile::tempdir().expect("state");
@@ -2018,6 +2023,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_workers_do_not_use_local_slots() {
         let root = tempfile::tempdir().expect("root");
         init_repo(root.path());
@@ -2048,6 +2054,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn offline_past_budget_fails_resumably() {
         let root = tempfile::tempdir().expect("root");
         init_repo(root.path());
@@ -2123,6 +2130,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_session_events_are_demuxed_once_per_node() {
         let rig = Rig::start().await;
         let node = rig.hub.node(&rig.node_id);
@@ -2151,6 +2159,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_moves_the_shadow_branch_to_the_node_tip() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2209,6 +2218,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_refuses_a_dirty_shadow() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2259,6 +2269,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_offline_names_the_host() {
         let mut rig = Rig::start().await;
         let base = rig.base().await;
@@ -2312,6 +2323,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_handles_an_unchanged_answer() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2389,6 +2401,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_releases_only_unreferenced_checkouts() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2444,6 +2457,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_keeps_a_checkout_a_dispatch_is_preparing() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2481,6 +2495,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_keeps_a_running_qualification_checkout() {
         let rig = Rig::start().await;
         // A check that takes several seconds, so the qualification is still
@@ -2531,6 +2546,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_closes_an_orphan_only_on_the_second_pass() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2567,6 +2583,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn monitor_starts_when_the_hub_appears_after_attach() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2615,6 +2632,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn an_incomplete_reconcile_is_retried_on_the_next_poll() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2660,6 +2678,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_failing_node_backs_off_to_the_reconcile_interval() {
         let rig = Rig::start().await;
         let team = rig.measured_team().await;
@@ -2710,6 +2729,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn restarted_host_frees_the_slot() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2758,6 +2778,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_finished_worker_keeps_its_outcome_when_its_host_restarts() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2818,6 +2839,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn resume_local_refuses_a_worker_still_running_on_its_host() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2850,6 +2872,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn resume_local_with_no_free_local_slot_leaves_the_worker_on_its_host() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2879,6 +2902,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn resume_names_a_host_that_is_no_longer_paired() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2901,6 +2925,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn revoking_a_host_fails_only_its_running_workers() {
         let rig = Rig::start().await;
         let team = rig.team().await;

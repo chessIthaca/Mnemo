@@ -1040,7 +1040,7 @@ impl TeamRuntime {
                 .await?;
             if failed {
                 self.agent_watch.clear_auto_finished(worker_id);
-                self.push_agent_done_notice(&worker, true, false);
+                self.push_agent_done_notice(&worker, true, false, &[]);
             }
             return Ok(worker);
         }
@@ -1068,7 +1068,8 @@ impl TeamRuntime {
         let worker = self
             .close_agent_run_locked(&record, report, failed, false, violation, snapshot_override)
             .await?;
-        self.push_agent_done_notice(&worker, failed, false);
+        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&worker).await };
+        self.push_agent_done_notice(&worker, failed, false, &dirty);
         Ok(worker)
     }
 
@@ -1126,7 +1127,8 @@ impl TeamRuntime {
                 );
             }
         }
-        self.push_agent_done_notice(&worker, failed, true);
+        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&worker).await };
+        self.push_agent_done_notice(&worker, failed, true, &dirty);
         Ok(true)
     }
 
@@ -1226,7 +1228,13 @@ impl TeamRuntime {
     /// `with_report` quotes the stored report after the finished line: the
     /// lead did not write it (Mnemo finished the run from the agent's
     /// transcript).
-    fn push_agent_done_notice(&self, worker: &WorkerRecord, failed: bool, with_report: bool) {
+    fn push_agent_done_notice(
+        &self,
+        worker: &WorkerRecord,
+        failed: bool,
+        with_report: bool,
+        dirty: &[String],
+    ) {
         let step = match (&worker.plan_id, worker.plan_step) {
             (Some(plan), Some(step)) => format!(" on plan {plan} step {}", step + 1),
             _ => String::new(),
@@ -1250,11 +1258,11 @@ impl TeamRuntime {
             let report = worker.report.as_deref().unwrap_or(NO_FINAL_MESSAGE);
             format!(
                 "{}\nIts Claude Code agent ended; its last message is the report:\n{}",
-                finished_notice(worker),
+                finished_notice(worker, dirty),
                 agent_watch::clip_report(report)
             )
         } else {
-            finished_notice(worker)
+            finished_notice(worker, dirty)
         };
         let tag = TurnTag::of(
             worker,

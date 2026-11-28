@@ -22,7 +22,7 @@
 //! resolve inside that folder without links, as the local agent watch already
 //! requires.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +34,8 @@ use serde_json::Value;
 use mnemo::provider::Role;
 use mnemo::remote::node::{checkout_path, NodeCallCtx, NodeExtension};
 use mnemo::remote::RemoteError;
+
+use crate::mnemo2::pricing::ModelTokens;
 
 use super::agent_log;
 use super::agent_watch::{
@@ -98,6 +100,13 @@ pub struct ClaudeWatchAnswer {
     pub tool_calls: u64,
     /// Tokens the session used, counted from the transcript.
     pub tokens: u64,
+    /// The same tokens by kind and model; absent from an older node.
+    #[serde(default)]
+    pub usage_by_model: BTreeMap<String, ModelTokens>,
+    /// The transcript's first timestamp, in Unix milliseconds; absent from an
+    /// older node.
+    #[serde(default)]
+    pub started_ms: Option<u64>,
     /// Whether the session's last word was the end of an assistant turn.
     pub turn_ended: bool,
     /// The turn's last assistant text; present only when it ended.
@@ -266,6 +275,8 @@ fn file_answer(path: &Path, now_ms: u64) -> Option<ClaudeWatchAnswer> {
             || last_activity_ms
                 .is_some_and(|modified| now_ms.saturating_sub(modified) >= QUIET_MS));
     let (tool_calls, tokens) = (observed.tool_calls, observed.tokens);
+    let usage_by_model = observed.usage_by_model.clone();
+    let started_ms = observed.started_ms.and_then(|ms| u64::try_from(ms).ok());
     drop(cache);
     let last_text = if turn_ended {
         agent_log::last_assistant_text_of(path).map(cut_last_text)
@@ -282,6 +293,8 @@ fn file_answer(path: &Path, now_ms: u64) -> Option<ClaudeWatchAnswer> {
         last_activity_ms,
         tool_calls,
         tokens,
+        usage_by_model,
+        started_ms,
         turn_ended,
         last_text,
         matches: 0,

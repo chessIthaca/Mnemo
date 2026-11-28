@@ -1,10 +1,11 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { get } from "svelte/store";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "../lib/store";
-import type { Worker } from "../lib/types";
+import type { Worker, WorkerAgent } from "../lib/types";
 import { createAuditWorker, createWorkers, fixtureState } from "../test/fixtures";
 import WorkerDetail from "./WorkerDetail.svelte";
+import WorkerRow from "./WorkerRow.svelte";
 
 const longBrief = [
   "# Plan: Short worker summaries",
@@ -449,5 +450,89 @@ describe("WorkerDetail host", () => {
     // The computer it ran on is still named.
     expect([...container.querySelectorAll<HTMLElement>(".effort-pill")]
       .some((candidate) => candidate.textContent?.trim() === "host: studio")).toBe(true);
+  });
+});
+
+describe("WorkerDetail Claude Code agent time, tokens and cost", () => {
+  beforeEach(() => app.set(fixtureState()));
+  afterEach(() => vi.useRealTimers());
+
+  const agent = (overrides: Partial<WorkerAgent> = {}): WorkerAgent => ({
+    id: "a1b2c3",
+    transcript: "C:/x/agent-a1b2c3.jsonl",
+    lastActivityMs: null,
+    toolCalls: 3,
+    tokens: 1_234_567 + 8_900 + 47_200_000 + 512_000,
+    inputTokens: 1_234_567,
+    outputTokens: 8_900,
+    cacheReadTokens: 47_200_000,
+    cacheWriteTokens: 512_000,
+    startedMs: null,
+    costMicros: 12_345_678,
+    costNote: null,
+    finished: false,
+    stalled: false,
+    ...overrides,
+  });
+
+  const agentWorker = (status: Worker["status"], overrides: Partial<WorkerAgent> = {}): Worker => ({
+    ...createWorkers()[0],
+    status,
+    activity: null,
+    elapsed: "0s",
+    model: "claude-code/opus",
+    runsAsAgent: true,
+    agent: agent(overrides),
+  });
+
+  it("a running agent worker shows a ticking elapsed time and last activity instead of 0s", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    render(WorkerRow, {
+      worker: agentWorker("working", { startedMs: now - 125_000, lastActivityMs: now - 4 * 60_000 }),
+      onSelect: () => {},
+    });
+    const meta = document.querySelector(".agent-meta") as HTMLElement;
+    expect(meta.textContent).toContain("2:05");
+    expect(meta.textContent).toContain("last activity 4m ago");
+    expect(meta.textContent).not.toContain("0s");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(meta.textContent).toContain("2:07");
+  });
+
+  it("a finished agent worker shows its total run time, frozen", () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    render(WorkerRow, {
+      worker: agentWorker("completed", { startedMs: now - 600_000, lastActivityMs: now - 60_000, finished: true }),
+      onSelect: () => {},
+    });
+    const meta = document.querySelector(".agent-meta") as HTMLElement;
+    expect(meta.textContent).toContain("9:00");
+    expect(meta.textContent).not.toContain("last activity");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the usage line formats tokens and cost", async () => {
+    render(WorkerDetail, { worker: agentWorker("working"), measureBriefOverflow: () => false });
+    await fireEvent.click(screen.getByRole("button", { name: /^Review/ }));
+    const usage = document.querySelector(".usage-line") as HTMLElement;
+    expect(usage.textContent).toContain(
+      "in 1.2 M · out 8.9 k · cache read 47.2 M · cache write 512 k tokens · $12.35",
+    );
+  });
+
+  it("a null cost shows cost unknown with the unpriced model", async () => {
+    render(WorkerDetail, {
+      worker: agentWorker("working", { costMicros: null, costNote: "claude-mystery-9 not priced" }),
+      measureBriefOverflow: () => false,
+    });
+    expect(screen.getByLabelText("Claude Code agent").textContent).toContain(
+      "cost unknown (claude-mystery-9 not priced)",
+    );
+    await fireEvent.click(screen.getByRole("button", { name: /^Review/ }));
+    const usage = document.querySelector(".usage-line") as HTMLElement;
+    expect(usage.textContent).toContain("cost unknown (claude-mystery-9 not priced)");
+    expect(usage.textContent).not.toContain("$");
   });
 });

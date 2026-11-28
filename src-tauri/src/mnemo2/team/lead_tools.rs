@@ -1247,6 +1247,10 @@ impl TeamRuntime {
                 if let Some(object) = view.as_object_mut() {
                     if let Some(agent) = &agent {
                         object.insert("agent".to_string(), agent.to_json());
+                        // The record was read before this look priced it.
+                        if let Some(cost) = agent.cost.micros {
+                            object.insert("cost_micros".to_string(), json!(cost));
+                        }
                     }
                     // Derived, never stored: the record has no such field.
                     if let Some(phase) = agent_watch::agent_phase(worker, agent.as_ref()) {

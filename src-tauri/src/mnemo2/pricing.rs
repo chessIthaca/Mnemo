@@ -20,7 +20,9 @@
 //! never guessed — and the callers surface that (`unpriced_models` on the
 //! Cost tab, a dash instead of a `$0` on trace rows).
 
-use serde::Serialize;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 use mnemo::config::PricingEntry;
 
@@ -176,9 +178,327 @@ pub fn resolve_rates(model: &str, pricing: &[PricingEntry]) -> Option<ModelRates
     vendor_default_rates(model)
 }
 
+/// Token sums of a Claude Code transcript (one model, or all of them), as the
+/// Anthropic usage blocks report them: uncached input, output, cache reads
+/// and cache writes are separate, never overlapping, counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSums {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl TokenSums {
+    /// Add `other` to these sums, saturating.
+    pub fn add(&mut self, other: &TokenSums) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+    }
+
+    /// These sums less `other`, saturating at zero.
+    fn less(&self, other: &TokenSums) -> TokenSums {
+        TokenSums {
+            input_tokens: self.input_tokens.saturating_sub(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(other.output_tokens),
+            cache_read_tokens: self.cache_read_tokens.saturating_sub(other.cache_read_tokens),
+            cache_write_tokens: self.cache_write_tokens.saturating_sub(other.cache_write_tokens),
+        }
+    }
+
+    /// All four counts together.
+    pub fn total(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    /// The prompt of one request: everything it sent, cached or not.
+    pub fn prompt(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+}
+
+/// One model's token sums in a transcript. `long_prompt` is the part of
+/// `all` from requests whose prompt exceeded [`LONG_PROMPT_TOKENS`]: a model
+/// priced by prompt length (Claude Haiku 5.5) charges those at its higher
+/// rates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTokens {
+    #[serde(flatten)]
+    pub all: TokenSums,
+    #[serde(default)]
+    pub long_prompt: TokenSums,
+}
+
+impl ModelTokens {
+    /// Count one request's usage.
+    pub fn add_request(&mut self, usage: &TokenSums) {
+        self.all.add(usage);
+        if usage.prompt() > LONG_PROMPT_TOKENS {
+            self.long_prompt.add(usage);
+        }
+    }
+}
+
+/// The prompt length above which a request pays a length-priced model's
+/// higher rates: "for prompts over 100,000 tokens" on the pricing page.
+pub const LONG_PROMPT_TOKENS: u64 = 100_000;
+
+/// A Claude model's rates in USD per 1M tokens (so micro-USD per token).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClaudeRates {
+    pub input: f64,
+    /// A write to the 5-minute prompt cache.
+    pub cache_write: f64,
+    /// A cache hit or refresh.
+    pub cache_read: f64,
+    pub output: f64,
+}
+
+impl ClaudeRates {
+    const fn new(input: f64, cache_write: f64, cache_read: f64, output: f64) -> Self {
+        Self {
+            input,
+            cache_write,
+            cache_read,
+            output,
+        }
+    }
+
+    /// A user's `[[pricing]]` row. It has no cache-write rate, so that one is
+    /// the input rate times 1.25, Anthropic's 5-minute cache-write multiplier.
+    fn from_entry(entry: &PricingEntry) -> Self {
+        Self::new(
+            entry.input_per_1m,
+            entry.input_per_1m * 1.25,
+            entry.cached_per_1m,
+            entry.output_per_1m,
+        )
+    }
+
+    /// The cost of `sums` at these rates, in micro-USD (unrounded).
+    fn micros(&self, sums: &TokenSums) -> f64 {
+        sums.input_tokens as f64 * self.input
+            + sums.cache_write_tokens as f64 * self.cache_write
+            + sums.cache_read_tokens as f64 * self.cache_read
+            + sums.output_tokens as f64 * self.output
+    }
+}
+
+/// A built-in Claude price: the base rates and, for a model priced by prompt
+/// length, the rates of requests over [`LONG_PROMPT_TOKENS`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClaudePrice {
+    pub base: ClaudeRates,
+    pub long_prompt: Option<ClaudeRates>,
+}
+
+/// The model id without an `endpoint/` prefix and without a trailing
+/// `-YYYYMMDD` snapshot date (`claude-haiku-4-5-20251001` is
+/// `claude-haiku-4-5`).
+fn claude_lookup_key(model: &str) -> &str {
+    let bare = usage_model_key(model);
+    match bare.rsplit_once('-') {
+        Some((head, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => bare,
+    }
+}
+
+/// Built-in Claude prices (USD per 1M tokens: input, 5-minute cache write,
+/// cache read, output), copied from Anthropic's official pricing page,
+/// https://platform.claude.com/docs/en/about-claude/pricing (where
+/// https://docs.anthropic.com/en/docs/about-claude/pricing redirects), read
+/// on 2026-11-28. The ids follow the page's model names and the ids on
+/// https://platform.claude.com/docs/en/about-claude/models/overview. Never
+/// add a rate that is not on the page; a model left out stays unpriced.
+///
+/// | model             | input | cache write 5m | cache read | output |
+/// |-------------------|-------|----------------|------------|--------|
+/// | claude-fable-5-2  | 8     | 10             | 0.20       | 40     |
+/// | claude-fable-5-1  | 10    | 12.50          | 0.25       | 50     |
+/// | claude-fable-5    | 10    | 12.50          | 1          | 50     |
+/// | claude-opus-5-5   | 4     | 5              | 0.20       | 20     |
+/// | claude-opus-5     | 5     | 6.25           | 0.50       | 25     |
+/// | claude-opus-4-8   | 5     | 6.25           | 0.50       | 25     |
+/// | claude-opus-4-7   | 5     | 6.25           | 0.50       | 25     |
+/// | claude-opus-4-6   | 5     | 6.25           | 0.50       | 25     |
+/// | claude-opus-4-5   | 5     | 6.25           | 0.50       | 25     |
+/// | claude-opus-4-1   | 15    | 18.75          | 1.50       | 75     |
+/// | claude-opus-4     | 15    | 18.75          | 1.50       | 75     |
+/// | claude-sonnet-5-5 | 2     | 2.50           | 0.10       | 10     |
+/// | claude-sonnet-5   | 2     | 2.50           | 0.20       | 10     |
+/// | claude-sonnet-4-6 | 3     | 3.75           | 0.30       | 15     |
+/// | claude-sonnet-4-5 | 3     | 3.75           | 0.30       | 15     |
+/// | claude-sonnet-4   | 3     | 3.75           | 0.30       | 15     |
+/// | claude-haiku-5-5  | 0.10  | 0.125          | 0.01       | 0.50   |
+/// | (prompt > 100k)   | 0.50  | 0.625          | 0.05       | 2.50   |
+/// | claude-haiku-4-5  | 1     | 1.25           | 0.10       | 5      |
+pub fn builtin_claude_price(model: &str) -> Option<ClaudePrice> {
+    let base = |rates: ClaudeRates| ClaudePrice {
+        base: rates,
+        long_prompt: None,
+    };
+    let price = match claude_lookup_key(model) {
+        "claude-fable-5-2" => base(ClaudeRates::new(8.0, 10.0, 0.20, 40.0)),
+        "claude-fable-5-1" => base(ClaudeRates::new(10.0, 12.50, 0.25, 50.0)),
+        "claude-fable-5" => base(ClaudeRates::new(10.0, 12.50, 1.0, 50.0)),
+        "claude-opus-5-5" => base(ClaudeRates::new(4.0, 5.0, 0.20, 20.0)),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
+        | "claude-opus-4-5" => base(ClaudeRates::new(5.0, 6.25, 0.50, 25.0)),
+        "claude-opus-4-1" | "claude-opus-4" => base(ClaudeRates::new(15.0, 18.75, 1.50, 75.0)),
+        "claude-sonnet-5-5" => base(ClaudeRates::new(2.0, 2.50, 0.10, 10.0)),
+        "claude-sonnet-5" => base(ClaudeRates::new(2.0, 2.50, 0.20, 10.0)),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" => {
+            base(ClaudeRates::new(3.0, 3.75, 0.30, 15.0))
+        }
+        "claude-haiku-5-5" => ClaudePrice {
+            base: ClaudeRates::new(0.10, 0.125, 0.01, 0.50),
+            long_prompt: Some(ClaudeRates::new(0.50, 0.625, 0.05, 2.50)),
+        },
+        "claude-haiku-4-5" => base(ClaudeRates::new(1.0, 1.25, 0.10, 5.0)),
+        _ => return None,
+    };
+    Some(price)
+}
+
+/// What a Claude Code agent's transcript cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentCost {
+    /// Micro-USD; `None` when any model in the transcript has no price
+    /// (never a guessed zero).
+    pub micros: Option<u64>,
+    /// The models without a price, sorted.
+    pub unpriced: Vec<String>,
+}
+
+impl AgentCost {
+    /// Why the cost is unknown, naming the unpriced models; `None` when known.
+    pub fn note(&self) -> Option<String> {
+        if self.micros.is_some() {
+            return None;
+        }
+        Some(format!("{} not priced", self.unpriced.join(", ")))
+    }
+}
+
+/// The cost of a Claude Code agent's per-model token sums. A user's
+/// `[[pricing]]` row for a model (its id, bare id or undated id) beats the
+/// built-in Claude price; a model with neither makes the whole cost unknown.
+pub fn agent_cost(by_model: &BTreeMap<String, ModelTokens>, pricing: &[PricingEntry]) -> AgentCost {
+    let mut micros = 0.0_f64;
+    let mut unpriced = Vec::new();
+    for (model, tokens) in by_model {
+        let bare = usage_model_key(model);
+        let undated = claude_lookup_key(model);
+        let user = pricing
+            .iter()
+            .find(|entry| entry.model == *model || entry.model == bare || entry.model == undated);
+        if let Some(entry) = user {
+            micros += ClaudeRates::from_entry(entry).micros(&tokens.all);
+            continue;
+        }
+        match builtin_claude_price(model) {
+            Some(ClaudePrice {
+                base,
+                long_prompt: Some(long),
+            }) => {
+                micros += base.micros(&tokens.all.less(&tokens.long_prompt))
+                    + long.micros(&tokens.long_prompt);
+            }
+            Some(price) => micros += price.base.micros(&tokens.all),
+            None => unpriced.push(model.clone()),
+        }
+    }
+    if !unpriced.is_empty() {
+        return AgentCost {
+            micros: None,
+            unpriced,
+        };
+    }
+    let micros = if !micros.is_finite() || micros < 0.0 {
+        u64::MAX
+    } else {
+        micros.round().min(u64::MAX as f64) as u64
+    };
+    AgentCost {
+        micros: Some(micros),
+        unpriced,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sums(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenSums {
+        TokenSums {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+        }
+    }
+
+    #[test]
+    fn agent_cost_uses_the_builtin_claude_price_and_user_override_wins() {
+        let mut by_model = BTreeMap::new();
+        let mut opus = ModelTokens::default();
+        opus.add_request(&sums(1_000, 2_000, 30_000, 4_000));
+        by_model.insert("claude-opus-5-5".to_string(), opus);
+        // 1000*4 + 2000*20 + 30000*0.20 + 4000*5 = 4000 + 40000 + 6000 + 20000.
+        let builtin = agent_cost(&by_model, &[]);
+        assert_eq!(builtin.micros, Some(70_000));
+        assert!(builtin.unpriced.is_empty());
+        assert_eq!(builtin.note(), None);
+
+        // A dated id reaches the same built-in row.
+        let mut dated = BTreeMap::new();
+        dated.insert("claude-haiku-4-5-20251001".to_string(), opus);
+        // 1000*1 + 2000*5 + 30000*0.10 + 4000*1.25 = 1000 + 10000 + 3000 + 5000.
+        assert_eq!(agent_cost(&dated, &[]).micros, Some(19_000));
+
+        // The user's row wins; its cache write is 1.25x its input rate.
+        let pricing = vec![entry("claude-opus-5-5", 10.0, 1.0, 50.0)];
+        // 1000*10 + 2000*50 + 30000*1 + 4000*12.5 = 10000 + 100000 + 30000 + 50000.
+        assert_eq!(agent_cost(&by_model, &pricing).micros, Some(190_000));
+
+        // A mixed-model transcript prices each model at its own rate.
+        let mut sonnet = ModelTokens::default();
+        sonnet.add_request(&sums(1_000, 0, 0, 0));
+        by_model.insert("claude-sonnet-5-5".to_string(), sonnet);
+        assert_eq!(agent_cost(&by_model, &[]).micros, Some(72_000));
+    }
+
+    #[test]
+    fn haiku_5_5_requests_over_100k_prompt_tokens_pay_the_higher_rates() {
+        let mut haiku = ModelTokens::default();
+        haiku.add_request(&sums(1_000, 1_000, 0, 0));
+        haiku.add_request(&sums(1_000, 1_000, 100_000, 0));
+        let mut by_model = BTreeMap::new();
+        by_model.insert("claude-haiku-5-5".to_string(), haiku);
+        // Short: 1000*0.10 + 1000*0.50 = 600; long: 1000*0.50 + 1000*2.50 +
+        // 100000*0.05 = 8000.
+        assert_eq!(agent_cost(&by_model, &[]).micros, Some(8_600));
+    }
+
+    #[test]
+    fn an_unpriced_model_gives_null_cost_with_a_note() {
+        let mut by_model = BTreeMap::new();
+        let mut tokens = ModelTokens::default();
+        tokens.add_request(&sums(10, 10, 10, 10));
+        by_model.insert("claude-opus-5-5".to_string(), tokens);
+        by_model.insert("claude-mystery-9".to_string(), tokens);
+        let cost = agent_cost(&by_model, &[]);
+        assert_eq!(cost.micros, None, "an unpriced model must never count as zero");
+        assert_eq!(cost.unpriced, vec!["claude-mystery-9".to_string()]);
+        assert_eq!(cost.note().as_deref(), Some("claude-mystery-9 not priced"));
+    }
 
     fn rates(input: f64, cached: f64, output: f64) -> Option<ModelRates> {
         Some(ModelRates {

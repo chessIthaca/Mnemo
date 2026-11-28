@@ -108,6 +108,17 @@ export interface TeamAgentView {
   last_activity_ms: number | null;
   tool_calls: number;
   tokens: number;
+  /** The same tokens by kind, each assistant message once; absent from an older host. */
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  /** When the current run's first transcript line was written (ms epoch). */
+  started_ms?: number | null;
+  /** What the tokens cost at the Claude prices; null when a model has no price. */
+  cost_micros?: number | null;
+  /** Why the cost is unknown, naming the unpriced models ("x not priced"). */
+  cost_note?: string | null;
   finished: boolean;
   stalled: boolean;
 }

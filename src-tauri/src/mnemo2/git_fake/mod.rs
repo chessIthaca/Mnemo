@@ -25,6 +25,7 @@ use mnemo::project::git_seam::{
     Clean, Git, GitError, GitResult, MergeOutcome, StatusEntry, Untracked, WorktreeEntry,
 };
 
+#[cfg(test)]
 mod contract_tests;
 mod ignore;
 

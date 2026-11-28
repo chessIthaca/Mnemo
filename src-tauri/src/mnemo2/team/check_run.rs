@@ -37,6 +37,7 @@ use crate::mnemo2::backlog;
 use crate::mnemo2::phase3::{self, ChangedPath};
 use crate::mnemo2::usage::ProjectUsage;
 
+use super::check_queue::{SavedQueue, SavedRun, RESTARTED_NOTE};
 use super::dispatch::BoxFuture;
 use super::merge_train::{Seat, TrainSeats};
 use super::persistence::TeamPersistence;
@@ -88,6 +89,9 @@ pub(super) struct CheckRuns {
     /// The runs started for missing checks that may still join a merge train
     /// ([`super::merge_train`]), in the order they joined the line.
     pub(super) train: TrainSeats,
+    /// The local worker runs in line, saved so a restart queues them again
+    /// ([`super::check_queue`]).
+    pub(super) saved: SavedQueue,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
@@ -101,6 +105,7 @@ impl Default for CheckRuns {
             machine: Arc::new(Semaphore::new(1)),
             queued: Arc::default(),
             train: TrainSeats::default(),
+            saved: SavedQueue::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
         }
@@ -108,6 +113,64 @@ impl Default for CheckRuns {
 }
 
 impl CheckRuns {
+    /// The check runs of a team whose line is saved under `state_dir` and
+    /// frozen once `closed` (the ledger's shutdown flag) is set.
+    pub(super) fn saved_under(
+        state_dir: &Path,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            saved: SavedQueue::new(state_dir, closed),
+            ..Self::default()
+        }
+    }
+
+    /// Save a local worker run that just took its place in line.
+    pub(super) fn remember(&self, worker_id: &str, tip: &str, train: bool) {
+        self.saved.push(SavedRun {
+            worker_id: worker_id.to_string(),
+            tip: tip.to_string(),
+            train,
+            running: false,
+        });
+    }
+
+    /// Mark a restored run that was cut off mid-run: its notice says it
+    /// restarted.
+    pub(super) fn mark_restarted(&self, key: &str) {
+        if let Some(state) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            state.restarted = true;
+        }
+    }
+
+    /// Whether `key`'s run restarted after Mnemo restarted.
+    pub(super) fn was_restarted(&self, key: &str) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|state| state.restarted)
+    }
+
+    /// Cancel every run in progress: the team is shutting down, and its saved
+    /// line (frozen by now) brings them back on the next start.
+    pub(super) fn cancel_all(&self) {
+        let keys: Vec<String> = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for key in keys {
+            self.cancel(&key);
+        }
+    }
     /// The keys of the local runs in line, the running one first. Tests only.
     #[cfg(test)]
     pub(super) fn queued_for_test(&self) -> Vec<String> {
@@ -191,6 +254,7 @@ impl CheckRuns {
         {
             state.running = true;
         }
+        self.saved.mark_running(key);
     }
 
     /// Whether `key`'s run was cancelled ([`CheckRuns::cancel`]).
@@ -277,6 +341,8 @@ struct ClaimState {
     running: bool,
     /// A stop cancelled it: it ends without recording anything.
     cancelled: bool,
+    /// It was running when Mnemo stopped and starts over after the restart.
+    restarted: bool,
 }
 
 /// What [`CheckRuns::cancel`] did to a stopped worker's check run.
@@ -310,6 +376,9 @@ pub(super) struct CheckRunGuard {
 
 impl Drop for CheckRunGuard {
     fn drop(&mut self) {
+        // Out of the saved line first: once the claim goes, a new run of the
+        // same worker may save its own entry.
+        self.runs.saved.remove(&self.key);
         self.runs
             .ids
             .lock()
@@ -441,6 +510,15 @@ fn with_wait_note(text: String, header: Option<&str>, waited: Duration) -> Strin
         }
     }
     format!("{note}\n{text}")
+}
+
+/// Put `note` on the line right after `header`, or first when the text does
+/// not open with it.
+fn with_note_after(text: String, header: &str, note: &str) -> String {
+    match text.strip_prefix(header).and_then(|rest| rest.strip_prefix('\n')) {
+        Some(rest) => format!("{header}\n{note}\n{rest}"),
+        None => format!("{note}\n{text}"),
+    }
 }
 
 /// The heavy slots one full check run may use: every slot but one, so a
@@ -1415,6 +1493,7 @@ impl CheckCtx {
             }
             return;
         };
+        let restarted = self.check_runs.was_restarted(worker_id);
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
@@ -1471,6 +1550,11 @@ impl CheckCtx {
             }
         };
         let text = with_wait_note(text, Some(&header), waited);
+        let text = if restarted {
+            with_note_after(text, &header, RESTARTED_NOTE)
+        } else {
+            text
+        };
         // The claim and the machine's turn go before the notice, so the lead's
         // next call is not refused, nor the next run held, for a run that
         // already ended.
@@ -1843,7 +1927,7 @@ impl TeamRuntime {
     /// ([`TeamRuntime::start_missing_checks`]) or an explicit run of a reviewed
     /// worker ([`TeamRuntime::run_checks_tool`]): a local one takes a seat that a
     /// merge train may fill ([`super::merge_train`]); remote runs never do.
-    fn start_checks<'a>(
+    pub(super) fn start_checks<'a>(
         &'a self,
         worker_id: Option<&'a str>,
         train: bool,
@@ -1959,6 +2043,7 @@ impl TeamRuntime {
             // Only the place in line is taken here; the wait for the turn
             // happens in the spawned run, never under the merge lock.
             let (ticket, ahead) = self.check_runs.enqueue(worker_id);
+            self.check_runs.remember(worker_id, &tip, train);
             let run = if train {
                 // The seat is taken right after the place in line, under the
                 // merge lock, so the seats keep the line's order.

@@ -19260,6 +19260,115 @@ async fn stopping_a_running_worker_cancels_its_check_run() {
     .await;
 }
 
+// --- The check queue survives a restart (plan f8088ffd, step 22) ---
+
+/// The saved line of check runs: (worker id, train, running) per run.
+fn saved_line(team: &TeamRuntime) -> Vec<(String, bool, bool)> {
+    team.check_runs
+        .saved
+        .runs_for_test()
+        .into_iter()
+        .map(|run| (run.worker_id, run.train, run.running))
+        .collect()
+}
+
+/// A restart queues the saved check runs again in their order: the one that
+/// was running goes first and is marked restarted, a train run takes its seat
+/// again, and the rest follow.
+#[tokio::test]
+async fn a_restart_requeues_the_check_queue_in_order() {
+    crate::mnemo2::test_budget::within_budget("a_restart_requeues_the_check_queue_in_order", async move {
+        let (root, state, config, team, first, git) =
+            check_run_fixture("reqA0001", &["git --version"]).await;
+        let second = add_checked_worker(&team, "reqB0002").await.id;
+        let third = add_checked_worker(&team, "reqC0003").await.id;
+        review_at_tip(&team, &second).await;
+        // The first run gets its turn, then waits for a heavy slot.
+        let slots = hold_all_slots(config.path());
+        team.run_checks_tool(Some(&first)).await.expect("the first run starts");
+        let running = super::check_run::check_run_error(&first);
+        eventually(|| async {
+            (team.run_checks_tool(Some(&first)).await.err().as_deref() == Some(running.as_str()))
+                .then_some(())
+        })
+        .await;
+        for id in [&second, &third] {
+            let answer = team.run_checks_tool(Some(id)).await.expect("the run queues");
+            assert!(answer.contains("queued behind"), "{answer}");
+        }
+        assert_eq!(
+            saved_line(&team),
+            vec![
+                (first.clone(), false, true),
+                (second.clone(), true, false),
+                (third.clone(), false, false)
+            ]
+        );
+        let workers = team.records.lock().await.clone();
+        team.shutdown().await;
+        eventually(|| async { team.check_runs.queued_for_test().is_empty().then_some(()) }).await;
+        drop(slots);
+        // The restarted runs wait in line, so nothing runs here.
+        let _lock = hold_check_run_lock(config.path());
+        let restarted =
+            open_test_team_with_config(&git, root.path(), state.path(), workers, config.path()).await;
+        assert_eq!(
+            restarted.check_runs.queued_for_test(),
+            vec![first.clone(), second.clone(), third.clone()]
+        );
+        assert_eq!(restarted.check_runs.train.waiting_for_test(), vec![second.clone()]);
+        assert!(restarted.check_runs.was_restarted(&first));
+        assert!(!restarted.check_runs.was_restarted(&second));
+        assert_eq!(
+            saved_line(&restarted),
+            vec![
+                (first.clone(), false, false),
+                (second.clone(), true, false),
+                (third.clone(), false, false)
+            ]
+        );
+        restarted.shutdown().await;
+    })
+    .await;
+}
+
+/// A saved run whose worker moved on while Mnemo was down is dropped at the
+/// restart: nothing is queued for it and the saved line forgets it.
+#[tokio::test]
+async fn a_run_for_a_changed_worker_is_dropped_after_restart() {
+    crate::mnemo2::test_budget::within_budget("a_run_for_a_changed_worker_is_dropped_after_restart", async move {
+        let (root, state, config, team, worker_id, git) =
+            check_run_fixture("dropA001", &["git --version"]).await;
+        let lock = hold_check_run_lock(config.path());
+        team.run_checks_tool(Some(&worker_id)).await.expect("the run queues");
+        assert_eq!(saved_line(&team), vec![(worker_id.clone(), false, false)]);
+        let workers = team.records.lock().await.clone();
+        team.shutdown().await;
+        eventually(|| async { team.check_runs.queued_for_test().is_empty().then_some(()) }).await;
+        // The worker commits again while Mnemo is down.
+        let worktree = workers
+            .iter()
+            .find(|worker| worker.id == worker_id)
+            .expect("worker")
+            .worktree
+            .clone();
+        git.commit_files(&worktree, "later change", &[("later.txt", "later\n")]);
+        let restarted =
+            open_test_team_with_config(&git, root.path(), state.path(), workers, config.path()).await;
+        assert!(restarted.check_runs.queued_for_test().is_empty());
+        assert!(!restarted.check_runs.is_active(&worker_id));
+        assert!(saved_line(&restarted).is_empty());
+        let file = std::fs::read_to_string(
+            state.path().join(super::check_queue::CHECK_QUEUE_FILE),
+        )
+        .expect("the saved line");
+        assert!(!file.contains(&worker_id), "{file}");
+        drop(lock);
+        restarted.shutdown().await;
+    })
+    .await;
+}
+
 // --- One full check run at a time on this machine (plan f8088ffd, step 7) ---
 
 /// A check command that marks its checkout's run in `dir` while it runs: it

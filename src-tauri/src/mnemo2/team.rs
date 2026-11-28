@@ -39,6 +39,7 @@ use crate::mnemo2::usage::{ProjectUsage, ProjectUsageView};
 mod agent_log;
 mod agent_watch;
 mod audit;
+mod check_queue;
 mod check_run;
 pub mod claude_node;
 mod control;
@@ -785,6 +786,10 @@ impl TeamRuntime {
             live.clone(),
             options.git.clone(),
         ));
+        // The line of check runs is saved beside the ledger and frozen with it
+        // at shutdown (plan f8088ffd step 22).
+        let check_runs =
+            check_run::CheckRuns::saved_under(&options.state_dir, persistence.closed.clone());
         let runtime = Self {
             engine: std::sync::RwLock::new(Some(options.engine)),
             workspace_root,
@@ -815,7 +820,7 @@ impl TeamRuntime {
             transcript_revs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             board: std::sync::Mutex::new(None),
             proving: proving::Proving::default(),
-            check_runs: check_run::CheckRuns::default(),
+            check_runs,
             agent_watch,
             audit_launches: std::sync::Mutex::default(),
             proofs: std::sync::RwLock::new(Arc::new(proving::RealProofs::new(config_dir.clone()))),
@@ -847,6 +852,8 @@ impl TeamRuntime {
         // finish is processed, and once no lead has been attached for the
         // grace period an unlaunched or stalled one is handed back.
         runtime.ensure_agent_watch().await;
+        // The check runs a restart cut off are queued again, in their order.
+        runtime.restore_check_queue().await;
         Ok(runtime)
     }
 
@@ -2220,6 +2227,9 @@ impl TeamRuntime {
     pub async fn shutdown(&self) {
         // Void a pending telemetry flush: the final persist is the last write.
         self.persistence.closed.store(true, Ordering::SeqCst);
+        // The saved line of check runs is frozen with the ledger, so the next
+        // start queues these runs again; here they stop.
+        self.check_runs.cancel_all();
         self.agent_watch.stop().await;
         *self.lead_session.lock().await = None;
         let live = {

@@ -18,6 +18,12 @@
 //! Every directory comes from `tempfile::tempdir()`, which lives under
 //! `target/` through the repository's `.cargo/config.toml` `TMP` setting, so no
 //! test leaves anything in the system temp folder.
+//!
+//! Gated behind mnemo2-app's `slow-e2e` feature (`[[test]] required-features`):
+//! this suite spawns node processes against a hub and costs 20-300 s depending
+//! on machine load, so `cargo test --workspace` skips it and the `slow-e2e`
+//! check command in `.coding/checks.toml` runs it only for a change that can
+//! reach remote code. The lead, the merge train and CI run it always.
 
 use std::collections::VecDeque;
 use std::future::Future;

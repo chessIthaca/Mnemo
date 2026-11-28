@@ -207,6 +207,10 @@ cargo clippy --workspace --all-targets
 cargo clippy -p mnemo-app --all-targets --features mnemo2
 cargo test --workspace --no-fail-fast
 cargo test -p mnemo-app --features mnemo2 --lib
+# The process-level e2e suites are `required-features = ["slow-e2e"]` targets
+# of mnemo2-app, so the workspace run skips them; CI runs them explicitly.
+cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e
+cargo clippy -p mnemo2-app --features slow-e2e --all-targets
 ```
 
 Other scripts:

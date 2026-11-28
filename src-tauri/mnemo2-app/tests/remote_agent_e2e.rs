@@ -15,6 +15,12 @@
 //! Everything lives under the checkout's `target/` (the repository's
 //! `.cargo/config.toml` points `TMP` there), so no test leaves anything in the
 //! system temp folder.
+//!
+//! Gated behind mnemo2-app's `slow-e2e` feature (`[[test]] required-features`):
+//! this suite alone takes about 65 s on a quiet machine (far more while other
+//! checks hold it), so `cargo test --workspace` skips it and the `slow-e2e`
+//! check command in `.coding/checks.toml` runs it only for a change that can
+//! reach remote code. The lead, the merge train and CI run it always.
 
 use std::future::Future;
 use std::net::SocketAddr;

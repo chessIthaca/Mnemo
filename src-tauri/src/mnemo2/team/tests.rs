@@ -19307,7 +19307,7 @@ async fn a_cancelled_check_run_leaves_the_activity_queue_and_ends_as_cancelled()
         assert!(stopped.output.contains("cancelled its running check run"), "{}", stopped.output);
         let recent = eventually(|| async {
             let snapshot = team.check_runs.activity.snapshot();
-            (snapshot.running.is_none()).then(|| snapshot.recent)
+            snapshot.running.is_none().then_some(snapshot.recent)
         })
         .await;
         assert_eq!(recent.len(), 1, "{recent:?}");

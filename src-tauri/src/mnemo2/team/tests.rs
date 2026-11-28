@@ -19224,13 +19224,20 @@ async fn stopping_a_running_worker_cancels_its_check_run() {
             .await
             .expect("the run starts");
         assert!(!answer.contains("queued behind"), "{answer}");
-        let running = super::check_run::check_run_error(&worker_id);
+        // Its turn came: the Checks view shows it running.
         eventually(|| async {
-            (team.run_checks_tool(Some(&worker_id)).await.err().as_deref()
-                == Some(running.as_str()))
-            .then_some(())
+            team.check_runs
+                .activity
+                .snapshot()
+                .running
+                .is_some_and(|running| running.worker_ids == vec![worker_id.clone()])
+                .then_some(())
         })
         .await;
+        assert_eq!(
+            team.run_checks_tool(Some(&worker_id)).await.err(),
+            Some(super::check_run::check_run_error(&worker_id))
+        );
         let stopped = team
             .handle_lead_host_tool("team_stop", json!({"worker_id": worker_id}))
             .await;
@@ -19348,12 +19355,20 @@ async fn a_restart_requeues_the_check_queue_in_order() {
         // The first run gets its turn, then waits for a heavy slot.
         let slots = hold_all_slots(config.path());
         team.run_checks_tool(Some(&first)).await.expect("the first run starts");
-        let running = super::check_run::check_run_error(&first);
+        // Its turn came: the Checks view shows it running.
         eventually(|| async {
-            (team.run_checks_tool(Some(&first)).await.err().as_deref() == Some(running.as_str()))
+            team.check_runs
+                .activity
+                .snapshot()
+                .running
+                .is_some_and(|running| running.worker_ids == vec![first.clone()])
                 .then_some(())
         })
         .await;
+        assert_eq!(
+            team.run_checks_tool(Some(&first)).await.err(),
+            Some(super::check_run::check_run_error(&first))
+        );
         for id in [&second, &third] {
             let answer = team.run_checks_tool(Some(id)).await.expect("the run queues");
             assert!(answer.contains("queued behind"), "{answer}");
@@ -19643,17 +19658,19 @@ async fn a_queued_worker_still_refuses_merge() {
         .await
         .expect("the run starts while the machine is held");
     assert_eq!(team.check_runs.queued_for_test(), vec![worker_id.clone()]);
-    let refused = team
-        .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
-        .await;
-    assert!(!refused.success, "{refused:?}");
-    assert!(
-        refused.output.contains(&format!(
-            "Mnemo has queued the checks for {worker_id}, waiting for the machine's check-run lock; wait for its notice."
-        )),
-        "{}",
-        refused.output
+    // Every refusal while it waits says so; once the run found the lock
+    // held, the refusal names the lock.
+    let waiting = format!(
+        "Mnemo has queued the checks for {worker_id}, waiting for the machine's check-run lock; wait for its notice."
     );
+    eventually(|| async {
+        let refused = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(!refused.success, "{refused:?}");
+        refused.output.contains(&waiting).then_some(())
+    })
+    .await;
     drop(lock);
     let notice = next_notice(&mut notices, "Mnemo ran the checks for").await;
     assert!(notice.contains("1 passed, 0 failed"), "{notice}");

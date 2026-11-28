@@ -231,15 +231,18 @@ impl CheckRuns {
             .contains_key(key)
     }
 
-    /// The refusal for a worker whose run is in progress: `running` once its
-    /// commands have their turn, `queued behind N` while it waits in line.
+    /// The refusal for a worker whose run is in progress: `queued behind N`
+    /// while local runs are ahead of it, `waiting for the machine's check-run
+    /// lock` once it found that lock held (by another Mnemo), and `running`
+    /// otherwise: its turn came, or it is first in line and about to take it
+    /// (it then waits only for heavy slots, which the run itself reports).
     pub(super) fn busy_error(&self, worker_id: &str) -> String {
-        let running = self
+        let (running, lock_wait) = self
             .ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(worker_id)
-            .is_none_or(|state| state.running);
+            .map_or((true, false), |state| (state.running, state.lock_wait));
         let position = self
             .queued
             .lock()
@@ -247,7 +250,7 @@ impl CheckRuns {
             .iter()
             .position(|key| key == worker_id);
         match position {
-            Some(ahead) if !running => queued_error(worker_id, ahead),
+            Some(ahead) if !running && (ahead > 0 || lock_wait) => queued_error(worker_id, ahead),
             _ => check_run_error(worker_id),
         }
     }
@@ -264,6 +267,18 @@ impl CheckRuns {
             state.running = true;
         }
         self.saved.mark_running(key);
+    }
+
+    /// Mark `key`'s run as waiting for the machine-wide check-run lock.
+    fn mark_lock_wait(&self, key: &str) {
+        if let Some(state) = self
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            state.lock_wait = true;
+        }
     }
 
     /// Whether `key`'s run was cancelled ([`CheckRuns::cancel`]).
@@ -352,6 +367,8 @@ struct ClaimState {
     cancelled: bool,
     /// It was running when Mnemo stopped and starts over after the restart.
     restarted: bool,
+    /// It found the machine-wide check-run lock held and waits for it.
+    lock_wait: bool,
 }
 
 /// What [`CheckRuns::cancel`] did to a stopped worker's check run.
@@ -453,8 +470,12 @@ impl MachineTicket {
             None => {}
         }
         let mut busy = false;
+        let (runs, key) = (self.runs.clone(), self.key.clone());
         let slot = HeavySlots::new(check_run_lock_dir(config_dir), 1)
-            .acquire(|_| busy = true)
+            .acquire(|_| {
+                busy = true;
+                runs.mark_lock_wait(&key);
+            })
             .await;
         self.slot = Some(slot);
         self.runs.mark_running(&self.key);

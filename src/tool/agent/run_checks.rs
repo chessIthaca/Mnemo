@@ -383,6 +383,7 @@ impl Tool for RunChecksTool {
                 "tree_before": tree_before,
                 "tree_after": tree_after,
                 "cwd": cwd_text,
+                "tests": tests_summary(&combined),
             }));
         }
         let mut text = blocks.join("\n\n");
@@ -485,6 +486,40 @@ fn diagnostics_block(text: &str) -> Option<String> {
     (!tail.trim().is_empty()).then_some(tail)
 }
 
+/// What libtest printed in `text`: the names of the tests it printed as
+/// `test <name> ... ok` (a name with whitespace, a doctest's, is left out) and
+/// the sums of the `N passed` and `N failed` counts of its `test result:` lines.
+fn tests_summary(text: &str) -> Value {
+    let mut ok: Vec<&str> = Vec::new();
+    let (mut passed, mut failed) = (0u64, 0u64);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line
+            .strip_prefix("test ")
+            .and_then(|rest| rest.strip_suffix(" ... ok"))
+        {
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                ok.push(name);
+            }
+        } else if line.starts_with("test result:") {
+            for part in line.split(';') {
+                let words: Vec<&str> = part.split_whitespace().collect();
+                if let [.., count, word] = words.as_slice() {
+                    let Ok(count) = count.parse::<u64>() else {
+                        continue;
+                    };
+                    match *word {
+                        "passed" => passed += count,
+                        "failed" => failed += count,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    json!({"ok": ok, "passed": passed, "failed": failed})
+}
+
 /// Every diagnostic line in `text`, in order of appearance, each with the tier
 /// that ranks it.
 ///
@@ -540,6 +575,7 @@ fn diagnostic_lines(text: &str) -> Vec<DiagnosticLine> {
                 }
             }
         } else if is_failing_test(trimmed)
+            || trimmed.starts_with("test result: FAILED")
             || is_js_failure(trimmed)
             || is_test_section_header(trimmed)
         {

@@ -1,6 +1,6 @@
 # Exact commands only: run them as written in the checkout root.
 # Nothing else may appear on the line — no chaining, piping, or redirection.
-commands = ["cargo test --workspace", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2", "cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e", "cargo clippy -p mnemo2-app --features slow-e2e --all-targets"]
+commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2", "cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e", "cargo clippy -p mnemo2-app --features slow-e2e --all-targets"]
 
 [paths]
 # A worker's run skips a command when no changed file matches its globs
@@ -13,7 +13,7 @@ commands = ["cargo test --workspace", "cargo clippy --workspace --all-targets", 
 # tests/, and the app's frontendDist (target/mnemo2-dist) is built from mnemo2/.
 "npm test --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "npm run check --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
-"cargo test --workspace" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
+"cargo test --workspace --no-fail-fast" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
 "cargo clippy --workspace --all-targets" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
 # The gated end-to-end suites spawn real node/mcp processes against a hub, so
 # they run only for a change that can reach remote dispatch, the hub, the

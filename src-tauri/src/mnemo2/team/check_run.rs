@@ -480,6 +480,65 @@ fn is_cargo_test(command: &str) -> bool {
     command == "cargo test" || command.starts_with("cargo test ")
 }
 
+/// Whether `command` is one a rerun may vouch for: a `cargo test` command with
+/// `--no-fail-fast`. Without it cargo stops at the first failing test binary, so
+/// tests of later binaries never ran and a passing filtered rerun would hide
+/// them.
+fn is_rerunnable_command(command: &str) -> bool {
+    is_cargo_test(command) && command.split_whitespace().any(|word| word == "--no-fail-fast")
+}
+
+/// Whether `name` is a plain Rust test path (`a_test`, `module::a_test`): the
+/// only shape that may be typed into a rerun command.
+fn is_valid_test_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split("::").all(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// The sum of the `N failed` counts of the `test result: FAILED` lines in
+/// `text`; `None` when it has no such line.
+fn failed_count_sum(text: &str) -> Option<usize> {
+    let mut sum: Option<usize> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("test result: FAILED") {
+            continue;
+        }
+        let count = line.split(';').find_map(|part| {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            match words.as_slice() {
+                [.., count, "failed"] => count.parse::<usize>().ok(),
+                _ => None,
+            }
+        });
+        sum = Some(sum.unwrap_or(0) + count.unwrap_or(0));
+    }
+    sum
+}
+
+/// Whether the rerun's `tests` summary shows exactly `names` ran, all ok.
+fn rerun_ran_exactly(tests: Option<&Value>, names: &[String]) -> bool {
+    let Some(tests) = tests else {
+        return false;
+    };
+    let count = |key: &str| tests.get(key).and_then(Value::as_u64);
+    let ok: Vec<&str> = tests
+        .get("ok")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    count("passed") == Some(names.len() as u64)
+        && count("failed") == Some(0)
+        && ok.len() == names.len()
+        && names.iter().all(|name| ok.contains(&name.as_str()))
+}
+
 /// The failing test names a `cargo test` block names: its `test <path> ...
 /// FAILED` lines and the indented names under its `failures:` list, in the
 /// order they appear, each name once.
@@ -873,7 +932,7 @@ async fn rerun_flakes(
         !outcome.passed
             && !outcome.skipped
             && !outcome.changed_files
-            && is_cargo_test(&outcome.command)
+            && is_rerunnable_command(&outcome.command)
     }) else {
         return;
     };
@@ -881,7 +940,12 @@ async fn rerun_flakes(
     let names = failing_test_names(&failing);
     // A diagnostics block cut at its line cap may have lost failing names: a
     // rerun of the visible ones could not vouch for the rest.
+    // The rerun must cover every failure: the `test result: FAILED` lines count
+    // them (a doctest's name has whitespace and was not parsed), and a name
+    // that is not a plain test path never goes into a command.
     if names.is_empty()
+        || !names.iter().all(|name| is_valid_test_name(name))
+        || failed_count_sum(&failing) != Some(names.len())
         || is_build_or_harness_error(&failing)
         || failing.contains("more diagnostic lines)")
     {
@@ -907,7 +971,17 @@ async fn rerun_flakes(
     // The rerun's pass is the pump's counting rule again: exit 0 AND an
     // unchanged content tree. A rerun that changed files fails the check, as the
     // failing run does today.
-    if rerun.outcomes.len() != 1 || !rerun.outcomes[0].passed {
+    let tests = result
+        .data
+        .as_ref()
+        .and_then(|data| data.get("checks"))
+        .and_then(Value::as_array)
+        .and_then(|checks| checks.first())
+        .and_then(|entry| entry.get("tests"));
+    if rerun.outcomes.len() != 1
+        || !rerun.outcomes[0].passed
+        || !rerun_ran_exactly(tests, &names)
+    {
         return;
     }
     outcome.passed = true;
@@ -2230,15 +2304,24 @@ mod tests {
             rig
         }
 
-        /// The check command: a real `cargo test` of the fixture crate.
-        fn command(&self) -> String {
+        /// The check command: a real `cargo test` of the fixture crate, with
+        /// `flags` before the manifest path.
+        fn command_with(&self, flags: &str) -> String {
             let manifest = self.fixture.join("Cargo.toml").display().to_string();
-            format!("cargo test --manifest-path {}", manifest.replace('\\', "/"))
+            format!(
+                "cargo test {flags}--manifest-path {}",
+                manifest.replace('\\', "/")
+            )
         }
 
         /// The first run of the check, as the check run records it.
         async fn first_run(&self) -> RunReport {
-            run_all(&self.checkout, &[self.command()], &self.config, false)
+            self.first_run_of(&self.command_with("--no-fail-fast ")).await
+        }
+
+        /// The first run of `command`.
+        async fn first_run_of(&self, command: &str) -> RunReport {
+            run_all(&self.checkout, &[command.to_string()], &self.config, false)
                 .await
                 .expect("the first run")
         }
@@ -2348,6 +2431,72 @@ mod tests {
             "no rerun happened: {outcome:?}"
         );
         assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// A unit test and a doctest both fail: the doctest's name has whitespace and
+    /// is not parsed, so a rerun of the unit test alone could not vouch for the
+    /// check. The failed counts (2) do not match the parsed names (1): no rerun.
+    #[tokio::test]
+    async fn a_doctest_plus_unit_failure_is_not_rerun() {
+        let rig = FlakeRig::new(
+            "/// ```\n/// panic!(\"doctest\");\n/// ```\npub fn documented() {}\n\n#[test]\nfn unit_fails() {\n    panic!(\"unit\");\n}\n",
+        );
+        let mut report = rig.first_run().await;
+        assert!(!report.outcomes[0].passed, "{:?}", report.outcomes);
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.flaky.is_empty(), "{outcome:?}");
+        assert!(outcome.rerun_output.is_empty(), "no rerun: {outcome:?}");
+        assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// Without `--no-fail-fast` cargo stops at the first failing binary, so a
+    /// passing filtered rerun could hide tests that never ran: not rerun.
+    #[tokio::test]
+    async fn a_command_without_no_fail_fast_is_not_rerun() {
+        let rig = FlakeRig::new(FLAKY_LIB);
+        let mut report = rig.first_run_of(&rig.command_with("")).await;
+        assert!(!report.outcomes[0].passed, "{:?}", report.outcomes);
+        rig.rerun(&mut report).await;
+
+        let outcome = &report.outcomes[0];
+        assert!(!outcome.passed, "{outcome:?}");
+        assert!(outcome.rerun_output.is_empty(), "no rerun: {outcome:?}");
+        assert!(rig.backlog_titles().is_empty());
+    }
+
+    /// Only plain test paths go into a rerun command, the failed counts must
+    /// match the names, and the rerun must have run exactly those tests.
+    #[test]
+    fn rerun_names_counts_and_scope_are_checked() {
+        for name in ["a", "_a1", "module::a_test", "a::b::c"] {
+            assert!(is_valid_test_name(name), "{name}");
+        }
+        for name in ["", "1a", "a::", "::a", "a b", "a;b", "a&&b", "a$(x)", "a-b", "a::b c", "a|b", "a\"b"] {
+            assert!(!is_valid_test_name(name), "{name}");
+        }
+        assert!(is_rerunnable_command("cargo test --workspace --no-fail-fast"));
+        assert!(!is_rerunnable_command("cargo test --workspace"));
+        assert!(!is_rerunnable_command("cargo clippy --no-fail-fast"));
+
+        let result = "test result: FAILED. 3 passed; 1 failed; 0 ignored\ntest result: FAILED. 0 passed; 2 failed; 0 ignored";
+        assert_eq!(failed_count_sum(result), Some(3));
+        assert_eq!(failed_count_sum("test a ... FAILED"), None);
+
+        let names = vec!["a".to_string(), "b::c".to_string()];
+        let good = json!({"ok": ["a", "b::c"], "passed": 2, "failed": 0});
+        assert!(rerun_ran_exactly(Some(&good), &names));
+        for bad in [
+            json!({"ok": ["a", "b::c"], "passed": 3, "failed": 0}),
+            json!({"ok": ["a"], "passed": 2, "failed": 0}),
+            json!({"ok": ["a", "x"], "passed": 2, "failed": 0}),
+            json!({"ok": ["a", "b::c"], "passed": 2, "failed": 1}),
+        ] {
+            assert!(!rerun_ran_exactly(Some(&bad), &names), "{bad}");
+        }
+        assert!(!rerun_ran_exactly(None, &names));
     }
 
     /// The failing names come from the `test ... FAILED` lines and the

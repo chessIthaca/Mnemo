@@ -1621,15 +1621,38 @@ impl TeamRuntime {
     /// lead checkout when it is `None`. It returns at once; the run's notice
     /// follows. Boxed because the lead tool dispatcher awaits it and its
     /// future must stay small.
+    ///
+    /// A worker reviewed at its current tip with no open finding takes a seat
+    /// a merge train may fill, like a missing-check run; any other worker
+    /// runs alone, and a lead run never trains.
     pub(super) fn run_checks_tool<'a>(
         &'a self,
         worker_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            self.start_checks(worker_id, false)
+            let train = match worker_id {
+                Some(worker_id) => self.reviewed_at_tip(worker_id).await,
+                None => false,
+            };
+            self.start_checks(worker_id, train)
                 .await
                 .map(|(answer, _ahead)| answer)
         })
+    }
+
+    /// Whether `worker_id` is reviewed at its current tip with no open
+    /// finding: the review state a merge train requires of its members.
+    async fn reviewed_at_tip(&self, worker_id: &str) -> bool {
+        let Ok(worker) = self.worker(worker_id).await else {
+            return false;
+        };
+        if worker.findings.iter().any(|finding| finding.status == "open") {
+            return false;
+        }
+        let Some(reviewed) = worker.review.as_ref().map(|review| review.tip.clone()) else {
+            return false;
+        };
+        self.worker_tip(&worker).await.is_ok_and(|tip| tip == reviewed)
     }
 
     /// Start the run and answer with the tool's text and the number of local
@@ -1639,7 +1662,8 @@ impl TeamRuntime {
     /// its run waits.
     ///
     /// `train` marks a worker's run for its missing checks
-    /// ([`TeamRuntime::start_missing_checks`]): a local one takes a seat that a
+    /// ([`TeamRuntime::start_missing_checks`]) or an explicit run of a reviewed
+    /// worker ([`TeamRuntime::run_checks_tool`]): a local one takes a seat that a
     /// merge train may fill ([`super::merge_train`]); remote runs never do.
     fn start_checks<'a>(
         &'a self,

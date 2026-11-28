@@ -1450,7 +1450,14 @@ impl TeamRuntime {
             #[cfg(not(test))]
             let faulted = false;
             let listed = if faulted {
-                Err(mnemo::remote::RemoteError::timeout("injected checkout list fault"))
+                // A test can make the failing answer take real time, as a pass
+                // on a loaded machine does. The delay belongs to the pass, not
+                // to the retry that follows it.
+                #[cfg(test)]
+                tokio::time::sleep(self.remote.checkout_list_delay()).await;
+                Err(mnemo::remote::RemoteError::timeout(
+                    "injected checkout list fault",
+                ))
             } else {
                 node.call(
                     mnemo::remote::repo::CHECKOUT_LIST,
@@ -1575,6 +1582,10 @@ impl TeamRuntime {
         }
         #[cfg(test)]
         drop(finished);
+        // The retry delay runs from here, not from the listing above: a pass
+        // on a loaded machine takes seconds of its own.
+        #[cfg(test)]
+        self.remote.checkout_list_pass_ended();
         complete
     }
 

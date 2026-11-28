@@ -418,9 +418,14 @@ pub struct RemoteWorkers {
     /// timed out (tests only).
     #[cfg(test)]
     checkout_list_faults: std::sync::atomic::AtomicUsize,
-    /// When each reconcile checkout listing was attempted (tests only).
+    /// Each reconcile checkout listing a test can measure, with the end of the
+    /// pass that made it (tests only).
     #[cfg(test)]
-    checkout_list_times: StdMutex<Vec<Instant>>,
+    checkout_list_times: StdMutex<Vec<CheckoutListAttempt>>,
+    /// How long each injected checkout listing failure takes, as a loaded node
+    /// does (tests only).
+    #[cfg(test)]
+    checkout_list_delay: StdMutex<Duration>,
     /// The host monitor's `(poll, reconcile)` intervals, shortened by a test
     /// (tests only; `None` keeps the production values).
     #[cfg(test)]
@@ -435,6 +440,19 @@ pub(crate) struct ReconcileGate {
     pub(crate) reached: tokio::sync::oneshot::Sender<()>,
     pub(crate) proceed: tokio::sync::oneshot::Receiver<()>,
     pub(crate) finished: tokio::sync::oneshot::Sender<()>,
+}
+
+/// One reconcile pass's checkout listing as a test sees it: when the pass
+/// listed a node's checkouts and when that pass ended (tests only). The retry
+/// delay runs from the pass's end, so a start-to-start gap would also count
+/// the pass itself.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct CheckoutListAttempt {
+    /// When the pass listed the node's checkouts.
+    started: Instant,
+    /// When the pass ended; `None` while it still runs.
+    ended: Option<Instant>,
 }
 
 impl RemoteWorkers {
@@ -471,6 +489,8 @@ impl RemoteWorkers {
             #[cfg(test)]
             checkout_list_times: StdMutex::new(Vec::new()),
             #[cfg(test)]
+            checkout_list_delay: StdMutex::new(Duration::ZERO),
+            #[cfg(test)]
             host_timing: StdMutex::new(None),
         }
     }
@@ -482,19 +502,73 @@ impl RemoteWorkers {
             .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Make each injected checkout listing failure take `delay`, the way a
+    /// pass on a loaded machine does (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_checkout_list_delay(&self, delay: Duration) {
+        *self
+            .checkout_list_delay
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = delay;
+    }
+
+    /// How long each injected checkout listing failure takes (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_delay(&self) -> Duration {
+        *self
+            .checkout_list_delay
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// How many checkout listings reconcile passes have attempted (tests only).
     #[cfg(test)]
     pub(crate) fn checkout_list_attempts(&self) -> usize {
-        self.checkout_list_attempt_times().len()
-    }
-
-    /// When each reconcile checkout listing was attempted (tests only).
-    #[cfg(test)]
-    pub(crate) fn checkout_list_attempt_times(&self) -> Vec<Instant> {
         self.checkout_list_times
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+            .len()
+    }
+
+    /// The delay each reconcile pass left before the next one listed
+    /// checkouts: from the end of the pass to the start of the next listing
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_retry_gaps(&self) -> Vec<Duration> {
+        self.checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .windows(2)
+            .filter_map(|pair| Some(pair[1].started.saturating_duration_since(pair[0].ended?)))
+            .collect()
+    }
+
+    /// How long each reconcile pass that listed checkouts took (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_pass_durations(&self) -> Vec<Duration> {
+        self.checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .filter_map(|attempt| Some(attempt.ended? - attempt.started))
+            .collect()
+    }
+
+    /// Note that the reconcile pass which listed checkouts has ended, so a
+    /// test measures the retry delay from the pass's end (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_pass_ended(&self) {
+        let now = Instant::now();
+        // Every listing of a pass that still runs belongs to that pass: the
+        // monitor never runs two passes at once.
+        for attempt in self
+            .checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter_mut()
+        {
+            attempt.ended.get_or_insert(now);
+        }
     }
 
     /// Shorten the host monitor's poll and reconcile intervals; set before
@@ -524,7 +598,10 @@ impl RemoteWorkers {
         self.checkout_list_times
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .push(Instant::now());
+            .push(CheckoutListAttempt {
+                started: Instant::now(),
+                ended: None,
+            });
         self.checkout_list_faults
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
             .is_ok()
@@ -2591,9 +2668,11 @@ mod tests {
         let poll = Duration::from_millis(100);
         let cap = Duration::from_millis(1600);
         team.remote.set_host_timing(poll, cap);
-        // A node whose checkout listing always fails fast, like an older node
-        // without `checkout.list`.
+        // A node whose checkout listing always fails, like an older node
+        // without `checkout.list`. Each failing pass takes 2 s, as a pass on a
+        // loaded machine does.
         team.remote.fail_checkout_lists(usize::MAX);
+        team.remote.set_checkout_list_delay(Duration::from_secs(2));
         team.attach_hosts(rig.own_hosts());
         // The first pass, then retries after 0.1, 0.2, 0.4, 0.8 s and four
         // more at the 1.6 s cap.
@@ -2603,25 +2682,30 @@ mod tests {
             assert!(Instant::now() < deadline, "the monitor keeps retrying");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let times = team.remote.checkout_list_attempt_times();
-        let gaps: Vec<Duration> = times
-            .windows(2)
-            .take(expected.len())
-            .map(|pair| pair[1] - pair[0])
-            .collect();
-        // A slow pass only stretches a gap, so each gap is at least its delay
-        // (with a little slack for timer granularity).
+        // The delay the monitor waited: from the end of one pass to the next
+        // pass's listing. Counting from listing to listing would also count
+        // the pass, which takes seconds on a loaded machine and says nothing
+        // about the delay.
+        let gaps = team.remote.checkout_list_retry_gaps();
+        let passes = team.remote.checkout_list_pass_durations();
+        assert_eq!(
+            gaps.len(),
+            expected.len(),
+            "one delay after each pass: gaps {gaps:?} after passes {passes:?}"
+        );
+        // Each gap is at least its delay (the monitor waits the delay before
+        // its next tick), with a little slack for timer granularity.
         for (gap, want) in gaps.iter().zip(expected) {
             assert!(
                 *gap >= Duration::from_millis(want * 9 / 10),
-                "the retry delay doubles up to the cap: gaps {gaps:?}"
+                "the retry delay doubles up to the cap: gaps {gaps:?} after passes {passes:?}"
             );
         }
         // Capped, not doubling on: unbounded doubling would leave every one
         // of the last gaps at 3.2 s or more.
         assert!(
             gaps[gaps.len() - 3..].iter().any(|gap| *gap < cap * 2),
-            "the retry delay stops growing at the reconcile interval: gaps {gaps:?}"
+            "the retry delay stops growing at the reconcile interval: gaps {gaps:?} after passes {passes:?}"
         );
     }
 

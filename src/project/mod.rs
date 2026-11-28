@@ -21,6 +21,7 @@
 
 pub mod agent_md;
 pub mod git_ops;
+pub mod git_seam;
 pub mod scaffold;
 pub mod skills_seed;
 

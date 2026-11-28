@@ -901,7 +901,12 @@ fn check_tool(
 ) -> Result<RunChecksTool, String> {
     let sandbox = Sandbox::new(checkout.to_path_buf())
         .map_err(|error| format!("cannot open the checkout {}: {error}", checkout.display()))?;
-    let mut tool = RunChecksTool::new(sandbox).with_check_commands(commands.to_vec());
+    // Every Mnemo check run guards HEAD (plan 0855d667): a command that
+    // switches or moves the checkout fails the run instead of letting the
+    // remaining commands test another tree.
+    let mut tool = RunChecksTool::new(sandbox)
+        .with_check_commands(commands.to_vec())
+        .with_head_guard();
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
         // find a free slot while the run goes on.
@@ -1861,6 +1866,52 @@ mod tests {
             std::fs::create_dir_all(parent).expect("fixture directory");
         }
         std::fs::write(path, contents).expect("fixture file");
+    }
+
+    /// A check command that moves the checkout's HEAD (here: a detached train
+    /// checkout switched onto a new branch, as a test running git in the
+    /// enclosing repository did on 2026-11-28) fails the whole run with the
+    /// HEAD error, records no outcome, skips the later commands, and leaves the
+    /// checkout back where it was.
+    #[tokio::test]
+    async fn a_check_command_that_changes_head_fails_the_run() {
+        let parent = flake_target_dir();
+        let make = || tempfile::tempdir_in(&parent).expect("fixture folder");
+        let (checkout_dir, config_dir) = (make(), make());
+        let checkout = plain_path(&checkout_dir);
+        git_in(&checkout, &["init", "-q", "-b", "main"]);
+        git_in(&checkout, &["config", "user.name", "Head Test"]);
+        git_in(&checkout, &["config", "user.email", "head@example.invalid"]);
+        write(&checkout, "a.txt", "one\n");
+        git_in(&checkout, &["add", "-A"]);
+        git_in(&checkout, &["commit", "-qm", "base"]);
+        let commit = git_in(&checkout, &["rev-parse", "HEAD"]);
+        git_in(&checkout, &["checkout", "-q", "--detach", &commit]);
+        let commands = vec![
+            "git checkout -q -b wt/target".to_string(),
+            "git config --file later.txt later.ran yes".to_string(),
+        ];
+
+        let result = run_all(&checkout, &commands, &plain_path(&config_dir)).await;
+
+        let Err(error) = result else {
+            panic!("a run whose command moved HEAD must fail, but it returned a report");
+        };
+        let short = &commit[..8];
+        assert!(
+            error.contains(&format!(
+                "a check command changed the checkout's HEAD from a detached HEAD at {short} \
+                 to branch wt/target at {short} (a test is touching the enclosing repository)"
+            )),
+            "{error}"
+        );
+        assert!(error.contains("restored"), "{error}");
+        assert_eq!(git_in(&checkout, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+        assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), commit);
+        assert!(
+            !checkout.join("later.txt").exists(),
+            "no command runs after HEAD moved"
+        );
     }
 
     /// An outcome per data entry, a cut-off block never reads as a clean run,

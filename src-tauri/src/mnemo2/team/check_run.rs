@@ -1924,47 +1924,49 @@ mod tests {
     /// ever all-passed, so the notice never says to merge.
     #[test]
     fn cut_off_and_missing_results_never_say_merge() {
-        let dir = tempfile::tempdir().expect("checkout");
-        let commands: Vec<String> = ["git --version", "git status", "git log"]
-            .iter()
-            .map(|command| command.to_string())
-            .collect();
-        // The text carries the first command's block only; the data carries
-        // the first two commands; the third has no entry at all.
-        let result = ToolResult {
-            success: true,
-            output: "PASS git --version (exit 0, 0.1s)\n\n1 passed, 0 failed".to_string(),
-            data: Some(json!({"checks": [
-                entry("git --version", dir.path()),
-                entry("git status", dir.path()),
-            ]})),
-        };
-        let report = build_report(dir.path(), &commands, &json!({}), &result).expect("a report");
-        assert_eq!(report.outcomes.len(), 2, "{:?}", report.outcomes);
-        assert!(report.outcomes[0].passed);
-        let cut = &report.outcomes[1];
-        assert_eq!(cut.command, "git status");
-        assert_eq!(cut.detail(), "run by Mnemo: exit 0; its output was cut off");
-        assert_eq!(report.missing, vec!["git log".to_string()]);
-        assert!(!report.all_passed(), "a missing command is never a pass");
-        let notice = CheckCtx::notice_text(None, "subject", &report, "NEXT");
-        assert!(
-            notice.contains("NO RESULT git log (the tool returned no entry)"),
-            "{notice}"
-        );
-        // All three entries present and counted: only then does it pass.
-        let complete = RunReport {
-            outcomes: report.outcomes.clone(),
-            missing: Vec::new(),
-            notes: Vec::new(),
-        };
-        assert!(complete.all_passed());
-        let empty = RunReport {
-            outcomes: Vec::new(),
-            missing: Vec::new(),
-            notes: Vec::new(),
-        };
-        assert!(!empty.all_passed(), "an empty list is never a pass");
+        crate::mnemo2::test_budget::within_budget_sync("cut_off_and_missing_results_never_say_merge", move || {
+            let dir = tempfile::tempdir().expect("checkout");
+            let commands: Vec<String> = ["git --version", "git status", "git log"]
+                .iter()
+                .map(|command| command.to_string())
+                .collect();
+            // The text carries the first command's block only; the data carries
+            // the first two commands; the third has no entry at all.
+            let result = ToolResult {
+                success: true,
+                output: "PASS git --version (exit 0, 0.1s)\n\n1 passed, 0 failed".to_string(),
+                data: Some(json!({"checks": [
+                    entry("git --version", dir.path()),
+                    entry("git status", dir.path()),
+                ]})),
+            };
+            let report = build_report(dir.path(), &commands, &json!({}), &result).expect("a report");
+            assert_eq!(report.outcomes.len(), 2, "{:?}", report.outcomes);
+            assert!(report.outcomes[0].passed);
+            let cut = &report.outcomes[1];
+            assert_eq!(cut.command, "git status");
+            assert_eq!(cut.detail(), "run by Mnemo: exit 0; its output was cut off");
+            assert_eq!(report.missing, vec!["git log".to_string()]);
+            assert!(!report.all_passed(), "a missing command is never a pass");
+            let notice = CheckCtx::notice_text(None, "subject", &report, "NEXT");
+            assert!(
+                notice.contains("NO RESULT git log (the tool returned no entry)"),
+                "{notice}"
+            );
+            // All three entries present and counted: only then does it pass.
+            let complete = RunReport {
+                outcomes: report.outcomes.clone(),
+                missing: Vec::new(),
+                notes: Vec::new(),
+            };
+            assert!(complete.all_passed());
+            let empty = RunReport {
+                outcomes: Vec::new(),
+                missing: Vec::new(),
+                notes: Vec::new(),
+            };
+            assert!(!empty.all_passed(), "an empty list is never a pass");
+        });
     }
 
     /// A remote worker's checks run on its node, are recorded at the NODE's tip,
@@ -2094,22 +2096,24 @@ mod tests {
     /// right after the worker header.
     #[test]
     fn the_wait_note_follows_the_header() {
-        let text = "worker_id=w1\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed.".to_string();
-        assert_eq!(
-            with_wait_note(text.clone(), Some("worker_id=w1"), Duration::from_secs(1)),
-            text
-        );
-        assert_eq!(
-            with_wait_note(text, Some("worker_id=w1"), Duration::from_secs(80)),
-            "worker_id=w1\nMnemo waited 1m20s for the machine's check run.\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed."
-        );
-        assert_eq!(
-            with_wait_note("lead text".to_string(), None, Duration::from_secs(5)),
-            "Mnemo waited 5s for the machine's check run.\nlead text"
-        );
-        assert_eq!(check_run_heavy_slots(1), 1);
-        assert_eq!(check_run_heavy_slots(2), 1);
-        assert_eq!(check_run_heavy_slots(4), 3);
+        crate::mnemo2::test_budget::within_budget_sync("the_wait_note_follows_the_header", move || {
+            let text = "worker_id=w1\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed.".to_string();
+            assert_eq!(
+                with_wait_note(text.clone(), Some("worker_id=w1"), Duration::from_secs(1)),
+                text
+            );
+            assert_eq!(
+                with_wait_note(text, Some("worker_id=w1"), Duration::from_secs(80)),
+                "worker_id=w1\nMnemo waited 1m20s for the machine's check run.\nMnemo ran the checks for w1 at abc: 1 passed, 0 failed."
+            );
+            assert_eq!(
+                with_wait_note("lead text".to_string(), None, Duration::from_secs(5)),
+                "Mnemo waited 5s for the machine's check run.\nlead text"
+            );
+            assert_eq!(check_run_heavy_slots(1), 1);
+            assert_eq!(check_run_heavy_slots(2), 1);
+            assert_eq!(check_run_heavy_slots(4), 3);
+        });
     }
 
     /// A remote worker whose node checkout is dirty: the review result carries
@@ -2441,48 +2445,52 @@ mod tests {
     /// match the names, and the rerun must have run exactly those tests.
     #[test]
     fn rerun_names_counts_and_scope_are_checked() {
-        for name in ["a", "_a1", "module::a_test", "a::b::c"] {
-            assert!(is_valid_test_name(name), "{name}");
-        }
-        for name in ["", "1a", "a::", "::a", "a b", "a;b", "a&&b", "a$(x)", "a-b", "a::b c", "a|b", "a\"b"] {
-            assert!(!is_valid_test_name(name), "{name}");
-        }
-        assert!(is_rerunnable_command("cargo test --workspace --no-fail-fast"));
-        assert!(!is_rerunnable_command("cargo test --workspace"));
-        assert!(!is_rerunnable_command("cargo clippy --no-fail-fast"));
+        crate::mnemo2::test_budget::within_budget_sync("rerun_names_counts_and_scope_are_checked", move || {
+            for name in ["a", "_a1", "module::a_test", "a::b::c"] {
+                assert!(is_valid_test_name(name), "{name}");
+            }
+            for name in ["", "1a", "a::", "::a", "a b", "a;b", "a&&b", "a$(x)", "a-b", "a::b c", "a|b", "a\"b"] {
+                assert!(!is_valid_test_name(name), "{name}");
+            }
+            assert!(is_rerunnable_command("cargo test --workspace --no-fail-fast"));
+            assert!(!is_rerunnable_command("cargo test --workspace"));
+            assert!(!is_rerunnable_command("cargo clippy --no-fail-fast"));
 
-        let result = "test result: FAILED. 3 passed; 1 failed; 0 ignored\ntest result: FAILED. 0 passed; 2 failed; 0 ignored";
-        assert_eq!(failed_count_sum(result), Some(3));
-        assert_eq!(failed_count_sum("test a ... FAILED"), None);
+            let result = "test result: FAILED. 3 passed; 1 failed; 0 ignored\ntest result: FAILED. 0 passed; 2 failed; 0 ignored";
+            assert_eq!(failed_count_sum(result), Some(3));
+            assert_eq!(failed_count_sum("test a ... FAILED"), None);
 
-        let names = vec!["a".to_string(), "b::c".to_string()];
-        let good = json!({"ok": ["a", "b::c"], "passed": 2, "failed": 0});
-        assert!(rerun_ran_exactly(Some(&good), &names));
-        for bad in [
-            json!({"ok": ["a", "b::c"], "passed": 3, "failed": 0}),
-            json!({"ok": ["a"], "passed": 2, "failed": 0}),
-            json!({"ok": ["a", "x"], "passed": 2, "failed": 0}),
-            json!({"ok": ["a", "b::c"], "passed": 2, "failed": 1}),
-        ] {
-            assert!(!rerun_ran_exactly(Some(&bad), &names), "{bad}");
-        }
-        assert!(!rerun_ran_exactly(None, &names));
+            let names = vec!["a".to_string(), "b::c".to_string()];
+            let good = json!({"ok": ["a", "b::c"], "passed": 2, "failed": 0});
+            assert!(rerun_ran_exactly(Some(&good), &names));
+            for bad in [
+                json!({"ok": ["a", "b::c"], "passed": 3, "failed": 0}),
+                json!({"ok": ["a"], "passed": 2, "failed": 0}),
+                json!({"ok": ["a", "x"], "passed": 2, "failed": 0}),
+                json!({"ok": ["a", "b::c"], "passed": 2, "failed": 1}),
+            ] {
+                assert!(!rerun_ran_exactly(Some(&bad), &names), "{bad}");
+            }
+            assert!(!rerun_ran_exactly(None, &names));
+        });
     }
 
     /// The failing names come from the `test ... FAILED` lines and the
     /// `failures:` list, each once; only a `cargo test` command is rerun.
     #[test]
     fn failing_names_are_parsed_and_only_cargo_test_is_rerun() {
-        let text = "test a::one ... FAILED\ntest two ... ok\nfailures:\n    a::one\n    b::two\n\ntest result: FAILED. 1 passed";
-        assert_eq!(failing_test_names(text), vec!["a::one", "b::two"]);
-        assert!(is_cargo_test("cargo test --lib"));
-        assert!(is_cargo_test("cargo test"));
-        assert!(!is_cargo_test("cargo testing"));
-        assert!(!is_cargo_test("cargo clippy"));
-        assert!(is_build_or_harness_error("error[E0308]: mismatched types"));
-        assert!(!is_build_or_harness_error(
-            "error: test failed, to rerun pass `--lib`"
-        ));
+        crate::mnemo2::test_budget::within_budget_sync("failing_names_are_parsed_and_only_cargo_test_is_rerun", move || {
+            let text = "test a::one ... FAILED\ntest two ... ok\nfailures:\n    a::one\n    b::two\n\ntest result: FAILED. 1 passed";
+            assert_eq!(failing_test_names(text), vec!["a::one", "b::two"]);
+            assert!(is_cargo_test("cargo test --lib"));
+            assert!(is_cargo_test("cargo test"));
+            assert!(!is_cargo_test("cargo testing"));
+            assert!(!is_cargo_test("cargo clippy"));
+            assert!(is_build_or_harness_error("error[E0308]: mismatched types"));
+            assert!(!is_build_or_harness_error(
+                "error: test failed, to rerun pass `--lib`"
+            ));
+        });
     }
 
     /// A lead project under `target/` on branch `wt/mnemo`, its checks set to

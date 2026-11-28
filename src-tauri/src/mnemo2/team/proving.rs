@@ -1720,39 +1720,41 @@ mod tests {
     /// Busy check proves the pool object really points at the temp dir's slot.
     #[test]
     fn real_proofs_takes_its_slots_from_its_config_dir() {
-        let dir = tempfile::tempdir().expect("temp config dir");
-        std::fs::write(
-            dir.path().join("config.toml"),
-            "[general.machine]\nheavy_commands = 1\n",
-        )
-        .expect("temp config.toml");
-        let proofs = RealProofs::new(dir.path().to_path_buf());
-        let slots = proofs.heavy_slots().expect("the temp config loads");
-        assert_eq!(
-            slots.dir(),
-            mnemo::machine_slots::default_dir(dir.path()),
-            "the proof's slot pool must be the RUNTIME config dir, not a re-resolved \
+        crate::mnemo2::test_budget::within_budget_sync("real_proofs_takes_its_slots_from_its_config_dir", move || {
+            let dir = tempfile::tempdir().expect("temp config dir");
+            std::fs::write(
+                dir.path().join("config.toml"),
+                "[general.machine]\nheavy_commands = 1\n",
+            )
+            .expect("temp config.toml");
+            let proofs = RealProofs::new(dir.path().to_path_buf());
+            let slots = proofs.heavy_slots().expect("the temp config loads");
+            assert_eq!(
+                slots.dir(),
+                mnemo::machine_slots::default_dir(dir.path()),
+                "the proof's slot pool must be the RUNTIME config dir, not a re-resolved \
              ~/.mnemo (finding proofConfigDir)"
-        );
-        assert_eq!(
-            slots.slots(),
-            1,
-            "the limit comes from THAT dir's config.toml"
-        );
-        // Hold the temp dir's only slot: the runner's own HeavySlots must see it
-        // as taken. A re-resolved home pool would report a free slot here.
-        let held = slots
-            .try_take()
-            .guard()
-            .expect("the temp dir's only slot is free");
-        assert!(
-            matches!(
-                proofs.heavy_slots().expect("slots").try_take(),
-                mnemo::machine_slots::SlotAttempt::Busy
-            ),
-            "the runner's slots are the temp dir's slots"
-        );
-        drop(held);
+            );
+            assert_eq!(
+                slots.slots(),
+                1,
+                "the limit comes from THAT dir's config.toml"
+            );
+            // Hold the temp dir's only slot: the runner's own HeavySlots must see it
+            // as taken. A re-resolved home pool would report a free slot here.
+            let held = slots
+                .try_take()
+                .guard()
+                .expect("the temp dir's only slot is free");
+            assert!(
+                matches!(
+                    proofs.heavy_slots().expect("slots").try_take(),
+                    mnemo::machine_slots::SlotAttempt::Busy
+                ),
+                "the runner's slots are the temp dir's slots"
+            );
+            drop(held);
+        });
     }
 
     /// A fresh scratch folder inside the build tree's `target/` — never

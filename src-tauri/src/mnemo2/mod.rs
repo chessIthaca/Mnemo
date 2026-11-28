@@ -205,6 +205,10 @@ mod git_fake;
 #[cfg(test)]
 mod test_git;
 
+/// The 10-second real-time budget for team and runtime tests.
+#[cfg(test)]
+pub(crate) mod test_budget;
+
 /// A liveness command used by the frontend to distinguish the Mnemo2 host
 /// from any other Tauri WebView, which also exposes `__TAURI_INTERNALS__`.
 #[tauri::command]

@@ -2385,131 +2385,137 @@ mod tests {
 
     #[test]
     fn usage_sums_split_by_kind_and_dedupe_by_message_id() {
-        let dir = fixture_dir();
-        let path = dir.path().join("agent-a1.jsonl");
-        let usage = "{\"input_tokens\":2,\"output_tokens\":124,\"cache_read_input_tokens\":39675,\"cache_creation_input_tokens\":17402}";
-        // One message written as two content-block lines with the same id and
-        // usage, as Claude Code writes them, then a tool result.
-        let mut text = String::new();
-        text.push_str(&assistant_line(
-            "msg_1",
-            "claude-opus-5-5",
-            "2026-11-27T09:43:06.362Z",
-            "{\"type\":\"text\",\"text\":\"looking\"}",
-            usage,
-        ));
-        text.push_str(&assistant_line(
-            "msg_1",
-            "claude-opus-5-5",
-            "2026-11-27T09:43:06.900Z",
-            "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}",
-            usage,
-        ));
-        text.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n");
-        std::fs::write(&path, &text).expect("write");
-        let mut observed = Observed::starting("a1", 0, None);
-        read_all(&mut observed, &path);
-        let once = TokenSums {
-            input_tokens: 2,
-            output_tokens: 124,
-            cache_read_tokens: 39_675,
-            cache_write_tokens: 17_402,
-            cache_write_1h_tokens: 0,
-        };
-        assert_eq!(observed.usage, once, "the repeated message counts once");
-        assert_eq!(observed.tokens, once.total());
-        assert_eq!(observed.tool_calls, 1);
-        assert_eq!(observed.usage_by_model.len(), 1);
-        assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
+        crate::mnemo2::test_budget::within_budget_sync("usage_sums_split_by_kind_and_dedupe_by_message_id", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a1.jsonl");
+            let usage = "{\"input_tokens\":2,\"output_tokens\":124,\"cache_read_input_tokens\":39675,\"cache_creation_input_tokens\":17402}";
+            // One message written as two content-block lines with the same id and
+            // usage, as Claude Code writes them, then a tool result.
+            let mut text = String::new();
+            text.push_str(&assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:43:06.362Z",
+                "{\"type\":\"text\",\"text\":\"looking\"}",
+                usage,
+            ));
+            text.push_str(&assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:43:06.900Z",
+                "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}",
+                usage,
+            ));
+            text.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n");
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a1", 0, None);
+            read_all(&mut observed, &path);
+            let once = TokenSums {
+                input_tokens: 2,
+                output_tokens: 124,
+                cache_read_tokens: 39_675,
+                cache_write_tokens: 17_402,
+                cache_write_1h_tokens: 0,
+            };
+            assert_eq!(observed.usage, once, "the repeated message counts once");
+            assert_eq!(observed.tokens, once.total());
+            assert_eq!(observed.tool_calls, 1);
+            assert_eq!(observed.usage_by_model.len(), 1);
+            assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
 
-        // A second message on another model, appended: read incrementally, the
-        // first one is not counted again.
-        text.push_str(&assistant_line(
-            "msg_2",
-            "claude-sonnet-5-5",
-            "2026-11-27T09:43:08.000Z",
-            "{\"type\":\"text\",\"text\":\"done\"}",
-            "{\"input_tokens\":1,\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}",
-        ));
-        std::fs::write(&path, &text).expect("append");
-        read_all(&mut observed, &path);
-        read_all(&mut observed, &path);
-        assert_eq!(observed.usage.input_tokens, 3);
-        assert_eq!(observed.usage.output_tokens, 126);
-        assert_eq!(observed.usage.cache_read_tokens, 39_678);
-        assert_eq!(observed.usage.cache_write_tokens, 17_406);
-        assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
-        assert_eq!(observed.usage_by_model["claude-sonnet-5-5"].all.total(), 10);
+            // A second message on another model, appended: read incrementally, the
+            // first one is not counted again.
+            text.push_str(&assistant_line(
+                "msg_2",
+                "claude-sonnet-5-5",
+                "2026-11-27T09:43:08.000Z",
+                "{\"type\":\"text\",\"text\":\"done\"}",
+                "{\"input_tokens\":1,\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}",
+            ));
+            std::fs::write(&path, &text).expect("append");
+            read_all(&mut observed, &path);
+            read_all(&mut observed, &path);
+            assert_eq!(observed.usage.input_tokens, 3);
+            assert_eq!(observed.usage.output_tokens, 126);
+            assert_eq!(observed.usage.cache_read_tokens, 39_678);
+            assert_eq!(observed.usage.cache_write_tokens, 17_406);
+            assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
+            assert_eq!(observed.usage_by_model["claude-sonnet-5-5"].all.total(), 10);
 
-        // A fresh reading of the same file (a restart) arrives at the same sums.
-        let mut again = Observed::starting("a1", 0, None);
-        read_all(&mut again, &path);
-        assert_eq!(again.usage, observed.usage);
-        assert_eq!(again.usage_by_model, observed.usage_by_model);
+            // A fresh reading of the same file (a restart) arrives at the same sums.
+            let mut again = Observed::starting("a1", 0, None);
+            read_all(&mut again, &path);
+            assert_eq!(again.usage, observed.usage);
+            assert_eq!(again.usage_by_model, observed.usage_by_model);
+        });
     }
 
     #[test]
     fn usage_sums_keep_the_one_hour_cache_writes_apart() {
-        let dir = fixture_dir();
-        let path = dir.path().join("agent-a3.jsonl");
-        let text = assistant_line(
-            "msg_1",
-            "claude-opus-5-5",
-            "2026-11-27T09:43:06.362Z",
-            "{\"type\":\"text\",\"text\":\"ok\"}",
-            "{\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}",
-        );
-        std::fs::write(&path, &text).expect("write");
-        let mut observed = Observed::starting("a3", 0, None);
-        read_all(&mut observed, &path);
-        assert_eq!(observed.usage.cache_write_tokens, 4_000);
-        assert_eq!(observed.usage.cache_write_1h_tokens, 1_000);
-        // 1 x 4 + 1 x 20 + 3000 x 5 (5-minute) + 1000 x 8 (1-hour).
-        let cost = agent_cost(&observed.usage_by_model, &[]);
-        assert_eq!(cost.micros, Some(23_024));
+        crate::mnemo2::test_budget::within_budget_sync("usage_sums_keep_the_one_hour_cache_writes_apart", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a3.jsonl");
+            let text = assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:43:06.362Z",
+                "{\"type\":\"text\",\"text\":\"ok\"}",
+                "{\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}",
+            );
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a3", 0, None);
+            read_all(&mut observed, &path);
+            assert_eq!(observed.usage.cache_write_tokens, 4_000);
+            assert_eq!(observed.usage.cache_write_1h_tokens, 1_000);
+            // 1 x 4 + 1 x 20 + 3000 x 5 (5-minute) + 1000 x 8 (1-hour).
+            let cost = agent_cost(&observed.usage_by_model, &[]);
+            assert_eq!(cost.micros, Some(23_024));
+        });
     }
 
     #[test]
     fn agent_started_ms_is_the_first_line_of_the_current_run() {
-        let dir = fixture_dir();
-        let path = dir.path().join("agent-a2.jsonl");
-        let usage = "{\"input_tokens\":1,\"output_tokens\":1}";
-        let mut text = String::from(
-            "{\"type\":\"user\",\"timestamp\":\"2026-11-27T09:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"do the step\"}}\n",
-        );
-        text.push_str(&assistant_line(
-            "msg_1",
-            "claude-opus-5-5",
-            "2026-11-27T09:00:05.000Z",
-            "{\"type\":\"text\",\"text\":\"done\"}",
-            usage,
-        ));
-        std::fs::write(&path, &text).expect("write");
-        let mut observed = Observed::starting("a2", 0, None);
-        read_all(&mut observed, &path);
-        assert_eq!(observed.started_ms, Some(epoch("2026-11-27T09:00:00.000Z")));
+        crate::mnemo2::test_budget::within_budget_sync("agent_started_ms_is_the_first_line_of_the_current_run", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a2.jsonl");
+            let usage = "{\"input_tokens\":1,\"output_tokens\":1}";
+            let mut text = String::from(
+                "{\"type\":\"user\",\"timestamp\":\"2026-11-27T09:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"do the step\"}}\n",
+            );
+            text.push_str(&assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:00:05.000Z",
+                "{\"type\":\"text\",\"text\":\"done\"}",
+                usage,
+            ));
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a2", 0, None);
+            read_all(&mut observed, &path);
+            assert_eq!(observed.started_ms, Some(epoch("2026-11-27T09:00:00.000Z")));
 
-        // A continuation: the run floor is the transcript's length then, and
-        // the run starts with the first line written past it.
-        let floor = text.len() as u64;
-        text.push_str("{\"type\":\"user\",\"timestamp\":\"2026-11-27T10:30:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"continue\"}}\n");
-        text.push_str(&assistant_line(
-            "msg_2",
-            "claude-opus-5-5",
-            "2026-11-27T10:30:09.000Z",
-            "{\"type\":\"text\",\"text\":\"more\"}",
-            usage,
-        ));
-        std::fs::write(&path, &text).expect("append");
-        let second_run = Some(epoch("2026-11-27T10:30:00.000Z"));
-        // After a restart: a fresh reading seeded with the record's floor.
-        let mut restarted = Observed::starting("a2", 0, Some(floor));
-        read_all(&mut restarted, &path);
-        assert_eq!(restarted.started_ms, second_run);
-        // The live reading, as `note_run_start` moves it to the new run.
-        observed.run_floor = Some(floor);
-        observed.started_ms = None;
-        read_all(&mut observed, &path);
-        assert_eq!(observed.started_ms, second_run);
+            // A continuation: the run floor is the transcript's length then, and
+            // the run starts with the first line written past it.
+            let floor = text.len() as u64;
+            text.push_str("{\"type\":\"user\",\"timestamp\":\"2026-11-27T10:30:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"continue\"}}\n");
+            text.push_str(&assistant_line(
+                "msg_2",
+                "claude-opus-5-5",
+                "2026-11-27T10:30:09.000Z",
+                "{\"type\":\"text\",\"text\":\"more\"}",
+                usage,
+            ));
+            std::fs::write(&path, &text).expect("append");
+            let second_run = Some(epoch("2026-11-27T10:30:00.000Z"));
+            // After a restart: a fresh reading seeded with the record's floor.
+            let mut restarted = Observed::starting("a2", 0, Some(floor));
+            read_all(&mut restarted, &path);
+            assert_eq!(restarted.started_ms, second_run);
+            // The live reading, as `note_run_start` moves it to the new run.
+            observed.run_floor = Some(floor);
+            observed.started_ms = None;
+            read_all(&mut observed, &path);
+            assert_eq!(observed.started_ms, second_run);
+        });
     }
 }

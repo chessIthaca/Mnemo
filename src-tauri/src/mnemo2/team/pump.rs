@@ -1610,6 +1610,14 @@ pub(super) async fn pump_worker(
                                 | WorkerStatus::Stopped
                                 | WorkerStatus::Failed
                                 | WorkerStatus::Merged
+                                // The lead's states after the turn ended: a
+                                // park that lands after a review or merge
+                                // started (the fake git makes that fast enough
+                                // to race) must not demote the worker.
+                                | WorkerStatus::InReview
+                                | WorkerStatus::Merging
+                                | WorkerStatus::Conflict
+                                | WorkerStatus::Cancelled
                         ) {
                             worker.status = WorkerStatus::NeedsYou;
                         }
@@ -2213,72 +2221,76 @@ mod tests {
     /// a subfolder or another folder never is.
     #[test]
     fn counted_checks_at_remote_matches_node_path() {
-        let commands = vec!["cargo test --workspace".to_string()];
-        let checkout = CheckoutRoot::Remote(r"C:\Users\mnemo\checkouts\0123456789ab-1");
-        for cwd in [
-            r"C:\Users\mnemo\checkouts\0123456789ab-1",
-            r"\\?\C:\Users\mnemo\checkouts\0123456789ab-1",
-            "C:/Users/mnemo/checkouts/0123456789ab-1",
-            "c:/users/MNEMO/checkouts/0123456789ab-1/",
-            "",
-            ".",
-        ] {
-            assert_eq!(
-                counted_checks_at(
-                    "run_checks",
-                    &serde_json::json!({}),
-                    &result(cwd),
-                    &checkout,
-                    &commands
-                ),
-                vec![("cargo test --workspace".to_string(), "tree".to_string())],
-                "{cwd:?}"
-            );
-        }
-        for cwd in [r"D:\elsewhere", "src", "./sub"] {
-            assert!(
-                counted_checks_at(
-                    "run_checks",
-                    &serde_json::json!({}),
-                    &result(cwd),
-                    &checkout,
-                    &commands
-                )
-                .is_empty(),
-                "{cwd:?}"
-            );
-        }
+        crate::mnemo2::test_budget::within_budget_sync("counted_checks_at_remote_matches_node_path", move || {
+            let commands = vec!["cargo test --workspace".to_string()];
+            let checkout = CheckoutRoot::Remote(r"C:\Users\mnemo\checkouts\0123456789ab-1");
+            for cwd in [
+                r"C:\Users\mnemo\checkouts\0123456789ab-1",
+                r"\\?\C:\Users\mnemo\checkouts\0123456789ab-1",
+                "C:/Users/mnemo/checkouts/0123456789ab-1",
+                "c:/users/MNEMO/checkouts/0123456789ab-1/",
+                "",
+                ".",
+            ] {
+                assert_eq!(
+                    counted_checks_at(
+                        "run_checks",
+                        &serde_json::json!({}),
+                        &result(cwd),
+                        &checkout,
+                        &commands
+                    ),
+                    vec![("cargo test --workspace".to_string(), "tree".to_string())],
+                    "{cwd:?}"
+                );
+            }
+            for cwd in [r"D:\elsewhere", "src", "./sub"] {
+                assert!(
+                    counted_checks_at(
+                        "run_checks",
+                        &serde_json::json!({}),
+                        &result(cwd),
+                        &checkout,
+                        &commands
+                    )
+                    .is_empty(),
+                    "{cwd:?}"
+                );
+            }
+        });
     }
 
     /// The local wrapper still counts exactly the checkout it always did: the
     /// root counts, a subfolder does not.
     #[test]
     fn counted_checks_local_wrapper_unchanged() {
-        let dir = tempfile::tempdir().expect("checkout");
-        let checkout = dir.path();
-        let commands = vec!["cargo test --workspace".to_string()];
-        assert_eq!(
-            counted_checks(
-                "run_checks",
-                &serde_json::json!({}),
-                &result(&checkout.display().to_string()),
-                checkout,
-                &commands
-            ),
-            vec![("cargo test --workspace".to_string(), "tree".to_string())]
-        );
-        let sub = checkout.join("src");
-        std::fs::create_dir_all(&sub).expect("subfolder");
-        assert!(
-            counted_checks(
-                "run_checks",
-                &serde_json::json!({}),
-                &result(&sub.display().to_string()),
-                checkout,
-                &commands
-            )
-            .is_empty(),
-            "a subfolder is not the checkout"
-        );
+        crate::mnemo2::test_budget::within_budget_sync("counted_checks_local_wrapper_unchanged", move || {
+            let dir = tempfile::tempdir().expect("checkout");
+            let checkout = dir.path();
+            let commands = vec!["cargo test --workspace".to_string()];
+            assert_eq!(
+                counted_checks(
+                    "run_checks",
+                    &serde_json::json!({}),
+                    &result(&checkout.display().to_string()),
+                    checkout,
+                    &commands
+                ),
+                vec![("cargo test --workspace".to_string(), "tree".to_string())]
+            );
+            let sub = checkout.join("src");
+            std::fs::create_dir_all(&sub).expect("subfolder");
+            assert!(
+                counted_checks(
+                    "run_checks",
+                    &serde_json::json!({}),
+                    &result(&sub.display().to_string()),
+                    checkout,
+                    &commands
+                )
+                .is_empty(),
+                "a subfolder is not the checkout"
+            );
+        });
     }
 }

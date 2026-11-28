@@ -342,75 +342,81 @@ mod tests {
 
     #[test]
     fn append_new_writes_once_per_finding() {
-        let root = tempfile::tempdir().expect("workspace");
-        let worker = test_worker_record("worker01");
-        append_new(root.path(), &worker, &[finding("F-1", Some("vacuous-test"))])
-            .expect("first write");
-        append_new(root.path(), &worker, &[finding("F-1", Some("vacuous-test"))])
-            .expect("same review again");
-        assert_eq!(read_rows(root.path()).len(), 1, "the same review writes once");
-        append_new(
-            root.path(),
-            &worker,
-            &[finding("F-1", Some("missing-error-path"))],
-        )
-        .expect("changed category");
-        let rows = read_rows(root.path());
-        assert_eq!(rows.len(), 2, "a changed category is a new row");
-        assert_eq!(rows[1].category.as_deref(), Some("missing-error-path"));
-        assert_eq!(rows[1].enforce.as_deref(), Some("test"));
-        assert_eq!(rows[1].worker_id, "worker01");
+        crate::mnemo2::test_budget::within_budget_sync("append_new_writes_once_per_finding", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            let worker = test_worker_record("worker01");
+            append_new(root.path(), &worker, &[finding("F-1", Some("vacuous-test"))])
+                .expect("first write");
+            append_new(root.path(), &worker, &[finding("F-1", Some("vacuous-test"))])
+                .expect("same review again");
+            assert_eq!(read_rows(root.path()).len(), 1, "the same review writes once");
+            append_new(
+                root.path(),
+                &worker,
+                &[finding("F-1", Some("missing-error-path"))],
+            )
+            .expect("changed category");
+            let rows = read_rows(root.path());
+            assert_eq!(rows.len(), 2, "a changed category is a new row");
+            assert_eq!(rows[1].category.as_deref(), Some("missing-error-path"));
+            assert_eq!(rows[1].enforce.as_deref(), Some("test"));
+            assert_eq!(rows[1].worker_id, "worker01");
+        });
     }
 
     #[test]
     fn category_counts_count_distinct_workers() {
-        let worker = test_worker_record("worker01");
-        let row = |finding_id: &str, category: &str| FindingRow {
-            ts: 1,
-            worker_id: worker.id.clone(),
-            plan_id: None,
-            step: None,
-            finding_id: finding_id.to_string(),
-            severity: "low".to_string(),
-            title: "t".to_string(),
-            file: "src/lib.rs".to_string(),
-            category: Some(category.to_string()),
-            enforce: None,
-            model: None,
-            tier: None,
-        };
-        let mut teammate = row("F-2", "vacuous-test");
-        teammate.worker_id = "worker02".to_string();
-        let mut other = row("F-3", "docs-out-of-sync");
-        other.worker_id = "worker01".to_string();
-        let rows = vec![
-            row("F-1", "vacuous-test"),
-            teammate,
-            other,
-        ];
-        assert_eq!(
-            category_counts(&rows),
-            vec![
-                ("vacuous-test".to_string(), 2),
-                ("docs-out-of-sync".to_string(), 1),
-            ]
-        );
+        crate::mnemo2::test_budget::within_budget_sync("category_counts_count_distinct_workers", move || {
+            let worker = test_worker_record("worker01");
+            let row = |finding_id: &str, category: &str| FindingRow {
+                ts: 1,
+                worker_id: worker.id.clone(),
+                plan_id: None,
+                step: None,
+                finding_id: finding_id.to_string(),
+                severity: "low".to_string(),
+                title: "t".to_string(),
+                file: "src/lib.rs".to_string(),
+                category: Some(category.to_string()),
+                enforce: None,
+                model: None,
+                tier: None,
+            };
+            let mut teammate = row("F-2", "vacuous-test");
+            teammate.worker_id = "worker02".to_string();
+            let mut other = row("F-3", "docs-out-of-sync");
+            other.worker_id = "worker01".to_string();
+            let rows = vec![
+                row("F-1", "vacuous-test"),
+                teammate,
+                other,
+            ];
+            assert_eq!(
+                category_counts(&rows),
+                vec![
+                    ("vacuous-test".to_string(), 2),
+                    ("docs-out-of-sync".to_string(), 1),
+                ]
+            );
+        });
     }
 
     #[test]
     fn read_rows_skips_malformed_lines() {
-        let root = tempfile::tempdir().expect("workspace");
-        std::fs::create_dir_all(ledger_path(root.path()).parent().expect("parent"))
-            .expect("reviews dir");
-        std::fs::write(
-            ledger_path(root.path()),
-            "not json\n{\"worker_id\":\"w1\",\"finding_id\":\"F-1\",\"severity\":\"low\",\"title\":\"t\",\"file\":\"f\",\"ts\":3}\n",
-        )
-        .expect("ledger file");
-        let rows = read_rows(root.path());
-        assert_eq!(rows.len(), 1, "the malformed line is skipped");
-        assert_eq!(rows[0].finding_id, "F-1");
-        assert_eq!(rows[0].category, None);
+        crate::mnemo2::test_budget::within_budget_sync("read_rows_skips_malformed_lines", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::create_dir_all(ledger_path(root.path()).parent().expect("parent"))
+                .expect("reviews dir");
+            std::fs::write(
+                ledger_path(root.path()),
+                "not json\n{\"worker_id\":\"w1\",\"finding_id\":\"F-1\",\"severity\":\"low\",\"title\":\"t\",\"file\":\"f\",\"ts\":3}\n",
+            )
+            .expect("ledger file");
+            let rows = read_rows(root.path());
+            assert_eq!(rows.len(), 1, "the malformed line is skipped");
+            assert_eq!(rows[0].finding_id, "F-1");
+            assert_eq!(rows[0].category, None);
+        });
     }
 
     /// One review as the runtime records it: the ledger rows, then the
@@ -432,83 +438,87 @@ mod tests {
 
     #[test]
     fn third_worker_with_category_adds_one_backlog_item() {
-        let root = tempfile::tempdir().expect("workspace");
-        for worker in ["worker01", "worker02"] {
-            record_review(root.path(), worker, "vacuous-test", "test");
-        }
-        assert!(
-            backlog_items(root.path()).is_empty(),
-            "two workers are a coincidence, not a pattern"
-        );
-        let findings = record_review(root.path(), "worker03", "vacuous-test", "test");
-        let items = backlog_items(root.path());
-        assert_eq!(items.len(), 1, "the third worker proposes the guard once");
-        let text = &items[0].text;
-        assert!(
-            text.starts_with("Stop 'vacuous-test' mistakes for good (seen in 3 reviews)"),
-            "{text}"
-        );
-        assert!(
-            text.ends_with(&proposal_marker("vacuous-test")),
-            "the item ends with the category marker: {text}"
-        );
-        assert!(
-            text.contains(
-                "- worker03: the unchecked path (src/lib.rs)\n\
+        crate::mnemo2::test_budget::within_budget_sync("third_worker_with_category_adds_one_backlog_item", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            for worker in ["worker01", "worker02"] {
+                record_review(root.path(), worker, "vacuous-test", "test");
+            }
+            assert!(
+                backlog_items(root.path()).is_empty(),
+                "two workers are a coincidence, not a pattern"
+            );
+            let findings = record_review(root.path(), "worker03", "vacuous-test", "test");
+            let items = backlog_items(root.path());
+            assert_eq!(items.len(), 1, "the third worker proposes the guard once");
+            let text = &items[0].text;
+            assert!(
+                text.starts_with("Stop 'vacuous-test' mistakes for good (seen in 3 reviews)"),
+                "{text}"
+            );
+            assert!(
+                text.ends_with(&proposal_marker("vacuous-test")),
+                "the item ends with the category marker: {text}"
+            );
+            assert!(
+                text.contains(
+                    "- worker03: the unchecked path (src/lib.rs)\n\
                  - worker02: the unchecked path (src/lib.rs)\n\
                  - worker01: the unchecked path (src/lib.rs)"
-            ),
-            "one line per worker, newest first: {text}"
-        );
-        assert!(
-            text.contains(
-                "Suggested enforcement: a test or check that catches it. Plan this to add \
+                ),
+                "one line per worker, newest first: {text}"
+            );
+            assert!(
+                text.contains(
+                    "Suggested enforcement: a test or check that catches it. Plan this to add \
                  the guard, then cite it in the finding's category so later reviews can check it."
-            ),
-            "{text}"
-        );
-        assert_eq!(
-            recurrence_lines(root.path(), &findings),
-            vec![
-                "Finding category 'vacuous-test' has now come up in 3 reviews; \
+                ),
+                "{text}"
+            );
+            assert_eq!(
+                recurrence_lines(root.path(), &findings),
+                vec![
+                    "Finding category 'vacuous-test' has now come up in 3 reviews; \
                  a backlog item proposes enforcing it."
-                    .to_string()
-            ]
-        );
-        let findings = record_review(root.path(), "worker04", "vacuous-test", "test");
-        assert_eq!(
-            backlog_items(root.path()).len(),
-            1,
-            "a fourth worker does not add a second item"
-        );
-        assert_eq!(
-            recurrence_lines(root.path(), &findings),
-            vec![
-                "Finding category 'vacuous-test' has now come up in 4 reviews; \
+                        .to_string()
+                ]
+            );
+            let findings = record_review(root.path(), "worker04", "vacuous-test", "test");
+            assert_eq!(
+                backlog_items(root.path()).len(),
+                1,
+                "a fourth worker does not add a second item"
+            );
+            assert_eq!(
+                recurrence_lines(root.path(), &findings),
+                vec![
+                    "Finding category 'vacuous-test' has now come up in 4 reviews; \
                  a backlog item proposes enforcing it."
-                    .to_string()
-            ]
-        );
+                        .to_string()
+                ]
+            );
+        });
     }
 
     #[test]
     fn review_category_does_not_propose() {
-        let root = tempfile::tempdir().expect("workspace");
-        let mut findings = Vec::new();
-        for worker in ["worker01", "worker02", "worker03"] {
-            findings = record_review(root.path(), worker, "taste-call", "review");
-        }
-        assert!(
-            backlog_items(root.path()).is_empty(),
-            "only a person can judge this one, so nothing is proposed"
-        );
-        assert_eq!(
-            recurrence_lines(root.path(), &findings),
-            vec![
-                "Finding category 'taste-call' has come up in 3 reviews; \
+        crate::mnemo2::test_budget::within_budget_sync("review_category_does_not_propose", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            let mut findings = Vec::new();
+            for worker in ["worker01", "worker02", "worker03"] {
+                findings = record_review(root.path(), worker, "taste-call", "review");
+            }
+            assert!(
+                backlog_items(root.path()).is_empty(),
+                "only a person can judge this one, so nothing is proposed"
+            );
+            assert_eq!(
+                recurrence_lines(root.path(), &findings),
+                vec![
+                    "Finding category 'taste-call' has come up in 3 reviews; \
                  consider enforcing it (enforce: review)."
-                    .to_string()
-            ]
-        );
+                        .to_string()
+                ]
+            );
+        });
     }
 }

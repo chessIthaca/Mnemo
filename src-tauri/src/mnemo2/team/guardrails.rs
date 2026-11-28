@@ -330,32 +330,36 @@ mod tests {
     /// screenshot the worker takes is actually looked at.
     #[test]
     fn executor_prompt_asks_for_a_visual_check_with_the_image_tools() {
-        let identity = executor_prompt().identity;
-        assert!(
-            identity.contains("when the image tools are available (load_tools image)"),
-            "executor prompt must gate the visual check on the image group: {identity}"
-        );
-        assert!(
-            identity.contains("image_analysis") && identity.contains("image_ui_diff"),
-            "executor prompt must name image_analysis and image_ui_diff: {identity}"
-        );
+        crate::mnemo2::test_budget::within_budget_sync("executor_prompt_asks_for_a_visual_check_with_the_image_tools", move || {
+            let identity = executor_prompt().identity;
+            assert!(
+                identity.contains("when the image tools are available (load_tools image)"),
+                "executor prompt must gate the visual check on the image group: {identity}"
+            );
+            assert!(
+                identity.contains("image_analysis") && identity.contains("image_ui_diff"),
+                "executor prompt must name image_analysis and image_ui_diff: {identity}"
+            );
+        });
     }
 
     /// The audit worker looks at the screenshots itself instead of trusting a
     /// worker's description of them.
     #[test]
     fn audit_prompt_looks_at_screenshots_with_the_image_tools() {
-        let identity = audit_prompt().identity;
-        assert!(
-            identity.contains(
-                "When the change is visual and the image tools are available, look at the \
+        crate::mnemo2::test_budget::within_budget_sync("audit_prompt_looks_at_screenshots_with_the_image_tools", move || {
+            let identity = audit_prompt().identity;
+            assert!(
+                identity.contains(
+                    "When the change is visual and the image tools are available, look at the \
                  screenshots"
-            ),
-            "audit prompt must ask for a look at the screenshots: {identity}"
-        );
-        assert!(
-            identity.contains("image_analysis"),
-            "audit prompt must name image_analysis: {identity}"
-        );
+                ),
+                "audit prompt must ask for a look at the screenshots: {identity}"
+            );
+            assert!(
+                identity.contains("image_analysis"),
+                "audit prompt must name image_analysis: {identity}"
+            );
+        });
     }
 }

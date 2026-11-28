@@ -1445,6 +1445,27 @@ impl FakeState {
     }
 }
 
+/// `git worktree list --porcelain -z` for `entries`: NUL-ended attribute
+/// lines, an empty one ending each record.
+fn porcelain_worktrees(entries: &[WorktreeEntry]) -> Vec<u8> {
+    let mut out = String::new();
+    for entry in entries {
+        out.push_str(&format!("worktree {}\0", entry.path.display()));
+        if let Some(head) = &entry.head {
+            out.push_str(&format!("HEAD {head}\0"));
+        }
+        match &entry.branch {
+            Some(branch) => out.push_str(&format!("branch refs/heads/{branch}\0")),
+            None => out.push_str("detached\0"),
+        }
+        if entry.prunable {
+            out.push_str("prunable\0");
+        }
+        out.push('\0');
+    }
+    out.into_bytes()
+}
+
 /// The tripwire `.git` file: points at a path that never exists, so a real
 /// `git` started in a fake checkout fails instead of walking up.
 fn write_tripwire(checkout: &Path, main: &Path) -> GitResult<()> {
@@ -1816,7 +1837,20 @@ impl Git for FakeGit {
     }
 
     async fn run(&self, root: &Path, args: &[&str]) -> GitResult<Output> {
-        self.call("run", root, |state| state.run(args))
+        self.call("run", root, |state| {
+            // A stub wins; `worktree list --porcelain -z` is otherwise answered
+            // from the fake's own registry (the deletion preview reads it raw).
+            match state.run(args) {
+                Err(_) if args == ["worktree", "list", "--porcelain", "-z"] => {
+                    Ok(Output {
+                        status: ExitStatus::default(),
+                        stdout: porcelain_worktrees(&state.worktrees(root)?),
+                        stderr: Vec::new(),
+                    })
+                }
+                answered => answered,
+            }
+        })
     }
 }
 

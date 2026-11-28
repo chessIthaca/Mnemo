@@ -830,6 +830,7 @@ fn worktrees<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
             "worktrees",
             must("worktrees", git.worktrees(root).await),
         );
+        porcelain(&mut o, "worktree list --porcelain -z", git, root, &base).await;
         list(
             &mut o,
             "worktrees from linked",
@@ -874,6 +875,7 @@ fn worktrees<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
             "after deleting the wt-a folder",
             must("worktrees", git.worktrees(root).await),
         );
+        porcelain(&mut o, "porcelain after deleting wt-a", git, root, &base).await;
         let pruned = git.worktree_prune(root).await;
         o.kind("worktree prune", pruned);
         list(
@@ -883,6 +885,41 @@ fn worktrees<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
         );
         o.done()
     })
+}
+
+/// The raw `worktree list --porcelain -z` passthrough (the deletion preview
+/// reads it): the listed paths, main first, and each record's branch or
+/// `detached` and `prunable` lines, NUL-split.
+async fn porcelain(o: &mut Observed, label: &str, git: &dyn Git, root: &Path, base: &Path) {
+    let output = must(
+        "worktree list",
+        git.run(root, &["worktree", "list", "--porcelain", "-z"]).await,
+    );
+    o.fact(&format!("{label} exit"), output.status.success().to_string());
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut records: Vec<String> = text
+        .split("\0\0")
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            record
+                .split('\0')
+                .map(|line| match line.split_once(' ') {
+                    Some(("worktree", path)) => format!("worktree {}", rel(base, Path::new(path))),
+                    Some(("HEAD", _)) => "HEAD".to_string(),
+                    Some(("prunable", _)) => "prunable".to_string(),
+                    _ => line.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    let main = if records.is_empty() {
+        String::new()
+    } else {
+        records.remove(0)
+    };
+    records.sort();
+    o.fact(label, format!("{main} || {}", records.join(" | ")));
 }
 
 #[tokio::test]

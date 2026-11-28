@@ -2868,21 +2868,21 @@ async fn delete_workers_continues_past_a_failed_worker() {
 /// the file-by-file removal of a large checkout. The renamed folder is
 /// removed by the trash sweep.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let first = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         first.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision the worker checkout");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![first.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![first.clone()]).await;
 
     let outcome = team
         .delete_workers(std::slice::from_ref(&first.id), true)
@@ -2896,12 +2896,12 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
     // The worktree registration is pruned and the branch is gone —
     // the branch delete would refuse while a worktree still uses it.
     assert!(
-        !checkout_is_registered(&CliGit, root.path(), &first.worktree)
+        !checkout_is_registered(git.as_git(), root.path(), &first.worktree)
             .await
             .expect("worktree registry"),
         "the renamed checkout is deregistered"
     );
-    assert!(!branch_exists(&CliGit, root.path(), &first.branch).await);
+    assert!(!branch_exists(git.as_git(), root.path(), &first.branch).await);
     // The renamed folder leaves the trash with the sweep.
     sweep_trash(root.path()).await;
     assert!(trash_entries(root.path()).is_empty());
@@ -2978,18 +2978,18 @@ async fn deletion_preview_streams_each_worker_as_it_checks() {
 /// still deletes every other worker in the batch.
 #[cfg(windows)]
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
+    let git = TestGit::fake();
     use std::os::windows::fs::OpenOptionsExt;
 
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let held = worker(root.path(), "00000001000000000001");
     let other = worker(root.path(), "00000002000000000002");
     for record in [&held, &other] {
         provision_agent_worktree(
-            &CliGit,
+            git.as_git(),
             root.path().to_path_buf(),
             record.id.clone(),
             "main".to_string(),
@@ -3007,7 +3007,7 @@ async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
         .open(held.worktree.join("held.txt"))
         .expect("hold a file inside the checkout");
     let team = open_test_team(
-        &TestGit::Real,
+        &git,
         root.path(),
         state.path(),
         vec![held.clone(), other.clone()],
@@ -3037,12 +3037,12 @@ async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn leftover_removal_never_leaves_the_worker_folder() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let outside = tempfile::tempdir().expect("outside");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let leftover = worker(root.path(), "00000001000000000001");
     std::fs::create_dir_all(&leftover.worktree).expect("leftover checkout");
     std::fs::write(leftover.worktree.join("fragment.txt"), "leftover\n")
@@ -3052,7 +3052,7 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
     let main_marker = root.path().join("README.md");
     let original_main = std::fs::read(&main_marker).expect("main checkout marker");
 
-    cleanup_agent_worktree(&CliGit, root.path(), &leftover, &[], state.path())
+    cleanup_agent_worktree(git.as_git(), root.path(), &leftover, &[], state.path())
         .await
         .expect("remove only the leftover checkout");
     assert!(!leftover.worktree.exists());
@@ -3066,7 +3066,7 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
     let outside_marker = outside.path().join("keep.txt");
     std::fs::write(&outside_marker, "outside\n").expect("outside marker");
     create_directory_link(&linked.worktree, outside.path());
-    let error = cleanup_agent_worktree(&CliGit, root.path(), &linked, &[], state.path())
+    let error = cleanup_agent_worktree(git.as_git(), root.path(), &linked, &[], state.path())
         .await
         .expect_err("a junction or symlink at the checkout path is refused");
     assert!(error.contains("refus"), "unexpected error: {error}");
@@ -3259,14 +3259,15 @@ async fn merge_close_error_returns_to_review_and_retries_cleanup() {
 
 #[tokio::test]
 async fn merge_closes_a_live_session_before_finishing_its_checkout() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3274,9 +3275,8 @@ async fn merge_closes_a_live_session_before_finishing_its_checkout() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3290,7 +3290,7 @@ async fn merge_closes_a_live_session_before_finishing_its_checkout() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let session = team
         .spawn_worker_session(WorkerSessionSpec {
             model: None,
@@ -3343,14 +3343,15 @@ async fn merge_closes_a_live_session_before_finishing_its_checkout() {
 /// work is still there without the branch ref.
 #[tokio::test]
 async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000001000000000001");
     worker.status = WorkerStatus::InReview;
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -3358,9 +3359,8 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     .await
     .expect("provision worker");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -3374,8 +3374,8 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
-    assert!(branch_exists(&CliGit, root.path(), &worker.branch).await);
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
+    assert!(branch_exists(git.as_git(), root.path(), &worker.branch).await);
 
     let merged = team.merge(&worker.id).await.expect("merge");
 
@@ -3383,7 +3383,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
     assert_eq!(merged.error, None);
     assert!(!worker.worktree.exists());
     assert!(
-        !branch_exists(&CliGit, root.path(), &worker.branch).await,
+        !branch_exists(git.as_git(), root.path(), &worker.branch).await,
         "the merge deletes the worker branch"
     );
     let commit = merged
@@ -3393,13 +3393,11 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
         .commit
         .clone();
     assert_eq!(
-        phase3::git_value(root.path(), &["rev-parse", &format!("{commit}^2")])
-            .await
-            .expect("the merge commit's second parent"),
+        git.resolve(root.path(), &format!("{commit}^2")),
         tip,
         "the merge commit keeps the reviewed tip as its second parent"
     );
-    run_git(root.path(), &["merge-base", "--is-ancestor", &tip, "HEAD"]);
+    assert!(git.as_git().is_ancestor(root.path(), &tip, "HEAD").await.expect("is-ancestor"));
     team.shutdown().await;
 }
 
@@ -9810,15 +9808,15 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
 /// and the worker's branch keeps its commit for the manual resolution.
 #[tokio::test]
 async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     std::fs::create_dir_all(root.path().join(".coding/plans")).expect("the plans folder");
     std::fs::write(root.path().join(".coding/plans/plan0001.md"), "# Plan\n").expect("plan file");
     std::fs::write(root.path().join("shared.txt"), "base\n").expect("the shared file");
-    run_git(root.path(), &["add", "shared.txt"]);
-    run_git(root.path(), &["commit", "-m", "the shared file"]);
+    git.commit_paths(root.path(), "the shared file", &["shared.txt"]);
     let mut worker = worker(root.path(), "00000002000000000009");
     worker.status = WorkerStatus::InReview;
     worker.plan_id = Some("plan0001".into());
@@ -9826,7 +9824,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
     worker.tier = Some("routine".into());
     worker.model = Some("test/scripted-average".into());
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9834,13 +9832,11 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("shared.txt"), "worker side\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "shared.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
+    git.commit_paths(&worker.worktree, "worker change", &["shared.txt"]);
     // The lead's own commit moves the same file the other way.
     std::fs::write(root.path().join("shared.txt"), "lead side\n").expect("lead change");
-    run_git(root.path(), &["add", "shared.txt"]);
-    run_git(root.path(), &["commit", "-m", "lead change"]);
-    let worker_tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(root.path(), "lead change", &["shared.txt"]);
+    let worker_tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9854,7 +9850,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
 
     let error = team
         .merge(&worker.id)
@@ -9881,11 +9877,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
     // The lead's tree is exactly as it was: no half-applied merge and no
     // conflict markers; the lead's own side is the file's content.
     assert!(
-        phase3::git(root.path(), &["status", "--porcelain"])
-            .await
-            .expect("git status")
-            .stdout
-            .is_empty(),
+        git.status_text(root.path()).is_empty(),
         "the aborted merge leaves the lead tree clean"
     );
     assert_eq!(
@@ -9895,9 +9887,7 @@ async fn a_merge_conflict_halts_with_the_conflicted_files_named() {
         "lead side\n"
     );
     // The worker's branch keeps the commit the lead must resolve by hand.
-    let branch_tip = phase3::git_value(&worker.worktree, &["rev-parse", &worker.branch])
-        .await
-        .expect("the worker branch tip");
+    let branch_tip = git.resolve(&worker.worktree, &worker.branch);
     assert_eq!(
         branch_tip.trim(),
         worker_tip,
@@ -13414,14 +13404,13 @@ async fn deleting_a_worker_removes_its_screenshot_archive() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_failed_worker_discards_and_frees_its_pool() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    std::fs::write(root.path().join(".git/info/exclude"), "target/\n")
-        .expect("ignore build cache");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    git.write_exclude(root.path(), "target/\n");
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let failed = provision_pool_worker(&team, "deletea001").await;
     team.update_worker(&failed.id, |worker| worker.status = WorkerStatus::Failed)
         .await;
@@ -13533,12 +13522,12 @@ async fn a_dirty_free_pool_is_never_reused() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_pool_held_by_another_record_is_blocked_in_preview_and_deletion() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let first = provision_pool_worker(&team, "shareda01").await;
     team.update_worker(&first.id, |worker| worker.status = WorkerStatus::Failed)
         .await;
@@ -13562,9 +13551,9 @@ async fn a_pool_held_by_another_record_is_blocked_in_preview_and_deletion() {
     let error = outcome.results[0].error.as_deref().expect("deletion refused");
     assert!(error.contains("another worker record holds"), "{error}");
     assert!(team.worker(&first.id).await.is_ok());
-    assert!(branch_exists(&CliGit, root.path(), &first.branch).await);
+    assert!(branch_exists(git.as_git(), root.path(), &first.branch).await);
     assert_eq!(
-        mnemo::app::worktrees::current_branch(&CliGit, &first.worktree).await.expect("unchanged pool branch"),
+        mnemo::app::worktrees::current_branch(git.as_git(), &first.worktree).await.expect("unchanged pool branch"),
         first.branch
     );
     team.shutdown().await;
@@ -13787,7 +13776,7 @@ async fn a_missing_held_pool_still_reserves_its_index() {
 
 
 async fn assert_detached_pool_can_be_deleted(dirty: bool) {
-    let git = TestGit::Real; // the deletion preview lists worktrees through a run passthrough
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     init_git(&git, root.path());
@@ -13833,13 +13822,11 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_detached_failed_worker_pool_can_be_deleted_clean_and_reused() {
     assert_detached_pool_can_be_deleted(false).await;
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_detached_failed_worker_pool_can_be_deleted_dirty_and_reused() {
     assert_detached_pool_can_be_deleted(true).await;
 }
@@ -22721,18 +22708,18 @@ async fn an_unreported_audit_stays_open_after_its_target_merges() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_target_stops_its_audit() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let target = worker(root.path(), "00000001000000000001");
-    provision_agent_worktree(&CliGit, root.path().to_path_buf(), target.id.clone(), "main".to_string())
+    provision_agent_worktree(git.as_git(), root.path().to_path_buf(), target.id.clone(), "main".to_string())
         .await
         .expect("provision the worker checkout");
-    let tip = phase3::tip(&CliGit, &target.worktree).await.expect("tip");
+    let tip = phase3::tip(git.as_git(), &target.worktree).await.expect("tip");
     let audit = audit_worker(WorkerStatus::Working, &target.id, &tip);
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![target.clone(), audit]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![target.clone(), audit]).await;
 
     let outcome = team
         .delete_workers(std::slice::from_ref(&target.id), true)
@@ -26230,6 +26217,7 @@ fn finished_events(events: &[SerializableAgentEvent]) -> usize {
 /// one message naming it and holds the finished event back; the worker commits
 /// in its next turn, and only that turn's end reaches the lead.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_finished_mnemo_worker_is_sent_back_once() {
     let (_root, _state, _config, team, mut events, git) = report_streak_team_on(TestGit::Real, vec![
         tool_call_batch("c1", "file_write", r#"{"path":"dirty.txt","content":"x\n"}"#),

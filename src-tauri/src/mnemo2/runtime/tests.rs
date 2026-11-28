@@ -3744,6 +3744,7 @@ async fn merge_detaches_the_live_session_before_worktree_cleanup() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
@@ -5193,6 +5194,7 @@ async fn stale_audit_blocks_high_risk_merge_until_a_fresh_audit() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn audit_workers_are_read_only_and_unanchored_from_implementer_claims() {
     let git = TestGit::Real; // a run passthrough the fake does not model
     use crate::mnemo2::team::WorkerStatus;
@@ -7244,7 +7246,7 @@ async fn slots_restore_from_the_ledger_without_an_explicit_override() {
 
 #[tokio::test]
 async fn cleaned_branch_can_be_reviewed_but_not_merged() {
-    let git = TestGit::Real; // a run passthrough the fake does not model
+    let git = TestGit::fake(); // a run passthrough the fake does not model
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
@@ -7330,15 +7332,15 @@ fn branch_exists(git: &TestGit, root: &std::path::Path, branch: &str) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes_its_branch() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
     let worker = team
         .dispatch_with_id(
             "say done".into(),
@@ -7365,7 +7367,7 @@ async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes
     assert!(team.worker(&worker.id).await.is_err());
     assert!(worker.worktree.exists(), "the pool checkout is released");
     assert!(
-        !branch_exists(&TestGit::Real, root.path(), &worker.branch),
+        !branch_exists(&git, root.path(), &worker.branch),
         "the branch is deleted"
     );
     let ledger = std::fs::read_to_string(state.path().join("team.json")).expect("ledger");
@@ -7379,15 +7381,15 @@ async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_unmerged_worker_work_requires_confirmation() {
+    let git = TestGit::fake();
     use crate::mnemo2::team::WorkerStatus;
 
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
     let state = tempfile::tempdir().expect("state");
     let llm = Arc::new(ScriptedLlm::new(vec![text_turn(&["done"])]));
-    let (lead, team) = open_git_team(&TestGit::Real, &root, &config, &state, llm).await;
+    let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
     let worker = team
         .dispatch_with_id(
             "build it".into(),
@@ -7399,7 +7401,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
         .expect("dispatch");
     let worker = wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
     team.stop(&worker.id).await.expect("stop");
-    commit_worker_file(&TestGit::Real, &worker, "feature.txt", "work\n", "worker work");
+    commit_worker_file(&git, &worker, "feature.txt", "work\n", "worker work");
     std::fs::write(worker.worktree.join("scratch.txt"), "draft\n").expect("dirty file");
 
     let ids = vec![worker.id.clone()];
@@ -7419,7 +7421,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
     assert!(refused.contains("confirm discarding"), "{refused}");
     assert!(team.worker(&worker.id).await.is_ok(), "nothing was deleted");
     assert!(worker.worktree.exists());
-    assert!(branch_exists(&TestGit::Real, root.path(), &worker.branch));
+    assert!(branch_exists(&git, root.path(), &worker.branch));
 
     let confirmed = team
         .delete_workers(&ids, true)
@@ -7432,7 +7434,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
     );
     assert!(team.worker(&worker.id).await.is_err());
     assert!(worker.worktree.exists());
-    assert!(!branch_exists(&TestGit::Real, root.path(), &worker.branch));
+    assert!(!branch_exists(&git, root.path(), &worker.branch));
 
     team.shutdown().await;
     lead.shutdown().await;
@@ -7756,6 +7758,7 @@ async fn worker_reasoning_effort_is_validated_and_recorded() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn executor_advertises_and_executes_coding_tools() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");

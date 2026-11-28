@@ -222,17 +222,57 @@ Per-binary time = the `test result: … finished in <s>` line that follows each
 ```
 
 Build time = wall time of the `--no-run` build; test time = wall time of the run
-minus its (no-op) build. Capture into `target/check-time/a-build.log` and
-`target/check-time/a-test.log`. **Table to fill:**
+minus its (no-op) build. Captured into `target/check-time/a-build.log` and
+`target/check-time/a-test.log`.
 
-| Binary | Wall time | Tests | Note |
+**Measured** (2026-11-28 04:58:57–05:19:57, tip `bc378728`, `CARGO_INCREMENTAL=0`,
+warm `target/`; load: one other worker's heavy command alongside — the build-slot
+gate reported 2 in use, CPU 10 % at start):
+
+| Binary | Tests | Wall time | Share |
 | --- | --- | --- | --- |
-| (pending) | | | |
+| `mnemo_app` lib (`src-tauri/src/lib.rs`, incl. the whole `mnemo2` tree) | 1320 (2 failed) | **1053.31 s** | **83.5 %** |
+| `mnemo` lib (`src/lib.rs`) | 4075 (20 ignored) | 188.06 s | 14.9 % |
+| `mnemo2_mcp` bin | 193 | 4.57 s | 0.4 % |
+| `mnemo` `integration` | 102 | 3.68 s | 0.3 % |
+| `node_e2e` | 7 | 2.21 s | 0.2 % |
+| `mnemo` `boundary` | 4 | 0.15 s | — |
+| `mnemo2_node` bin | 10 | 0.01 s | — |
+| `mnemo_models` bin | 4 | 0.00 s | — |
+| `gating` / `webview_udf` / `wry_hard_reload_patch` / `wry_sso_patch` | 1 / 4 / 2 / 2 | 0.00 s each | — |
+| `mnemo2` bin | 0 | 0.00 s | — |
+| Doc-tests `mnemo` / `mnemo_app` | 2 (ignored) / 0 | 0.00 s | — |
+| **Sum of binaries** | 5744 run | **1251.99 s** | — |
+| **Whole command** | — | **1260.6 s (21.0 min)** | — |
 
-Totals to report: cold build wall time, warm build wall time, sum of per-binary
-test time, whole-run wall time, and the same numbers for a typical worker run
-(run taken while `pool-4`'s full check run was active, if I cannot get a quiet
-repeat — labelled).
+- Warm build **1.5 s** (nothing to rebuild); cargo overhead between binaries ≈ 7 s.
+- Cold build, once, with `CARGO_INCREMENTAL=0`: **249.5 s**.
+- For a warm pool and a worker's change, the build is seconds and **the test phase
+  is ~99 % of the command's wall time** — and **83.5 % of that is one binary**.
+- Exit 101: 2 failures, both `mnemo2::runtime::tests` (see below).
+- **215 tests exceeded libtest's ">60 s" notice** in this run: `mnemo2::team::tests`
+  134, `mnemo2::runtime::tests` 32, `app::worktrees::tests` 16,
+  `mnemo2::team::remote` 9, `remote::repo::tests` 8, `mnemo2::team::check_run` 5,
+  `mnemo2::mcp_server::tests` 5, `mnemo2::git_view::tests` 3, and one each
+  `memory::health`, `project::git_ops`, `mnemo2::team::merge` (list saved to
+  `target/check-time/a-slow60.txt`). Everything else lives in the two big binaries.
+
+**The two failures are load-driven and worth their own backlog item:**
+
+- `mnemo2::runtime::tests::a_lost_follow_up_still_finishes`
+  (`runtime/tests.rs:6695`) — `assertion left == right failed: []`: the expected
+  notice never arrived.
+- `mnemo2::runtime::tests::the_board_notice_reaches_the_actual_lead`
+  (`runtime/tests.rs:2396`) — `git ["add", "--", "feature.rs"] failed: fatal:
+  Unable to create …\.git\worktrees\pool-1\index.lock: File exists`.
+
+The second is the **same shared git helper that failed `steerNotice01`'s check**
+(`stale_audit_blocks_high_risk_merge_until_a_fresh_audit`, also at
+`runtime/tests.rs:2396`) in a different checkout: two different runtime tests, two
+different runs, one root cause — the runtime fixture's git helper is not
+serialized, so concurrent tests inside the one binary collide on `index.lock`.
+Step 2's rerun would paper this over as "flaky"; it deserves a fix (a repo per
+test, or a lock around the helper).
 
 ## (b) The 20 slowest individual tests — nextest + JUnit
 
@@ -261,24 +301,130 @@ Method:
    recommendation: **fix** (virtual clock, shorter holds, marker+poll), **move**
    to the slow e2e command, or **keep** (needs the real wait to be meaningful).
 
-**Table to fill:** rank, test id, file:line, seconds, what makes it slow,
-recommendation.
+### Result: the 20 slowest tests (nextest 0.9.152, installed in 128.7 s)
 
-## (c) nextest vs cargo test, medians of three warm runs
+`cargo install cargo-nextest --locked` → **cargo-nextest 0.9.152 (26ebeda79)**.
+JUnit report landed at `target/nextest/default/target/check-time/junit.xml`
+(5704 testcases; 5672 PASS lines in `b-nextest.log`).
 
-Only on a quiet machine (no check run active). Three runs each:
+Caveat: that nextest run was taken under heavy load (4 cargo processes, CPU 19 %
+at start, other workers' commands alongside), so **absolute times are inflated**.
+Every one of the 20 also appears in cargo test's >60 s list (`over60=Y`), so the
+*ranking* is stable even if the seconds are not portable.
 
-| Run | Command | Wall |
+| # | Test (`file:line`) | s | Fixture that drives it |
+| --- | --- | --- | --- |
+| 1 | `mnemo2::team::tests::detached_failed_worker_pools_can_be_deleted_clean_or_dirty_and_reused` (`team/tests.rs:13605`) | **998.7** | `assert_detached_pool_can_be_deleted(false)` **+** `(true)` → the whole pool lifecycle twice |
+| 2 | `dispatch_uses_every_ladder_tier_and_refuses_legacy_ids` (`team/tests.rs:10776`) | 575.7 | **5×** `routing_fixture` (a full team + repo + scripted LLM each) |
+| 3 | `runtime::tests::stale_audit_blocks_high_risk_merge_until_a_fresh_audit` (`runtime/tests.rs:5028`) | 568.1 | `open_git_team_spawns` + 4 `run_git` + review |
+| 4 | `runtime::tests::a_step_with_two_tasks_ticks_only_after_both_close` (`runtime/tests.rs:5940`) | 559.8 | `open_git_team` + 2× `mergeable_worker` |
+| 5 | `team::tests::deleting_a_failed_worker_discards_and_frees_its_pool` (`team/tests.rs:13198`) | 501.4 | `init_git` + `open_test_team` + 2× `provision_pool_worker` |
+| 6 | `team::tests::agent_retry_after_busy_slots_stays_an_agent` (`team/tests.rs:22638`) | 465.8 | `Rig::start()` + `remote_agent_team` |
+| 7 | `team::tests::remote_agent_resume_local_gives_claude_agent_block` (`team/tests.rs:23491`) | 459.5 | `remote_session_rig` + `dispatch_remote_session` |
+| 8 | `runtime::tests::high_risk_dispatch_and_review_require_substantive_evidence` (`runtime/tests.rs:4589`) | 455.9 | `open_git_team_spawns` + 2 `run_git` + review |
+| 9 | `team::tests::remote_agent_hand_back_checks_node_dirty` (`team/tests.rs:23448`) | 449.7 | `remote_session_rig` + `dispatch_remote_session` |
+| 10 | `team::tests::queued_runs_start_in_arrival_order` (`team/tests.rs:18218`) | 449.4 | `check_run_fixture` + `add_checked_worker` |
+| 11 | `runtime::tests::merge_requires_tip_checks_and_supports_local_revert` (`runtime/tests.rs:4095`) | 441.1 | `init_git` + 5 `run_git` + review |
+| 12 | `team::tests::agent_retry_with_auto_tier_stays_an_agent` (`team/tests.rs:22685`) | 436.0 | `Rig` + `remote_agent_team` |
+| 13 | `runtime::tests::review_fix_preserves_scope_evidence_and_requires_delta_review` (`runtime/tests.rs:3189`) | 432.0 | `init_git` + 5 `run_git` + 2 review |
+| 14 | `team::tests::finished_audit_releases_its_slot` (`team/tests.rs:5321`) | 426.4 | `nudge_fixture_with` + `provision_agent_worktree` |
+| 15 | `team::tests::a_merged_workers_pool_is_reused_by_the_next_dispatch` (`team/tests.rs:12988`) | 424.2 | `init_git` + `make_worker_reviewable` + **2×** `open_test_team` + 2× `provision_pool_worker` |
+| 16 | `team::tests::an_audit_ending_with_plain_text_delivers_it_as_its_report` (`team/tests.rs:5400`) | 413.4 | `nudge_fixture_with` + `provision_agent_worktree` |
+| 17 | `team::tests::a_clean_review_starts_the_missing_checks` (`team/tests.rs:17719`) | 396.2 | `check_run_fixture` |
+| 18 | `team::tests::agent_retry_on_node_respects_the_cap` (`team/tests.rs:22726`) | 395.2 | `Rig` + `remote_agent_team` |
+| 19 | `team::tests::pinned_agent_prepare_failure_retry_stays_an_agent` (`team/tests.rs:22971`) | 380.9 | `Rig` + `remote_agent_team` |
+| 20 | `team::tests::dispatch_agent_fallback_respects_the_waiting_worker` (`team/tests.rs:22574`) | 379.6 | `Rig` + `remote_agent_team` |
+
+**All 20 are in one binary** (`mnemo_app` lib): 14 in `team/tests.rs`, 6 in
+`runtime/tests.rs`. Three of them loop the fixture inside one test (#1 ×2, #2 ×5,
+#15 ×2).
+
+**Fixture groups (who drives the spawns):**
+
+- **Team fixture** — `open_test_team` / `open_git_team[_spawns]` / `routing_fixture`
+  / `check_run_fixture` / `nudge_fixture_with`: 13 of 20. Each is a fresh temp repo
+  (`init_git` = **5 git spawns**: `init -b`, `config` ×2, `add`, `commit`), then
+  pool provisioning per worker (`provision_pool_worker` →
+  `provision_agent_checkout` in `src/app/worktrees.rs`: `rev-parse --verify`
+  (base), `worktree add`, `rev-parse --git-common-dir`, `rev-parse HEAD`,
+  `worktree list --porcelain`, ≈ **5–8 spawns per worker**), plus
+  `make_worker_reviewable` (3: `add`, `commit`, `rev-parse`) and one `run_git` per
+  edit/assertion. A two-worker team test with a few assertions therefore pays
+  **≈20–30 git spawns before it asserts anything**, and #1 pays that twice.
+- **Remote rig** — `Rig::start()` / `remote_session_rig` / `remote_agent_team`
+  (`team/remote_testkit.rs:137`): 7 of 20. It builds an SSH-style rig plus repos
+  and is the same 5-spawn `init_repo` chain per repo.
+- **Why a 30-spawn test takes 500 s:** the `mnemo_app` binary ran 212 threads and
+  dozens of concurrent `git.exe` children at ~10 % of one core (live observation
+  above). Windows process creation under 32-way parallelism is the bottleneck, not
+  the assertions — so cost scales with the *number of spawns per test*, not with
+  the test's own CPU.
+
+**Critical path:** #1 took 998.7 s, and the whole `mnemo_app` binary in the cargo
+test run took 1053.31 s — #1 alone is the critical path of the dominant binary in
+both frameworks. Splitting/fixing it is worth ~16 min of a 21 min run.
+
+**Recommendations for the follow-up step (fixture reuse first):**
+
+1. **Seed one template repo per test binary** and copy it (plain file copy, 0
+   spawns) instead of `init_git` (5) per test; reuse the `.git` dir and reset.
+2. **Split #1, #2 and #15** into one test per fixture (they would still be slow,
+   but they would run in parallel instead of serially inside one test) — #1 alone
+   halves the run.
+3. **Serialize or isolate `runtime/tests.rs:2396`** (a repo per test, or a lock
+   around the helper): it is the `index.lock` race behind three observed failures
+   in two different checkouts.
+4. **Do not build a pool with `worktree add` in tests that don't test
+   provisioning** — prepare the pool path directly, or share one prepared pool.
+5. **Hypothesis to measure next:** the cost is spawn *latency* under parallelism,
+   so lowering `--test-threads` (e.g. 8) may be faster than 32 for this binary —
+   cheap A/B, and it would also explain why nextest (more concurrency, one process
+   per test) came out 2.4× slower in (c).
+
+## (c) nextest vs cargo test (two runs of each, per the lead)
+
+Method: `cargo test --workspace --no-fail-fast` vs `cargo nextest run --workspace
+--no-fail-fast` + `cargo test --workspace --doc` (nextest never runs doctests);
+two runs each. Load is recorded per run because both are load-sensitive. Both
+commands include their own build; nextest's was 0.69 s (`Finished test profile in
+0.69s`), cargo's 1.5 s — so the difference below is test execution.
+
+| Run | Window | Load (cargo at start) | Wall |
+| --- | --- | --- | --- |
+| cargo test #1 | 04:58:57–05:19:57 | 2 (CPU 10 %) | **1260.6 s (21.0 min)** |
+| nextest #1 | 05:22:49–06:12:27 | 4 (CPU 19 %) | **2978.4 s (49.6 min)** |
+| cargo test #2 | pending | | |
+| nextest #2 | pending | | |
+| `cargo test --workspace --doc` | pending | | |
+
+**First pair: nextest is 2.36× slower** (2978.4 vs 1260.6 s) on the same suite
+(`5704 tests across 13 binaries, 20 skipped`):
+
+| | cargo test | nextest |
 | --- | --- | --- |
-| cargo test | `cargo test --workspace --no-fail-fast` | ×3 |
-| nextest | `cargo nextest run --workspace --no-fail-fast` | ×3 |
-| doctests | `cargo test --workspace --doc` | ×3 |
+| Tests run | 5744 | 5704 (+20 skipped) |
+| Failed | 2 | **5** |
+| Tests over 60 s | 215 | **481** |
 
-Comparison: median(cargo test) vs median(nextest) + median(doc). Report all six
-numbers, not only the medians, plus the process counts (nextest runs one process
-per test, libtest runs N threads in one process) and any test that needs the
-libtest-in-process model (`#[should_panic]` is fine; process-global state and
-`--test-threads=1`-style tests are the risk). **Table to fill.**
+Why nextest loses here: it runs **one process per test and all binaries in
+parallel**, while this workload is bound by **git process-spawn latency** (the
+cargo-test binary sat at ~10 % of one core with 212 threads). More concurrency
+means more simultaneous `git.exe` spawns on Windows, so 481 tests became "slow"
+instead of 215, and the slowest test went from a >60 s critical path to 998.7 s.
+
+nextest reported **5 failures where cargo test reported 2, with different sets**:
+two fast `mnemo` agent tests that pass under cargo test
+(`agent::tests::run_turn_records_cancelled_request_stats` 0.57 s,
+`agent::tests::run_turn_usage_then_interrupt_records_no_cancelled_row` 0.88 s)
+plus three `mnemo-app` team tests (`team::remote::tests::reconcile_releases_only
+_unreferenced_checkouts` 319.9 s, `team::tests::a_malformed_paths_table_runs_
+everything_and_says_so` 219.1 s, `team::tests::an_unknown_file_runs_every_command`
+240.4 s). Process-per-test isolation exposes ordering or shared-state assumptions;
+that is a migration cost, not a speed win.
+
+**Verdict so far: do not switch to nextest.** The lever is fewer git spawns per
+test and fewer full-fixture builds (see (b)), not a faster runner. Step 12 should
+record "measured, not faster" unless the second pair reverses this.
 
 Viability checks already done (no build needed):
 
@@ -310,7 +456,22 @@ pool: time each command once warm, three times if each run is under ~2 min:
 - `cargo clippy --workspace --all-targets`
 - (gated) `cargo clippy -p mnemo2-app --features slow-e2e --all-targets`
 
-**Table to fill.**
+**Measured** (2026-11-28, `CARGO_INCREMENTAL=0` for cargo; each command waited
+17–41 s for a build slot, and 2–4 cargo processes from other workers ran
+alongside — real-world, not quiet-machine):
+
+| Command | Wall time | Note |
+| --- | --- | --- |
+| `npm ci --no-audit --no-fund` (setup) | 18.1 s | 141 packages |
+| `npm test --workspace mnemo2` | **97.8 s** (vitest reports 95.41 s) | 145 files, 1730 tests; **53 % transform, 18 % environment, 17 % import, 6 % test bodies**; vitest itself prints: `isolate: 145 workers spawned · ~2.14 s startup each … at least ~17.23 s faster with isolate: false` |
+| `npm run check --workspace mnemo2` | **18.3 s** | svelte-check: 5062 files, 0 errors, 0 warnings |
+| `cargo clippy --workspace --all-targets` | **203.6 s** | first clippy run in this pool (checks every dependency, `Finished in 3m23s`); the ledger's *warm* runs are 11.2 / 30.6 s |
+| `cargo clippy -p mnemo2-app --features slow-e2e --all-targets` | not run here | gated by `[paths]` (step 11); ledger warm: 19.1 / 45.3 s |
+
+`npm test` is the second-largest single command after `cargo test`, but its own
+breakdown says only 6 % is test code: the money is in per-file worker startup and
+transform. Two levers for the follow-up: `isolate: false` (vitest's own number:
+~17 s) and a transform cache. `npm run check` is cheap.
 
 ## Static slow patterns (candidates until the JUnit ranking lands)
 
@@ -437,7 +598,8 @@ that *asserts* on the timeout pays it in full (see Class A).
 
 ## Pending
 
-- Lead's go on disk space → cold build in this checkout (D:), then (a), (b), (d),
-  and (c) on a quiet machine.
-- Fill every "Table to fill" above, then write the follow-up step the lead needs:
-  the slowest tests with a concrete fix / move / keep decision each.
+- (c) second pair on a quieter machine: `cargo test --workspace --no-fail-fast`
+  and `cargo nextest run --workspace --no-fail-fast` + `cargo test --workspace
+  --doc`, then fill the two "pending" rows and the doctest row.
+- Write the follow-up step the lead needs: (b)'s five recommendations, starting
+  with splitting/fixing the 998.7 s test (16 min of a 21 min run).

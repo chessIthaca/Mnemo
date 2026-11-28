@@ -1,4 +1,7 @@
 import type {
+  CheckActivity,
+  CheckCommandResult,
+  CheckRunSummary,
   Finding,
   InboxEntry,
   LeadAgentEvent,
@@ -320,6 +323,117 @@ export interface TeamSnapshot {
   omitted_transcripts?: string[];
   /** Each registered Claude Code agent's state, by worker id. */
   agents?: Record<string, TeamAgentView>;
+  /** What the machine's check runs are doing; absent from hosts that predate it. */
+  check_activity?: TeamCheckActivity | null;
+}
+
+/** One command of a check run, as the host serializes it. */
+export interface TeamCheckCommand {
+  command: string;
+  status: string;
+  duration_ms: number | null;
+  detail: string | null;
+}
+
+/** The check run on this machine now, as the host serializes it. */
+export interface TeamRunningCheck {
+  kind: string;
+  worker_ids: string[];
+  tip: string | null;
+  train_sha: string | null;
+  lead_tip: string | null;
+  started_ms: number;
+  commands: string[];
+  command_index: number | null;
+  command: string | null;
+  command_started_ms: number | null;
+  output_tail: string;
+  finished: TeamCheckCommand[];
+}
+
+/** One run waiting in the machine's line, as the host serializes it. */
+export interface TeamQueuedCheck {
+  worker_id: string | null;
+  kind: string;
+  queued_ms: number;
+}
+
+/** One finished check run, as the host serializes it. */
+export interface TeamCheckRunSummary {
+  kind: string;
+  worker_ids: string[];
+  tip: string | null;
+  train_sha: string | null;
+  lead_tip: string | null;
+  started_ms: number;
+  finished_ms: number;
+  duration_ms: number;
+  result: string;
+  commands: TeamCheckCommand[];
+  note: string | null;
+}
+
+/** The check activity (`team_snapshot`'s `check_activity`, `mnemo2://check-activity`). */
+export interface TeamCheckActivity {
+  running: TeamRunningCheck | null;
+  queue: TeamQueuedCheck[];
+  recent: TeamCheckRunSummary[];
+}
+
+function checkCommandFrom(raw: TeamCheckCommand): CheckCommandResult {
+  return {
+    command: raw.command,
+    status: raw.status,
+    durationMs: typeof raw.duration_ms === "number" ? raw.duration_ms : null,
+    detail: raw.detail ?? null,
+  };
+}
+
+function checkRunFrom(raw: TeamCheckRunSummary): CheckRunSummary {
+  return {
+    kind: raw.kind,
+    workerIds: raw.worker_ids ?? [],
+    tip: raw.tip ?? null,
+    trainSha: raw.train_sha ?? null,
+    leadTip: raw.lead_tip ?? null,
+    startedMs: raw.started_ms,
+    finishedMs: raw.finished_ms,
+    durationMs: raw.duration_ms,
+    result: raw.result,
+    commands: (raw.commands ?? []).map(checkCommandFrom),
+    note: raw.note ?? null,
+  };
+}
+
+/** Map the host's check activity to the UI shape; null when the host sent none. */
+export function checkActivityFrom(raw: TeamCheckActivity | null | undefined): CheckActivity | null {
+  if (!raw) return null;
+  const running = raw.running;
+  return {
+    running: running
+      ? {
+          kind: running.kind,
+          workerIds: running.worker_ids ?? [],
+          tip: running.tip ?? null,
+          trainSha: running.train_sha ?? null,
+          leadTip: running.lead_tip ?? null,
+          startedMs: running.started_ms,
+          commands: running.commands ?? [],
+          commandIndex: typeof running.command_index === "number" ? running.command_index : null,
+          command: running.command ?? null,
+          commandStartedMs:
+            typeof running.command_started_ms === "number" ? running.command_started_ms : null,
+          outputTail: running.output_tail ?? "",
+          finished: (running.finished ?? []).map(checkCommandFrom),
+        }
+      : null,
+    queue: (raw.queue ?? []).map((queued) => ({
+      workerId: queued.worker_id ?? null,
+      kind: queued.kind,
+      queuedMs: queued.queued_ms,
+    })),
+    recent: (raw.recent ?? []).map(checkRunFrom),
+  };
 }
 
 /** One worker transcript as the window holds it, with the revision it came from. */

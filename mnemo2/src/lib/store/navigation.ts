@@ -1,6 +1,6 @@
 import type { RepoPathRef } from "../repoPaths";
 import type { TraceEntry } from "../trace";
-import type { AppState, TeamFilter } from "../types";
+import type { AppState, MissionView, TeamFilter } from "../types";
 import { app } from "./core";
 import { panelCoversMain, viewportWidth } from "./layout";
 import { openWorkbench } from "./workbench";
@@ -135,6 +135,11 @@ export function selectWorker(workerId: string) {
 
 export function setTeamFilter(teamFilter: TeamFilter) {
   app.update((state) => ({ ...state, teamFilter }));
+}
+
+/** Show the worker board or the machine's check runs in Mission Control. */
+export function setMissionView(missionView: MissionView) {
+  app.update((state) => ({ ...state, missionView }));
 }
 
 /**

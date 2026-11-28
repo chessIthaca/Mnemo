@@ -57,7 +57,7 @@ use crate::project::git_ops::content_tree;
 use crate::provider::ToolSchema;
 use crate::tool::agent::read_files::invalid_args_error;
 use crate::tool::agent::tool_contract;
-use crate::tool::{SafetyLevel, Tool, ToolCategory, ToolResult};
+use crate::tool::{OutputSink, SafetyLevel, Tool, ToolCategory, ToolResult};
 
 /// What an empty check list reports: the fix is the project's own config file,
 /// not a different tool.
@@ -70,6 +70,28 @@ const MAX_DIAGNOSTIC_LINES: usize = 15;
 /// How many raw output lines a FAIL block shows when nothing matched a
 /// diagnostic pattern — the plain tail is all the evidence there is then.
 const FALLBACK_TAIL_LINES: usize = 20;
+
+/// One step of a `run_checks` call, as an observer ([`RunChecksTool::with_progress`])
+/// hears it while the call runs: Mnemo's Checks view shows the running command
+/// and a live tail of its output from these.
+#[derive(Debug, Clone, Copy)]
+pub enum CheckProgress<'a> {
+    /// The command at `index` (in the configured order) starts.
+    CommandStarted { index: usize, command: &'a str },
+    /// A chunk of output, from either stream, of the command that runs (or of
+    /// the npm install a fresh checkout gets before its first command).
+    Output(&'a str),
+    /// The command at `index` ended: whether it exited 0, and how long it ran.
+    CommandFinished {
+        index: usize,
+        command: &'a str,
+        passed: bool,
+        elapsed: Duration,
+    },
+}
+
+/// The observer a [`RunChecksTool`] calls at every [`CheckProgress`] step.
+pub type CheckProgressFn = Arc<dyn Fn(CheckProgress<'_>) + Send + Sync>;
 
 /// Arguments for `run_checks`.
 #[derive(Debug, Deserialize)]
@@ -105,6 +127,9 @@ pub struct RunChecksTool {
     /// The machine's heavy-slot directory (`<config dir>/run/heavy`). `None`
     /// (headless, unit tests) runs checks unslotted.
     slots_dir: Option<PathBuf>,
+    /// Who hears each command start, its output and its end; `None` for a run
+    /// nobody watches. Never changes the result.
+    progress: Option<CheckProgressFn>,
 }
 
 impl RunChecksTool {
@@ -121,7 +146,31 @@ impl RunChecksTool {
             },
             machine: Arc::new(RwLock::new(MachineConfig::default())),
             slots_dir: None,
+            progress: None,
         }
+    }
+
+    /// Report each command's start, output and end to `progress` while the
+    /// call runs. The returned result is the same as without it.
+    pub fn with_progress(mut self, progress: CheckProgressFn) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Tell the observer, when there is one, about `step`.
+    fn report(&self, step: CheckProgress<'_>) {
+        if let Some(progress) = &self.progress {
+            progress(step);
+        }
+    }
+
+    /// The live-output sink a command runs with: the observer's
+    /// [`CheckProgress::Output`], or none.
+    fn output_sink(&self) -> Option<OutputSink> {
+        let progress = self.progress.clone()?;
+        Some(OutputSink::new(move |_stream, text| {
+            progress(CheckProgress::Output(text));
+        }))
     }
 
     /// Wire the shared `[general.machine]` handle and the machine's slot
@@ -256,7 +305,7 @@ impl Tool for RunChecksTool {
                 NPM_INSTALL,
                 &cwd,
                 self.limits,
-                None,
+                self.output_sink(),
                 None,
                 slots.as_ref(),
             )
@@ -283,8 +332,15 @@ impl Tool for RunChecksTool {
                 ));
             }
         }
-        for command in &self.check_commands {
+        for (index, command) in self.check_commands.iter().enumerate() {
+            self.report(CheckProgress::CommandStarted { index, command });
             if self.is_core_git_operation(command) {
+                self.report(CheckProgress::CommandFinished {
+                    index,
+                    command,
+                    passed: false,
+                    elapsed: Duration::ZERO,
+                });
                 failed += 1;
                 blocks.push(format!("FAIL {command} (refused: core git operation)"));
                 entries.push(json!({
@@ -308,12 +364,18 @@ impl Tool for RunChecksTool {
                 command,
                 &cwd,
                 self.limits,
-                None,
+                self.output_sink(),
                 None,
                 slots.as_ref(),
             )
             .await;
             let elapsed = started.elapsed();
+            self.report(CheckProgress::CommandFinished {
+                index,
+                command,
+                passed: matches!(outcome, RunOutcome::Exited { code: 0, .. }),
+                elapsed,
+            });
             let tree_after = content_tree(&cwd).await.unwrap_or_default();
             let (exit_code, headline, combined) = match outcome {
                 RunOutcome::Exited {
@@ -736,6 +798,42 @@ mod tests {
     /// The checkout root as the result's `cwd` canonicalizes to it.
     fn checkout(dir: &TempDir) -> PathBuf {
         dir.path().canonicalize().expect("canonical checkout")
+    }
+
+    /// The progress observer hears each command start, its output and its end,
+    /// in order, and the result is the same as without it.
+    #[tokio::test]
+    async fn progress_reports_each_command_and_its_output() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        git_repo(dir.path());
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = heard.clone();
+        let commands = vec!["git --version".to_string(), "git status --short".to_string()];
+        let tool = tool_in(dir.path())
+            .with_check_commands(commands.clone())
+            .with_progress(Arc::new(move |step| {
+                let line = match step {
+                    CheckProgress::CommandStarted { index, command } => format!("start {index} {command}"),
+                    CheckProgress::Output(text) => format!("output {text}"),
+                    CheckProgress::CommandFinished { index, passed, .. } => format!("end {index} {passed}"),
+                };
+                sink.lock().expect("heard").push(line);
+            }));
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("2 passed, 0 failed"), "{}", result.output);
+        let heard = heard.lock().expect("heard").clone();
+        let marks: Vec<&String> = heard.iter().filter(|line| !line.starts_with("output ")).collect();
+        assert_eq!(
+            marks,
+            vec!["start 0 git --version", "end 0 true", "start 1 git status --short", "end 1 true"]
+        );
+        let version_output = heard
+            .iter()
+            .position(|line| line.starts_with("output ") && line.contains("git version"))
+            .expect("the first command's output streamed");
+        assert!(version_output > 0 && version_output < heard.iter().position(|l| l == "end 0 true").unwrap());
     }
 
     #[tokio::test]

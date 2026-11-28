@@ -27,6 +27,76 @@ export interface WorkbenchFileRequest {
 
 export type TeamFilter = "all" | "needs" | "active" | "done";
 
+/** Which view Mission Control shows: the worker board or the machine's check runs. */
+export type MissionView = "workers" | "checks";
+
+/** What a check run checks: one worker, a merge train of workers, or the lead checkout. */
+export type CheckRunKind = "worker" | "train" | "lead" | (string & {});
+
+/** One command of a check run, as the Checks view shows it. */
+export interface CheckCommandResult {
+  command: string;
+  /** "passed", "failed", "skipped", or "flaky" (passed on its one rerun). */
+  status: string;
+  /** How long it ran; null for a command that did not run. */
+  durationMs: number | null;
+  /** The skip reason, the flaked tests, or the failure's headline. */
+  detail: string | null;
+}
+
+/** The check run on this machine now. */
+export interface RunningCheck {
+  kind: CheckRunKind;
+  /** The worker, or a train's members in queue order; empty for the lead. */
+  workerIds: string[];
+  tip: string | null;
+  trainSha: string | null;
+  leadTip: string | null;
+  startedMs: number;
+  /** Every command this run runs, in order. */
+  commands: string[];
+  /** The command that runs now; null before the first one starts. */
+  commandIndex: number | null;
+  command: string | null;
+  commandStartedMs: number | null;
+  /** The last lines of the running command's output. */
+  outputTail: string;
+  /** The commands that ended, in order. */
+  finished: CheckCommandResult[];
+}
+
+/** One run waiting in the machine's line. */
+export interface QueuedCheck {
+  /** The worker; null for the lead checkout. */
+  workerId: string | null;
+  kind: CheckRunKind;
+  queuedMs: number;
+}
+
+/** One finished check run. */
+export interface CheckRunSummary {
+  kind: CheckRunKind;
+  workerIds: string[];
+  tip: string | null;
+  trainSha: string | null;
+  leadTip: string | null;
+  startedMs: number;
+  finishedMs: number;
+  durationMs: number;
+  /** "passed", "failed", or "error" (the commands could not run). */
+  result: string;
+  commands: CheckCommandResult[];
+  note: string | null;
+}
+
+/** What the machine's check runs are doing: now, the line, and recent results. */
+export interface CheckActivity {
+  running: RunningCheck | null;
+  queue: QueuedCheck[];
+  /** Newest first. */
+  recent: CheckRunSummary[];
+}
+
 export type WorkerStatus =
   | "dispatching"
   | "working"
@@ -779,6 +849,10 @@ export interface AppState {
   teamActive: number;
   /** Durable per-project usage, including the lead and deleted workers. */
   projectUsage: ProjectUsage;
+  /** Which Mission Control view is open; absent means the worker board. */
+  missionView?: MissionView;
+  /** The machine's check runs (memory only on the host); null until the team reports them. */
+  checkActivity?: CheckActivity | null;
   workbenchOpen: boolean;
   workbenchTab: WorkbenchTab;
   workbenchWidth: number;

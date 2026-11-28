@@ -18444,6 +18444,173 @@ async fn a_check_run_leaves_a_heavy_slot_for_workers() {
     team.shutdown().await;
 }
 
+// --- The Checks view: what the machine's check runs are doing (plan aea46158, step 1) ---
+
+/// Named for the module filter: `cargo test --lib check_run` runs them.
+mod check_run_activity {
+    use super::*;
+    use crate::mnemo2::team::check_run::activity::CheckRunKind;
+
+    /// Poll the activity until `probe` returns `Some`, or the run it watches
+    /// ends (`running` is gone after it was seen): then `None`, so a test fails
+    /// on its assertion at once instead of at the polling deadline.
+    async fn watch_running<T>(
+        team: &TeamRuntime,
+        probe: impl Fn(&crate::mnemo2::team::check_run::activity::RunningCheck) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut seen = false;
+        loop {
+            let snapshot = team.check_activity();
+            match snapshot.running.as_ref() {
+                Some(running) => {
+                    seen = true;
+                    if let Some(value) = probe(running) {
+                        return Some(value);
+                    }
+                }
+                None if seen || !snapshot.recent.is_empty() => return None,
+                None => {}
+            }
+            assert!(std::time::Instant::now() < deadline, "the run never showed");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A run shows in the queue while it waits, then as the running one with
+    /// the command that runs, then in the recent runs with each command.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_activity_tracks_a_single_run_through_its_commands() {
+        let marks = tempfile::tempdir().expect("marks dir");
+        let slow = recording_check(marks.path());
+        let (_root, _state, config, team, worker_id) =
+            check_run_fixture("actvRun1", &["git --version", slow.as_str()]).await;
+        let tip = phase3::tip(&team.worker(&worker_id).await.expect("worker").worktree)
+            .await
+            .expect("tip");
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        team.run_checks_tool(Some(&worker_id))
+            .await
+            .expect("the run starts");
+        let waiting = team.check_activity();
+        assert!(waiting.running.is_none(), "{waiting:?}");
+        assert_eq!(waiting.queue.len(), 1, "{waiting:?}");
+        assert_eq!(waiting.queue[0].worker_id.as_deref(), Some(worker_id.as_str()));
+        assert_eq!(waiting.queue[0].kind, CheckRunKind::Worker);
+        drop(lock);
+
+        // While the slow second command runs: the first is done, the second runs.
+        let running = watch_running(&team, |running| {
+            (running.finished.len() == 1 && running.command_index != Some(0))
+                .then(|| running.clone())
+        })
+        .await
+        .expect("the run showed its second command while it ran");
+        assert_eq!(running.kind, CheckRunKind::Worker);
+        assert_eq!(running.worker_ids, vec![worker_id.clone()]);
+        assert_eq!(running.tip.as_deref(), Some(tip.as_str()));
+        assert_eq!(running.commands, vec!["git --version".to_string(), slow.clone()]);
+        assert_eq!(running.command_index, Some(1), "{running:?}");
+        assert_eq!(running.command.as_deref(), Some(slow.as_str()));
+        assert_eq!(running.finished[0].command, "git --version");
+        assert_eq!(running.finished[0].status, "passed");
+        assert!(team.check_activity().queue.is_empty());
+
+        next_notice(&mut notices, "Mnemo ran the checks for").await;
+        let done = team.check_activity();
+        assert!(done.running.is_none(), "{done:?}");
+        assert_eq!(done.recent.len(), 1, "{done:?}");
+        let run = &done.recent[0];
+        assert_eq!(run.kind, CheckRunKind::Worker);
+        assert_eq!(run.worker_ids, vec![worker_id.clone()]);
+        assert_eq!(run.result, "passed");
+        assert_eq!(run.commands.len(), 2, "{run:?}");
+        for command in &run.commands {
+            assert_eq!(command.status, "passed", "{command:?}");
+            assert!(command.duration_ms.is_some(), "{command:?}");
+        }
+        assert!(run.commands[1].duration_ms.unwrap_or(0) >= 1500, "{run:?}");
+        // The lead reads the same picture, without the output tail.
+        let answer = team_status_answer(&team, json!({})).await;
+        assert_eq!(answer["check_activity"]["recent"][0]["worker_ids"], json!([worker_id]));
+        assert!(answer["check_activity"]["running"].is_null(), "{answer}");
+        assert!(!answer.to_string().contains("output_tail"), "{answer}");
+        team.shutdown().await;
+    }
+
+    /// Runs waiting behind a held machine are listed in arrival order, the
+    /// lead checkout's among them, and each lands in the recent runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_activity_queue_lists_waiting_runs_in_order() {
+        let (_root, _state, config, team, first) =
+            check_run_fixture("actvQue2", &["git --version"]).await;
+        let second = add_checked_worker(&team, "actvQue3").await;
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        team.run_checks_tool(Some(&first)).await.expect("first starts");
+        team.run_checks_tool(None).await.expect("the lead run starts");
+        team.run_checks_tool(Some(&second.id)).await.expect("second starts");
+        let queue = team.check_activity().queue;
+        assert_eq!(
+            queue.iter().map(|queued| queued.worker_id.clone()).collect::<Vec<_>>(),
+            vec![Some(first.clone()), None, Some(second.id.clone())]
+        );
+        assert_eq!(
+            queue.iter().map(|queued| queued.kind).collect::<Vec<_>>(),
+            vec![CheckRunKind::Worker, CheckRunKind::Lead, CheckRunKind::Worker]
+        );
+        assert!(queue.windows(2).all(|pair| pair[0].queued_ms <= pair[1].queued_ms));
+        drop(lock);
+        for _ in 0..3 {
+            next_notice(&mut notices, "Mnemo ran the checks").await;
+        }
+        let done = eventually(|| async {
+            let snapshot = team.check_activity();
+            (snapshot.recent.len() == 3).then_some(snapshot)
+        })
+        .await;
+        assert!(done.queue.is_empty(), "{done:?}");
+        // Newest first: the reverse of the line's order.
+        assert_eq!(
+            done.recent.iter().map(|run| run.kind).collect::<Vec<_>>(),
+            vec![CheckRunKind::Worker, CheckRunKind::Lead, CheckRunKind::Worker]
+        );
+        assert_eq!(done.recent[0].worker_ids, vec![second.id.clone()]);
+        assert!(done.recent[1].lead_tip.is_some(), "{:?}", done.recent[1]);
+        assert_eq!(done.recent[2].worker_ids, vec![first.clone()]);
+        team.shutdown().await;
+    }
+
+    /// A run that panics in the middle of its commands still leaves "now" and
+    /// lands in the recent runs as failed.
+    #[tokio::test]
+    async fn a_panicking_run_lands_in_recent_as_failed() {
+        let (_root, _state, _config, team, worker_id) =
+            check_run_fixture("actvPan4", &["git --version"]).await;
+        team.check_runs
+            .activity
+            .panic_at_command
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut notices = team.subscribe_board();
+        team.run_checks_tool(Some(&worker_id))
+            .await
+            .expect("the run starts");
+        next_notice(&mut notices, "stopped unexpectedly").await;
+        let done = eventually(|| async {
+            let snapshot = team.check_activity();
+            (!snapshot.recent.is_empty()).then_some(snapshot)
+        })
+        .await;
+        assert!(done.running.is_none(), "{done:?}");
+        let run = &done.recent[0];
+        assert_eq!(run.worker_ids, vec![worker_id.clone()]);
+        assert_eq!(run.result, "failed");
+        assert_eq!(run.note.as_deref(), Some("the check run stopped unexpectedly"));
+        team.shutdown().await;
+    }
+}
+
 // --- Merge trains: several reviewed workers checked in one run (plan f8088ffd, step 8) ---
 
 /// Named for the module filter: `cargo test --lib merge_train` runs them.
@@ -19017,6 +19184,58 @@ mod merge_train {
             .expect("git rev-parse");
         assert!(head.status.success(), "{}", String::from_utf8_lossy(&head.stderr));
         assert!(!root.path().join(".worktrees/check-train-target").exists());
+        team.shutdown().await;
+    }
+
+    /// A merge train shows as the running run with its members, train sha and
+    /// lead tip, and lands in the recent runs the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn check_activity_shows_a_merge_train_with_its_members() {
+        use crate::mnemo2::team::check_run::activity::CheckRunKind;
+        let marks = tempfile::tempdir().expect("marks dir");
+        let slow = recording_check(marks.path());
+        let (root, _state, config, team, first) =
+            check_run_fixture("trnView1", &[slow.as_str()]).await;
+        let second = add_checked_worker(&team, "trnView2").await;
+        let lead_tip = phase3::tip(root.path()).await.expect("lead tip");
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        review_clean(&team, &first).await;
+        review_clean(&team, &second.id).await;
+        let queue = team.check_activity().queue;
+        assert_eq!(
+            queue.iter().map(|queued| queued.worker_id.clone()).collect::<Vec<_>>(),
+            vec![Some(first.clone()), Some(second.id.clone())]
+        );
+        drop(lock);
+        let running = eventually(|| async {
+            team.check_activity()
+                .running
+                .filter(|running| running.kind == CheckRunKind::Train)
+        })
+        .await;
+        assert_eq!(running.worker_ids, vec![first.clone(), second.id.clone()]);
+        assert_eq!(running.lead_tip.as_deref(), Some(lead_tip.as_str()));
+        let train_sha = running.train_sha.clone().expect("the train sha");
+        assert!(team.check_activity().queue.is_empty());
+        gather_notices(
+            &mut notices,
+            &[(&first, "on merge train"), (&second.id, "on merge train")],
+        )
+        .await;
+        let done = team.check_activity();
+        assert!(done.running.is_none(), "{done:?}");
+        let run = done
+            .recent
+            .iter()
+            .find(|run| run.kind == CheckRunKind::Train)
+            .unwrap_or_else(|| panic!("the train in the recent runs: {done:?}"));
+        assert_eq!(run.worker_ids, vec![first.clone(), second.id.clone()]);
+        assert_eq!(run.train_sha.as_deref(), Some(train_sha.as_str()));
+        assert_eq!(run.result, "passed");
+        assert_eq!(run.commands.len(), 1, "{run:?}");
+        assert_eq!(run.commands[0].status, "passed");
         team.shutdown().await;
     }
 }

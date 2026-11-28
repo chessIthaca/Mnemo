@@ -52,6 +52,11 @@ use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 #[path = "remote_testkit.rs"]
 pub(super) mod remote_testkit;
 
+#[path = "check_activity.rs"]
+pub(super) mod activity;
+
+use activity::{ActivityRun, CheckActivity, CheckRunKind, RunSubject};
+
 /// The in-progress key of a run in the lead checkout (no worker owns it).
 const LEAD_KEY: &str = "@lead";
 
@@ -85,6 +90,8 @@ pub(super) struct CheckRuns {
     /// The runs started for missing checks that may still join a merge train
     /// ([`super::merge_train`]), in the order they joined the line.
     pub(super) train: TrainSeats,
+    /// What the line's runs are doing, for the Checks view (memory only).
+    pub(super) activity: CheckActivity,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
@@ -97,6 +104,7 @@ impl Default for CheckRuns {
             machine: Arc::new(Semaphore::new(1)),
             queued: Arc::default(),
             train: TrainSeats::default(),
+            activity: CheckActivity::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
         }
@@ -134,6 +142,7 @@ impl CheckRuns {
             queued.push(key.to_string());
             ahead
         };
+        self.activity.queued(key);
         (
             MachineTicket {
                 runs: self.clone(),
@@ -282,6 +291,8 @@ impl Drop for MachineTicket {
         if let Some(index) = queued.iter().position(|key| key == &self.key) {
             queued.remove(index);
         }
+        drop(queued);
+        self.runs.activity.left_queue(&self.key);
     }
 }
 
@@ -932,12 +943,29 @@ fn check_tool(
 /// Every run is strict: a command that changed the checkout's files fails.
 /// The lead's run happens in its own snapshot ([`LEAD_SNAPSHOT_DIR`]), which
 /// nothing else edits while it runs.
+/// Production runs go through [`run_all_observed`], which the Checks view
+/// watches.
+#[cfg(test)]
 pub(super) async fn run_all(
     checkout: &Path,
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    let tool = check_tool(checkout, commands, config_dir)?;
+    run_all_observed(checkout, commands, config_dir, None).await
+}
+
+/// [`run_all`], reporting each command's start, output and end to the Checks
+/// view through `run`'s observer.
+pub(super) async fn run_all_observed(
+    checkout: &Path,
+    commands: &[String],
+    config_dir: &Path,
+    run: Option<&ActivityRun>,
+) -> Result<RunReport, String> {
+    let mut tool = check_tool(checkout, commands, config_dir)?;
+    if let Some(run) = run {
+        tool = tool.with_progress(run.progress());
+    }
     let args = json!({"purpose": "Mnemo running the project checks"});
     let result = tool.execute(args.clone()).await;
     if !result.success {
@@ -1265,19 +1293,35 @@ impl CheckCtx {
         let notes = path_notes(&paths);
         let changes = worker_changes(&*self.git, &self.workspace_root, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
+        let mut activity = None;
         let mut outcomes = if reasons.iter().all(Option::is_some) {
             // Nothing runs, so the skip leaves the machine's line at once.
             if release {
                 drop(ticket.take());
             }
-            Ok(skipped_report(&commands, &reasons, notes))
+            let report = skipped_report(&commands, &reasons, notes);
+            self.check_runs.activity.record_skipped(worker_id, &tip, &report);
+            Ok(report)
         } else {
             if let Some(ticket) = ticket.as_mut() {
                 waited = ticket.wait(&self.config_dir).await;
             }
-            run_all(&worktree, &commands_to_run(&commands, &reasons), &self.config_dir)
+            let to_run = commands_to_run(&commands, &reasons);
+            let run = self.check_runs.activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Worker,
+                    worker_ids: vec![worker_id.to_string()],
+                    tip: Some(tip.clone()),
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &to_run,
+            );
+            let report = run_all_observed(&worktree, &to_run, &self.config_dir, Some(&run))
                 .await
-                .map(|report| with_skipped(&commands, &reasons, report, notes))
+                .map(|report| with_skipped(&commands, &reasons, report, notes));
+            activity = Some(run);
+            report
         };
         // The one flake rerun (plan f8088ffd step 2): still inside this run's
         // machine turn, and only for a command that actually ran.
@@ -1290,6 +1334,9 @@ impl CheckCtx {
                 report,
             )
             .await;
+        }
+        if let Some(run) = activity {
+            run.finish(outcomes.as_ref().map_err(String::as_str));
         }
         let text = match outcomes {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
@@ -1564,15 +1611,30 @@ impl CheckCtx {
         mut ticket: MachineTicket,
     ) {
         let waited = ticket.wait(&self.config_dir).await;
+        let run = self.check_runs.activity.begin(
+            RunSubject {
+                kind: CheckRunKind::Lead,
+                worker_ids: Vec::new(),
+                tip: None,
+                train_sha: None,
+                lead_tip: Some(tip.clone()),
+            },
+            &commands,
+        );
         let snapshot =
             super::merge_train::prepare_checkout(&*self.git, &self.workspace_root, LEAD_SNAPSHOT_DIR, &tip)
                 .await;
         let text = match snapshot {
-            Err(error) => format!(
-                "Mnemo could not prepare the snapshot of {branch} at {} for the checks, so nothing ran: {error}",
-                short(&tip)
-            ),
-            Ok(snapshot) => match run_all(&snapshot, &commands, &self.config_dir).await {
+            Err(error) => {
+                run.finish(Err(&error));
+                format!(
+                    "Mnemo could not prepare the snapshot of {branch} at {} for the checks, so nothing ran: {error}",
+                    short(&tip)
+                )
+            }
+            Ok(snapshot) => match run.finished(
+                run_all_observed(&snapshot, &commands, &self.config_dir, Some(&run)).await,
+            ) {
                 Err(error) => format!(
                     "Mnemo could not run the checks on {branch} at {}: {error}",
                     short(&tip)

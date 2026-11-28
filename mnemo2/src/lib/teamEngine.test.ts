@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CHECK_ACTIVITY_CHANNEL,
   createTauriTeamTransport,
   DELETION_EVENT_CHANNEL,
   TEAM_EVENT_CHANNEL,
@@ -31,8 +32,8 @@ const EVIDENCE: TeamReviewEvidence = {
   audit_adjudication: "accepted",
 };
 
-/** Every request/response method; the two `listen` methods have their own tests. */
-type CommandMethod = Exclude<keyof TeamTransport, "onEvent" | "onDeletionEvent">;
+/** Every request/response method; the `listen` methods have their own tests. */
+type CommandMethod = Exclude<keyof TeamTransport, "onEvent" | "onDeletionEvent" | "onCheckActivity">;
 
 interface CommandCase {
   args: unknown[];
@@ -242,5 +243,25 @@ describe("teamEngine events", () => {
       preview: null,
       error: null,
     });
+  });
+
+  it("subscribes to the check-activity channel and forwards the picture", async () => {
+    let seenChannel = "";
+    const activity = { running: null, queue: [], recent: [] };
+    const listen = vi.fn(async (channel: string, handler: (event: unknown) => void) => {
+      seenChannel = channel;
+      handler({ payload: activity });
+      return () => {};
+    });
+    const transport = createTauriTeamTransport({
+      invoke: vi.fn(async () => ({})) as never,
+      listen: listen as never,
+    });
+    const handler = vi.fn();
+
+    await transport.onCheckActivity?.(handler);
+
+    expect(seenChannel).toBe(CHECK_ACTIVITY_CHANNEL);
+    expect(handler).toHaveBeenCalledWith(activity);
   });
 });

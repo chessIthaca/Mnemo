@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isTauriRuntime } from "./runtime";
 import type {
+  TeamCheckActivity,
   TeamDeleteOutcome,
   TeamEvent,
   TeamFinding,
@@ -14,6 +15,9 @@ import type {
 
 /** The channel emitted by the native team runtime. */
 export const TEAM_EVENT_CHANNEL = "mnemo2://team-event";
+
+/** The channel carrying what the machine's check runs are doing (the Checks view). */
+export const CHECK_ACTIVITY_CHANNEL = "mnemo2://check-activity";
 
 /** The channel streaming per-worker deletion progress. */
 export const DELETION_EVENT_CHANNEL = "mnemo2://worker-deletion";
@@ -106,6 +110,11 @@ export interface TeamTransport {
    * preview result resolves).
    */
   onDeletionEvent?(handler: (event: WorkerDeletionProgress) => void): Promise<UnlistenFn>;
+  /**
+   * The machine's check activity each time it changes (coalesced while output
+   * streams); optional so hosts and mocks predating the channel keep working.
+   */
+  onCheckActivity?(handler: (activity: TeamCheckActivity) => void): Promise<UnlistenFn>;
 }
 
 /** Build the native team transport from real Tauri bindings. */
@@ -189,6 +198,10 @@ export function createTauriTeamTransport(
       ),
     onDeletionEvent: (handler) =>
       bindings.listen<WorkerDeletionProgress>(DELETION_EVENT_CHANNEL, (event) =>
+        handler(event.payload),
+      ),
+    onCheckActivity: (handler) =>
+      bindings.listen<TeamCheckActivity>(CHECK_ACTIVITY_CHANNEL, (event) =>
         handler(event.payload),
       ),
   };

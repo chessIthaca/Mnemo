@@ -19383,6 +19383,103 @@ async fn team_agent_started_records_the_agent_and_its_transcript() {
     assert!(!team.agent_watch.running_for_test());
 }
 
+/// Bug 471525a2: an agent worker whose agent Claude Code started in a
+/// worktree of its own (`<repo>/.claude/worktrees/agent-<id>` on
+/// `worktree-agent-<id>`, from the pool's tip) instead of the worker's pool.
+/// The agent commits `commits` files there; its transcript records that
+/// folder as its `cwd`. Returns the fixture, its projects folder, the pool
+/// and the stray folder.
+async fn fallback_agent(
+    worker_id: &str,
+    commits: &[&str],
+) -> (RoutingFixture, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (fixture, projects, transcript) = agent_watch_fixture(worker_id).await;
+    let pool = fixture.team.worker(worker_id).await.expect("worker").worktree;
+    let repo = fixture._root.path().to_path_buf();
+    let stray = repo.join(".claude").join("worktrees").join("agent-a1b2c3");
+    let pool_tip = git_stdout(&pool, &["rev-parse", "HEAD"]);
+    run_git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "worktree-agent-a1b2c3", &stray.to_string_lossy(), &pool_tip],
+    );
+    for name in commits {
+        std::fs::write(stray.join(name), "agent work\n").expect("write in the stray worktree");
+        run_git(&stray, &["add", "."]);
+        run_git(&stray, &["commit", "-q", "-m", name]);
+    }
+    let first = serde_json::json!({
+        "type": "user",
+        "cwd": stray.to_string_lossy(),
+        "message": {"role": "user", "content": "do the step"},
+    });
+    write_agent_transcript(&transcript, &format!("{first}\n{AGENT_TRANSCRIPT}"));
+    (fixture, projects, pool, stray)
+}
+
+#[tokio::test]
+async fn a_fallback_agent_worktree_is_folded_into_the_worker_branch() {
+    let (fixture, _projects, pool, stray) = fallback_agent("agentFold01", &["fold-a.txt", "fold-b.txt"]).await;
+    let team = &fixture.team;
+    let stray_tip = git_stdout(&stray, &["rev-parse", "HEAD"]);
+    // team_agent_started says the agent runs outside the pool.
+    let started = start_agent(team, "agentFold01", serde_json::json!({})).await;
+    assert!(started.success, "{}", started.output);
+    for needed in [
+        format!("runs in {}", stray.display()),
+        format!("not in agentFold01's pool {}", pool.display()),
+        "fast-forwards its commits onto".to_string(),
+    ] {
+        assert!(started.output.contains(&needed), "missing {needed:?} in {}", started.output);
+    }
+    // When it finishes, its commits land on the worker's branch and the
+    // stray worktree and its branch are gone.
+    let mut notices = team.subscribe_board();
+    let done = team
+        .agent_done("agentFold01", "done".to_string(), false)
+        .await
+        .expect("finish the agent worker");
+    assert_eq!(done.status, WorkerStatus::Completed);
+    assert_eq!(git_stdout(&pool, &["rev-parse", "HEAD"]), stray_tip);
+    assert!(pool.join("fold-b.txt").exists());
+    assert!(!stray.exists(), "the stray worktree is removed");
+    assert_eq!(
+        git_stdout(fixture._root.path(), &["branch", "--list", "worktree-agent-a1b2c3"]),
+        ""
+    );
+    let found = count_notices(&mut notices, "fast-forwarded");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("worker_id=agentFold01\n"), "{}", found[0]);
+    assert!(found[0].contains("removed that worktree and its branch worktree-agent-a1b2c3"), "{}", found[0]);
+    team.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_non_fast_forward_fallback_is_reported_not_forced() {
+    let (fixture, _projects, pool, stray) = fallback_agent("agentFold02", &["fold-c.txt"]).await;
+    let team = &fixture.team;
+    // The worker's branch moved on meanwhile: the stray tip no longer
+    // fast-forwards it.
+    std::fs::write(pool.join("pool-side.txt"), "pool\n").expect("write in the pool");
+    run_git(&pool, &["add", "."]);
+    run_git(&pool, &["commit", "-q", "-m", "pool side"]);
+    let pool_tip = git_stdout(&pool, &["rev-parse", "HEAD"]);
+    let stray_tip = git_stdout(&stray, &["rev-parse", "HEAD"]);
+    assert!(start_agent(team, "agentFold02", serde_json::json!({})).await.success);
+    let mut notices = team.subscribe_board();
+    team.agent_done("agentFold02", "done".to_string(), false)
+        .await
+        .expect("finish the agent worker");
+    // Nothing forced, nothing removed.
+    assert_eq!(git_stdout(&pool, &["rev-parse", "HEAD"]), pool_tip);
+    assert!(stray.exists(), "the stray worktree stays");
+    assert_eq!(git_stdout(&stray, &["rev-parse", "HEAD"]), stray_tip);
+    let found = count_notices(&mut notices, "is not a fast-forward");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("worker_id=agentFold02\n"), "{}", found[0]);
+    assert!(found[0].contains("by hand"), "{}", found[0]);
+    team.shutdown().await;
+}
+
 #[tokio::test]
 async fn team_status_shows_agent_activity_from_the_transcript() {
     let (fixture, _projects, transcript) = agent_watch_fixture("agentWatch02").await;
@@ -22282,6 +22379,67 @@ async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
         team.claim_agent_checkout("agent-ffff01", None).await.expect("second claim"),
         None
     );
+    team.shutdown().await;
+}
+
+/// Bug 471525a2: Claude Code refused agent A's launch after the claim had
+/// registered it, so A never ran and wrote no transcript. The relaunch B
+/// gets the pool, not a worktree of Claude Code's own.
+#[tokio::test]
+async fn a_relaunch_after_a_refused_launch_gets_the_pool() {
+    let (fixture, projects, _transcript) = agent_watch_fixture("claimAgain01").await;
+    let team = &fixture.team;
+    let pool = team.worker("claimAgain01").await.expect("worker").worktree;
+    let claimed = team
+        .claim_agent_checkout("agent-a1b2c3", None)
+        .await
+        .expect("A's claim");
+    assert_eq!(claimed, Some((pool.clone(), "claimAgain01".to_string())));
+    // A's transcript never appears.
+    let again = team
+        .claim_agent_checkout("agent-bbbb02", None)
+        .await
+        .expect("B's claim");
+    assert_eq!(again, Some((pool.clone(), "claimAgain01".to_string())));
+    let worker = team.worker("claimAgain01").await.expect("worker");
+    assert_eq!(worker.claude_agent_id.as_deref(), Some("bbbb02"));
+    // B's transcript exists but holds no line: B never ran either, so C
+    // gets the pool too.
+    let b_transcript = std::fs::canonicalize(projects.path())
+        .expect("canonical projects folder")
+        .join("D--proj")
+        .join("session1")
+        .join("subagents")
+        .join("agent-bbbb02.jsonl");
+    write_agent_transcript(&b_transcript, "\n");
+    let third = team
+        .claim_agent_checkout("agent-cccc03", None)
+        .await
+        .expect("C's claim");
+    assert_eq!(third, Some((pool, "claimAgain01".to_string())));
+    let worker = team.worker("claimAgain01").await.expect("worker");
+    assert_eq!(worker.claude_agent_id.as_deref(), Some("cccc03"));
+    team.shutdown().await;
+}
+
+/// An agent that has written its transcript keeps its pool: a second
+/// launch falls back, so two agents never share one.
+#[tokio::test]
+async fn a_second_launch_while_the_agent_runs_falls_back() {
+    let (fixture, _projects, transcript) = agent_watch_fixture("claimAgain02").await;
+    let team = &fixture.team;
+    assert!(team
+        .claim_agent_checkout("agent-a1b2c3", None)
+        .await
+        .expect("A's claim")
+        .is_some());
+    write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+    assert_eq!(
+        team.claim_agent_checkout("agent-bbbb02", None).await.expect("B's claim"),
+        None
+    );
+    let worker = team.worker("claimAgain02").await.expect("worker");
+    assert_eq!(worker.claude_agent_id.as_deref(), Some("a1b2c3"));
     team.shutdown().await;
 }
 

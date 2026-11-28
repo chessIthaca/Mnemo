@@ -2146,6 +2146,12 @@ impl TeamRuntime {
             let _ = self.signals.send(BoardSignal::Changed);
         }
         let worker = self.worker(worker_id).await?;
+        // An agent that landed in a worktree of Claude Code's own instead of
+        // the pool (bug 471525a2) is named, with what Mnemo does about it.
+        let text = format!(
+            "{text}{}",
+            super::fallback_worktree::started_outside_pool_note(&worker)
+        );
         Ok((worker, text))
     }
 
@@ -2270,7 +2276,10 @@ impl TeamRuntime {
             }
         }
         let worker_id = match waiting.as_slice() {
-            [] => return Ok(None),
+            [] => match self.refused_launch_worker().await {
+                Some(worker_id) => worker_id,
+                None => return Ok(None),
+            },
             [one] => one.clone(),
             many => {
                 return Err(format!(
@@ -2303,6 +2312,65 @@ impl TeamRuntime {
             .await?;
         let worker = self.worker(&worker_id).await?;
         Ok(Some((worker.worktree, worker_id)))
+    }
+
+    /// The local agent worker whose registered agent never ran (bug 471525a2):
+    /// Claude Code refused that launch after the claim had registered it, so
+    /// its transcript does not exist or holds no line. The relaunch gets the
+    /// pool instead of a worktree of Claude Code's own. An agent with a
+    /// written transcript keeps its pool, so two agents never share one; an
+    /// audit is never handed over this way (its launch is gated). `None` when
+    /// there is not exactly one such worker.
+    async fn refused_launch_worker(&self) -> Option<String> {
+        let candidates: Vec<WorkerRecord> = self
+            .records
+            .lock()
+            .await
+            .iter()
+            .filter(|worker| {
+                runs_as_agent(worker)
+                    && worker.remote.is_none()
+                    && worker.kind != "audit"
+                    && worker.claude_agent_id.is_some()
+                    && !worker.worktree.as_os_str().is_empty()
+            })
+            .cloned()
+            .collect();
+        let mut refused = candidates
+            .into_iter()
+            .filter(|worker| self.agent_never_ran(worker))
+            .map(|worker| worker.id);
+        match (refused.next(), refused.next()) {
+            (Some(one), None) => Some(one),
+            _ => None,
+        }
+    }
+
+    /// True when the worker's registered agent has written nothing: no
+    /// transcript is found for it, or the one found holds no line.
+    fn agent_never_ran(&self, worker: &WorkerRecord) -> bool {
+        let Some(agent_id) = worker.claude_agent_id.as_deref() else {
+            return false;
+        };
+        let path = worker
+            .claude_agent_transcript
+            .clone()
+            .or_else(|| find_transcript(&self.agent_watch, agent_id, None).path);
+        let Some(path) = path else {
+            return true;
+        };
+        // The start of the file is enough: a line anywhere starts there.
+        let mut head = Vec::new();
+        match std::fs::File::open(&path) {
+            Ok(file) => {
+                use std::io::Read;
+                if file.take(64 * 1024).read_to_end(&mut head).is_err() {
+                    return false;
+                }
+                head.iter().all(u8::is_ascii_whitespace)
+            }
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     /// `team_progress`: a one-line note from a worker's own Claude Code

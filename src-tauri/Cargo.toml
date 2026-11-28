@@ -74,6 +74,9 @@ auto-update = ["mnemo2", "dep:tauri-plugin-updater"]
 
 [dev-dependencies]
 tempfile = "3"
+# Line counts of the git fake's `diff --numstat` (mnemo2/git_fake); already
+# in the lockfile through `mnemo`, so nothing is downloaded.
+similar = "3"
 # `futures` is a transitive dep via `mnemo`; pinned here so test mocks can
 # name `futures::stream::BoxStream` (the LlmClient::complete return type).
 futures = "0.3"

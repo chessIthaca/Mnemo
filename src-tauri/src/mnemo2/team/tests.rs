@@ -18700,35 +18700,32 @@ async fn team_run_checks_records_every_command_on_the_tip() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn team_run_checks_discards_results_when_the_tip_moves() {
-    crate::mnemo2::test_budget::within_budget("team_run_checks_discards_results_when_the_tip_moves", async move {
-        let (_root, _state, config, team, worker_id, git) =
-            check_run_fixture("runChecks02", &["git --version"]).await;
-        let slots = hold_all_slots(config.path());
-        let mut notices = team.subscribe_board();
-        team.run_checks_tool(Some(&worker_id))
-            .await
-            .expect("the run starts");
-        let worker = team.worker(&worker_id).await.expect("worker");
-        // The fake refuses an empty commit, so the moving commit carries a file.
-        git.commit_files(
-            &worker.worktree,
-            "the tip moves under the run",
-            &[("moved.txt", "moved\n")],
-        );
-        drop(slots);
-        let notice = drain_notice_within(
-            &mut notices,
-            "while they ran",
-            std::time::Duration::from_secs(120),
-        )
+    let (_root, _state, config, team, worker_id, git) =
+        check_run_fixture("runChecks02", &["git --version"]).await;
+    let slots = hold_all_slots(config.path());
+    let mut notices = team.subscribe_board();
+    team.run_checks_tool(Some(&worker_id))
         .await
-        .expect("the run says the tip moved");
-        assert!(notice.contains("nothing was recorded"), "{notice}");
-        let worker = team.worker(&worker_id).await.expect("worker");
-        assert!(worker.checks.is_empty(), "{:?}", worker.checks);
-        team.shutdown().await;
-    })
-    .await;
+        .expect("the run starts");
+    let worker = team.worker(&worker_id).await.expect("worker");
+    // The fake refuses an empty commit, so the moving commit carries a file.
+    git.commit_files(
+        &worker.worktree,
+        "the tip moves under the run",
+        &[("moved.txt", "moved\n")],
+    );
+    drop(slots);
+    let notice = drain_notice_within(
+        &mut notices,
+        "while they ran",
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .expect("the run says the tip moved");
+    assert!(notice.contains("nothing was recorded"), "{notice}");
+    let worker = team.worker(&worker_id).await.expect("worker");
+    assert!(worker.checks.is_empty(), "{:?}", worker.checks);
+    team.shutdown().await;
 }
 
 /// A review with no open findings at a tip without checks starts Mnemo's own
@@ -19278,66 +19275,63 @@ async fn two_check_runs_run_one_after_the_other() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn queued_runs_start_in_arrival_order() {
-    crate::mnemo2::test_budget::within_budget("queued_runs_start_in_arrival_order", async move {
-        let marks = tempfile::tempdir().expect("marks dir");
-        let command = recording_check(marks.path());
-        let (_root, _state, config, team, first, _git) =
-            check_run_fixture("oneRun03", &[command.as_str()]).await;
-        set_heavy_commands(config.path(), 8);
-        let second = add_checked_worker(&team, "oneRun04").await;
-        let third = add_checked_worker(&team, "oneRun05").await;
-        let first = team.worker(&first).await.expect("worker");
-        // Another instance's run holds the machine.
-        let lock = hold_check_run_lock(config.path());
-        let mut notices = team.subscribe_board();
-        for (worker, ahead) in [(&first, 0), (&second, 1), (&third, 2)] {
-            let answer = team
-                .run_checks_tool(Some(&worker.id))
-                .await
-                .expect("the run starts");
-            if ahead == 0 {
-                assert!(!answer.contains("queued behind"), "{answer}");
-            } else {
-                assert!(
-                    answer.contains(&format!(", queued behind {ahead} check run(s)")),
-                    "{answer}"
-                );
-            }
+    let marks = tempfile::tempdir().expect("marks dir");
+    let command = recording_check(marks.path());
+    let (_root, _state, config, team, first, _git) =
+        check_run_fixture("oneRun03", &[command.as_str()]).await;
+    set_heavy_commands(config.path(), 8);
+    let second = add_checked_worker(&team, "oneRun04").await;
+    let third = add_checked_worker(&team, "oneRun05").await;
+    let first = team.worker(&first).await.expect("worker");
+    // Another instance's run holds the machine.
+    let lock = hold_check_run_lock(config.path());
+    let mut notices = team.subscribe_board();
+    for (worker, ahead) in [(&first, 0), (&second, 1), (&third, 2)] {
+        let answer = team
+            .run_checks_tool(Some(&worker.id))
+            .await
+            .expect("the run starts");
+        if ahead == 0 {
+            assert!(!answer.contains("queued behind"), "{answer}");
+        } else {
+            assert!(
+                answer.contains(&format!(", queued behind {ahead} check run(s)")),
+                "{answer}"
+            );
         }
-        assert_eq!(
-            team.check_runs.queued_for_test(),
-            vec![first.id.clone(), second.id.clone(), third.id.clone()]
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-        drop(lock);
-        let mut texts = Vec::new();
-        for _ in 0..3 {
-            texts.push(next_notice(&mut notices, "Mnemo ran the checks for").await);
-        }
-        let order = std::fs::read_to_string(marks.path().join("order")).expect("order");
-        let order: Vec<&str> = order.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-        assert_eq!(
-            order,
-            vec![
-                checkout_name(&first).as_str(),
-                checkout_name(&second).as_str(),
-                checkout_name(&third).as_str()
-            ]
-        );
-        let first_notice = texts
-            .iter()
-            .find(|text| text.starts_with(&format!("worker_id={}\n", first.id)))
-            .expect("the first run's notice");
-        assert!(
-            first_notice.starts_with(&format!(
-                "worker_id={}\nMnemo waited ",
-                first.id
-            )) && first_notice.contains(" for the machine's check run.\n"),
-            "{first_notice}"
-        );
-        team.shutdown().await;
-    })
-    .await;
+    }
+    assert_eq!(
+        team.check_runs.queued_for_test(),
+        vec![first.id.clone(), second.id.clone(), third.id.clone()]
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    drop(lock);
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        texts.push(next_notice(&mut notices, "Mnemo ran the checks for").await);
+    }
+    let order = std::fs::read_to_string(marks.path().join("order")).expect("order");
+    let order: Vec<&str> = order.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    assert_eq!(
+        order,
+        vec![
+            checkout_name(&first).as_str(),
+            checkout_name(&second).as_str(),
+            checkout_name(&third).as_str()
+        ]
+    );
+    let first_notice = texts
+        .iter()
+        .find(|text| text.starts_with(&format!("worker_id={}\n", first.id)))
+        .expect("the first run's notice");
+    assert!(
+        first_notice.starts_with(&format!(
+            "worker_id={}\nMnemo waited ",
+            first.id
+        )) && first_notice.contains(" for the machine's check run.\n"),
+        "{first_notice}"
+    );
+    team.shutdown().await;
 }
 
 /// A run that waits for the machine already holds its worker: team_merge
@@ -26998,23 +26992,20 @@ async fn a_docs_only_worker_records_skipped_checks_without_running_them() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_worker_with_one_code_file_runs_every_check() {
-    crate::mnemo2::test_budget::within_budget("a_worker_with_one_code_file_runs_every_check", async move {
-        let (_root, _state, team, id, _git) = docs_skip_fixture(
-            "docsSkip02",
-            &[("README.md", "changed\n"), ("src/lib.rs", "fn a() {}\n")],
-        )
-        .await;
-        let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        assert_eq!(checks.len(), 1, "{checks:?}");
-        assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
-        assert!(
-            !checks[0].detail.as_deref().unwrap_or("").contains("skipped"),
-            "{checks:?}"
-        );
-        assert!(!notice.contains("SKIPPED"), "{notice}");
-        team.shutdown().await;
-    })
+    let (_root, _state, team, id, _git) = docs_skip_fixture(
+        "docsSkip02",
+        &[("README.md", "changed\n"), ("src/lib.rs", "fn a() {}\n")],
+    )
     .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
+    assert!(
+        !checks[0].detail.as_deref().unwrap_or("").contains("skipped"),
+        "{checks:?}"
+    );
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
 }
 
 const CARGO_CMD: &str = "mnemo-no-such-cargo --version";
@@ -27038,25 +27029,22 @@ fn check_named<'a>(checks: &'a [WorkerCheck], name: &str) -> &'a WorkerCheck {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_frontend_only_change_skips_the_cargo_commands() {
-    crate::mnemo2::test_budget::within_budget("a_frontend_only_change_skips_the_cargo_commands", async move {
-        let (_root, _state, team, id, _git) = paths_skip_fixture(
-            "pathSkip01",
-            &two_command_checks(),
-            &[("mnemo2/src/app.ts", "export {};\n")],
-        )
-        .await;
-        let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        assert_eq!(checks.len(), 2, "{checks:?}");
-        let cargo = check_named(&checks, CARGO_CMD);
-        assert_eq!(cargo.status, "passed", "{checks:?}");
-        assert_eq!(cargo.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL));
-        let npm = check_named(&checks, NPM_CMD);
-        assert_eq!(npm.status, "failed", "the npm command really ran: {checks:?}");
-        assert!(notice.contains("SKIPPED"), "{notice}");
-        assert!(notice.contains(&format!("{CARGO_CMD}: {SKIPPED_NO_PATH_DETAIL}")), "{notice}");
-        team.shutdown().await;
-    })
+    let (_root, _state, team, id, _git) = paths_skip_fixture(
+        "pathSkip01",
+        &two_command_checks(),
+        &[("mnemo2/src/app.ts", "export {};\n")],
+    )
     .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    let cargo = check_named(&checks, CARGO_CMD);
+    assert_eq!(cargo.status, "passed", "{checks:?}");
+    assert_eq!(cargo.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL));
+    let npm = check_named(&checks, NPM_CMD);
+    assert_eq!(npm.status, "failed", "the npm command really ran: {checks:?}");
+    assert!(notice.contains("SKIPPED"), "{notice}");
+    assert!(notice.contains(&format!("{CARGO_CMD}: {SKIPPED_NO_PATH_DETAIL}")), "{notice}");
+    team.shutdown().await;
 }
 
 /// A change under src/ only skips the npm command and still runs cargo.
@@ -27064,21 +27052,18 @@ async fn a_frontend_only_change_skips_the_cargo_commands() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_rust_only_change_skips_the_npm_commands() {
-    crate::mnemo2::test_budget::within_budget("a_rust_only_change_skips_the_npm_commands", async move {
-        let (_root, _state, team, id, _git) = paths_skip_fixture(
-            "pathSkip02",
-            &two_command_checks(),
-            &[("src/lib.rs", "fn a() {}\n")],
-        )
-        .await;
-        let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        let npm = check_named(&checks, NPM_CMD);
-        assert_eq!(npm.status, "passed", "{checks:?}");
-        assert_eq!(npm.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL));
-        assert_eq!(check_named(&checks, CARGO_CMD).status, "failed", "{checks:?}");
-        team.shutdown().await;
-    })
+    let (_root, _state, team, id, _git) = paths_skip_fixture(
+        "pathSkip02",
+        &two_command_checks(),
+        &[("src/lib.rs", "fn a() {}\n")],
+    )
     .await;
+    let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    let npm = check_named(&checks, NPM_CMD);
+    assert_eq!(npm.status, "passed", "{checks:?}");
+    assert_eq!(npm.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL));
+    assert_eq!(check_named(&checks, CARGO_CMD).status, "failed", "{checks:?}");
+    team.shutdown().await;
 }
 
 /// A changed file no command lists (and that is not Markdown) runs everything.
@@ -27086,23 +27071,20 @@ async fn a_rust_only_change_skips_the_npm_commands() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn an_unknown_file_runs_every_command() {
-    crate::mnemo2::test_budget::within_budget("an_unknown_file_runs_every_command", async move {
-        let (_root, _state, team, id, _git) = paths_skip_fixture(
-            "pathSkip03",
-            &two_command_checks(),
-            &[("mnemo2/src/app.ts", "export {};\n"), ("tools/odd.bin", "x\n")],
-        )
-        .await;
-        let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        assert_eq!(checks.len(), 2, "{checks:?}");
-        assert!(
-            checks.iter().all(|check| check.status == "failed"),
-            "both commands really ran: {checks:?}"
-        );
-        assert!(!notice.contains("SKIPPED"), "{notice}");
-        team.shutdown().await;
-    })
+    let (_root, _state, team, id, _git) = paths_skip_fixture(
+        "pathSkip03",
+        &two_command_checks(),
+        &[("mnemo2/src/app.ts", "export {};\n"), ("tools/odd.bin", "x\n")],
+    )
     .await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert!(
+        checks.iter().all(|check| check.status == "failed"),
+        "both commands really ran: {checks:?}"
+    );
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
 }
 
 /// A command with no [paths] entry runs whatever changed.
@@ -27110,21 +27092,18 @@ async fn an_unknown_file_runs_every_command() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_command_without_paths_always_runs() {
-    crate::mnemo2::test_budget::within_budget("a_command_without_paths_always_runs", async move {
-        const THIRD: &str = "mnemo-no-such-third --version";
-        let toml = format!(
-            "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\", \"{THIRD}\"]\n[paths]\n\"{CARGO_CMD}\" = [\"src/**\"]\n\"{THIRD}\" = [\"web/**\"]\n"
-        );
-        let (_root, _state, team, id, _git) =
-            paths_skip_fixture("pathSkip05", &toml, &[("web/a.js", "export {};\n")]).await;
-        let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        let cargo = check_named(&checks, CARGO_CMD);
-        assert_eq!(cargo.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL), "{checks:?}");
-        assert_eq!(check_named(&checks, THIRD).status, "failed", "it matched: {checks:?}");
-        assert_eq!(check_named(&checks, NPM_CMD).status, "failed", "no entry: it ran: {checks:?}");
-        team.shutdown().await;
-    })
-    .await;
+    const THIRD: &str = "mnemo-no-such-third --version";
+    let toml = format!(
+        "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\", \"{THIRD}\"]\n[paths]\n\"{CARGO_CMD}\" = [\"src/**\"]\n\"{THIRD}\" = [\"web/**\"]\n"
+    );
+    let (_root, _state, team, id, _git) =
+        paths_skip_fixture("pathSkip05", &toml, &[("web/a.js", "export {};\n")]).await;
+    let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    let cargo = check_named(&checks, CARGO_CMD);
+    assert_eq!(cargo.detail.as_deref(), Some(SKIPPED_NO_PATH_DETAIL), "{checks:?}");
+    assert_eq!(check_named(&checks, THIRD).status, "failed", "it matched: {checks:?}");
+    assert_eq!(check_named(&checks, NPM_CMD).status, "failed", "no entry: it ran: {checks:?}");
+    team.shutdown().await;
 }
 
 /// The lead's own run ignores [paths]: every command runs.
@@ -27132,18 +27111,15 @@ async fn a_command_without_paths_always_runs() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_lead_run_ignores_paths() {
-    crate::mnemo2::test_budget::within_budget("a_lead_run_ignores_paths", async move {
-        let (_root, _state, team, _id, _git) =
-            paths_skip_fixture("pathSkip06", &two_command_checks(), &[]).await;
-        let mut notices = team.signals.subscribe();
-        team.run_checks_tool(None).await.expect("the lead run starts");
-        let notice = next_notice(&mut notices, "Mnemo ran the checks on ").await;
-        assert!(notice.contains(&format!("FAIL {CARGO_CMD}")), "{notice}");
-        assert!(notice.contains(&format!("FAIL {NPM_CMD}")), "{notice}");
-        assert!(!notice.contains("SKIPPED"), "{notice}");
-        team.shutdown().await;
-    })
-    .await;
+    let (_root, _state, team, _id, _git) =
+        paths_skip_fixture("pathSkip06", &two_command_checks(), &[]).await;
+    let mut notices = team.signals.subscribe();
+    team.run_checks_tool(None).await.expect("the lead run starts");
+    let notice = next_notice(&mut notices, "Mnemo ran the checks on ").await;
+    assert!(notice.contains(&format!("FAIL {CARGO_CMD}")), "{notice}");
+    assert!(notice.contains(&format!("FAIL {NPM_CMD}")), "{notice}");
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
 }
 
 /// A malformed [paths] table is ignored, every command runs, and the notice
@@ -27152,22 +27128,19 @@ async fn a_lead_run_ignores_paths() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_malformed_paths_table_runs_everything_and_says_so() {
-    crate::mnemo2::test_budget::within_budget("a_malformed_paths_table_runs_everything_and_says_so", async move {
-        let toml = format!(
-            "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\"]\n[paths]\n\"{CARGO_CMD}\" = \"src/**\"\n\"{NPM_CMD}\" = [\"mnemo2/**\"]\n"
-        );
-        let (_root, _state, team, id, _git) =
-            paths_skip_fixture("pathSkip07", &toml, &[("src/lib.rs", "fn a() {}\n")]).await;
-        let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        assert!(
-            checks.iter().all(|check| check.status == "failed"),
-            "every command really ran: {checks:?}"
-        );
-        assert_eq!(notice.matches("malformed").count(), 1, "{notice}");
-        assert!(notice.contains("[paths]"), "{notice}");
-        team.shutdown().await;
-    })
-    .await;
+    let toml = format!(
+        "commands = [\"{CARGO_CMD}\", \"{NPM_CMD}\"]\n[paths]\n\"{CARGO_CMD}\" = \"src/**\"\n\"{NPM_CMD}\" = [\"mnemo2/**\"]\n"
+    );
+    let (_root, _state, team, id, _git) =
+        paths_skip_fixture("pathSkip07", &toml, &[("src/lib.rs", "fn a() {}\n")]).await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert!(
+        checks.iter().all(|check| check.status == "failed"),
+        "every command really ran: {checks:?}"
+    );
+    assert_eq!(notice.matches("malformed").count(), 1, "{notice}");
+    assert!(notice.contains("[paths]"), "{notice}");
+    team.shutdown().await;
 }
 
 /// A worker with no change since the diff base is not documentation-only.
@@ -27175,15 +27148,12 @@ async fn a_malformed_paths_table_runs_everything_and_says_so() {
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn an_empty_diff_runs_the_checks() {
-    crate::mnemo2::test_budget::within_budget("an_empty_diff_runs_the_checks", async move {
-        let (_root, _state, team, id, _git) = docs_skip_fixture("docsSkip03", &[]).await;
-        let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
-        assert_eq!(checks.len(), 1, "{checks:?}");
-        assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
-        assert!(!notice.contains("SKIPPED"), "{notice}");
-        team.shutdown().await;
-    })
-    .await;
+    let (_root, _state, team, id, _git) = docs_skip_fixture("docsSkip03", &[]).await;
+    let (notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].status, "failed", "the command really ran: {checks:?}");
+    assert!(!notice.contains("SKIPPED"), "{notice}");
+    team.shutdown().await;
 }
 
 /// A Mnemo restart keeps the run's floor: the previous run's hand-back does

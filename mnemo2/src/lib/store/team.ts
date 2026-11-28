@@ -12,6 +12,7 @@ import {
 import { applyWorkerEvent, applyWorkerStatus } from "../workerActivity";
 import { notifySound, workerTransitionSound } from "../sounds";
 import {
+  checkActivityFrom,
   projectUsageFrom,
   restoreTranscripts,
   type CachedTranscript,
@@ -27,6 +28,7 @@ import { scheduleDiffSync } from "./workbench";
 
 let teamTransport: TeamTransport | null = null;
 let teamUnlisten: (() => void) | null = null;
+let checkUnlisten: (() => void) | null = null;
 let teamToken = 0;
 let teamSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -244,6 +246,7 @@ export async function syncTeam(): Promise<void> {
         teamSlots: snapshot.slots,
         teamActive: snapshot.active,
         projectUsage: projectUsageFrom(snapshot.usage),
+        checkActivity: checkActivityFrom(snapshot.check_activity),
         selectedWorkerId: snapshot.workers.some((worker) => worker.id === state.selectedWorkerId)
           ? state.selectedWorkerId
           : snapshot.workers[0]?.id ?? null,
@@ -292,6 +295,9 @@ export async function disconnectTeam(): Promise<void> {
   const unlisten = teamUnlisten;
   teamUnlisten = null;
   unlisten?.();
+  const unlistenChecks = checkUnlisten;
+  checkUnlisten = null;
+  unlistenChecks?.();
   teamTransport = null;
 }
 
@@ -316,6 +322,24 @@ export async function connectTeam(): Promise<void> {
       return;
     }
     teamUnlisten = unlisten;
+    // The Checks view's live picture: its own coalesced channel, so a check
+    // command's output never resyncs the whole team.
+    const unlistenChecks = transport.onCheckActivity
+      ? await transport.onCheckActivity((activity) => {
+          if (token !== teamToken) return;
+          const projectId = get(app).projectId;
+          app.update((state) =>
+            state.projectId === projectId
+              ? { ...state, checkActivity: checkActivityFrom(activity) }
+              : state,
+          );
+        })
+      : null;
+    if (token !== teamToken) {
+      unlistenChecks?.();
+      return;
+    }
+    checkUnlisten = unlistenChecks;
     await syncTeam();
   } catch (error) {
     if (token === teamToken) noteTeamError(error);

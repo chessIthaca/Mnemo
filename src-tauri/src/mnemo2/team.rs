@@ -88,6 +88,7 @@ pub(crate) use pump::DIRTY_READ_DELAY_FOR_TEST;
 use remote::{RemoteWorkers, ShadowSync};
 use worker_session::SharedWorkerSession;
 
+pub use check_run::activity::CheckActivitySnapshot;
 pub use agent_watch::{AgentGateView, AgentGateWorker};
 pub use deletion::{
     CleanupReport, DeletionPhase, DeletionProgress, TeamDeleteOutcome, WorkerDeletion,
@@ -295,6 +296,9 @@ pub struct TeamSnapshot {
     /// `running`, `stalled` or `finished`. Serialized onto the worker as
     /// `agent_phase`, never onto the record, so it never reaches team.json.
     pub agent_phases: HashMap<String, &'static str>,
+    /// What the machine's check runs are doing (the Checks view): memory
+    /// only, never part of the ledger.
+    pub check_activity: CheckActivitySnapshot,
 }
 
 /// One worker as the snapshot sends it: the record and its derived phase.
@@ -319,6 +323,7 @@ impl Serialize for TeamSnapshot {
             omitted_transcripts: &'a [String],
             #[serde(skip_serializing_if = "HashMap::is_empty")]
             agents: &'a HashMap<String, serde_json::Value>,
+            check_activity: &'a CheckActivitySnapshot,
         }
         Wire {
             workers: self
@@ -335,6 +340,7 @@ impl Serialize for TeamSnapshot {
             transcript_revs: &self.transcript_revs,
             omitted_transcripts: &self.omitted_transcripts,
             agents: &self.agents,
+            check_activity: &self.check_activity,
         }
         .serialize(serializer)
     }
@@ -2121,7 +2127,19 @@ impl TeamRuntime {
             omitted_transcripts,
             agents,
             agent_phases,
+            check_activity: self.check_runs.activity.snapshot(),
         }
+    }
+
+    /// What the machine's check runs are doing now (the Checks view).
+    pub fn check_activity(&self) -> CheckActivitySnapshot {
+        self.check_runs.activity.snapshot()
+    }
+
+    /// A signal each time [`TeamRuntime::check_activity`] changes; bursts (a
+    /// command's output) are the receiver's to coalesce.
+    pub fn subscribe_check_activity(&self) -> broadcast::Receiver<()> {
+        self.check_runs.activity.subscribe()
     }
 
     /// Fold one live usage report (lead or worker session) into the durable

@@ -66,6 +66,15 @@ pub const LAYA_LEARNINGS_CHANNEL: &str = "mnemo2://laya-learnings";
 /// a [`mnemo::headless::ReloadNotice`] — the window shows it as a toast.
 pub const SETTINGS_RELOAD_CHANNEL: &str = "mnemo2://settings-reload";
 
+/// The Tauri event carrying what the machine's check runs are doing (the
+/// Checks view): the whole [`crate::mnemo2::team::CheckActivitySnapshot`],
+/// at most every [`CHECK_ACTIVITY_COALESCE`] while output streams.
+pub const CHECK_ACTIVITY_CHANNEL: &str = "mnemo2://check-activity";
+
+/// How long the check-activity forwarder gathers changes before it emits one
+/// picture: a command's output changes it many times a second.
+const CHECK_ACTIVITY_COALESCE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The shared Mnemo2 app state: one live lead and its event forwarder.
 #[derive(Default)]
 pub struct Mnemo2State {
@@ -75,6 +84,7 @@ pub struct Mnemo2State {
     board_forwarder: Mutex<Option<JoinHandle<()>>>,
     indexing_forwarder: Mutex<Option<JoinHandle<()>>>,
     settings_forwarder: Mutex<Option<JoinHandle<()>>>,
+    check_forwarder: Mutex<Option<JoinHandle<()>>>,
     marker_root: Mutex<Option<PathBuf>>,
     preferences: Mutex<Option<(PathBuf, ProjectPreferences)>>,
     notified: Mutex<HashSet<String>>,
@@ -262,6 +272,9 @@ impl Mnemo2State {
             forwarder.abort();
         }
         if let Some(forwarder) = self.settings_forwarder.lock().await.take() {
+            forwarder.abort();
+        }
+        if let Some(forwarder) = self.check_forwarder.lock().await.take() {
             forwarder.abort();
         }
         let marker_root = self.marker_root.lock().await.take();
@@ -592,6 +605,9 @@ pub async fn lead_open(
     if let Some(forwarder) = state.settings_forwarder.lock().await.take() {
         forwarder.abort();
     }
+    if let Some(forwarder) = state.check_forwarder.lock().await.take() {
+        forwarder.abort();
+    }
     state.release_external_lead(&app).await;
     if let Some(old) = state.runtime.lock().await.take() {
         let old_root = old.workspace_root().to_path_buf();
@@ -712,6 +728,22 @@ pub async fn lead_open(
     if let Err(error) = runtime.start_laya_check(false).await {
         eprintln!("mnemo2: the Laya check could not start: {error}");
     }
+    let mut check_events = team.subscribe_check_activity();
+    let check_app = app.clone();
+    let check_team = team.clone();
+    let check_forwarder = tauri::async_runtime::spawn(async move {
+        // Until the team closes the channel: gather each burst, then send one
+        // picture of it.
+        while let Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) =
+            check_events.recv().await
+        {
+            tokio::time::sleep(CHECK_ACTIVITY_COALESCE).await;
+            while let Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_)) =
+                check_events.try_recv()
+            {}
+            let _ = check_app.emit(CHECK_ACTIVITY_CHANNEL, &check_team.check_activity());
+        }
+    });
     let team_events = team.subscribe();
     let team_app = app.clone();
     let team_forwarder = tauri::async_runtime::spawn(forward_batched(
@@ -734,6 +766,7 @@ pub async fn lead_open(
     *state.board_forwarder.lock().await = Some(board_forwarder);
     *state.indexing_forwarder.lock().await = Some(indexing_forwarder);
     *state.settings_forwarder.lock().await = Some(settings_forwarder);
+    *state.check_forwarder.lock().await = Some(check_forwarder);
     state.sync_run_file(Some(&root));
     crate::mnemo2::show_open_project(&app, Some(&root));
 

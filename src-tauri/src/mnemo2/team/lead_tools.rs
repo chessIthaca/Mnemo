@@ -951,7 +951,11 @@ impl TeamRuntime {
                 Ok(workers) => Ok(self.status_views(&workers, detail).await),
                 Err(err) => Err(err),
             };
-            return team_status_result(result, self.lead_status());
+            return team_status_result(
+                result,
+                self.lead_status(),
+                self.check_runs.activity.compact(),
+            );
         }
         if name == "session_search" {
             return self.session_search(args).await;
@@ -1605,7 +1609,11 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
 
 /// The `team_status` answer: the worker entries under `result` (an array, as
 /// existing readers expect) with the lead's own state next to it.
-fn team_status_result(result: Result<Vec<Value>, String>, lead: TeamLeadStatus) -> ToolResult {
+fn team_status_result(
+    result: Result<Vec<Value>, String>,
+    lead: TeamLeadStatus,
+    check_activity: Value,
+) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
         Err(err) => return team_tool_error(err),
@@ -1617,6 +1625,7 @@ fn team_status_result(result: Result<Vec<Value>, String>, lead: TeamLeadStatus) 
         "action": "team_status",
         "result": reported,
         "lead": lead,
+        "check_activity": check_activity,
     }))
     .unwrap_or_else(|_| "team_status".to_string());
     ToolResult::success(output).with_data(data)

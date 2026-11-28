@@ -35,9 +35,10 @@ use tokio::sync::oneshot;
 
 use crate::mnemo2::phase3;
 
+use super::check_run::activity::{CheckRunKind, RunSubject};
 use super::check_run::{
-    run_all, short, skip_reasons, worker_changes, CheckCtx, CheckRunGuard, MachineTicket,
-    RunReport,
+    cancelled_reason, run_all_observed, short, skip_reasons, worker_changes, CheckCtx, CheckRunGuard,
+    MachineTicket, RunReport,
 };
 use super::now_key;
 use super::pump::save_workers;
@@ -515,18 +516,35 @@ impl CheckCtx {
         if let Some(ticket) = ticket.as_mut() {
             ticket.forget_wait();
         }
+        let run = self.check_runs.activity.begin(
+            RunSubject {
+                kind: CheckRunKind::Train,
+                worker_ids: train.member_ids().into_iter().map(str::to_string).collect(),
+                tip: None,
+                train_sha: Some(train.train_tip.clone()),
+                lead_tip: Some(train.lead_tip.clone()),
+            },
+            &commands,
+        );
         // A member's stop cancels the train's commands (plan f8088ffd step
         // 25): the rest run alone, as after a failed train.
         let member_ids: Vec<String> = train.members.iter().map(|(id, _)| id.clone()).collect();
         let outcome = tokio::select! {
             biased;
             () = self.check_runs.cancelled_any(&member_ids) => None,
-            outcome = run_all(&checkout, &commands, &self.config_dir) => Some(outcome),
+            outcome = run_all_observed(&checkout, &commands, &self.config_dir, Some(&run)) => Some(outcome),
         };
         let Some(outcome) = outcome else {
+            let stopped: Vec<String> = member_ids
+                .iter()
+                .filter(|id| self.check_runs.is_cancelled(id))
+                .cloned()
+                .collect();
+            run.finish(Err(&cancelled_reason(&stopped)));
             self.train_stopped(&train, seats, ticket, &mut watch).await;
             return;
         };
+        run.finish(outcome.as_ref().map_err(String::as_str));
         match outcome {
             Ok(report) if report.all_passed() => {
                 let mut alone = Vec::new();

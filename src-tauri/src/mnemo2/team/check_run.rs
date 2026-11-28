@@ -53,6 +53,11 @@ use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 #[path = "remote_testkit.rs"]
 pub(super) mod remote_testkit;
 
+#[path = "check_activity.rs"]
+pub(super) mod activity;
+
+use activity::{ActivityRun, CheckActivity, CheckRunKind, RunSubject};
+
 /// The in-progress key of a run in the lead checkout (no worker owns it).
 const LEAD_KEY: &str = "@lead";
 
@@ -92,6 +97,8 @@ pub(super) struct CheckRuns {
     /// The local worker runs in line, saved so a restart queues them again
     /// ([`super::check_queue`]).
     pub(super) saved: SavedQueue,
+    /// What the line's runs are doing, for the Checks view (memory only).
+    pub(super) activity: CheckActivity,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
@@ -106,6 +113,7 @@ impl Default for CheckRuns {
             queued: Arc::default(),
             train: TrainSeats::default(),
             saved: SavedQueue::default(),
+            activity: CheckActivity::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
         }
@@ -201,6 +209,7 @@ impl CheckRuns {
             queued.push(key.to_string());
             ahead
         };
+        self.activity.queued(key);
         (
             MachineTicket {
                 runs: self.clone(),
@@ -476,6 +485,8 @@ impl Drop for MachineTicket {
         if let Some(index) = queued.iter().position(|key| key == &self.key) {
             queued.remove(index);
         }
+        drop(queued);
+        self.runs.activity.left_queue(&self.key);
     }
 }
 
@@ -526,6 +537,12 @@ fn with_note_after(text: String, header: &str, note: &str) -> String {
 /// goes on (a one-slot machine keeps its one slot).
 fn check_run_heavy_slots(heavy_commands: usize) -> usize {
     heavy_commands.saturating_sub(1).max(1)
+}
+
+/// The Checks view's note on a run a stop cancelled (plan f8088ffd step 25):
+/// `cancelled: <worker(s)> was stopped`.
+pub(super) fn cancelled_reason(stopped: &[String]) -> String {
+    format!("cancelled: {} was stopped", stopped.join(", "))
 }
 
 /// The refusal every entry point that would move or judge a worker's checkout
@@ -1175,12 +1192,29 @@ fn check_tool(
 /// Every run is strict: a command that changed the checkout's files fails.
 /// The lead's run happens in its own snapshot ([`LEAD_SNAPSHOT_DIR`]), which
 /// nothing else edits while it runs.
+/// Production runs go through [`run_all_observed`], which the Checks view
+/// watches.
+#[cfg(test)]
 pub(super) async fn run_all(
     checkout: &Path,
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    let tool = check_tool(checkout, commands, config_dir)?;
+    run_all_observed(checkout, commands, config_dir, None).await
+}
+
+/// [`run_all`], reporting each command's start, output and end to the Checks
+/// view through `run`'s observer.
+pub(super) async fn run_all_observed(
+    checkout: &Path,
+    commands: &[String],
+    config_dir: &Path,
+    run: Option<&ActivityRun>,
+) -> Result<RunReport, String> {
+    let mut tool = check_tool(checkout, commands, config_dir)?;
+    if let Some(run) = run {
+        tool = tool.with_progress(run.progress());
+    }
     let args = json!({"purpose": "Mnemo running the project checks"});
     let result = tool.execute(args.clone()).await;
     if !result.success {
@@ -1504,7 +1538,17 @@ impl CheckCtx {
         // dropped at its next await, which kills a running command's process
         // tree, and nothing is recorded or announced.
         let cancel_keys = [worker_id.clone()];
-        let work = self.worker_turn_work(&worker_id, &worktree, &tip, &commands, ticket, release);
+        // The Checks view's handle on the run, once its turn came: a cancel
+        // ends it as cancelled rather than as stopped unexpectedly.
+        let mut activity = None;
+        let work = self.worker_turn_work(
+            &worker_id,
+            &worktree,
+            &tip,
+            &commands,
+            (ticket, release),
+            &mut activity,
+        );
         let done = tokio::select! {
             biased;
             () = self.check_runs.cancelled_any(&cancel_keys) => None,
@@ -1513,6 +1557,9 @@ impl CheckCtx {
         let worker_id = worker_id.as_str();
         let Some((outcomes, waited)) = done.filter(|_| !self.check_runs.is_cancelled(worker_id))
         else {
+            if let Some(run) = activity {
+                run.finish(Err(&cancelled_reason(std::slice::from_ref(&worker_id.to_string()))));
+            }
             drop(guard);
             if release {
                 drop(ticket.take());
@@ -1600,8 +1647,8 @@ impl CheckCtx {
         worktree: &Path,
         tip: &str,
         commands: &[String],
-        ticket: &mut Option<MachineTicket>,
-        release: bool,
+        (ticket, release): (&mut Option<MachineTicket>, bool),
+        activity: &mut Option<ActivityRun>,
     ) -> (Result<RunReport, String>, Duration) {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
@@ -1613,12 +1660,25 @@ impl CheckCtx {
             if release {
                 drop(ticket.take());
             }
-            Ok(skipped_report(commands, &reasons, notes))
+            let report = skipped_report(commands, &reasons, notes);
+            self.check_runs.activity.record_skipped(worker_id, tip, &report);
+            Ok(report)
         } else {
             if let Some(ticket) = ticket.as_mut() {
                 waited = ticket.wait(&self.config_dir).await;
             }
-            run_all(worktree, &commands_to_run(commands, &reasons), &self.config_dir)
+            let to_run = commands_to_run(commands, &reasons);
+            let run = activity.insert(self.check_runs.activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Worker,
+                    worker_ids: vec![worker_id.to_string()],
+                    tip: Some(tip.to_string()),
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &to_run,
+            ));
+            run_all_observed(worktree, &to_run, &self.config_dir, Some(run))
                 .await
                 .map(|report| with_skipped(commands, &reasons, report, notes))
         };
@@ -1633,6 +1693,9 @@ impl CheckCtx {
                 report,
             )
             .await;
+        }
+        if let Some(run) = activity.as_ref() {
+            run.finish(outcomes.as_ref().map_err(String::as_str));
         }
         (outcomes, waited)
     }
@@ -1844,15 +1907,30 @@ impl CheckCtx {
         mut ticket: MachineTicket,
     ) {
         let waited = ticket.wait(&self.config_dir).await;
+        let run = self.check_runs.activity.begin(
+            RunSubject {
+                kind: CheckRunKind::Lead,
+                worker_ids: Vec::new(),
+                tip: None,
+                train_sha: None,
+                lead_tip: Some(tip.clone()),
+            },
+            &commands,
+        );
         let snapshot =
             super::merge_train::prepare_checkout(&*self.git, &self.workspace_root, LEAD_SNAPSHOT_DIR, &tip)
                 .await;
         let text = match snapshot {
-            Err(error) => format!(
-                "Mnemo could not prepare the snapshot of {branch} at {} for the checks, so nothing ran: {error}",
-                short(&tip)
-            ),
-            Ok(snapshot) => match run_all(&snapshot, &commands, &self.config_dir).await {
+            Err(error) => {
+                run.finish(Err(&error));
+                format!(
+                    "Mnemo could not prepare the snapshot of {branch} at {} for the checks, so nothing ran: {error}",
+                    short(&tip)
+                )
+            }
+            Ok(snapshot) => match run.finished(
+                run_all_observed(&snapshot, &commands, &self.config_dir, Some(&run)).await,
+            ) {
                 Err(error) => format!(
                     "Mnemo could not run the checks on {branch} at {}: {error}",
                     short(&tip)

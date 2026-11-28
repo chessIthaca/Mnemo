@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ListFilter, Square, Trash2, UsersRound } from "@lucide/svelte";
+  import { ListChecks, ListFilter, Square, Trash2, UsersRound } from "@lucide/svelte";
   import { onMount } from "svelte";
   import {
     actions,
@@ -12,6 +12,7 @@
     selectedWorker,
   } from "../lib/store";
   import type { Worker, WorkerStatus } from "../lib/types";
+  import ChecksView from "./ChecksView.svelte";
   import InstancesPanel from "./InstancesPanel.svelte";
   import WorkerDetail from "./WorkerDetail.svelte";
   import WorkerRow from "./WorkerRow.svelte";
@@ -32,6 +33,11 @@
   const activeCount = $derived($app.workers.filter((worker) => activeStatuses.includes(worker.status)).length);
   const doneCount = $derived($app.workers.filter((worker) => doneStatuses.includes(worker.status)).length);
   const oldCount = $derived($app.workers.filter(isOldWorker).length);
+  const missionView = $derived($app.missionView ?? "workers");
+  /** The runs on the Checks tab: the running one plus the line behind it. */
+  const checksBusy = $derived(
+    ($app.checkActivity?.running ? 1 : 0) + ($app.checkActivity?.queue.length ?? 0),
+  );
 
   /**
    * The worker list's column: the saved width in pixels, or today's proportion
@@ -120,7 +126,13 @@
 
 <section class="control-room" aria-label="Mission Control">
   <header class="control-header">
-    <h1>Mission Control</h1>
+    <div class="control-title">
+      <h1>Mission Control</h1>
+      <nav class="mission-views" aria-label="Mission Control views">
+        <button class:active={missionView === "workers"} aria-pressed={missionView === "workers"} onclick={() => actions.setMissionView("workers")}><UsersRound size={12} /> Workers</button>
+        <button class:active={missionView === "checks"} aria-pressed={missionView === "checks"} onclick={() => actions.setMissionView("checks")}><ListChecks size={12} /> Checks{#if checksBusy > 0}<span>{checksBusy}</span>{/if}</button>
+      </nav>
+    </div>
     <div class="team-settings">
       <span class="slot-pill">{$app.teamActive} live / {$app.teamSlots} slots</span>
       <button class="button button-quiet" disabled={$app.teamActive === 0} onclick={() => actions.stopAll()}><Square size={11} /> Stop all</button>
@@ -130,6 +142,9 @@
 
   <InstancesPanel />
 
+  {#if missionView === "checks"}
+  <ChecksView activity={$app.checkActivity ?? null} />
+  {:else}
   <div class="control-layout" style={`--board-columns: ${boardColumns}`}>
     <aside class="worker-board" bind:this={boardEl} aria-label="Worker board">
       <div class="board-top"><span><UsersRound size={13} /> Tasks</span></div>
@@ -165,11 +180,17 @@
       {/if}
     </main>
   </div>
+  {/if}
 </section>
 
 <style>
   .control-room { display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; container: control-room / inline-size; }
   .control-header { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 18px 24px 12px; }
+  .control-title { display: flex; align-items: center; gap: 16px; min-width: 0; }
+  .mission-views { display: flex; gap: 4px; }
+  .mission-views button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer; font-size: var(--text-meta); }
+  .mission-views button.active { border-color: var(--line); background: var(--surface); color: var(--ink); }
+  .mission-views button span { display: grid; min-width: 14px; height: 14px; place-items: center; border-radius: 7px; background: var(--surface-soft); font-size: var(--text-meta); }
   .control-header h1 { margin: 0; font-family: var(--font-prose); font-size: var(--text-page); font-weight: 500; letter-spacing: -0.03em; }
   .team-settings { display: flex; align-items: center; gap: 18px; }
   .slot-pill { padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink-soft); font-size: var(--text-meta); font-weight: 600; }

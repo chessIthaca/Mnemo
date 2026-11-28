@@ -1561,6 +1561,16 @@ impl FakeGit {
         self.lock().head(root).expect("fake head")
     }
 
+    /// Synchronous `status --porcelain -uall` text, one `XY path` line each.
+    pub(crate) fn status_text(&self, root: &Path) -> String {
+        self.lock()
+            .status(root, Untracked::All)
+            .expect("fake status")
+            .iter()
+            .map(|entry| format!("{}\n", entry.line()))
+            .collect()
+    }
+
     /// The next `op` call under `root` fails with `error` (e.g. an
     /// `index.lock` failure, without racing a real git).
     pub(crate) fn fail_next(&self, op: &'static str, root: &Path, error: GitError) {

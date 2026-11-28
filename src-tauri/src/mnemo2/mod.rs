@@ -201,6 +201,10 @@ pub mod edit_outcomes;
 #[cfg(test)]
 mod git_fake;
 
+/// `TestGit`: the test fixtures' one API over real git and the fake.
+#[cfg(test)]
+mod test_git;
+
 /// A liveness command used by the frontend to distinguish the Mnemo2 host
 /// from any other Tauri WebView, which also exposes `__TAURI_INTERNALS__`.
 #[tauri::command]

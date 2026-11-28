@@ -389,7 +389,7 @@ impl CheckCtx {
     /// change, or `[paths]` matching nothing): such a run never waits in line.
     async fn skips_everything(&self, tip: &str, commands: &[String]) -> bool {
         let paths = load_check_paths(&self.workspace_root);
-        let changes = worker_changes(&self.workspace_root, tip).await;
+        let changes = worker_changes(&*self.git, &self.workspace_root, tip).await;
         skip_reasons(commands, &paths, changes.as_deref())
             .iter()
             .all(Option::is_some)
@@ -422,7 +422,7 @@ impl CheckCtx {
             self.run_singles(queue, ticket, &mut watch).await;
             return;
         }
-        let prepared = match phase3::tip(&self.workspace_root).await {
+        let prepared = match phase3::tip(&*self.git, &self.workspace_root).await {
             Ok(lead_tip) => prepare_checkout(&self.workspace_root, TRAIN_DIR, &lead_tip)
                 .await
                 .map(|checkout| (lead_tip, checkout)),
@@ -469,7 +469,7 @@ impl CheckCtx {
             self.run_singles(alone, ticket, &mut watch).await;
             return;
         }
-        train.train_tip = match phase3::tip(&checkout).await {
+        train.train_tip = match phase3::tip(&*self.git, &checkout).await {
             Ok(tip) => tip,
             Err(error) => {
                 eprintln!("team: the merge train tip could not be read: {error}");
@@ -601,10 +601,10 @@ impl CheckCtx {
         if busy {
             return Some("it is busy".to_string());
         }
-        if phase3::require_clean(&seat.worktree, "worker").await.is_err() {
+        if phase3::require_clean(&*self.git, &seat.worktree, "worker").await.is_err() {
             return Some("its checkout has uncommitted changes".to_string());
         }
-        match phase3::tip(&seat.worktree).await {
+        match phase3::tip(&*self.git, &seat.worktree).await {
             Ok(now) if now == seat.tip => None,
             Ok(now) => Some(format!(
                 "its tip moved from {} to {}",
@@ -638,7 +638,7 @@ impl CheckCtx {
             ..
         } = seat;
         let header = format!("worker_id={worker_id}");
-        let now = phase3::tip(&worktree).await.unwrap_or_default();
+        let now = phase3::tip(&*self.git, &worktree).await.unwrap_or_default();
         let text = if now != tip {
             format!(
                 "{header}\nMerge train {} passed, but {worker_id}'s tip moved from {} to {} while it ran, so nothing was recorded. Run team_run_checks again.",

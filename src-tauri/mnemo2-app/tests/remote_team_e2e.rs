@@ -738,6 +738,7 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
                     default_effort: None,
                 }],
                 pricing: Vec::new(),
+                git: mnemo::project::git_seam::cli_git(),
             })
             .await
             .expect("open the team"),

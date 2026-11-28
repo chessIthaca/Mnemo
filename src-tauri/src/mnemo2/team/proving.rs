@@ -443,6 +443,8 @@ pub(crate) struct ProofCtx {
     /// The remote-worker seam: the shadow sync and the node calls a remote
     /// worker's proofs need. A local worker never touches it.
     pub(super) remote: Arc<RemoteWorkers>,
+    /// The team's git (plan 347f4f78).
+    pub(super) git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
 impl ProofCtx {
@@ -837,7 +839,7 @@ impl ProofCtx {
         };
         let tip = match &remote_sync {
             Some(sync) => sync.tip.clone(),
-            None => phase3::tip(&worker.worktree).await?,
+            None => phase3::tip(&*self.git, &worker.worktree).await?,
         };
         let base = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", &tip]).await?;
         if let Some(remote) = worker.remote.as_ref() {
@@ -1005,7 +1007,7 @@ impl ProofCtx {
         };
         let tip = match &remote_sync {
             Some(sync) => sync.tip.clone(),
-            None => phase3::tip(&worker.worktree).await?,
+            None => phase3::tip(&*self.git, &worker.worktree).await?,
         };
         let base = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", &tip]).await?;
         if let Some(remote) = worker.remote.as_ref() {
@@ -1196,7 +1198,7 @@ impl ProofCtx {
         let Some((PlanKind::BugFixing, Some(test))) = self.worker_plan(worker).await else {
             return false;
         };
-        let Ok(tip) = phase3::tip(&worker.worktree).await else {
+        let Ok(tip) = phase3::tip(&*self.git, &worker.worktree).await else {
             return false;
         };
         if Self::tip_proven(worker, &tip) {
@@ -1217,7 +1219,7 @@ impl ProofCtx {
         {
             return false;
         }
-        let Ok(tip) = phase3::tip(&worker.worktree).await else {
+        let Ok(tip) = phase3::tip(&*self.git, &worker.worktree).await else {
             return false;
         };
         if self.last_mutated_tip(&worker.id).as_deref() == Some(tip.as_str()) {
@@ -1812,7 +1814,9 @@ mod tests {
                 state.to_path_buf(),
                 records,
                 live,
+                mnemo::project::git_seam::cli_git(),
             )),
+            git: mnemo::project::git_seam::cli_git(),
         }
     }
 

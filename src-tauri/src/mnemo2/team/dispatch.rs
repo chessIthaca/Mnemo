@@ -1128,14 +1128,14 @@ impl TeamRuntime {
         sha: &'a str,
     ) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
-            let lead = match current_branch(&self.workspace_root) {
+            let lead = match current_branch(&*self.git, &self.workspace_root).await {
                 Ok(lead) => lead,
                 Err(err) => {
                     eprintln!("team: base line skipped, no lead branch: {err}");
                     return None;
                 }
             };
-            let subject = match phase3::git_value(worktree, &["log", "-1", "--format=%s", sha]).await {
+            let subject = match self.git.subject(worktree, sha).await {
                 Ok(subject) => subject,
                 Err(err) => {
                     eprintln!("team: base line skipped, no subject for {sha}: {err}");
@@ -1173,14 +1173,20 @@ impl TeamRuntime {
                 return None;
             }
             let outcome: Result<Option<(String, String)>, String> = async {
-                let lead = current_branch(&self.workspace_root)?;
-                if phase3::tip(&worker.worktree).await? != base {
+                let lead = current_branch(&*self.git, &self.workspace_root).await?;
+                if phase3::tip(&*self.git, &worker.worktree).await? != base {
                     return Ok(None);
                 }
-                if phase3::git_value(&self.workspace_root, &["rev-parse", &lead]).await? == base {
+                let lead_tip = self
+                    .git
+                    .resolve(&self.workspace_root, &lead)
+                    .await?
+                    .ok_or_else(|| format!("git rev-parse {lead} failed: unknown revision"))?;
+                if lead_tip == base {
                     return Ok(None);
                 }
                 let moved = fast_forward_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     worker.worktree.clone(),
                     lead,
@@ -1189,9 +1195,8 @@ impl TeamRuntime {
                 if !moved {
                     return Ok(None);
                 }
-                let tip = phase3::tip(&worker.worktree).await?;
-                let subject =
-                    phase3::git_value(&worker.worktree, &["log", "-1", "--format=%s", &tip]).await?;
+                let tip = phase3::tip(&*self.git, &worker.worktree).await?;
+                let subject = self.git.subject(&worker.worktree, &tip).await?;
                 Ok(Some((tip, subject)))
             }
             .await;
@@ -1341,8 +1346,8 @@ impl TeamRuntime {
         {
             return None;
         }
-        let lead = current_branch(&self.workspace_root).ok()?;
-        match commits_missing(self.workspace_root.clone(), worker.branch.clone(), lead).await {
+        let lead = current_branch(&*self.git, &self.workspace_root).await.ok()?;
+        match commits_missing(&*self.git, self.workspace_root.clone(), worker.branch.clone(), lead).await {
             Ok(0) => None,
             Ok(missing) => Some(missing),
             Err(err) => {
@@ -1400,7 +1405,7 @@ impl TeamRuntime {
     /// lead's own store) that the worker's checkout will not contain.
     pub(super) fn lead_checkout_warnings(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
-            match phase3::uncommitted_lead_files(&self.workspace_root).await {
+            match phase3::uncommitted_lead_files(&*self.git, &self.workspace_root).await {
                 Ok(files) if !files.is_empty() => {
                     let listed = files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                     let more = if files.len() > 5 { ", ..." } else { "" };

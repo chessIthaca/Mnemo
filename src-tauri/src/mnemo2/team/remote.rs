@@ -430,6 +430,8 @@ pub struct RemoteWorkers {
     /// (tests only; `None` keeps the production values).
     #[cfg(test)]
     host_timing: StdMutex<Option<(Duration, Duration)>>,
+    /// The team's git (plan 347f4f78).
+    git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
 /// A test's hold on the next reconcile pass: the pass that takes it signals
@@ -463,6 +465,7 @@ impl RemoteWorkers {
         state_dir: PathBuf,
         records: Arc<Mutex<Vec<WorkerRecord>>>,
         live: Arc<Mutex<HashMap<String, super::LiveWorker>>>,
+        git: Arc<dyn mnemo::project::git_seam::Git>,
     ) -> Self {
         let project = project_key(&workspace_root);
         let suitability = HostSuitability::load(&state_dir);
@@ -492,6 +495,7 @@ impl RemoteWorkers {
             checkout_list_delay: StdMutex::new(Duration::ZERO),
             #[cfg(test)]
             host_timing: StdMutex::new(None),
+            git,
         }
     }
 
@@ -1083,7 +1087,7 @@ impl RemoteWorkers {
         force: bool,
     ) -> Result<ShadowSync, String> {
         let Some(remote) = record.remote.as_ref() else {
-            let tip = crate::mnemo2::phase3::tip(&record.worktree).await?;
+            let tip = crate::mnemo2::phase3::tip(&*self.git, &record.worktree).await?;
             return Ok(ShadowSync {
                 tip,
                 dirty: Vec::new(),
@@ -1125,7 +1129,7 @@ impl RemoteWorkers {
             }
             Err(error) => return Err(host_error(&remote.node_name, error)),
         };
-        let shadow_tip = crate::mnemo2::phase3::tip(&record.worktree)
+        let shadow_tip = crate::mnemo2::phase3::tip(&*self.git, &record.worktree)
             .await
             .unwrap_or_default();
         if answer.tip == shadow_tip {
@@ -1240,7 +1244,7 @@ impl RemoteWorkers {
     /// worker's base commit, when the hub has them.
     async fn fetch_haves(&self, record: &WorkerRecord, _remote: &RemoteCheckout) -> Vec<String> {
         let mut haves = Vec::new();
-        if let Ok(tip) = crate::mnemo2::phase3::tip(&record.worktree).await {
+        if let Ok(tip) = crate::mnemo2::phase3::tip(&*self.git, &record.worktree).await {
             if !tip.is_empty() {
                 haves.push(tip);
             }
@@ -1776,6 +1780,7 @@ mod tests {
                 state.path().to_path_buf(),
                 records.clone(),
                 live,
+                mnemo::project::git_seam::cli_git(),
             ));
             workers.attach(Arc::new(TestHosts {
                 server: hub.clone(),
@@ -1959,6 +1964,7 @@ mod tests {
             state.path().to_path_buf(),
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            mnemo::project::git_seam::cli_git(),
         );
         let hash = checks_hash(&["cargo test --workspace".to_string()]);
         assert_eq!(workers.qualification("n1", &hash), Qualification::Pending);
@@ -2003,6 +2009,7 @@ mod tests {
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the test team")
@@ -2211,7 +2218,7 @@ mod tests {
         assert_eq!(sync.tip, tip);
         assert!(sync.dirty.is_empty(), "the node tree is clean");
         assert_eq!(
-            crate::mnemo2::phase3::tip(&shadow).await.expect("shadow tip"),
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("shadow tip"),
             tip
         );
         assert_eq!(rig.synced_tip("abcd1234").await, Some(tip));
@@ -2385,7 +2392,7 @@ mod tests {
         assert!(sync.changed);
         assert_eq!(sync.tip, tip);
         assert_eq!(
-            crate::mnemo2::phase3::tip(&shadow).await.expect("shadow tip"),
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("shadow tip"),
             tip
         );
         let refetched = std::process::Command::new("git")

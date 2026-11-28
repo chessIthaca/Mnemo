@@ -1,4 +1,5 @@
 use super::*;
+use mnemo::project::git_seam::CliGit;
 
 macro_rules! tiers_dto {
     (simple: $simple:expr, average: $average:expr, difficult: $difficult:expr $(,)?) => {{
@@ -459,6 +460,7 @@ fn options(root: &TempDir, config: &TempDir, state: &TempDir) -> LeadRuntimeOpti
         config_dir: Some(config.path().to_path_buf()),
         state_dir: state.path().to_path_buf(),
         model: None,
+        git: mnemo::project::git_seam::cli_git(),
     }
 }
 
@@ -506,6 +508,7 @@ async fn open_git_team_slots(
             slots: Some(slots),
             models: lead.models(),
             pricing,
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("team opens");
@@ -540,6 +543,7 @@ async fn open_git_team_spawns(
             slots: Some(slots),
             models: lead.models(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("team opens");
@@ -725,6 +729,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
         slots: Some(1),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the team runtime");
@@ -2449,6 +2454,7 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
         slots: Some(2),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("the team opens");
@@ -2552,6 +2558,7 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
         slots: Some(2),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("the team ledger reopens");
@@ -2998,6 +3005,7 @@ async fn team_preserves_distinct_model_specs_on_dispatch() {
         slots: Some(2),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("the team opens");
@@ -3052,6 +3060,7 @@ async fn dispatch_has_no_per_turn_cap_and_slots_limit_concurrency() {
         slots: Some(5),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("the team opens");
@@ -3109,6 +3118,7 @@ async fn non_git_project_explains_how_to_enable_tracked_dispatch() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -3150,6 +3160,7 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -3170,6 +3181,7 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens");
@@ -3212,6 +3224,7 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -3268,7 +3281,7 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
         .review_fix(&worker.id, "F-1", "src/lib.rs", "old", "new")
         .await
         .expect("review fix");
-    let fix_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let fix_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("fix tip");
     assert_eq!(fixed.findings[0].status, "fixed");
@@ -3337,6 +3350,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -3419,7 +3433,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
         )
         .await
         .expect("close with evidence");
-    let fix_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let fix_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("tip");
     assert_eq!(
@@ -3724,7 +3738,7 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
             "completed before crash",
         ],
     );
-    let worker_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let worker_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("worker tip");
     std::fs::write(
@@ -3744,18 +3758,19 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens");
     let recovered = reopened.worker(&worker.id).await.expect("recovered worker");
-    let lead_tip = crate::mnemo2::phase3::tip(root.path())
+    let lead_tip = crate::mnemo2::phase3::tip(&CliGit, root.path())
         .await
         .expect("lead tip");
     assert_eq!(recovered.status, WorkerStatus::Merged);
     assert_eq!(recovered.merge.expect("merge record").commit, lead_tip);
     assert!(worker.worktree.exists());
     assert!(recovered.worktree.as_os_str().is_empty());
-    crate::mnemo2::phase3::require_clean(root.path(), "lead")
+    crate::mnemo2::phase3::require_clean(&CliGit, root.path(), "lead")
         .await
         .expect("clean lead");
 
@@ -3807,6 +3822,7 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens");
@@ -3824,7 +3840,7 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
             &format!("refs/heads/{}", worker.branch),
         ],
     );
-    crate::mnemo2::phase3::require_clean(root.path(), "lead")
+    crate::mnemo2::phase3::require_clean(&CliGit, root.path(), "lead")
         .await
         .expect("clean lead");
     let merge_head =
@@ -3893,6 +3909,7 @@ async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team reopens without changing the lead");
@@ -3955,6 +3972,7 @@ async fn pre_delivery_spawn_failure_retries_the_same_tracked_worker() {
             models
         },
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -4014,16 +4032,18 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     std::fs::write(root.path().join("lead-note.txt"), "keep lead work\n").expect("lead work");
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         "wt/lead".into(),
     )
     .await
     .expect("fresh checkout");
-    let base_tip = crate::mnemo2::phase3::tip(&checkout)
+    let base_tip = crate::mnemo2::phase3::tip(&CliGit, &checkout)
         .await
         .expect("base tip");
     mnemo::app::worktrees::rollback_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         base_tip.clone(),
@@ -4038,6 +4058,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     );
 
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         "wt/lead".into(),
@@ -4048,6 +4069,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     run_git(&checkout, &["add", "feature.txt"]);
     run_git(&checkout, &["commit", "-m", "useful worker commit"]);
     let preserved = mnemo::app::worktrees::rollback_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "rollback001".into(),
         base_tip.clone(),
@@ -4066,17 +4088,19 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     );
 
     let (dirty, _) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "dirty00002".into(),
         "wt/lead".into(),
     )
     .await
     .expect("dirty-test checkout");
-    let dirty_tip = crate::mnemo2::phase3::tip(&dirty)
+    let dirty_tip = crate::mnemo2::phase3::tip(&CliGit, &dirty)
         .await
         .expect("dirty base");
     std::fs::write(dirty.join("untracked.txt"), "keep worker work\n").expect("dirty work");
     let preserved = mnemo::app::worktrees::rollback_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "dirty00002".into(),
         dirty_tip,
@@ -4121,6 +4145,7 @@ async fn merge_requires_tip_checks_and_supports_local_revert() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("team opens");
@@ -4261,6 +4286,7 @@ async fn usage_above_former_budget_never_pauses_and_survives_restart() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("reopen");
@@ -5315,6 +5341,7 @@ async fn worker_message_parent_round_trips_to_the_lead_inbox() {
         slots: Some(1),
         models: lead.models(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("the team opens");
@@ -7154,6 +7181,7 @@ async fn slots_restore_from_the_ledger_without_an_explicit_override() {
             slots: None,
             models: lead.models(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("restore slots");
@@ -7184,7 +7212,7 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
         "retained work\n",
         "retained change",
     );
-    let worker_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let worker_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("worker tip");
     team.stop(&worker.id).await.expect("stop worker");
@@ -7226,12 +7254,12 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
         .expect("check retained branch");
     assert_eq!(checked.status, crate::mnemo2::team::WorkerStatus::Cancelled);
     assert_eq!(checked.checks[0].tip, worker_tip);
-    let lead_tip = crate::mnemo2::phase3::tip(root.path())
+    let lead_tip = crate::mnemo2::phase3::tip(&CliGit, root.path())
         .await
         .expect("lead tip");
     assert!(team.merge(&worker.id).await.is_err());
     assert_eq!(
-        crate::mnemo2::phase3::tip(root.path())
+        crate::mnemo2::phase3::tip(&CliGit, root.path())
             .await
             .expect("unchanged lead"),
         lead_tip
@@ -7493,6 +7521,7 @@ async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
     run_git(root.path(), &["checkout", "-b", "wt/lead"]);
     write_config(config.path(), &["scripted-a"]);
     let (checkout, branch) = mnemo::app::worktrees::provision_agent_worktree(
+        &CliGit,
         root.path().to_path_buf(),
         "sharedab0001".into(),
         "wt/lead".into(),
@@ -8127,6 +8156,7 @@ async fn open_stub_team(
             slots: Some(slots),
             models: lead.models(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("team opens");
@@ -8168,6 +8198,7 @@ async fn open_stub_team_with_windows(
             slots: Some(slots),
             models: lead.models(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("team opens");

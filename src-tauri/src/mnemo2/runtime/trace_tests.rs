@@ -90,6 +90,7 @@ async fn lead_calls_carry_the_lead_identity() {
         config_dir: Some(config.path().to_path_buf()),
         state_dir: state.path().to_path_buf(),
         model: None,
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the lead");
@@ -152,6 +153,7 @@ async fn worker_calls_carry_worker_plan_and_step() {
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the team runtime");

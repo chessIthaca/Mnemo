@@ -5715,7 +5715,6 @@ async fn manual_dispatch_requires_a_plan_step_and_stamps_the_worker() {
 /// second dispatch; a parallel dispatch appends one Integration check step;
 /// team_status filters by plan.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn parallel_dispatch_needs_contracts_and_adds_an_integration_step() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");

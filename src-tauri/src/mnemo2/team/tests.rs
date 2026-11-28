@@ -283,7 +283,6 @@ async fn executor_denies_stash(tool: &str, args: Value) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn executor_gate_denies_integration_through_the_git_tool() {
     for args in [
         json!({"subcommand": "push"}),
@@ -311,7 +310,6 @@ async fn executor_gate_denies_integration_through_the_git_tool() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn executor_gate_denies_integration_through_the_shell() {
     for command in [
         "git push",
@@ -377,7 +375,6 @@ async fn executor_gate_denies_integration_through_the_shell() {
 /// of integration must cover `job` too (plans 5b85ab61 step 2, 5b498359) —
 /// otherwise a worker could push or merge by wrapping the command in a job.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn executor_gate_denies_integration_through_job() {
     for command in [
         "git push",
@@ -626,7 +623,6 @@ fn age_file(path: &Path, by: std::time::Duration) {
 }
 
 #[test]
-#[ignore = "real-git tier: the gated git check runs it"]
 fn a_crash_leftover_temp_is_swept_on_load() {
     // A crash mid-save leaves a uniquely-named temp (`team.json.<pid>.<seq>.tmp`)
     // that no later save overwrites; load sweeps it once it is old enough that
@@ -909,7 +905,6 @@ fn an_unchanged_transcript_is_not_rewritten() {
 }
 
 #[test]
-#[ignore = "real-git tier: the gated git check runs it"]
 fn a_deleted_transcript_file_is_written_again() {
     // Regression: `written` is not the sole authority. team.json keeps only a
     // placeholder, so a transcript file deleted out of band must come back on
@@ -1171,7 +1166,6 @@ fn a_corrupt_transcript_file_keeps_the_embedded_one() {
 }
 
 #[test]
-#[ignore = "real-git tier: the gated git check runs it"]
 fn a_worker_whose_transcript_is_damaged_is_quarantined_not_deleted() {
     // One damaged conversation must not take the rest of the ledger with it:
     // its bytes are kept aside as `.corrupt` and its record is flagged, while
@@ -12032,7 +12026,6 @@ async fn naming_an_unavailable_model_says_why() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn worker_host_tools_offer_plan_read() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -14182,7 +14175,6 @@ fn proof_finding(worker_id: &str) -> String {
 /// A bug-fix diff that adds the plan's regression test cannot merge until the
 /// tip carries the passed red check or the lead resolved the proof finding.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_requires_red_proof_for_bug_fix_adding_the_test() {
     let worker = in_review_worker(Some(evidence()));
     let required = proving::MergeProof {
@@ -14295,7 +14287,6 @@ async fn not_red_outcome_opens_a_high_finding() {
 /// The mutation tool is refused with the configuration hint when the project
 /// configured no `[mutation]` table, and both proof tools are exposed.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn mutation_tool_refuses_without_config() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -15084,7 +15075,6 @@ async fn not_red_at_new_tip_reopens_closed_finding() {
 /// change keeps one finding across runs, and a different change never reuses
 /// it (finding mutantIds).
 #[test]
-#[ignore = "real-git tier: the gated git check runs it"]
 fn mutant_ids_are_stable_by_content() {
     let same = proving::mutant_id("src/fix.rs", "x == 1");
     assert_eq!(same, proving::mutant_id("src/fix.rs", "x == 1"));
@@ -22565,7 +22555,6 @@ async fn local_worker_session_is_open_until_closed() {
 /// prose verbatim. Without a host directory (a window that runs no hub)
 /// `team_hosts` says so instead of failing obscurely.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_hosts_schema_and_texts() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -22673,7 +22662,6 @@ async fn team_hosts_schema_and_texts() {
 /// node's name for a remote one, and how long a remote worker's host has been
 /// away.
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_status_shows_host() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");

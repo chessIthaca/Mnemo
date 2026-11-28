@@ -29,9 +29,10 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # real git through the team runtime, so it runs only for a change to a module
 # that can break git behaviour: worktrees, git ops and the git seam, the remote
 # node, phase3, the git fake, and the team's merge, integrate, control, proof,
-# remote, placement, deletion and spawn code. `--lib` reuses the default run's
-# build; `mnemo2::` leaves out the `mnemo` lib's own ignored tests.
-"cargo test --workspace --lib -- --ignored mnemo2::" = ["src/app/worktrees.rs", "src/project/git_ops.rs", "src/project/git_seam.rs", "src/remote/**", "src-tauri/src/mnemo2/phase3.rs", "src-tauri/src/mnemo2/git_fake/**", "src-tauri/src/mnemo2/team/merge.rs", "src-tauri/src/mnemo2/team/integrate.rs", "src-tauri/src/mnemo2/team/control.rs", "src-tauri/src/mnemo2/team/proof.rs", "src-tauri/src/mnemo2/team/proving.rs", "src-tauri/src/mnemo2/team/remote.rs", "src-tauri/src/mnemo2/team/remote_testkit.rs", "src-tauri/src/mnemo2/team/placement.rs", "src-tauri/src/mnemo2/team/deletion.rs", "src-tauri/src/mnemo2/team/spawn.rs", "src-tauri/src/mnemo2/team.rs", "Cargo.toml", "Cargo.lock"]
+# remote, placement, deletion and spawn code, plus the two test files that hold
+# gated tests, so editing one runs it. `--lib` reuses the default run's build;
+# `mnemo2::` leaves out the `mnemo` lib's own ignored tests.
+"cargo test --workspace --lib -- --ignored mnemo2::" = ["src/app/worktrees.rs", "src/project/git_ops.rs", "src/project/git_seam.rs", "src/remote/**", "src-tauri/src/mnemo2/phase3.rs", "src-tauri/src/mnemo2/git_fake/**", "src-tauri/src/mnemo2/team/merge.rs", "src-tauri/src/mnemo2/team/integrate.rs", "src-tauri/src/mnemo2/team/control.rs", "src-tauri/src/mnemo2/team/proof.rs", "src-tauri/src/mnemo2/team/proving.rs", "src-tauri/src/mnemo2/team/remote.rs", "src-tauri/src/mnemo2/team/remote_testkit.rs", "src-tauri/src/mnemo2/team/placement.rs", "src-tauri/src/mnemo2/team/deletion.rs", "src-tauri/src/mnemo2/team/spawn.rs", "src-tauri/src/mnemo2/team.rs", "src-tauri/src/mnemo2/team/tests.rs", "src-tauri/src/mnemo2/runtime/tests.rs", "Cargo.toml", "Cargo.lock"]
 
 [regression]
 # Runs one test by name; {name} is the plan's regression_test.

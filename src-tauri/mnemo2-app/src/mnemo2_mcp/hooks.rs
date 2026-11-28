@@ -430,6 +430,142 @@ fn plain_worktree(cwd: &std::path::Path, name: &str) -> Result<PathBuf, String> 
     Ok(dir)
 }
 
+/// The git check Claude Code runs on the folder a WorktreeCreate hook
+/// answers, and on its protected main checkout, before it adopts the folder
+/// as an isolation worktree (Claude Code 2.1.330: `rev-parse` with these
+/// flags and a hard 2000 ms limit; a failure or a timeout refuses the launch
+/// with "git could not be run to resolve it" or "the protected checkout ...
+/// has git metadata that could not be resolved").
+const CLAUDE_CODE_GIT_CHECK: [&str; 4] =
+    ["rev-parse", "--absolute-git-dir", "--show-toplevel", "--git-common-dir"];
+
+/// The hook answers once that check passes in every folder in under this:
+/// half of Claude Code's 2 s limit, so its own run right after still fits
+/// while git is slow to start under load (bug 471525a2: about 2 s per git
+/// start on a busy machine).
+const GIT_FAST_ENOUGH: Duration = Duration::from_millis(1000);
+
+/// How long the hook waits for git to settle before it answers anyway. With
+/// [`CLAIM_TIMEOUT`] it stays inside the hook's 60 s timeout (hooks.json).
+const GIT_READY_BUDGET: Duration = Duration::from_secs(20);
+
+/// The pause between two rounds of the check.
+const GIT_READY_PAUSE: Duration = Duration::from_millis(250);
+
+/// One check may take this long before it is stopped and counted as slow.
+const GIT_CHECK_LIMIT: Duration = Duration::from_secs(5);
+
+/// Claude Code's check in `dir`: how long it took, or why it failed. A run
+/// that outlasts [`GIT_CHECK_LIMIT`] is stopped and fails.
+fn claude_code_git_check(dir: &std::path::Path) -> Result<Duration, String> {
+    let started = Instant::now();
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(CLAUDE_CODE_GIT_CHECK)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() >= GIT_CHECK_LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "git rev-parse in {} took over {} s",
+                    dir.display(),
+                    GIT_CHECK_LIMIT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => return Err(format!("could not wait for git: {error}")),
+        }
+    }
+    let elapsed = started.elapsed();
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("could not read git: {error}"))?;
+    if output.status.success() {
+        Ok(elapsed)
+    } else {
+        Err(format!(
+            "git rev-parse in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Wait until `probe` passes in every one of `dirs` in under
+/// [`GIT_FAST_ENOUGH`] within one round, pausing `pause` between rounds.
+/// After `budget` the last reason it was not ready is the error.
+fn await_git_ready(
+    dirs: &[&std::path::Path],
+    budget: Duration,
+    pause: Duration,
+    probe: &mut dyn FnMut(&std::path::Path) -> Result<Duration, String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let mut problem = None;
+        for dir in dirs {
+            match probe(dir) {
+                Ok(took) if took < GIT_FAST_ENOUGH => {}
+                Ok(took) => {
+                    problem = Some(format!(
+                        "git rev-parse in {} took {} ms",
+                        dir.display(),
+                        took.as_millis()
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    problem = Some(error);
+                    break;
+                }
+            }
+        }
+        let Some(problem) = problem else {
+            return Ok(());
+        };
+        if started.elapsed() >= budget {
+            return Err(problem);
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// Hold the answer `worktree` until Claude Code's own git check will pass in
+/// it and in the main checkout of the lead's `cwd` (bug 471525a2): a pool
+/// still being provisioned, or git slowed down by other work, would get the
+/// launch refused. After [`GIT_READY_BUDGET`] the folder is answered anyway,
+/// with the reason on stderr: Claude Code may still manage, and failing the
+/// hook would fail the launch for sure.
+fn settle_for_claude_code(cwd: &std::path::Path, worktree: &str) {
+    let worktree = std::path::Path::new(worktree);
+    let main = repo_root(cwd).ok();
+    let mut dirs = vec![worktree];
+    if let Some(main) = main.as_deref() {
+        if main != worktree {
+            dirs.push(main);
+        }
+    }
+    if let Err(problem) = await_git_ready(
+        &dirs,
+        GIT_READY_BUDGET,
+        GIT_READY_PAUSE,
+        &mut claude_code_git_check,
+    ) {
+        eprintln!(
+            "mnemo2-mcp: answering {} although git is not ready for Claude Code's check: {problem}",
+            worktree.display()
+        );
+    }
+}
+
 /// `worktree-create` (plan 4d920eec decisions 1-2): the folder for an agent
 /// Claude Code starts with isolation "worktree", printed as the hook's last
 /// stdout line. While Claude Code leads a Mnemo project and an agent worker
@@ -461,13 +597,16 @@ pub fn worktree_create(env: &Env, stdin_text: &str) -> Result<String, String> {
         )
         .ok_or_else(|| "Mnemo2 did not answer the worktree claim".to_string())?;
         if let Some(worktree) = reply.get("worktree").and_then(Value::as_str) {
+            settle_for_claude_code(&cwd, worktree);
             return Ok(worktree.to_string());
         }
         if let Some(error) = reply.get("error").and_then(Value::as_str) {
             return Err(error.to_string());
         }
     }
-    plain_worktree(&cwd, name).map(|dir| dir.to_string_lossy().into_owned())
+    let plain = plain_worktree(&cwd, name)?.to_string_lossy().into_owned();
+    settle_for_claude_code(&cwd, &plain);
+    Ok(plain)
 }
 
 /// `worktree-remove`: removes a worktree [`worktree_create`] made the plain

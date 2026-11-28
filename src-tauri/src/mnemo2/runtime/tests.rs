@@ -8486,7 +8486,7 @@ async fn open_stub_team(
 
 /// [`open_stub_team`] over [`write_stub_config_windows`]: the worker's
 /// first model gets a large window, the switch target a small one.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "a test fixture that mirrors open_stub_team plus the two window sizes")]
 async fn open_stub_team_with_windows(
     git: &TestGit,
     root: &TempDir,

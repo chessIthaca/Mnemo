@@ -6699,8 +6699,8 @@ async fn a_lost_follow_up_still_finishes() {
 }
 
 /// A slow `git status` is read once on the finish path (the pump's), not
-/// again for the finished notice: with each read taking 4 s the notice still
-/// arrives inside 7 s of the worker reading Completed.
+/// again for the finished notice: with each read taking 10 s the notice still
+/// arrives inside 15 s of the worker reading Completed.
 #[tokio::test]
 async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
     use crate::mnemo2::team::WorkerStatus;
@@ -6726,11 +6726,11 @@ async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
     team.set_steer_pending_for_test(&worker.id, true).await;
     *crate::mnemo2::team::DIRTY_READ_DELAY_FOR_TEST
         .lock()
-        .expect("delay slot") = Some((worker.id.clone(), Duration::from_secs(4)));
+        .expect("delay slot") = Some((worker.id.clone(), Duration::from_secs(10)));
     gate_tx.send(()).expect("release the only turn");
 
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    let notices = team.wait_external_notices(Duration::from_secs(7)).await;
+    let notices = team.wait_external_notices(Duration::from_secs(15)).await;
     *crate::mnemo2::team::DIRTY_READ_DELAY_FOR_TEST
         .lock()
         .expect("delay slot") = None;

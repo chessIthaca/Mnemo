@@ -17812,18 +17812,21 @@ async fn team_agent_done_rollback_keeps_a_concurrent_routing_update() {
 /// A team whose `.coding/checks.toml` lists `commands` and whose one pool
 /// worker sits idle on a committed change. Returns the workspace, the state
 /// dir, the config dir, the team and the worker id.
-async fn check_run_fixture(
-    id: &str,
-    commands: &[&str],
-) -> (
+async fn check_run_fixture(id: &str, commands: &[&str]) -> CheckRunFixture {
+    check_run_fixture_on(TestGit::fake(), id, commands).await
+}
+
+type CheckRunFixture = (
     tempfile::TempDir,
     tempfile::TempDir,
     tempfile::TempDir,
     Arc<TeamRuntime>,
     String,
     TestGit,
-) {
-    let git = TestGit::Real;
+);
+
+/// [`check_run_fixture`] on the given git.
+async fn check_run_fixture_on(git: TestGit, id: &str, commands: &[&str]) -> CheckRunFixture {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
@@ -17870,7 +17873,7 @@ fn hold_all_slots(config: &std::path::Path) -> Vec<mnemo::machine_slots::SlotGua
 /// each command and the next move.
 #[tokio::test]
 async fn team_run_checks_records_every_command_on_the_tip() {
-    let (_root, _state, _config, team, worker_id, _git) = check_run_fixture(
+    let (_root, _state, _config, team, worker_id, _git) = check_run_fixture_on(TestGit::Real, 
         "runChecks01",
         &["git --version", "git rev-parse --verify refs/heads/nope", "git status"],
     )
@@ -17928,7 +17931,7 @@ async fn team_run_checks_records_every_command_on_the_tip() {
 /// nothing and say so.
 #[tokio::test]
 async fn team_run_checks_discards_results_when_the_tip_moves() {
-    let (_root, _state, config, team, worker_id, _git) =
+    let (_root, _state, config, team, worker_id, git) =
         check_run_fixture("runChecks02", &["git --version"]).await;
     let slots = hold_all_slots(config.path());
     let mut notices = team.subscribe_board();
@@ -17936,9 +17939,11 @@ async fn team_run_checks_discards_results_when_the_tip_moves() {
         .await
         .expect("the run starts");
     let worker = team.worker(&worker_id).await.expect("worker");
-    run_git(
+    // The fake refuses an empty commit, so the moving commit carries a file.
+    git.commit_files(
         &worker.worktree,
-        &["commit", "--allow-empty", "-m", "the tip moves under the run"],
+        "the tip moves under the run",
+        &[("moved.txt", "moved\n")],
     );
     drop(slots);
     let notice = drain_notice_within(
@@ -17959,7 +17964,7 @@ async fn team_run_checks_discards_results_when_the_tip_moves() {
 #[tokio::test]
 async fn a_clean_review_starts_the_missing_checks() {
     let (_root, _state, config, team, worker_id, _git) =
-        check_run_fixture("runChecks03", &["git --version", "git status"]).await;
+        check_run_fixture_on(TestGit::Real, "runChecks03", &["git --version", "git status"]).await;
     let slots = hold_all_slots(config.path());
     let mut notices = team.subscribe_board();
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -18089,7 +18094,7 @@ async fn merge_waits_for_a_running_check_run() {
 #[tokio::test]
 async fn team_run_checks_without_a_worker_runs_in_the_lead_checkout() {
     let (root, _state, _config, team, worker_id, _git) =
-        check_run_fixture("runChecks05", &["git --version"]).await;
+        check_run_fixture_on(TestGit::Real, "runChecks05", &["git --version"]).await;
     let tip = phase3::tip(&CliGit, root.path()).await.expect("lead tip");
     let mut notices = team.subscribe_board();
     let answer = team
@@ -18138,7 +18143,7 @@ fn route_fix_brief_asks_for_narrow_tests() {
 #[tokio::test]
 async fn team_run_checks_does_not_count_a_command_that_changes_files() {
     let (_root, _state, _config, team, worker_id, _git) =
-        check_run_fixture("runChecks06", &["git mv change.txt moved.txt"]).await;
+        check_run_fixture_on(TestGit::Real, "runChecks06", &["git mv change.txt moved.txt"]).await;
     let mut notices = team.subscribe_board();
     let answer = team
         .handle_lead_host_tool(
@@ -18211,7 +18216,7 @@ async fn a_proof_cannot_claim_during_a_check_run() {
 #[tokio::test]
 async fn mnemo_check_run_refuses_a_configured_core_operation() {
     let (_root, _state, config, team, worker_id, _git) =
-        check_run_fixture("runChecks07", &["git --version", "git status"]).await;
+        check_run_fixture_on(TestGit::Real, "runChecks07", &["git --version", "git status"]).await;
     let mut text = std::fs::read_to_string(config.path().join("config.toml")).expect("config.toml");
     text.push_str("\n[git]\ncore_operations = [\"status\"]\n");
     std::fs::write(config.path().join("config.toml"), text).expect("config.toml");
@@ -18278,7 +18283,7 @@ async fn team_run_checks_refuses_a_dirty_checkout() {
 #[tokio::test]
 async fn the_lead_check_run_reports_a_moved_tip() {
     let (root, _state, config, team, _worker_id, _git) =
-        check_run_fixture("runChecks09", &["git --version"]).await;
+        check_run_fixture_on(TestGit::Real, "runChecks09", &["git --version"]).await;
     let tip = phase3::tip(&CliGit, root.path()).await.expect("lead tip");
     let slots = hold_all_slots(config.path());
     let mut notices = team.subscribe_board();
@@ -18405,8 +18410,15 @@ fn checkout_name(worker: &WorkerRecord) -> String {
 async fn add_checked_worker(team: &TeamRuntime, id: &str) -> WorkerRecord {
     let worker = provision_pool_worker(team, id).await;
     std::fs::write(worker.worktree.join("change.txt"), "change\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "change.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
+    // The team's own git: real for the real-git tier, the fake otherwise.
+    team.git
+        .stage(&worker.worktree, &["change.txt"])
+        .await
+        .expect("stage the worker change");
+    team.git
+        .commit(&worker.worktree, "worker change")
+        .await
+        .expect("commit the worker change");
     team.update_worker(&worker.id, |current| {
         current.status = WorkerStatus::Completed;
     })
@@ -18437,7 +18449,7 @@ async fn two_check_runs_run_one_after_the_other() {
     let marks = tempfile::tempdir().expect("marks dir");
     let command = recording_check(marks.path());
     let (_root, _state, config, team, first, _git) =
-        check_run_fixture("oneRun01", &[command.as_str()]).await;
+        check_run_fixture_on(TestGit::Real, "oneRun01", &[command.as_str()]).await;
     // Plenty of heavy slots: only the check-run line keeps the runs apart.
     set_heavy_commands(config.path(), 8);
     let second = add_checked_worker(&team, "oneRun02").await;
@@ -18533,7 +18545,7 @@ async fn queued_runs_start_in_arrival_order() {
 #[tokio::test]
 async fn a_queued_worker_still_refuses_merge() {
     let (_root, _state, config, team, worker_id, _git) =
-        check_run_fixture("oneRun06", &["git --version"]).await;
+        check_run_fixture_on(TestGit::Real, "oneRun06", &["git --version"]).await;
     let lock = hold_check_run_lock(config.path());
     let mut notices = team.subscribe_board();
     team.run_checks_tool(Some(&worker_id))
@@ -18562,7 +18574,7 @@ async fn a_queued_worker_still_refuses_merge() {
 #[tokio::test]
 async fn a_panicking_run_frees_the_queue() {
     let (_root, _state, _config, team, worker_id, _git) =
-        check_run_fixture("oneRun07", &["git --version"]).await;
+        check_run_fixture_on(TestGit::Real, "oneRun07", &["git --version"]).await;
     let other = add_checked_worker(&team, "oneRun08").await;
     team.check_runs
         .panic_next
@@ -18591,7 +18603,7 @@ async fn a_check_run_leaves_a_heavy_slot_for_workers() {
     let marks = tempfile::tempdir().expect("marks dir");
     let command = recording_check(marks.path());
     let (_root, _state, config, team, worker_id, _git) =
-        check_run_fixture("oneRun09", &[command.as_str()]).await;
+        check_run_fixture_on(TestGit::Real, "oneRun09", &[command.as_str()]).await;
     let worker = team.worker(&worker_id).await.expect("worker");
     let seen = marks.path().join(format!("{}.seen", checkout_name(&worker)));
     // The default two slots; a worker's build holds the first one.
@@ -18728,7 +18740,7 @@ mod merge_train {
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn two_waiting_workers_pass_as_one_train_and_both_can_merge() {
         let (root, _state, config, team, first, _git) =
-            check_run_fixture("train01", &["git --version", "git status"]).await;
+            check_run_fixture_on(TestGit::Real, "train01", &["git --version", "git status"]).await;
         let second = add_checked_worker(&team, "train02").await;
         let first = team.worker(&first).await.expect("worker");
         let first_tip = phase3::tip(&CliGit, &first.worktree).await.expect("tip");
@@ -18799,7 +18811,7 @@ mod merge_train {
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_conflicting_worker_leaves_the_train_and_runs_alone() {
         let (root, _state, config, team, first, _git) =
-            check_run_fixture("train03", &["git --version"]).await;
+            check_run_fixture_on(TestGit::Real, "train03", &["git --version"]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train04").await;
         let third = add_checked_worker(&team, "train05").await;
@@ -18862,7 +18874,7 @@ mod merge_train {
     async fn a_failed_train_records_nothing_and_falls_back_to_single_runs() {
         let command = "git symbolic-ref -q HEAD".to_string();
         let (root, _state, config, team, first, _git) =
-            check_run_fixture("train06", &[command.as_str()]).await;
+            check_run_fixture_on(TestGit::Real, "train06", &[command.as_str()]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train07").await;
         let lock = hold_check_run_lock(config.path());
@@ -19011,7 +19023,7 @@ mod merge_train {
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_worker_that_changes_while_queued_leaves_the_train() {
         let (_root, _state, config, team, first, _git) =
-            check_run_fixture("train08", &["git --version"]).await;
+            check_run_fixture_on(TestGit::Real, "train08", &["git --version"]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train09").await;
         let third = add_checked_worker(&team, "train10").await;
@@ -19053,7 +19065,7 @@ mod merge_train {
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn workers_with_different_command_lists_are_not_trained_together() {
         let (root, _state, config, team, first, _git) =
-            check_run_fixture("train11", &["git --version"]).await;
+            check_run_fixture_on(TestGit::Real, "train11", &["git --version"]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train12").await;
         let lock = hold_check_run_lock(config.path());
@@ -19120,7 +19132,7 @@ mod merge_train {
         let marks = tempfile::tempdir().expect("marks dir");
         let command = sleepy_check(marks.path(), 2);
         let (_root, _state, config, team, first, _git) =
-            check_run_fixture("train13", &[command.as_str()]).await;
+            check_run_fixture_on(TestGit::Real, "train13", &[command.as_str()]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train14").await;
         let third = add_checked_worker(&team, "train15").await;
@@ -19161,7 +19173,7 @@ mod merge_train {
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_broken_train_checkout_is_repaired_and_the_next_train_forms() {
         let (root, _state, config, team, first, _git) =
-            check_run_fixture("train16", &["git --version"]).await;
+            check_run_fixture_on(TestGit::Real, "train16", &["git --version"]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train17").await;
         let lock = hold_check_run_lock(config.path());
@@ -25839,7 +25851,7 @@ type SkipFixture = (
 
 /// [`docs_skip_fixture`] with the given `.coding/checks.toml`.
 async fn paths_skip_fixture(id: &str, checks_toml: &str, files: &[(&str, &str)]) -> SkipFixture {
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     init_git(&git, root.path());
@@ -25868,7 +25880,7 @@ async fn run_worker_checks_for_test(
         .expect("start the check run");
     let notice = next_notice(&mut notices, &format!("worker_id={worker_id}")).await;
     let record = team.worker(worker_id).await.expect("worker");
-    let tip = phase3::tip(&CliGit, &record.worktree).await.expect("worker tip");
+    let tip = phase3::tip(&*team.git, &record.worktree).await.expect("worker tip");
     (notice, record.checks, tip)
 }
 

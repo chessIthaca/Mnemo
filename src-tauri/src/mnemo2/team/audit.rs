@@ -567,6 +567,7 @@ impl TeamRuntime {
             audit_tip: Some(tip),
             report_delivered: false,
             claude_agent: None,
+            finish_dirty: Vec::new(),
             claude_agent_effort: None,
             claude_agent_id: None,
             claude_agent_transcript: None,

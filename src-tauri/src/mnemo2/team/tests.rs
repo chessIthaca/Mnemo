@@ -1861,6 +1861,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         model_id: None,
         reasoning_effort: None,
         claude_agent: None,
+        finish_dirty: Vec::new(),
         claude_agent_effort: None,
         claude_agent_id: None,
         claude_agent_transcript: None,

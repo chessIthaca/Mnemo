@@ -435,6 +435,11 @@ pub struct WorkerRecord {
     /// session; `team_agent_done` closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent: Option<String>,
+    /// The uncommitted paths the pump read when this worker's last turn ended
+    /// and reached the lead (plan f8088ffd step 16), so the finished notice
+    /// does not run `git status` again. In memory only.
+    #[serde(default, skip_serializing)]
+    pub finish_dirty: Vec<String>,
     /// The Claude Code effort such a worker's agent runs at (`low`,
     /// `medium`, `high`, `xhigh`, or `max`); `None` when its tier sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

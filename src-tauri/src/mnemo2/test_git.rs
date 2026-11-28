@@ -24,7 +24,6 @@ pub(crate) const RUNTIME_SEED: &[(&str, &str)] = &[
 ];
 
 /// Which git a test's repositories live in.
-#[allow(dead_code)] // the fake tier: plan 347f4f78 steps 12-16
 pub(crate) enum TestGit {
     /// The `git` binary (the real-git tier and the smoke set).
     Real,
@@ -32,7 +31,6 @@ pub(crate) enum TestGit {
     Fake(Arc<FakeGit>),
 }
 
-#[allow(dead_code)] // the fake tier: plan 347f4f78 steps 12-16
 impl TestGit {
     pub(crate) fn fake() -> Self {
         TestGit::Fake(FakeGit::new())
@@ -175,6 +173,31 @@ impl TestGit {
         }
     }
 
+    /// The sha `rev` names; panics when it names nothing.
+    pub(crate) fn resolve(&self, root: &Path, rev: &str) -> String {
+        futures::executor::block_on(self.as_git().resolve(root, rev))
+            .expect("resolve")
+            .unwrap_or_else(|| panic!("{rev} names no commit"))
+    }
+
+    /// `branch <name> [<start>]`: a new branch, HEAD unchanged.
+    pub(crate) fn branch(&self, root: &Path, name: &str, start: Option<&str>) {
+        let sha = self.resolve(root, start.unwrap_or("HEAD"));
+        futures::executor::block_on(self.as_git().update_ref(
+            root,
+            &format!("refs/heads/{name}"),
+            &sha,
+            None,
+        ))
+        .expect("create the branch");
+    }
+
+    /// `worktree add -b <branch> <path> <base>`.
+    pub(crate) fn worktree_add(&self, root: &Path, path: &Path, branch: &str, base: &str) {
+        futures::executor::block_on(self.as_git().worktree_add(root, path, Some(branch), base))
+            .expect("worktree add");
+    }
+
     /// HEAD's sha.
     pub(crate) fn tip(&self, root: &Path) -> String {
         match self {
@@ -203,14 +226,6 @@ impl TestGit {
                 String::from_utf8_lossy(&output.stdout).to_string()
             }
             TestGit::Fake(fake) => fake.status_text(root),
-        }
-    }
-
-    /// A raw real git command; real-git tier only.
-    pub(crate) fn real(&self, root: &Path, args: &[&str]) {
-        match self {
-            TestGit::Real => run_real(root, args),
-            TestGit::Fake(_) => panic!("real-git tier only: git {args:?}"),
         }
     }
 

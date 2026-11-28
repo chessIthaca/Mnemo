@@ -64,6 +64,7 @@ macro_rules! tiers_dto {
 #[tokio::test]
 
 async fn phase_two_ledgers_load_with_phase_three_defaults() {
+    let git = TestGit::fake();
     let legacy = json!({
         "workers": [{
             "id": "00000001000000000001",
@@ -106,7 +107,7 @@ async fn phase_two_ledgers_load_with_phase_three_defaults() {
     // Legacy ledgers predate review risk: they decode as standard.
     assert_eq!(worker.review_risk, "standard");
     recover_worker(
-        &CliGit,
+        git.as_git(),
         std::path::Path::new("unused"),
         &mut persisted.workers[0],
         &[],
@@ -192,9 +193,10 @@ fn inbox_keeps_only_the_latest_200_entries() {
 
 #[tokio::test]
 async fn team_snapshots_leave_out_transcripts_the_caller_holds() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("root");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut record = worker(root.path(), "transcriptrevs");
     record.transcript = Arc::new(Transcript {
         messages: vec![mnemo::provider::Message::text(
@@ -202,7 +204,7 @@ async fn team_snapshots_leave_out_transcripts_the_caller_holds() {
             "hello",
         )],
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![record]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![record]).await;
     let id = "transcriptrevs".to_string();
 
     // A caller that holds nothing receives the whole thread and its revision.
@@ -714,13 +716,14 @@ fn a_reader_never_sees_the_ledger_missing() {
 
 #[tokio::test]
 async fn usage_reports_reach_the_ledger_within_the_flush_delay() {
+    let git = TestGit::fake();
     // Regression (PERF-2): every usage report used to rewrite the whole
     // ledger. Reports now coalesce into one flush, which must still reach
     // team.json within the flush delay.
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     for _ in 0..3 {
         team.record_usage(Some("perf-model"), 10, 0, 5)
             .await
@@ -760,13 +763,14 @@ async fn usage_reports_reach_the_ledger_within_the_flush_delay() {
 
 #[tokio::test]
 async fn telemetry_saves_coalesce_into_one_pending_flush() {
+    let git = TestGit::fake();
     // Regression (PERF-2): usage and context-size updates arrive with every
     // LLM request. Twenty reports in a row must leave exactly one flush
     // pending, and that flush must still write the current state.
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     {
         let mut usage = team.usage.lock().await;
         usage.record("coalesced-model", 7, 0, 0);
@@ -3075,19 +3079,20 @@ async fn leftover_removal_never_leaves_the_worker_folder() {
 
 #[tokio::test]
 async fn stop_close_error_is_persisted_and_retryable() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision worker");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     spawn_live_worker(&team, &worker).await;
     assert!(!team
         .live
@@ -3724,16 +3729,17 @@ async fn a_stuck_checkout_that_still_cannot_be_removed_keeps_its_note_and_branch
 /// checkout-cleanup notes; any other error leaves the checkout alone.
 #[tokio::test]
 async fn the_retry_ignores_a_merged_worker_whose_error_is_not_a_checkout_note() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut early = merged_worker(root.path(), "00000001000000000001");
     early.error = Some("something else needs attention".to_string());
-    run_git(root.path(), &["branch", &early.branch, "main"]);
-    let worker = ready_to_merge(&TestGit::Real, root.path(), "00000002000000000002").await;
+    git.branch(root.path(), &early.branch, Some("main"));
+    let worker = ready_to_merge(&git, root.path(), "00000002000000000002").await;
     let team =
-        open_test_team(&TestGit::Real, root.path(), state.path(), vec![early.clone(), worker.clone()]).await;
+        open_test_team(&git, root.path(), state.path(), vec![early.clone(), worker.clone()]).await;
     std::fs::create_dir_all(&early.worktree).expect("leftover checkout");
     std::fs::write(early.worktree.join("fragment.txt"), "leftover\n")
         .expect("leftover file");
@@ -3794,23 +3800,24 @@ async fn open_retries_a_stuck_checkout_left_by_an_earlier_run() {
 /// "worker must be idle" gate, which would hide what it actually is.
 #[tokio::test]
 async fn audit_merge_is_refused_even_while_the_audit_is_busy() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut audit = worker(root.path(), "00000001000000000002");
     audit.kind = "audit".to_string();
     audit.audit_target = Some("00000001000000000001".to_string());
     audit.status = WorkerStatus::Working;
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         audit.id.clone(),
         "wt/mnemo".to_string(),
     )
     .await
     .expect("provision the audit checkout");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![audit.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![audit.clone()]).await;
     spawn_live_worker(&team, &audit).await;
     team.live
         .lock()
@@ -4239,7 +4246,7 @@ async fn lane_fixture(
     WorkerRecord,
     TestGit,
 ) {
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     init_git(&git, root.path());
@@ -4552,12 +4559,13 @@ fn merged_worker(root: &std::path::Path, id: &str) -> WorkerRecord {
 /// lead's own context — and with the whole record on `detail`.
 #[tokio::test]
 async fn team_status_is_compact_by_default_and_full_on_detail() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let reviewed = reviewed_worker(root.path(), "00000001000000000001");
     let merged = merged_worker(root.path(), "00000001000000000002");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![reviewed, merged]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![reviewed, merged]).await;
 
     let answer = team_status_answer(&team, json!({})).await;
     assert_eq!(answer["action"], "team_status");
@@ -4660,9 +4668,10 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
 /// already reads from `team_status`; the whole record stays in `data`.
 #[tokio::test]
 async fn team_tools_answer_with_the_compact_worker_entry() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     // A cleaned-up worker keeps its branch, so a check resolves the tip
     // without a live checkout.
     let id = "00000001000000000001";
@@ -4670,8 +4679,8 @@ async fn team_tools_answer_with_the_compact_worker_entry() {
     worker.status = WorkerStatus::Cancelled;
     worker.worktree = std::path::PathBuf::new();
     worker.checks.clear();
-    run_git(root.path(), &["branch", &agent_branch(id)]);
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker]).await;
+    git.branch(root.path(), &agent_branch(id), None);
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker]).await;
 
     let answer = team
         .handle_lead_host_tool(
@@ -4723,10 +4732,11 @@ async fn team_tools_answer_with_the_compact_worker_entry() {
 /// new helper until it attaches again.
 #[tokio::test]
 async fn a_release_forgets_every_external_bridge() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     // Two helpers led; one closing must leave the other in charge.
     assert!(team.attach_external_lead(), "the first attach takes the team");
@@ -4750,10 +4760,11 @@ async fn a_release_forgets_every_external_bridge() {
 /// session, or one that was released for silence.
 #[tokio::test]
 async fn team_status_names_the_lead_and_whether_it_is_attached() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     // No external lead: Mnemo2's own lead leads.
     let answer = team_status_answer(&team, json!({})).await;
@@ -4787,9 +4798,10 @@ async fn team_status_names_the_lead_and_whether_it_is_attached() {
 /// in `.coding/plans/` can never leak out through the command.
 #[tokio::test]
 async fn plan_document_returns_the_markdown_and_refuses_unknown_ids() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let plans_dir = root.path().join(".coding/plans");
     std::fs::create_dir_all(&plans_dir).expect("plans dir");
     let board = PlanBoard::new(&plans_dir, root.path().join(".coding/reviews"));
@@ -4810,7 +4822,7 @@ async fn plan_document_returns_the_markdown_and_refuses_unknown_ids() {
         "# Plan: stray\n\n## Context\n\nunreachable\n",
     )
     .expect("stray plan file");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let team = Arc::new(team);
     team.attach_board(Arc::new(board));
 
@@ -4829,10 +4841,11 @@ async fn plan_document_returns_the_markdown_and_refuses_unknown_ids() {
 /// large or subtle specs, as a boolean opt-in.
 #[tokio::test]
 async fn team_dispatch_schema_offers_read_back() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     let dispatch = team
         .lead_host_tools()
@@ -4851,10 +4864,11 @@ async fn team_dispatch_schema_offers_read_back() {
 
 #[tokio::test]
 async fn team_dispatch_refuses_unmet_openspec_apply_requirements() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let openspec = root.path().join(".coding/openspec");
     let templates = openspec.join("schemas/custom/templates");
     std::fs::create_dir_all(&templates).expect("schema templates");
@@ -4919,12 +4933,13 @@ async fn team_dispatch_refuses_unmet_openspec_apply_requirements() {
 /// re-pinned.
 #[tokio::test]
 async fn redispatch_with_a_different_read_back_is_refused() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut existing = worker(root.path(), "00000001000000000001");
     existing.brief = "BRIEF-91x".to_string();
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![existing.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![existing.clone()]).await;
 
     let (reused, fresh, _) = team
         .dispatch_request(DispatchRequest {
@@ -5008,7 +5023,7 @@ async fn review_fixture(
     id: &str,
 ) -> ReviewFixture {
     use crate::mnemo2::dispatch_routing::{save_routing_settings, RoutingSettings};
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
@@ -5170,11 +5185,12 @@ async fn team_review_answer_lists_finding_categories() {
 /// (plan 3c2ec71c step 2).
 #[tokio::test]
 async fn third_worker_with_category_proposes_a_guard() {
+    let git = TestGit::fake();
     use crate::mnemo2::dispatch_routing::{save_routing_settings, RoutingMode, RoutingSettings};
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     save_routing_settings(
         config.path(),
         &RoutingSettings {
@@ -5188,7 +5204,7 @@ async fn third_worker_with_category_proposes_a_guard() {
     for id in ["thrdwkr1", "thrdwkr2", "thrdwkr3", "thrdwkr4"] {
         let record = worker(root.path(), id);
         provision_agent_worktree(
-            &CliGit,
+            git.as_git(),
             root.path().to_path_buf(),
             record.id.clone(),
             "main".to_string(),
@@ -5198,7 +5214,7 @@ async fn third_worker_with_category_proposes_a_guard() {
         records.push(record);
     }
     let team = open_test_team_with_config(
-        &TestGit::Real,
+        &git,
         root.path(),
         state.path(),
         records.clone(),
@@ -5269,19 +5285,20 @@ async fn third_worker_with_category_proposes_a_guard() {
 }
 #[tokio::test]
 async fn review_and_fix_rounds_are_counted() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let record = worker(root.path(), "rounds000001");
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision the worker checkout");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![record.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
 
     let first = team
         .review(
@@ -5323,9 +5340,10 @@ async fn review_and_fix_rounds_are_counted() {
 /// audit worker itself (plan 40eef714 step 4).
 #[tokio::test]
 async fn audit_dispatch_counts_on_the_target() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let plans_dir = root.path().join(".coding/plans");
     std::fs::create_dir_all(&plans_dir).expect("plans dir");
     let board = PlanBoard::new(&plans_dir, root.path().join(".coding/reviews"));
@@ -5343,14 +5361,14 @@ async fn audit_dispatch_counts_on_the_target() {
     record.plan_id = Some(plan.id.clone());
     record.plan_step = Some(0);
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision the worker checkout");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![record.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
     let team = Arc::new(team);
     team.attach_board(Arc::new(board));
 
@@ -5634,14 +5652,15 @@ async fn an_audit_ending_silently_is_asked_for_its_report_once() {
 /// model change and message are all refused with the same words.
 #[tokio::test]
 async fn finished_audit_cannot_be_resumed() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut audit = worker(root.path(), "auditworker1");
     audit.kind = "audit".to_string();
     audit.status = WorkerStatus::Completed;
     audit.report_delivered = true;
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![audit]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![audit]).await;
     let refusal = "audit worker 'auditworker1' already delivered its report; dispatch a new audit with team_audit_dispatch";
     let error = team
         .resume("auditworker1")
@@ -5733,9 +5752,10 @@ async fn audit_that_failed_before_reporting_can_still_be_resumed() {
 /// silently doing nothing (team/audit.rs 82%).
 #[tokio::test]
 async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let plans_dir = root.path().join(".coding/plans");
     std::fs::create_dir_all(&plans_dir).expect("plans dir");
     let board = PlanBoard::new(&plans_dir, root.path().join(".coding/reviews"));
@@ -5753,14 +5773,14 @@ async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
     record.plan_id = Some(plan.id.clone());
     record.plan_step = Some(0);
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision the worker checkout");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![record.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
     let team = std::sync::Arc::new(team);
     team.attach_board(std::sync::Arc::new(board));
     // A catalog whose only entry the engine cannot resolve: the audit's
@@ -5820,9 +5840,10 @@ async fn an_audit_worker_that_fails_still_reports_a_terminal_state() {
 /// a `Completed` audit from such a ledger still counts as finished.
 #[tokio::test]
 async fn legacy_completed_audit_counts_as_finished() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut audit = worker(root.path(), "auditworker1");
     audit.kind = "audit".to_string();
     audit.status = WorkerStatus::Completed;
@@ -5836,7 +5857,7 @@ async fn legacy_completed_audit_counts_as_finished() {
         serde_json::from_value(value).expect("decode the legacy ledger");
     assert!(!legacy.report_delivered, "{legacy:?}");
     assert!(audit_finished(&legacy), "{legacy:?}");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![legacy]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![legacy]).await;
     let error = team
         .resume("auditworker1")
         .await
@@ -5851,9 +5872,10 @@ async fn legacy_completed_audit_counts_as_finished() {
 /// A finished audit waits on nobody, so the session-start summary must not count it. An implementation worker awaiting review and an audit that failed before reporting still wait on the lead.
 #[tokio::test]
 async fn external_summary_does_not_count_finished_audits() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut finished = worker(root.path(), "auditworker1");
     finished.kind = "audit".to_string();
     finished.status = WorkerStatus::Completed;
@@ -5863,7 +5885,7 @@ async fn external_summary_does_not_count_finished_audits() {
     let mut failed_audit = worker(root.path(), "auditworker2");
     failed_audit.kind = "audit".to_string();
     failed_audit.status = WorkerStatus::Failed;
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![finished, reviewing, failed_audit]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![finished, reviewing, failed_audit]).await;
     let summary = team.external_summary().await;
     assert!(summary.contains("2 waiting on you"), "{summary}");
     assert!(summary.contains("3 total"), "{summary}");
@@ -5874,10 +5896,11 @@ async fn external_summary_does_not_count_finished_audits() {
 /// worker ran in, without consecutive duplicates (plan 40eef714 step 4).
 #[tokio::test]
 async fn model_switch_appends_models_used() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     team.set_catalog(
         vec![lead_model("scripted-a"), lead_model("scripted-b")],
         mnemo::headless::TiersDto::default(),
@@ -6049,7 +6072,6 @@ struct RoutingFixture {
     plan_id: String,
     classifier: std::sync::Arc<StubDispatchClassifier>,
     /// The git the fixture's repositories live in.
-    #[allow(dead_code)] // the fake tier: plan 347f4f78 steps 12-16
     git: TestGit,
 }
 
@@ -7552,9 +7574,10 @@ async fn the_strike_nudge_shows_the_tool_errors() {
 /// the field for a worker whose last call succeeded.
 #[tokio::test]
 async fn team_status_reports_tool_errors() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut failing = reviewed_worker(root.path(), "00000001000000000003");
     failing.tool_errors = vec![
         ToolErrorNote {
@@ -7567,7 +7590,7 @@ async fn team_status_reports_tool_errors() {
         },
     ];
     let clean = reviewed_worker(root.path(), "00000001000000000004");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![failing, clean]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![failing, clean]).await;
     let answer = team_status_answer(&team, json!({})).await;
     let entries = answer["result"].as_array().expect("a worker array");
     assert_eq!(entries[0]["tool_errors"][0]["tool"], "shell");
@@ -7621,20 +7644,21 @@ async fn resume_makes_a_failed_worker_with_a_live_session_idle() {
 /// the lead at `team_message`.
 #[tokio::test]
 async fn resume_still_refuses_a_running_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut busy = worker(root.path(), "00000001000000000005");
     busy.status = WorkerStatus::Working;
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         busy.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision the running worker");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![busy.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![busy.clone()]).await;
     spawn_live_worker(&team, &busy).await;
     team.live
         .lock()
@@ -8526,11 +8550,12 @@ fn drift_check_skips_generated_messages_and_the_read_back_answer() {
 /// review round never nudges.
 #[tokio::test]
 async fn second_high_finding_review_nudges() {
+    let git = TestGit::fake();
     use crate::mnemo2::dispatch_routing::{save_routing_settings, RoutingSettings, RoutingMode};
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     save_routing_settings(
         config.path(),
         &RoutingSettings {
@@ -8557,7 +8582,7 @@ async fn second_high_finding_review_nudges() {
         nudged: None,
     });
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         record.id.clone(),
         "main".to_string(),
@@ -8565,7 +8590,7 @@ async fn second_high_finding_review_nudges() {
     .await
     .expect("provision the worker checkout");
     let team = open_test_team_with_config(
-        &TestGit::Real,
+        &git,
         root.path(),
         state.path(),
         vec![record.clone()],
@@ -8648,10 +8673,11 @@ async fn second_high_finding_review_nudges() {
 /// `nudge_ignored` (design §4.7).
 #[tokio::test]
 async fn ignored_nudge_is_logged_at_merge() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000003000000000003");
     worker.status = WorkerStatus::InReview;
     worker.plan_id = Some("plan0001".into());
@@ -8670,7 +8696,7 @@ async fn ignored_nudge_is_logged_at_merge() {
         nudged: Some("high".into()),
     });
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -8678,9 +8704,8 @@ async fn ignored_nudge_is_logged_at_merge() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -8694,7 +8719,7 @@ async fn ignored_nudge_is_logged_at_merge() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
     let rows: Vec<DispatchRoutingRow> =
@@ -8857,14 +8882,15 @@ async fn nudges_off_disables_all_three() {
 /// live team — no restart, no unrelated model-settings save.
 #[tokio::test]
 async fn saved_routing_mode_reaches_the_open_team() {
+    let git = TestGit::fake();
     use crate::mnemo2::dispatch_routing::{load_routing_settings, RoutingMode, RoutingSettings};
 
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let config = tempfile::tempdir().expect("config");
     let team =
-        open_test_team_with_config(&TestGit::Real, root.path(), state.path(), Vec::new(), config.path()).await;
+        open_test_team_with_config(&git, root.path(), state.path(), Vec::new(), config.path()).await;
     assert_eq!(
         team.routing_mode(),
         RoutingMode::Off,
@@ -9414,10 +9440,11 @@ async fn same_tier_switch_logs_without_counting_as_override() {
 
 #[tokio::test]
 async fn merge_appends_an_outcome_with_the_derived_label() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000002000000000002");
     worker.status = WorkerStatus::InReview;
     worker.plan_id = Some("plan0001".into());
@@ -9449,7 +9476,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
         nudged: false,
     }];
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9457,9 +9484,8 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9473,7 +9499,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
     let rows: Vec<DispatchRoutingRow> =
@@ -9619,10 +9645,11 @@ async fn revert_merge_appends_a_reverted_row() {
 /// merge refreshes the bundle with the outcome row it just appended.
 #[tokio::test]
 async fn a_merge_refreshes_the_project_learnings() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     std::fs::create_dir_all(root.path().join(".coding/laya")).expect("the learnings folder");
     std::fs::create_dir_all(root.path().join(".coding/plans")).expect("the plans folder");
     std::fs::write(root.path().join(".coding/plans/plan0001.md"), "# Plan\n").expect("plan file");
@@ -9656,7 +9683,7 @@ async fn a_merge_refreshes_the_project_learnings() {
         nudged: false,
     }];
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9664,9 +9691,8 @@ async fn a_merge_refreshes_the_project_learnings() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9680,7 +9706,7 @@ async fn a_merge_refreshes_the_project_learnings() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
     // The export is best effort and off the merge path; `eventually` polls it
@@ -9723,10 +9749,11 @@ async fn a_merge_refreshes_the_project_learnings() {
 /// this machine.
 #[tokio::test]
 async fn a_merge_without_the_folder_writes_no_learnings() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000002000000000002");
     worker.status = WorkerStatus::InReview;
     worker.plan_id = Some("plan0001".into());
@@ -9743,7 +9770,7 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
         nudged: None,
     });
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -9751,9 +9778,8 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -9767,7 +9793,7 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
     // shutdown() folds the merge's saves and the team's detached work, so a
@@ -10047,10 +10073,11 @@ async fn off_mode_model_change_logs_the_user_reroute() {
 
 #[tokio::test]
 async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000002000000000003");
     worker.status = WorkerStatus::InReview;
     worker.plan_id = Some("plan0001".into());
@@ -10062,7 +10089,7 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
     // calibration log.
     worker.routing = None;
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -10070,9 +10097,8 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -10086,7 +10112,7 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
     assert!(
@@ -10098,10 +10124,11 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
 
 #[tokio::test]
 async fn off_mode_rerouted_merge_writes_the_outcome_row() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let mut worker = worker(root.path(), "00000002000000000004");
     worker.status = WorkerStatus::InReview;
     worker.plan_id = Some("plan0001".into());
@@ -10128,7 +10155,7 @@ async fn off_mode_rerouted_merge_writes_the_outcome_row() {
         nudged: false,
     }];
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "wt/mnemo".to_string(),
@@ -10136,9 +10163,8 @@ async fn off_mode_rerouted_merge_writes_the_outcome_row() {
     .await
     .expect("provision the worker checkout");
     std::fs::write(worker.worktree.join("merged.txt"), "merged\n").expect("worker change");
-    run_git(&worker.worktree, &["add", "merged.txt"]);
-    run_git(&worker.worktree, &["commit", "-m", "worker change"]);
-    let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("worker tip");
+    git.commit_paths(&worker.worktree, "worker change", &["merged.txt"]);
+    let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
     worker.checks = vec![WorkerCheck {
         name: "cargo test --workspace".into(),
         status: "passed".into(),
@@ -10152,7 +10178,7 @@ async fn off_mode_rerouted_merge_writes_the_outcome_row() {
         evidence: Some(evidence()),
         lane: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let merged = team.merge(&worker.id).await.expect("merge the worker");
     assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
     let rows: Vec<DispatchRoutingRow> =
@@ -10272,6 +10298,7 @@ async fn audit_dispatch_is_never_classified() {
 
 #[tokio::test]
 async fn schema_offers_auto_only_in_suggest_and_auto() {
+    let git = TestGit::fake();
     for (mode, offers_auto) in [
         (crate::mnemo2::dispatch_routing::RoutingMode::Off, false),
         (crate::mnemo2::dispatch_routing::RoutingMode::Shadow, false),
@@ -10280,8 +10307,8 @@ async fn schema_offers_auto_only_in_suggest_and_auto() {
     ] {
         let root = tempfile::tempdir().expect("workspace");
         let state = tempfile::tempdir().expect("state");
-        init_git(&TestGit::Real, root.path());
-        let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
         team.set_catalog(
             vec![lead_model("scripted-model")],
             tiers_dto! {
@@ -10308,6 +10335,7 @@ async fn schema_offers_auto_only_in_suggest_and_auto() {
 
 #[tokio::test]
 async fn tier_is_optional_only_in_auto_mode() {
+    let git = TestGit::fake();
     for (mode, required) in [
         (crate::mnemo2::dispatch_routing::RoutingMode::Off, true),
         (crate::mnemo2::dispatch_routing::RoutingMode::Shadow, true),
@@ -10316,8 +10344,8 @@ async fn tier_is_optional_only_in_auto_mode() {
     ] {
         let root = tempfile::tempdir().expect("workspace");
         let state = tempfile::tempdir().expect("state");
-        init_git(&TestGit::Real, root.path());
-        let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
         team.set_catalog(
             vec![lead_model("scripted-model")],
             tiers_dto! {
@@ -10346,10 +10374,11 @@ async fn tier_is_optional_only_in_auto_mode() {
 /// enforcement home, both optional (plan 3c2ec71c step 1).
 #[tokio::test]
 async fn team_review_schema_offers_finding_category_and_enforce() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let review = team
         .lead_host_tools()
         .into_iter()
@@ -10381,10 +10410,11 @@ async fn team_review_schema_offers_finding_category_and_enforce() {
 /// only request the high-risk audit gate if the parameter is declared.
 #[tokio::test]
 async fn team_dispatch_schema_offers_review_risk() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let tools = team.lead_host_tools();
     let dispatch = tools.iter().find(|tool| tool.name == "team_dispatch").expect("dispatch");
     let review_risk = &dispatch.parameters["properties"]["review_risk"];
@@ -10403,10 +10433,11 @@ async fn team_dispatch_schema_offers_review_risk() {
 /// schema, or a lead that follows the schema can never send it.
 #[tokio::test]
 async fn team_dispatch_schema_declares_every_argument_its_handler_reads() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let tools = team.lead_host_tools();
     let dispatch = tools.iter().find(|tool| tool.name == "team_dispatch").expect("dispatch");
     let declared = dispatch.parameters["properties"].as_object().expect("properties");
@@ -10835,10 +10866,11 @@ async fn gated_answer_has_no_skip_reason() {
 
 #[tokio::test]
 async fn off_mode_schema_uses_the_ladder_without_auto() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     team.set_catalog(
         vec![lead_model("scripted-model")],
         tiers_dto! {
@@ -12158,10 +12190,11 @@ async fn naming_an_unavailable_model_says_why() {
 
 #[tokio::test]
 async fn worker_host_tools_offer_plan_read() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let tools = team.worker_host_tools();
     let plan_read = tools
         .iter()
@@ -12182,19 +12215,20 @@ async fn worker_host_tools_offer_plan_read() {
 /// notice (a report, a plan change) always stays.
 #[tokio::test]
 async fn current_notices_drop_a_moved_on_worker() {
+    let git = TestGit::fake();
     use crate::mnemo2::notice_tag::{NoticeState, TurnTag};
     use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
 
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut completed = worker(root.path(), "00000001000000000001");
     completed.status = WorkerStatus::Completed;
     completed.turns = 2;
     let mut working = worker(root.path(), "00000001000000000002");
     working.status = WorkerStatus::Working;
     let team = open_test_team(
-        &TestGit::Real,
+        &git,
         root.path(),
         state.path(),
         vec![completed.clone(), working.clone()],
@@ -12234,15 +12268,16 @@ async fn current_notices_drop_a_moved_on_worker() {
 /// keeps waiting for a notice that still describes its worker.
 #[tokio::test]
 async fn waiting_skips_stale_notices() {
+    let git = TestGit::fake();
     use crate::mnemo2::notice_tag::{NoticeState, TurnTag};
     use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
 
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut working = worker(root.path(), "00000001000000000002");
     working.status = WorkerStatus::Working;
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![working.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![working.clone()]).await;
     assert!(team.attach_external_lead(), "the external lead attaches");
     let stale = format!(
         "{TEAM_NOTICE_PREFIX} worker_id={}{}\nstale detail",
@@ -12260,8 +12295,9 @@ async fn waiting_skips_stale_notices() {
 
 #[tokio::test]
 async fn plan_read_returns_the_current_plan() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let plans_dir = root.path().join(".coding/plans");
     let board = PlanBoard::new(&plans_dir, root.path().join(".coding/reviews"));
     let plan = board
@@ -12325,8 +12361,9 @@ async fn plan_read_returns_the_current_plan() {
 
 #[tokio::test]
 async fn plan_read_reads_a_capability_spec() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let spec_dir = root
         .path()
         .join(".coding/openspec/specs/tier-ladder");
@@ -12386,8 +12423,9 @@ async fn plan_read_reads_a_capability_spec() {
 /// workers loop indefinitely on invented names (2026-11-16, oneRun01).
 #[tokio::test]
 async fn plan_read_with_an_unknown_capability_names_the_real_ones() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
 
     // Create a known capability so we have real names to list.
     std::fs::create_dir_all(root.path().join(".coding/openspec/specs/tier-ladder"))
@@ -12440,8 +12478,9 @@ async fn plan_read_with_an_unknown_capability_names_the_real_ones() {
 /// answer, and it too points the worker back at its plan.
 #[tokio::test]
 async fn plan_read_known_capability_without_a_spec_points_back_at_the_plan() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     std::fs::create_dir_all(root.path().join(".coding/openspec/specs/empty-capability"))
         .expect("capability dir");
     let board = Arc::new(PlanBoard::new(
@@ -12467,7 +12506,7 @@ async fn plan_read_known_capability_without_a_spec_points_back_at_the_plan() {
     // No capability folders at all: the error says "none" rather than an
     // empty list.
     let bare_root = tempfile::tempdir().expect("bare workspace");
-    init_git(&TestGit::Real, bare_root.path());
+    init_git(&git, bare_root.path());
     let bare_board = Arc::new(PlanBoard::new(
         bare_root.path().join(".coding/plans"),
         bare_root.path().join(".coding/reviews"),
@@ -12490,9 +12529,10 @@ async fn plan_read_known_capability_without_a_spec_points_back_at_the_plan() {
 
 #[tokio::test]
 async fn plan_edit_notifies_only_working_workers() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let board = PlanBoard::new(
         root.path().join(".coding/plans"),
         root.path().join(".coding/reviews"),
@@ -12520,14 +12560,14 @@ async fn plan_edit_notifies_only_working_workers() {
     completed.plan_id = Some(plan.id.clone());
     completed.plan_step = Some(1);
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         working.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision the working worker");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![working.clone(), completed.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![working.clone(), completed.clone()]).await;
     team.update_worker(working_id, |record| {
         record.status = WorkerStatus::Working;
     })
@@ -12592,8 +12632,9 @@ async fn plan_edit_notifies_only_working_workers() {
 /// run 42071163294).
 #[test]
 fn a_refresh_that_read_the_tip_before_the_review_keeps_that_review() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let mut worker = reviewed_worker(root.path(), "00000001000000000001");
     {
         let review = worker.review.as_mut().expect("review");
@@ -12625,10 +12666,11 @@ fn a_refresh_that_read_the_tip_before_the_review_keeps_that_review() {
 /// per-worker transcript files under the state directory.
 #[tokio::test]
 async fn session_search_is_a_lead_tool_and_answers() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     assert!(
         team.lead_host_tools()
@@ -12711,7 +12753,7 @@ async fn review_fix_fixture(id: &str, content: &str) -> ReviewFixture {
 /// worker's turn count.
 async fn repeated_finding_fixture(mode: RoutingMode, id: &str) -> ReviewFixture {
     use crate::mnemo2::dispatch_routing::{save_routing_settings, RoutingSettings};
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
@@ -13954,32 +13996,21 @@ async fn a_detached_pool_behind_its_branch_refuses_to_merge() {
 
 #[tokio::test]
 async fn merge_tip_pins_the_reviewed_commit_after_the_branch_advances() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
     let checkout = root.path().join(".worktrees/tip-worker");
     let branch = "wt/agent-immutable01";
-    run_git(
-        root.path(),
-        &[
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            checkout.to_str().expect("worker checkout"),
-            "wt/mnemo",
-        ],
-    );
+    git.worktree_add(root.path(), &checkout, branch, "wt/mnemo");
     std::fs::write(checkout.join("a.txt"), "reviewed A\n").expect("reviewed change");
-    run_git(&checkout, &["add", "a.txt"]);
-    run_git(&checkout, &["commit", "-m", "reviewed A"]);
-    let reviewed = phase3::tip(&CliGit, &checkout).await.expect("reviewed tip");
+    git.commit_paths(&checkout, "reviewed A", &["a.txt"]);
+    let reviewed = phase3::tip(git.as_git(), &checkout).await.expect("reviewed tip");
     std::fs::write(checkout.join("b.txt"), "later B\n").expect("later change");
-    run_git(&checkout, &["add", "b.txt"]);
-    run_git(&checkout, &["commit", "-m", "later B"]);
-    let later = phase3::tip(&CliGit, &checkout).await.expect("later branch tip");
+    git.commit_paths(&checkout, "later B", &["b.txt"]);
+    let later = phase3::tip(git.as_git(), &checkout).await.expect("later branch tip");
 
-    let outcome = merge_tip(&CliGit, root.path(), &reviewed, "merge exact reviewed tip")
+    let outcome = merge_tip(git.as_git(), root.path(), &reviewed, "merge exact reviewed tip")
         .await
         .expect("run exact-tip merge");
     assert!(
@@ -13987,18 +14018,8 @@ async fn merge_tip_pins_the_reviewed_commit_after_the_branch_advances() {
         "{outcome:?}"
     );
 
-    assert_eq!(
-        phase3::git_value(root.path(), &["rev-parse", "HEAD^2"])
-            .await
-            .expect("merge second parent"),
-        reviewed
-    );
-    assert_eq!(
-        phase3::git_value(root.path(), &["rev-parse", branch])
-            .await
-            .expect("advanced branch remains"),
-        later
-    );
+    assert_eq!(git.resolve(root.path(), "HEAD^2"), reviewed);
+    assert_eq!(git.resolve(root.path(), branch), later);
     assert!(!root.path().join("b.txt").exists(), "later B is not merged");
 }
 
@@ -14427,10 +14448,11 @@ async fn not_red_outcome_opens_a_high_finding() {
 /// configured no `[mutation]` table, and both proof tools are exposed.
 #[tokio::test]
 async fn mutation_tool_refuses_without_config() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let specs = team.lead_host_tools();
     for name in ["team_prove_regression", "team_mutation_check"] {
         assert!(
@@ -15915,11 +15937,12 @@ async fn automatic_mutation_skips_a_test_only_change() {
 /// counts it replaced, and it counts without cloning transcripts.
 #[tokio::test]
 async fn activity_counts_match_the_snapshot_counts() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     {
         let mut records = team.records.lock().await;
         for (index, status) in [
@@ -15984,11 +16007,12 @@ async fn activity_counts_match_the_snapshot_counts() {
 /// user — all of them completed audits).
 #[tokio::test]
 async fn completed_audits_do_not_count_as_waiting() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     {
         let mut records = team.records.lock().await;
         let mut implementation = worker(root.path(), "waitimpl01");
@@ -20591,10 +20615,11 @@ async fn a_lead_that_came_back_keeps_its_agent_workers() {
 
 #[tokio::test]
 async fn mnemo2_start_hands_back_an_unlaunched_agent_worker() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     let config = tempfile::tempdir().expect("config");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let projects = tempfile::tempdir().expect("projects");
     let _projects_root = ThreadProjectsRoot::set(projects.path());
     let mut waiting = test_worker_record("handBack05");
@@ -20602,7 +20627,7 @@ async fn mnemo2_start_hands_back_an_unlaunched_agent_worker() {
     waiting.status = WorkerStatus::Working;
     waiting.worktree = root.path().join("checkout");
     write_hand_back_grace(config.path(), 0);
-    let team = open_test_team_with_config(&TestGit::Real, root.path(), state.path(), vec![waiting], config.path())
+    let team = open_test_team_with_config(&git, root.path(), state.path(), vec![waiting], config.path())
         .await;
     let worker = team.worker("handBack05").await.expect("worker");
     assert_eq!(worker.status, WorkerStatus::Interrupted);
@@ -22519,7 +22544,7 @@ async fn mergeable_with_audits(
     WorkerRecord,
     TestGit,
 ) {
-    let git = TestGit::Real;
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
     init_git(&git, root.path());
@@ -22757,19 +22782,20 @@ async fn event_receiver_from_broadcast_delivers_events() {
 
 #[tokio::test]
 async fn local_worker_session_reports_closed_after_close() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision worker");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let session = team
         .spawn_worker_session(WorkerSessionSpec {
             model: None,
@@ -22800,19 +22826,20 @@ async fn local_worker_session_reports_closed_after_close() {
 
 #[tokio::test]
 async fn local_worker_session_is_open_until_closed() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let worker = worker(root.path(), "00000001000000000001");
     provision_agent_worktree(
-        &CliGit,
+        git.as_git(),
         root.path().to_path_buf(),
         worker.id.clone(),
         "main".to_string(),
     )
     .await
     .expect("provision worker");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![worker.clone()]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
     let session = team
         .spawn_worker_session(WorkerSessionSpec {
             model: None,
@@ -22845,10 +22872,11 @@ async fn local_worker_session_is_open_until_closed() {
 /// `team_hosts` says so instead of failing obscurely.
 #[tokio::test]
 async fn team_hosts_schema_and_texts() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let specs = team.lead_host_tools();
 
     let hosts = specs
@@ -22952,9 +22980,10 @@ async fn team_hosts_schema_and_texts() {
 /// away.
 #[tokio::test]
 async fn team_status_shows_host() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
+    init_git(&git, root.path());
     let local = reviewed_worker(root.path(), "00000001000000000001");
     let mut remote = reviewed_worker(root.path(), "00000001000000000002");
     // Only an active worker's away host is reported (plan e8cb5112, step 2):
@@ -22971,7 +23000,7 @@ async fn team_status_shows_host() {
         offline_since_ms: None,
         ssh: None,
     });
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), vec![local, remote]).await;
+    let team = open_test_team(&git, root.path(), state.path(), vec![local, remote]).await;
 
     let answer = team_status_answer(&team, json!({})).await;
     let entries = answer["result"].as_array().expect("a worker array");
@@ -23015,10 +23044,11 @@ async fn team_status_shows_host() {
 /// on whatever OS its node has), so the text is the same on every host.
 #[tokio::test]
 async fn hub_injected_worker_text_names_no_os() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
 
     let mut texts = vec![
         ("KICKOFF".to_string(), super::record::KICKOFF.to_string()),

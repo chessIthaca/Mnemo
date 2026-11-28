@@ -264,13 +264,33 @@ async fn ask_audit_for_its_report(
 /// How many dirty paths a message or notice names (plan f8088ffd step 16).
 const DIRTY_PATHS_SHOWN: usize = 10;
 
+/// Longest path text a notice or message carries.
+const DIRTY_PATH_MAX_CHARS: usize = 200;
+
+/// One path made safe for a notice line: control characters (a newline could
+/// forge a notice line) are escaped, only when the path holds one, and a long
+/// path is cut with an ellipsis.
+fn safe_path(path: &str) -> String {
+    let text = if path.chars().any(char::is_control) {
+        path.escape_debug().to_string()
+    } else {
+        path.to_string()
+    };
+    if text.chars().count() > DIRTY_PATH_MAX_CHARS {
+        let cut: String = text.chars().take(DIRTY_PATH_MAX_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        text
+    }
+}
+
 /// The dirty paths as a notice or message names them: up to
 /// [`DIRTY_PATHS_SHOWN`], then a count of the rest.
 pub(crate) fn dirty_paths_text(paths: &[String]) -> String {
     let shown = paths
         .iter()
         .take(DIRTY_PATHS_SHOWN)
-        .cloned()
+        .map(|path| safe_path(path))
         .collect::<Vec<_>>()
         .join(", ");
     match paths.len().saturating_sub(DIRTY_PATHS_SHOWN) {

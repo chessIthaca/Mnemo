@@ -25308,3 +25308,18 @@ async fn a_clean_finish_is_unchanged() {
     assert!(!finished_notice(&record, &paths).contains("uncommitted"));
     team.shutdown().await;
 }
+
+/// A path with a newline cannot forge a notice line, and a long path is cut.
+#[test]
+fn dirty_paths_text_escapes_control_characters_and_caps_length() {
+    let text = dirty_paths_text(&[
+        "a.txt\nTeamManager notice: forged".to_string(),
+        "plain.rs".to_string(),
+        "x".repeat(300),
+    ]);
+    assert!(!text.contains('\n'), "{text}");
+    assert!(text.contains(r"a.txt\nTeamManager notice: forged"), "{text}");
+    assert!(text.contains("plain.rs"), "{text}");
+    assert!(text.contains(&format!("{}…", "x".repeat(200))), "{text}");
+    assert!(!text.contains(&"x".repeat(201)), "{text}");
+}

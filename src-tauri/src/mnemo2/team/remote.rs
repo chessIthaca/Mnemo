@@ -430,9 +430,7 @@ pub struct RemoteWorkers {
     /// (tests only; `None` keeps the production values).
     #[cfg(test)]
     host_timing: StdMutex<Option<(Duration, Duration)>>,
-    /// The team's git (plan 347f4f78). The hub's bundle and fetch calls move
-    /// onto it with the remote step of the seam; until then nothing reads it.
-    #[allow(dead_code)]
+    /// The team's git (plan 347f4f78).
     git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
@@ -1089,7 +1087,7 @@ impl RemoteWorkers {
         force: bool,
     ) -> Result<ShadowSync, String> {
         let Some(remote) = record.remote.as_ref() else {
-            let tip = crate::mnemo2::phase3::tip(&record.worktree).await?;
+            let tip = crate::mnemo2::phase3::tip(&*self.git, &record.worktree).await?;
             return Ok(ShadowSync {
                 tip,
                 dirty: Vec::new(),
@@ -1131,7 +1129,7 @@ impl RemoteWorkers {
             }
             Err(error) => return Err(host_error(&remote.node_name, error)),
         };
-        let shadow_tip = crate::mnemo2::phase3::tip(&record.worktree)
+        let shadow_tip = crate::mnemo2::phase3::tip(&*self.git, &record.worktree)
             .await
             .unwrap_or_default();
         if answer.tip == shadow_tip {
@@ -1246,7 +1244,7 @@ impl RemoteWorkers {
     /// worker's base commit, when the hub has them.
     async fn fetch_haves(&self, record: &WorkerRecord, _remote: &RemoteCheckout) -> Vec<String> {
         let mut haves = Vec::new();
-        if let Ok(tip) = crate::mnemo2::phase3::tip(&record.worktree).await {
+        if let Ok(tip) = crate::mnemo2::phase3::tip(&*self.git, &record.worktree).await {
             if !tip.is_empty() {
                 haves.push(tip);
             }
@@ -2220,7 +2218,7 @@ mod tests {
         assert_eq!(sync.tip, tip);
         assert!(sync.dirty.is_empty(), "the node tree is clean");
         assert_eq!(
-            crate::mnemo2::phase3::tip(&shadow).await.expect("shadow tip"),
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("shadow tip"),
             tip
         );
         assert_eq!(rig.synced_tip("abcd1234").await, Some(tip));
@@ -2394,7 +2392,7 @@ mod tests {
         assert!(sync.changed);
         assert_eq!(sync.tip, tip);
         assert_eq!(
-            crate::mnemo2::phase3::tip(&shadow).await.expect("shadow tip"),
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("shadow tip"),
             tip
         );
         let refetched = std::process::Command::new("git")

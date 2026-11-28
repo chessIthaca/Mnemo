@@ -3281,7 +3281,7 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
         .review_fix(&worker.id, "F-1", "src/lib.rs", "old", "new")
         .await
         .expect("review fix");
-    let fix_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let fix_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("fix tip");
     assert_eq!(fixed.findings[0].status, "fixed");
@@ -3433,7 +3433,7 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
         )
         .await
         .expect("close with evidence");
-    let fix_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let fix_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("tip");
     assert_eq!(
@@ -3738,7 +3738,7 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
             "completed before crash",
         ],
     );
-    let worker_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let worker_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("worker tip");
     std::fs::write(
@@ -3763,14 +3763,14 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
     .await
     .expect("team reopens");
     let recovered = reopened.worker(&worker.id).await.expect("recovered worker");
-    let lead_tip = crate::mnemo2::phase3::tip(root.path())
+    let lead_tip = crate::mnemo2::phase3::tip(&CliGit, root.path())
         .await
         .expect("lead tip");
     assert_eq!(recovered.status, WorkerStatus::Merged);
     assert_eq!(recovered.merge.expect("merge record").commit, lead_tip);
     assert!(worker.worktree.exists());
     assert!(recovered.worktree.as_os_str().is_empty());
-    crate::mnemo2::phase3::require_clean(root.path(), "lead")
+    crate::mnemo2::phase3::require_clean(&CliGit, root.path(), "lead")
         .await
         .expect("clean lead");
 
@@ -3840,7 +3840,7 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
             &format!("refs/heads/{}", worker.branch),
         ],
     );
-    crate::mnemo2::phase3::require_clean(root.path(), "lead")
+    crate::mnemo2::phase3::require_clean(&CliGit, root.path(), "lead")
         .await
         .expect("clean lead");
     let merge_head =
@@ -4039,7 +4039,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     )
     .await
     .expect("fresh checkout");
-    let base_tip = crate::mnemo2::phase3::tip(&checkout)
+    let base_tip = crate::mnemo2::phase3::tip(&CliGit, &checkout)
         .await
         .expect("base tip");
     mnemo::app::worktrees::rollback_agent_worktree(
@@ -4095,7 +4095,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
     )
     .await
     .expect("dirty-test checkout");
-    let dirty_tip = crate::mnemo2::phase3::tip(&dirty)
+    let dirty_tip = crate::mnemo2::phase3::tip(&CliGit, &dirty)
         .await
         .expect("dirty base");
     std::fs::write(dirty.join("untracked.txt"), "keep worker work\n").expect("dirty work");
@@ -7212,7 +7212,7 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
         "retained work\n",
         "retained change",
     );
-    let worker_tip = crate::mnemo2::phase3::tip(&worker.worktree)
+    let worker_tip = crate::mnemo2::phase3::tip(&CliGit, &worker.worktree)
         .await
         .expect("worker tip");
     team.stop(&worker.id).await.expect("stop worker");
@@ -7254,12 +7254,12 @@ async fn cleaned_branch_can_be_reviewed_but_not_merged() {
         .expect("check retained branch");
     assert_eq!(checked.status, crate::mnemo2::team::WorkerStatus::Cancelled);
     assert_eq!(checked.checks[0].tip, worker_tip);
-    let lead_tip = crate::mnemo2::phase3::tip(root.path())
+    let lead_tip = crate::mnemo2::phase3::tip(&CliGit, root.path())
         .await
         .expect("lead tip");
     assert!(team.merge(&worker.id).await.is_err());
     assert_eq!(
-        crate::mnemo2::phase3::tip(root.path())
+        crate::mnemo2::phase3::tip(&CliGit, root.path())
             .await
             .expect("unchanged lead"),
         lead_tip

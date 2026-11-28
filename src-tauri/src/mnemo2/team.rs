@@ -849,7 +849,6 @@ impl TeamRuntime {
     }
 
     /// The git every team component runs.
-    #[allow(dead_code)] // first used by the team tests (plan 347f4f78 step 6)
     pub(crate) fn git(&self) -> &Arc<dyn Git> {
         &self.git
     }
@@ -1772,6 +1771,7 @@ impl TeamRuntime {
             merge_lock: self.merge_lock.clone(),
             live: self.live.clone(),
             remote: self.remote.clone(),
+            git: self.git.clone(),
         }
     }
 

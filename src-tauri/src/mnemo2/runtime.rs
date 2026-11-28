@@ -1733,7 +1733,7 @@ async fn pump_team_notifications(
                 // A Mnemo worker's pump already read them when the turn ended; only a
                 // Claude agent worker has no pump to do it.
                 let dirty = if worker.claude_agent.is_some() {
-                    crate::mnemo2::team::finished_dirty_paths(&worker).await
+                    crate::mnemo2::team::finished_dirty_paths(&**team.git(), &worker).await
                 } else {
                     worker.finish_dirty.clone()
                 };

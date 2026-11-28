@@ -124,7 +124,7 @@ pub(super) async fn cleanup_agent_worktree(
     }
     let mut last_error = String::new();
     for _ in 0..12 {
-        phase3::require_clean(&worktree, "worker before worktree cleanup").await?;
+        phase3::require_clean(git, &worktree, "worker before worktree cleanup").await?;
         match remove_agent_worktree(git, root.to_path_buf(), worker.id.clone()).await {
             Ok(()) if !worktree.exists() => return Ok(()),
             Ok(()) => last_error = "Git deregistered the checkout but left its folder".to_string(),
@@ -166,6 +166,7 @@ fn merge_worker_model(worker: &WorkerRecord) -> Option<String> {
 }
 
 pub(super) async fn merge_record_from_git(
+    git: &dyn Git,
     root: &std::path::Path,
     worker: &WorkerRecord,
     commit: String,
@@ -175,7 +176,7 @@ pub(super) async fn merge_record_from_git(
         .review
         .as_ref()
         .ok_or_else(|| "the merge has no durable review record".to_string())?;
-    let (files, additions, deletions) = phase3::merge_diff_stats(root, &commit).await?;
+    let (files, additions, deletions) = phase3::merge_diff_stats(git, root, &commit).await?;
     Ok(MergeRecord {
         commit,
         worker_tip: review.tip.clone(),
@@ -362,7 +363,7 @@ impl TeamRuntime {
         if target == "main" {
             return Err("Mnemo2 never merges a worker directly into main".to_string());
         }
-        phase3::require_clean_lead(&self.workspace_root, "lead").await?;
+        phase3::require_clean_lead(&*self.git, &self.workspace_root, "lead").await?;
         let pool = matches!(
             worker_checkout(&self.workspace_root, &worker),
             Some(CheckoutKind::Pool(_))
@@ -391,8 +392,8 @@ impl TeamRuntime {
                 ));
             }
         }
-        phase3::require_clean(&worker.worktree, "worker").await?;
-        let tip = phase3::tip(&worker.worktree).await?;
+        phase3::require_clean(&*self.git, &worker.worktree, "worker").await?;
+        let tip = phase3::tip(&*self.git, &worker.worktree).await?;
         if pool {
             let on_branch = current_branch(&*self.git, &worker.worktree).await
                 .is_ok_and(|branch| branch == worker.branch)
@@ -480,7 +481,7 @@ impl TeamRuntime {
                 return Err(diagnostic);
             }
             if let Err(err) =
-                phase3::require_clean_lead(&self.workspace_root, "lead after conflict").await
+                phase3::require_clean_lead(&*self.git, &self.workspace_root, "lead after conflict").await
             {
                 self.update_worker(worker_id, |current| current.error = Some(err.clone()))
                     .await;
@@ -498,8 +499,8 @@ impl TeamRuntime {
             self.persist().await?;
             return Err(diagnostic);
         }
-        let commit = phase3::tip(&self.workspace_root).await?;
-        let record = merge_record_from_git(&self.workspace_root, &worker, commit, target).await?;
+        let commit = phase3::tip(&*self.git, &self.workspace_root).await?;
+        let record = merge_record_from_git(&*self.git, &self.workspace_root, &worker, commit, target).await?;
         self.update_worker(worker_id, |worker| {
             worker.status = WorkerStatus::Merged;
             worker.merge = Some(record);
@@ -762,7 +763,7 @@ impl TeamRuntime {
         if !by_lead && self.lead_busy.load(Ordering::SeqCst) {
             return Err("the lead must be idle before revert".to_string());
         }
-        phase3::require_clean_lead(&self.workspace_root, "lead").await?;
+        phase3::require_clean_lead(&*self.git, &self.workspace_root, "lead").await?;
         let worker = self.worker(worker_id).await?;
         if worker.status != WorkerStatus::Merged {
             return Err("only a merged worker can be reverted".to_string());
@@ -806,7 +807,7 @@ impl TeamRuntime {
                 &output,
             ));
         }
-        let revert = phase3::tip(&self.workspace_root).await?;
+        let revert = phase3::tip(&*self.git, &self.workspace_root).await?;
         self.update_worker(worker_id, |worker| {
             if let Some(merge) = worker.merge.as_mut() {
                 merge.revert_commit = Some(revert.clone());

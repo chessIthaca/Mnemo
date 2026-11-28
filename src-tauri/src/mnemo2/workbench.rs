@@ -584,7 +584,7 @@ pub async fn worker_diff(root: &Path, worker: &WorkerRecord) -> Result<DiffSnaps
         };
         let target = current_branch(&CliGit, root).await?;
         let worker_tip = match &checkout {
-            Some(checkout) => tip(checkout).await?,
+            Some(checkout) => tip(&CliGit, checkout).await?,
             None => {
                 git_value(
                     root,
@@ -1248,7 +1248,7 @@ mod tests {
                 "merge worker",
             ],
         );
-        let merge_commit = tip(root).await.expect("merge commit");
+        let merge_commit = tip(&CliGit, root).await.expect("merge commit");
         worker.status = crate::mnemo2::team::WorkerStatus::Merged;
         worker.merge = Some(crate::mnemo2::phase3::MergeRecord {
             commit: merge_commit,

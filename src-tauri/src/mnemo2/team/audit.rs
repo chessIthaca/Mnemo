@@ -510,7 +510,7 @@ impl TeamRuntime {
         )
         .await
         .map_err(|err| format!("could not provision the audit worktree: {err}"))?;
-        let base_tip = phase3::tip(&worktree).await?;
+        let base_tip = phase3::tip(&*self.git, &worktree).await?;
         // The audit must read exactly the tip it is recorded against: the
         // unchanged-checkout check at its end compares HEAD with that tip.
         if base_tip != tip {
@@ -669,7 +669,7 @@ impl TeamRuntime {
                 listed.join("; ")
             ));
         }
-        match phase3::tip(&record.worktree).await {
+        match phase3::tip(&*self.git, &record.worktree).await {
             Ok(head) if head == tip => None,
             Ok(head) => Some(format!(
                 "the audit agent moved its read-only checkout {checkout} from the audited tip {tip} to {head}; a read-only audit must leave it unchanged, so its findings are not used"

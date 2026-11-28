@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 
 use mnemo::app::worktrees::agent_branch;
+use mnemo::project::git_seam::Git;
 use mnemo::tool::agent::edit_ops::count_matches;
 use mnemo::tool::agent::file_edit::{FileEditArgs, PreparedEdit, prepare_edit};
 
@@ -76,6 +77,7 @@ impl<'a> CheckRecorder<'a> {
     /// Record this turn's passing observations that match the committed tip.
     pub(super) async fn record_worker_checks(
         &self,
+        git: &dyn Git,
         merge_lock: &Arc<Mutex<()>>,
         worker_id: &str,
         generation: u64,
@@ -103,7 +105,7 @@ impl<'a> CheckRecorder<'a> {
             return;
         }
         // Probe Git after dropping the records lock, just like worker_tip.
-        let Ok(tip) = phase3::tip(&worker.worktree).await else {
+        let Ok(tip) = phase3::tip(git, &worker.worktree).await else {
             return;
         };
         let revision = format!("{tip}^{{tree}}");
@@ -153,7 +155,7 @@ impl TeamRuntime {
             )
             .await;
         }
-        phase3::tip(&worker.worktree).await
+        phase3::tip(&*self.git, &worker.worktree).await
     }
 
     /// Decide the review lane for a worker diff at `tip`: light (test or
@@ -168,7 +170,7 @@ impl TeamRuntime {
         let base = phase3::git_value(&self.workspace_root, &["merge-base", "HEAD", tip])
             .await
             .map_err(|err| format!("could not compute the review's diff base: {err}"))?;
-        phase3::review_lane(&self.workspace_root, &base, tip, review_risk)
+        phase3::review_lane(&*self.git, &self.workspace_root, &base, tip, review_risk)
             .await
             .map_err(|err| format!("could not decide the review lane: {err}"))
     }
@@ -519,11 +521,11 @@ impl TeamRuntime {
             .as_ref()
             .map(|review| review.tip.as_str())
             .ok_or_else(|| "review_fix requires a fresh delta review".to_string())?;
-        let current_tip = phase3::tip(&worker.worktree).await?;
+        let current_tip = phase3::tip(&*self.git, &worker.worktree).await?;
         if review_tip != current_tip {
             return Err("review_fix requires a review of the current worker tip".to_string());
         }
-        phase3::require_clean(&worker.worktree, "worker").await?;
+        phase3::require_clean(&*self.git, &worker.worktree, "worker").await?;
         let finding = worker
             .findings
             .iter()
@@ -575,7 +577,7 @@ impl TeamRuntime {
             let _ = std::fs::write(&path, &original);
             return Err(phase3::git_error(&["commit", "-m", &message], &commit));
         }
-        let fix_tip = phase3::tip(&worker.worktree).await?;
+        let fix_tip = phase3::tip(&*self.git, &worker.worktree).await?;
         self.update_worker(worker_id, |worker| {
             if let Some(finding) = worker
                 .findings

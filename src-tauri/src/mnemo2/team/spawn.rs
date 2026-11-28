@@ -294,7 +294,7 @@ impl TeamRuntime {
             held,
         )
         .await?;
-        let base_tip = phase3::tip(&worktree).await?;
+        let base_tip = phase3::tip(&*self.git, &worktree).await?;
         let record = WorkerRecord {
             id: id.clone(),
             inbox: Vec::new(),

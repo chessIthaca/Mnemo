@@ -418,9 +418,9 @@ fn skipped_report(
 /// The files a worker diff at `tip` changes, against the merge-base of the lead
 /// HEAD and `tip` (the base the review lane uses). `None` on any git error:
 /// then nothing is skipped.
-pub(super) async fn worker_changes(root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
+pub(super) async fn worker_changes(git: &dyn mnemo::project::git_seam::Git, root: &Path, tip: &str) -> Option<Vec<ChangedPath>> {
     let base = phase3::git_value(root, &["merge-base", "HEAD", tip]).await.ok()?;
-    phase3::changed_paths(root, base.trim(), tip).await.ok()
+    phase3::changed_paths(git, root, base.trim(), tip).await.ok()
 }
 
 /// Per command, why it is skipped for a worker whose diff is `changes`
@@ -1155,6 +1155,8 @@ pub(super) struct CheckCtx {
     pub(super) check_runs: CheckRuns,
     /// The remote-worker seam: the node check run and the host measurement.
     remote: Arc<RemoteWorkers>,
+    /// The team's git (plan 347f4f78).
+    pub(super) git: Arc<dyn mnemo::project::git_seam::Git>,
     /// Tests only: this run panics at its start.
     #[cfg(test)]
     pub(super) inject_panic: bool,
@@ -1256,7 +1258,7 @@ impl CheckCtx {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
         let notes = path_notes(&paths);
-        let changes = worker_changes(&self.workspace_root, &tip).await;
+        let changes = worker_changes(&*self.git, &self.workspace_root, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
         let mut outcomes = if reasons.iter().all(Option::is_some) {
             // Nothing runs, so the skip leaves the machine's line at once.
@@ -1288,7 +1290,7 @@ impl CheckCtx {
             Err(error) => format!("{header}\nMnemo could not run the checks for {worker_id}: {error}"),
             Ok(report) => {
                 let outcomes = &report.outcomes;
-                let now = phase3::tip(&worktree).await.unwrap_or_default();
+                let now = phase3::tip(&*self.git, &worktree).await.unwrap_or_default();
                 if now != tip {
                     format!(
                         "{header}\nMnemo ran the checks for {worker_id} but its tip moved from {} to {} while they ran, so nothing was recorded. Run team_run_checks again.",
@@ -1398,8 +1400,8 @@ impl CheckCtx {
         let record = record?;
         // The start of the run synced the shadow onto the node's tip; anything
         // else (a stale shadow) is not a diff the hub can read.
-        match phase3::tip(&record.worktree).await {
-            Ok(shadow) if shadow == tip => worker_changes(&self.workspace_root, tip).await,
+        match phase3::tip(&*self.git, &record.worktree).await {
+            Ok(shadow) if shadow == tip => worker_changes(&*self.git, &self.workspace_root, tip).await,
             _ => None,
         }
     }
@@ -1571,7 +1573,7 @@ impl CheckCtx {
                     short(&tip)
                 ),
                 Ok(mut report) => {
-                    let now = phase3::tip(&self.workspace_root).await.unwrap_or_default();
+                    let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
                     if now != tip {
                         report.notes.push(format!(
                             "The result is for {}: the lead branch has since moved to {}.",
@@ -1609,6 +1611,7 @@ impl TeamRuntime {
             live: self.live.clone(),
             check_runs: self.check_runs.clone(),
             remote: self.remote.clone(),
+            git: self.git.clone(),
             #[cfg(test)]
             inject_panic: self
                 .check_runs
@@ -1655,7 +1658,7 @@ impl TeamRuntime {
                 let Some(guard) = self.check_runs.claim(LEAD_KEY) else {
                     return Err("Mnemo is already running the checks on the lead branch; wait for its notice.".to_string());
                 };
-                let tip = phase3::tip(&self.workspace_root).await?;
+                let tip = phase3::tip(&*self.git, &self.workspace_root).await?;
                 let branch = current_branch(&*self.git, &self.workspace_root).await
                     .map_err(|error| format!("cannot read the lead branch: {error}"))?;
                 let ctx = self.check_ctx();
@@ -1742,7 +1745,7 @@ impl TeamRuntime {
                     0,
                 ));
             }
-            if phase3::require_clean(&worker.worktree, "worker").await.is_err() {
+            if phase3::require_clean(&*self.git, &worker.worktree, "worker").await.is_err() {
                 return Err(dirty_error(worker_id));
             }
             let tip = self.worker_tip(&worker).await?;
@@ -1970,7 +1973,7 @@ mod tests {
 
         let shadow = record.worktree.clone();
         assert_eq!(
-            phase3::tip(&shadow).await.expect("the shadow tip"),
+            phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("the shadow tip"),
             tip,
             "the hub shadow holds the tip the checks measured"
         );

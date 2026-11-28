@@ -1174,7 +1174,7 @@ impl TeamRuntime {
             }
             let outcome: Result<Option<(String, String)>, String> = async {
                 let lead = current_branch(&*self.git, &self.workspace_root).await?;
-                if phase3::tip(&worker.worktree).await? != base {
+                if phase3::tip(&*self.git, &worker.worktree).await? != base {
                     return Ok(None);
                 }
                 if phase3::git_value(&self.workspace_root, &["rev-parse", &lead]).await? == base {
@@ -1190,7 +1190,7 @@ impl TeamRuntime {
                 if !moved {
                     return Ok(None);
                 }
-                let tip = phase3::tip(&worker.worktree).await?;
+                let tip = phase3::tip(&*self.git, &worker.worktree).await?;
                 let subject =
                     phase3::git_value(&worker.worktree, &["log", "-1", "--format=%s", &tip]).await?;
                 Ok(Some((tip, subject)))
@@ -1401,7 +1401,7 @@ impl TeamRuntime {
     /// lead's own store) that the worker's checkout will not contain.
     pub(super) fn lead_checkout_warnings(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
-            match phase3::uncommitted_lead_files(&self.workspace_root).await {
+            match phase3::uncommitted_lead_files(&*self.git, &self.workspace_root).await {
                 Ok(files) if !files.is_empty() => {
                     let listed = files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                     let more = if files.len() > 5 { ", ..." } else { "" };

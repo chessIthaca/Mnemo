@@ -1,6 +1,6 @@
 # Exact commands only: run them as written in the checkout root.
 # Nothing else may appear on the line — no chaining, piping, or redirection.
-commands = ["cargo test --workspace", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2"]
+commands = ["cargo test --workspace", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2", "cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e", "cargo clippy -p mnemo2-app --features slow-e2e --all-targets"]
 
 [paths]
 # A worker's run skips a command when no changed file matches its globs
@@ -15,6 +15,15 @@ commands = ["cargo test --workspace", "cargo clippy --workspace --all-targets", 
 "npm run check --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "cargo test --workspace" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
 "cargo clippy --workspace --all-targets" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
+# The gated end-to-end suites spawn real node/mcp processes against a hub, so
+# they run only for a change that can reach remote dispatch, the hub, the
+# worker node, the mnemo2-mcp CLI or the MCP protocol.
+"cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e" = ["src/remote/**", "src/mcp/**", "src-tauri/src/mnemo2/team.rs", "src-tauri/src/mnemo2/team/**", "src-tauri/src/mnemo2/remote_hub.rs", "src-tauri/src/mnemo2/mcp_server.rs", "src-tauri/mnemo2-app/**", "Cargo.toml", "Cargo.lock"]
+# The gated targets are `required-features`, so the workspace clippy run above
+# skips them; this scoped run lints them (verified 2026-11-27: mnemo2-app's
+# cargo JSON without the feature names only node_e2e, with it all four e2e
+# targets).
+"cargo clippy -p mnemo2-app --features slow-e2e --all-targets" = ["src/remote/**", "src/mcp/**", "src-tauri/src/mnemo2/team.rs", "src-tauri/src/mnemo2/team/**", "src-tauri/src/mnemo2/remote_hub.rs", "src-tauri/src/mnemo2/mcp_server.rs", "src-tauri/mnemo2-app/**", "Cargo.toml", "Cargo.lock"]
 
 [regression]
 # Runs one test by name; {name} is the plan's regression_test.

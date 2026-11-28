@@ -17921,14 +17921,14 @@ async fn team_run_checks_without_a_worker_runs_in_the_lead_checkout() {
     assert!(answer.success, "{answer:?}");
     let notice = drain_notice_within(
         &mut notices,
-        "lead checkout",
+        "Mnemo ran the checks on wt/mnemo",
         std::time::Duration::from_secs(120),
     )
     .await
     .expect("the run ends with a notice");
     assert!(
         notice.contains(&format!(
-            "Mnemo ran the checks in the lead checkout (wt/mnemo at {}): 1 passed, 0 failed.",
+            "Mnemo ran the checks on wt/mnemo at {}: 1 passed, 0 failed.",
             &tip[..8]
         )),
         "{notice}"
@@ -18095,12 +18095,14 @@ async fn team_run_checks_refuses_a_dirty_checkout() {
     team.shutdown().await;
 }
 
-/// A lead branch that moves while the lead-checkout run waits for a slot gets
-/// the moved-tip notice, with no pass claim.
+/// A lead branch that moves while the lead run waits for a slot keeps the
+/// run: the notice reports the snapshot tip's result and where the branch
+/// has moved since.
 #[tokio::test]
 async fn the_lead_check_run_reports_a_moved_tip() {
     let (root, _state, config, team, _worker_id) =
         check_run_fixture("runChecks09", &["git --version"]).await;
+    let tip = phase3::tip(root.path()).await.expect("lead tip");
     let slots = hold_all_slots(config.path());
     let mut notices = team.subscribe_board();
     team.run_checks_tool(None).await.expect("the run starts");
@@ -18108,18 +18110,27 @@ async fn the_lead_check_run_reports_a_moved_tip() {
         root.path(),
         &["commit", "--allow-empty", "-m", "the lead moves under the run"],
     );
+    let moved = phase3::tip(root.path()).await.expect("moved tip");
     drop(slots);
     let notice = drain_notice_within(
         &mut notices,
-        "while the checks ran",
+        "the lead branch has since moved to",
         std::time::Duration::from_secs(120),
     )
     .await
     .expect("the run says the lead branch moved");
-    assert!(notice.contains("the lead branch moved from "), "{notice}");
-    assert!(notice.contains("run team_run_checks again"), "{notice}");
-    assert!(!notice.contains("passed"), "{notice}");
-    assert!(!notice.contains("PASS"), "{notice}");
+    assert!(
+        notice.contains(&format!(
+            "Mnemo ran the checks on wt/mnemo at {}: 1 passed, 0 failed.",
+            &tip[..8]
+        )),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(&format!("the lead branch has since moved to {}", &moved[..8])),
+        "{notice}"
+    );
+    assert!(!notice.contains("run team_run_checks again"), "{notice}");
     team.shutdown().await;
 }
 
@@ -25732,14 +25743,14 @@ async fn a_command_without_paths_always_runs() {
     team.shutdown().await;
 }
 
-/// The lead checkout's own run ignores [paths]: every command runs.
+/// The lead's own run ignores [paths]: every command runs.
 #[tokio::test]
 async fn a_lead_run_ignores_paths() {
     let (_root, _state, team, _id) =
         paths_skip_fixture("pathSkip06", &two_command_checks(), &[]).await;
     let mut notices = team.signals.subscribe();
     team.run_checks_tool(None).await.expect("the lead run starts");
-    let notice = next_notice(&mut notices, "in the lead checkout").await;
+    let notice = next_notice(&mut notices, "Mnemo ran the checks on ").await;
     assert!(notice.contains(&format!("FAIL {CARGO_CMD}")), "{notice}");
     assert!(notice.contains(&format!("FAIL {NPM_CMD}")), "{notice}");
     assert!(!notice.contains("SKIPPED"), "{notice}");

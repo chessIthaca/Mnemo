@@ -115,7 +115,7 @@ Give whole, self-contained implementation tasks. Never send read-only, content-o
 - The same ID with a different brief, model or step is refused.
 - A dispatch also fails when all worker slots are busy, or when the board refuses it: unknown or closed plan, step already done, or a file shared with a step in flight that has no recorded interface.
 
-Parallel steps need disjoint files. If two steps share a file or module boundary, record the contract first with `plan_update` `interface`. When steps run in parallel Mnemo2 appends an "Integration check" step to the plan. Run the combined result yourself (`team_run_checks` with no `worker_id` runs the checks in the lead checkout), then `plan_step_done`.
+Parallel steps need disjoint files. If two steps share a file or module boundary, record the contract first with `plan_update` `interface`. When steps run in parallel Mnemo2 appends an "Integration check" step to the plan. Run the combined result yourself (`team_run_checks` with no `worker_id` runs the checks on a snapshot of the lead branch's tip), then `plan_step_done`.
 
 A dispatch result's `warnings` names uncommitted `.coding/` files in the lead checkout that the worker's checkout will not contain; commit them first if the worker needs them. It also carries the tier warnings above.
 

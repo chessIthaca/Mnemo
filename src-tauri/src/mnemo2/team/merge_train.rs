@@ -57,6 +57,7 @@ const TRAIN_EMAIL: &str = "train@mnemo.invalid";
 pub(super) const CONFLICTS: &str = "conflicts with the train";
 
 /// The one reused train checkout: `<workspace>/.worktrees/check-train`.
+#[cfg(test)]
 pub(super) fn train_checkout(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".worktrees").join(TRAIN_DIR)
 }
@@ -236,21 +237,28 @@ async fn train_git_ok(checkout: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Put the train checkout on `lead_tip`: create it detached when it is missing,
-/// otherwise force it there and clean everything but `target/`, which stays
-/// warm between trains.
+/// Put the reused detached checkout `<workspace>/.worktrees/<dir>` on `tip`:
+/// create it detached when it is missing, otherwise force it there and clean
+/// everything but `target/`, which stays warm between runs. The merge train
+/// uses [`TRAIN_DIR`], the lead's check run its own snapshot folder
+/// ([`super::check_run::LEAD_SNAPSHOT_DIR`]). Neither is a `pool-<n>` name, so
+/// the pool bookkeeping never counts, reuses or trims them.
 ///
 /// A checkout that cannot be prepared (its registration broke, or its folder
 /// is no longer a worktree) is repaired once: stale registrations are pruned,
 /// the folder is re-created with `worktree add --detach`, and its `target/` is
 /// moved aside and back so the build cache survives.
-async fn prepare_checkout(workspace_root: &Path, lead_tip: &str) -> Result<PathBuf, String> {
-    let checkout = train_checkout(workspace_root);
-    match reuse_checkout(workspace_root, &checkout, lead_tip).await {
+pub(super) async fn prepare_checkout(
+    workspace_root: &Path,
+    dir: &str,
+    tip: &str,
+) -> Result<PathBuf, String> {
+    let checkout = workspace_root.join(".worktrees").join(dir);
+    match reuse_checkout(workspace_root, &checkout, tip).await {
         Ok(()) => Ok(checkout),
         Err(error) => {
-            eprintln!("team: repairing the merge train checkout: {error}");
-            repair_checkout(workspace_root, &checkout, lead_tip)
+            eprintln!("team: repairing the {dir} checkout: {error}");
+            repair_checkout(workspace_root, dir, &checkout, tip)
                 .await
                 .map_err(|repair| format!("{error}; the repair failed too: {repair}"))?;
             Ok(checkout)
@@ -258,34 +266,35 @@ async fn prepare_checkout(workspace_root: &Path, lead_tip: &str) -> Result<PathB
     }
 }
 
-/// Create the train checkout, or put the existing one on `lead_tip`.
-async fn reuse_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str) -> Result<(), String> {
+/// Create the checkout, or put the existing one on `tip`.
+async fn reuse_checkout(workspace_root: &Path, checkout: &Path, tip: &str) -> Result<(), String> {
     if checkout.join(".git").exists() {
-        train_git_ok(checkout, &["checkout", "--detach", "--force", lead_tip]).await?;
+        train_git_ok(checkout, &["checkout", "--detach", "--force", tip]).await?;
         train_git_ok(checkout, &["clean", "-fdx", "-e", "target/"]).await
     } else {
-        add_checkout(workspace_root, checkout, lead_tip).await
+        add_checkout(workspace_root, checkout, tip).await
     }
 }
 
-/// `git worktree add --detach <checkout> <lead tip>` from the workspace.
-async fn add_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str) -> Result<(), String> {
+/// `git worktree add --detach <checkout> <tip>` from the workspace.
+async fn add_checkout(workspace_root: &Path, checkout: &Path, tip: &str) -> Result<(), String> {
     let path = checkout.to_string_lossy().into_owned();
-    train_git_ok(
-        workspace_root,
-        &["worktree", "add", "--detach", &path, lead_tip],
-    )
-    .await
+    train_git_ok(workspace_root, &["worktree", "add", "--detach", &path, tip]).await
 }
 
-/// Where the train checkout's `target/` waits while the checkout is re-created.
-fn parked_target(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".worktrees").join(format!("{TRAIN_DIR}-target"))
+/// Where the `dir` checkout's `target/` waits while the checkout is re-created.
+fn parked_target(workspace_root: &Path, dir: &str) -> PathBuf {
+    workspace_root.join(".worktrees").join(format!("{dir}-target"))
 }
 
-/// Re-create the train checkout once, keeping its `target/`.
-async fn repair_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str) -> Result<(), String> {
-    let parked = parked_target(workspace_root);
+/// Re-create the `dir` checkout once, keeping its `target/`.
+async fn repair_checkout(
+    workspace_root: &Path,
+    dir: &str,
+    checkout: &Path,
+    tip: &str,
+) -> Result<(), String> {
+    let parked = parked_target(workspace_root, dir);
     let target = checkout.join("target");
     if target.is_dir() {
         if parked.exists() {
@@ -301,7 +310,7 @@ async fn repair_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str)
     }
     // With the folder gone, its registration is stale and the prune drops it.
     train_git_ok(workspace_root, &["worktree", "prune"]).await?;
-    add_checkout(workspace_root, checkout, lead_tip).await?;
+    add_checkout(workspace_root, checkout, tip).await?;
     if parked.is_dir() && !target.exists() {
         std::fs::rename(&parked, &target)
             .map_err(|error| format!("cannot move {} back: {error}", target.display()))?;
@@ -414,7 +423,7 @@ impl CheckCtx {
             return;
         }
         let prepared = match phase3::tip(&self.workspace_root).await {
-            Ok(lead_tip) => prepare_checkout(&self.workspace_root, &lead_tip)
+            Ok(lead_tip) => prepare_checkout(&self.workspace_root, TRAIN_DIR, &lead_tip)
                 .await
                 .map(|checkout| (lead_tip, checkout)),
             Err(error) => Err(error),
@@ -486,7 +495,7 @@ impl CheckCtx {
         if let Some(ticket) = ticket.as_mut() {
             ticket.forget_wait();
         }
-        let outcome = run_all(&checkout, &commands, &self.config_dir, false).await;
+        let outcome = run_all(&checkout, &commands, &self.config_dir).await;
         match outcome {
             Ok(report) if report.all_passed() => {
                 let mut alone = Vec::new();

@@ -97,7 +97,7 @@ pub(super) async fn cleanup_agent_worktree(
                 Some(CheckoutKind::Pool(canonical)) => {
                     // Keep the screenshots before the checkout goes back to the
                     // pool: the next dispatch's clean would otherwise wipe them.
-                    keep_worker_screenshots(&worker.id, &canonical, state_dir).await;
+                    keep_worker_screenshots(git, &worker.id, &canonical, state_dir).await;
                     release_pool_checkout(git, root.to_path_buf(), canonical, worker.branch.clone())
                         .await
                 }
@@ -110,7 +110,7 @@ pub(super) async fn cleanup_agent_worktree(
     };
     // The checkout is removed (or falls to the leftover path): keep the
     // screenshots first, so neither a removal nor a retry can lose them.
-    keep_worker_screenshots(&worker.id, &worktree, state_dir).await;
+    keep_worker_screenshots(git, &worker.id, &worktree, state_dir).await;
     match std::fs::symlink_metadata(&worktree) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

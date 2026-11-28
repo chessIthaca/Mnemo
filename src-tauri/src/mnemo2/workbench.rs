@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use mnemo::app::worktrees::{agent_branch, agent_short_id, current_branch, is_pool_checkout};
-use mnemo::project::git_seam::CliGit;
+use mnemo::project::git_seam::{CliGit, Git};
 use serde::Serialize;
 
 use crate::mnemo2::phase3::{git_value, tip};
@@ -867,35 +867,32 @@ fn copy_archived_png(bytes: &[u8], target: &Path) -> Result<(), String> {
 /// its own `.git` is skipped: Git would otherwise walk up to the project root
 /// and answer for the lead's checkout instead.
 pub(crate) async fn clean_checkout_screenshots(
+    git: &dyn Git,
     checkout: &Path,
     archived: &[PathBuf],
 ) -> Result<(), String> {
-    if archived.is_empty() {
+    if archived.is_empty() || !checkout.join(".git").exists() {
         return Ok(());
+    }
+    let output = git
+        .run(checkout, &["ls-files", "-z", "--", SCREENSHOT_DIR])
+        .await
+        .map_err(|err| {
+            format!(
+                "could not list the tracked screenshots in {}: {err}",
+                checkout.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "git ls-files failed in {}: {}",
+            checkout.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     let checkout = checkout.to_path_buf();
     let archived = archived.to_vec();
     tokio::task::spawn_blocking(move || {
-        if !checkout.join(".git").exists() {
-            return Ok(());
-        }
-        let output = std::process::Command::new("git")
-            .args(["ls-files", "-z", "--", SCREENSHOT_DIR])
-            .current_dir(&checkout)
-            .output()
-            .map_err(|err| {
-                format!(
-                    "could not list the tracked screenshots in {}: {err}",
-                    checkout.display()
-                )
-            })?;
-        if !output.status.success() {
-            return Err(format!(
-                "git ls-files failed in {}: {}",
-                checkout.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
         let tracked = String::from_utf8_lossy(&output.stdout);
         let tracked: Vec<&str> = tracked
             .split('\0')
@@ -936,6 +933,7 @@ pub(crate) async fn clean_checkout_screenshots(
 /// logged and the release goes ahead as before, with the screenshots still in
 /// the checkout.
 pub(crate) async fn keep_worker_screenshots(
+    git: &dyn Git,
     worker_id: &str,
     checkout: &Path,
     state_dir: &Path,
@@ -952,7 +950,7 @@ pub(crate) async fn keep_worker_screenshots(
                     archive.display()
                 );
             }
-            if let Err(error) = clean_checkout_screenshots(checkout, &archived).await {
+            if let Err(error) = clean_checkout_screenshots(git, checkout, &archived).await {
                 eprintln!(
                     "mnemo2: could not remove the archived screenshots from {}: {error}",
                     checkout.display()
@@ -1509,7 +1507,7 @@ mod tests {
             .expect("sparse large png");
         std::fs::write(shots.join("notes.txt"), b"notes").expect("notes");
 
-        keep_worker_screenshots("shotsa0001", checkout, state_dir.path()).await;
+        keep_worker_screenshots(&CliGit, "shotsa0001", checkout, state_dir.path()).await;
 
         let archive = screenshot_archive_dir(state_dir.path(), "shotsa0001")
             .expect("the worker id names an archive folder");

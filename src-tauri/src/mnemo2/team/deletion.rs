@@ -747,7 +747,7 @@ pub async fn cleanup_workspace(
         // Keep the screenshots before the checkout is released or removed, and
         // before the cleanliness check below: an untracked screenshot would
         // otherwise retain the checkout and block its release.
-        keep_worker_screenshots(&id, &checkout, state_dir).await;
+        keep_worker_screenshots(git, &id, &checkout, state_dir).await;
         if std::fs::symlink_metadata(&checkout).is_ok() {
             let registered = checkout_is_registered(git, root, &checkout).await?;
             let mut removal_error = None;

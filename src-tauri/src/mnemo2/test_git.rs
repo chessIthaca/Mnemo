@@ -229,6 +229,17 @@ impl TestGit {
         }
     }
 
+    /// Write `text` as the repository's `info/exclude` (`.git/info/exclude`
+    /// on real git, the fake's common dir otherwise).
+    pub(crate) fn write_exclude(&self, root: &Path, text: &str) {
+        let common = match self {
+            TestGit::Real => root.join(".git"),
+            TestGit::Fake(fake) => futures::executor::block_on(fake.common_dir(root))
+                .expect("the fake's common dir"),
+        };
+        write_file(&common, "info/exclude", text);
+    }
+
     /// The fake; panics on `Real`.
     pub(crate) fn as_fake(&self) -> &FakeGit {
         match self {

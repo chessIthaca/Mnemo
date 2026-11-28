@@ -10941,36 +10941,59 @@ async fn ipc_dispatch_on_plan_logs_a_shadow_route_row() {
 }
 
 
-#[tokio::test]
-async fn dispatch_uses_every_ladder_tier_and_refuses_legacy_ids() {
-    for (tier, model, ran_tier, fold_note) in [
-        ("trivial", "test/scripted-simple", "trivial", None),
-        ("routine", "test/scripted-average", "routine", None),
-        (
-            "medium",
-            "test/scripted-average",
-            "routine",
-            Some("medium has no model; ran on routine"),
-        ),
-        ("high", "test/scripted-difficult", "high", None),
-    ] {
-        let fixture = routing_fixture(
-            crate::mnemo2::dispatch_routing::RoutingMode::Off,
-            None,
-            false,
-        )
-        .await;
-        let result = fixture.dispatch(Some(tier), None).await;
-        assert!(result.success, "tier {tier}: {}", result.output);
-        if let Some(note) = fold_note {
-            assert!(result.output.contains(note), "{}", result.output);
-        }
-        let worker = fixture.team.worker("routingworker").await.expect("worker");
-        assert_eq!(worker.model.as_deref(), Some(model), "tier {tier}");
-        assert_eq!(worker.tier.as_deref(), Some(ran_tier), "tier {tier}");
-        fixture.team.shutdown().await;
+/// One ladder tier dispatched with routing off: the worker runs on `model`
+/// at `ran_tier`, and a folded tier says so in the answer.
+async fn assert_dispatch_runs_on_tier(
+    tier: &str,
+    model: &str,
+    ran_tier: &str,
+    fold_note: Option<&str>,
+) {
+    let fixture = routing_fixture(
+        crate::mnemo2::dispatch_routing::RoutingMode::Off,
+        None,
+        false,
+    )
+    .await;
+    let result = fixture.dispatch(Some(tier), None).await;
+    assert!(result.success, "tier {tier}: {}", result.output);
+    if let Some(note) = fold_note {
+        assert!(result.output.contains(note), "{}", result.output);
     }
+    let worker = fixture.team.worker("routingworker").await.expect("worker");
+    assert_eq!(worker.model.as_deref(), Some(model), "tier {tier}");
+    assert_eq!(worker.tier.as_deref(), Some(ran_tier), "tier {tier}");
+    fixture.team.shutdown().await;
+}
 
+#[tokio::test]
+async fn dispatch_uses_the_trivial_ladder_tier() {
+    assert_dispatch_runs_on_tier("trivial", "test/scripted-simple", "trivial", None).await;
+}
+
+#[tokio::test]
+async fn dispatch_uses_the_routine_ladder_tier() {
+    assert_dispatch_runs_on_tier("routine", "test/scripted-average", "routine", None).await;
+}
+
+#[tokio::test]
+async fn dispatch_folds_the_empty_medium_tier_onto_routine() {
+    assert_dispatch_runs_on_tier(
+        "medium",
+        "test/scripted-average",
+        "routine",
+        Some("medium has no model; ran on routine"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn dispatch_uses_the_high_ladder_tier() {
+    assert_dispatch_runs_on_tier("high", "test/scripted-difficult", "high", None).await;
+}
+
+#[tokio::test]
+async fn dispatch_refuses_legacy_tier_ids_and_escalate_as_a_first_pick() {
     let fixture = routing_fixture(
         crate::mnemo2::dispatch_routing::RoutingMode::Off,
         None,
@@ -13183,38 +13206,38 @@ async fn concurrent_dispatches_never_share_a_pool() {
 
 #[tokio::test]
 async fn a_merged_workers_pool_is_reused_by_the_next_dispatch() {
+    let git = TestGit::fake();
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
-    std::fs::write(root.path().join(".git/info/exclude"), "target/\nnode_modules/\n")
-        .expect("ignore build caches");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
+    git.write_exclude(root.path(), "target/\nnode_modules/\n");
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let first = provision_pool_worker(&team, "mergea0001").await;
     let pool = first.worktree.clone();
     std::fs::create_dir_all(pool.join("target")).expect("target cache");
     std::fs::write(pool.join("target/warm.txt"), "warm\n").expect("warm cache");
     std::fs::create_dir_all(pool.join(".coding/tmp")).expect("leftover dir");
     std::fs::write(pool.join(".coding/tmp/stale.txt"), "stale\n").expect("ignored leftover");
-    make_worker_reviewable(&TestGit::Real, &team, &first).await;
+    make_worker_reviewable(&git, &team, &first).await;
 
     let merged = team.merge(&first.id).await.expect("merge pool worker");
     assert!(merged.worktree.as_os_str().is_empty());
     assert!(pool.exists());
-    let detached = phase3::git(&pool, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let detached = git
+        .as_git()
+        .current_branch(&pool)
         .await
         .expect("detached pool HEAD");
-    assert!(detached.status.success());
-    assert_eq!(String::from_utf8_lossy(&detached.stdout).trim(), "HEAD");
+    assert_eq!(detached, None, "the released pool is detached");
     assert_eq!(
         std::fs::read_to_string(pool.join("target/warm.txt")).expect("cache survives"),
         "warm\n"
     );
-    let branches = phase3::git(root.path(), &["branch", "--list", &first.branch])
-        .await
-        .expect("list worker branch");
-    assert!(branches.status.success());
-    assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+    assert!(
+        !branch_exists(git.as_git(), root.path(), &first.branch).await,
+        "the merged worker branch is deleted"
+    );
 
     let mut saved = TeamPersistence::new(state.path())
         .load()
@@ -13244,7 +13267,7 @@ async fn a_merged_workers_pool_is_reused_by_the_next_dispatch() {
     TeamPersistence::new(state.path())
         .save(&saved)
         .expect("save stale pool record");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), saved.workers.clone()).await;
+    let team = open_test_team(&git, root.path(), state.path(), saved.workers.clone()).await;
     assert!(
         team.worker(&first.id)
             .await
@@ -13272,7 +13295,7 @@ async fn a_merged_workers_pool_is_reused_by_the_next_dispatch() {
     );
     assert!(!pool.join(".coding/tmp/stale.txt").exists());
     assert_eq!(
-        mnemo::app::worktrees::current_branch(&CliGit, &pool).await.expect("reused pool branch"),
+        mnemo::app::worktrees::current_branch(git.as_git(), &pool).await.expect("reused pool branch"),
         second.branch
     );
     team.shutdown().await;
@@ -13283,16 +13306,15 @@ async fn a_merged_workers_pool_is_reused_by_the_next_dispatch() {
 /// preview must still open the screenshot from Mnemo's own archive.
 #[tokio::test]
 async fn a_merged_workers_screenshot_still_opens() {
+    let git = TestGit::fake();
+    // The screenshot is untracked: `ls-files` lists nothing under its folder.
+    git.as_fake().stub_run(&["ls-files"], "");
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    run_git(root.path(), &["checkout", "-b", "wt/mnemo"]);
-    std::fs::write(
-        root.path().join(".git/info/exclude"),
-        "target/\nnode_modules/\n",
-    )
-    .expect("ignore build caches");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    git.create_branch(root.path(), "wt/mnemo");
+    git.write_exclude(root.path(), "target/\nnode_modules/\n");
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let first = provision_pool_worker(&team, "shotsa0001").await;
     let pool = first.worktree.clone();
     // The offscreen browser writes its PNG inside the worker's checkout.
@@ -13302,7 +13324,7 @@ async fn a_merged_workers_screenshot_still_opens() {
         .expect("screenshot folder");
     std::fs::write(&screenshot, b"\x89PNG\r\n\x1a\nreal worker screenshot")
         .expect("worker screenshot");
-    make_worker_reviewable(&TestGit::Real, &team, &first).await;
+    make_worker_reviewable(&git, &team, &first).await;
 
     let merged = team.merge(&first.id).await.expect("merge pool worker");
     assert_eq!(
@@ -13346,7 +13368,7 @@ async fn a_merged_workers_screenshot_still_opens() {
         .load()
         .expect("load the merged ledger")
         .expect("saved merged ledger");
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), saved.workers).await;
+    let team = open_test_team(&git, root.path(), state.path(), saved.workers).await;
     let restarted = team.worker(&first.id).await.expect("merged worker");
     let after_restart = crate::mnemo2::workbench::worker_screenshot(
         root.path(),
@@ -13361,7 +13383,6 @@ async fn a_merged_workers_screenshot_still_opens() {
 }
 
 #[tokio::test]
-#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_worker_removes_its_screenshot_archive() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13766,16 +13787,17 @@ async fn a_missing_held_pool_still_reserves_its_index() {
 
 
 async fn assert_detached_pool_can_be_deleted(dirty: bool) {
+    let git = TestGit::Real; // the deletion preview lists worktrees through a run passthrough
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
-    init_git(&TestGit::Real, root.path());
-    let team = open_test_team(&TestGit::Real, root.path(), state.path(), Vec::new()).await;
+    init_git(&git, root.path());
+    let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
     let worker_id = if dirty { "detachdirty1" } else { "detachclean1" };
     let failed = provision_pool_worker(&team, worker_id).await;
     team.update_worker(&failed.id, |worker| worker.status = WorkerStatus::Failed)
         .await;
     let pool = failed.worktree.clone();
-    release_pool_checkout(&CliGit, root.path().to_path_buf(), pool.clone(), failed.branch.clone())
+    release_pool_checkout(git.as_git(), root.path().to_path_buf(), pool.clone(), failed.branch.clone())
         .await
         .expect("detach before the lost deletion save");
     if dirty {
@@ -13795,7 +13817,7 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
         .expect("delete detached pool worker");
     assert!(outcome.results[0].error.is_none(), "{:?}", outcome.results[0].error);
     assert!(team.worker(&failed.id).await.is_err());
-    assert!(!branch_exists(&CliGit, root.path(), &failed.branch).await);
+    assert!(!branch_exists(git.as_git(), root.path(), &failed.branch).await);
     assert!(pool.exists());
     assert!(!pool.join("dirty.txt").exists());
     let saved = TeamPersistence::new(state.path())
@@ -13812,8 +13834,13 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
 
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
-async fn detached_failed_worker_pools_can_be_deleted_clean_or_dirty_and_reused() {
+async fn a_detached_failed_worker_pool_can_be_deleted_clean_and_reused() {
     assert_detached_pool_can_be_deleted(false).await;
+}
+
+#[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
+async fn a_detached_failed_worker_pool_can_be_deleted_dirty_and_reused() {
     assert_detached_pool_can_be_deleted(true).await;
 }
 

@@ -2832,7 +2832,7 @@ async fn dispatch_usage_under_model(
     let state = tempfile::tempdir().expect("state");
     write_config(config.path(), config_models);
     let (lead, team) = open_git_lead(
-        &TestGit::Real,
+        &TestGit::fake(),
         &root,
         &config,
         &state,
@@ -2850,7 +2850,7 @@ async fn dispatch_usage_under_model(
 }
 
 #[tokio::test]
-async fn vendor_default_pricing_prices_configured_models_without_explicit_rows() {
+async fn vendor_default_pricing_prices_a_configured_model_without_explicit_rows() {
     // glm-5.3 via the official Ollama table, with no configured pricing:
     // 70k * 1.40 + 30k * 0.26 + 20k * 4.40 = 193,800 micro-USD.
     let (glm_usage, glm_worker) = dispatch_usage_under_model(
@@ -2870,7 +2870,10 @@ async fn vendor_default_pricing_prices_configured_models_without_explicit_rows()
     assert_eq!(glm_usage.output_tokens, 20_000);
     assert_eq!(glm_usage.cost_micros, 193_800);
     assert!(glm_usage.unpriced_models.is_empty());
+}
 
+#[tokio::test]
+async fn vendor_default_pricing_resolves_a_tagged_model_after_stripping_the_tag() {
     // The configured Ollama tag `deepseek-v4.1-flash:1017` resolves the
     // vendor row after stripping the tag:
     // 5k * 0.30 + 5k * 0.006 + 1k * 1.20 = 2,730 micro-USD.
@@ -2889,7 +2892,10 @@ async fn vendor_default_pricing_prices_configured_models_without_explicit_rows()
     assert_eq!(tagged_usage.output_tokens, 1_000);
     assert_eq!(tagged_usage.cost_micros, 2_730);
     assert!(tagged_usage.unpriced_models.is_empty());
+}
 
+#[tokio::test]
+async fn a_model_without_any_pricing_is_unpriced_but_keeps_its_tokens() {
     // A model with neither configured nor vendor pricing keeps its
     // tokens in the totals but is excluded from the cost and listed
     // so the UI can mark the estimate partial.
@@ -6795,13 +6801,15 @@ async fn a_slow_dirty_read_is_not_paid_twice_before_the_notice() {
     team.set_steer_pending_for_test(&worker.id, true).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     team.set_steer_pending_for_test(&worker.id, true).await;
+    // A 4 s read paid once fits the 7 s window below; paid twice (8 s) it
+    // does not.
     *crate::mnemo2::team::DIRTY_READ_DELAY_FOR_TEST
         .lock()
-        .expect("delay slot") = Some((worker.id.clone(), Duration::from_secs(10)));
+        .expect("delay slot") = Some((worker.id.clone(), Duration::from_secs(4)));
     gate_tx.send(()).expect("release the only turn");
 
     wait_for_worker_status(&team, &worker.id, WorkerStatus::Completed).await;
-    let notices = team.wait_external_notices(Duration::from_secs(15)).await;
+    let notices = team.wait_external_notices(Duration::from_secs(7)).await;
     *crate::mnemo2::team::DIRTY_READ_DELAY_FOR_TEST
         .lock()
         .expect("delay slot") = None;

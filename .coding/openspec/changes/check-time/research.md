@@ -94,7 +94,58 @@ Precedent worth reusing: `tests/integration/main.rs` documents that merging four
 integration targets into one binary cut 1.5–2 min of link time per full run —
 per-binary wall time is a real lever, not just test bodies.
 
+## Observed production check-run timings (ledger; no build required)
+
+Mnemo records each check command's own elapsed time in the team ledger
+(`.coding/mnemo2/team.json`, `workers[].checks[].detail` = `run by Mnemo: exit 0, <N>s`).
+Those are whole-command wall times from real check runs on this machine, so they
+include each command's build phase. They need no build to read and they say where
+the 20–40 min goes:
+
+| Command | Timed runs | Seconds | Median |
+| --- | --- | --- | --- |
+| `cargo test --workspace [--no-fail-fast]` | 8 | 936.4, 1141.0, 1145.6, 1200.1, 1213.3, 1256.8, 1296.8, 1338.3 | **1206.7 s (20.1 min)** |
+| `cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e` | 7 | 172.9, 177.2, 194.9, 208.4, 224.7, 237.2, 279.7 | 208.4 s (3.5 min) |
+| `cargo clippy --workspace --all-targets` | 8 | 1.5, 2.8, 11.2, 30.6, 39.3, 45.8, 52.6, 57.8 | 35.0 s |
+| `cargo clippy -p mnemo2-app --features slow-e2e --all-targets` | 7 | 7.6, 14.7, 19.1, 36.7, 45.3, 58.4, 58.5 | 36.7 s |
+| `npm test --workspace mnemo2` | 2 | 34.8, 58.6 | 46.7 s |
+| `npm run check --workspace mnemo2` | 2 | 9.3, 9.7 | 9.5 s |
+
+Tips behind the rows span `e52c706` … `1bc04d7`; each was one worker's check run in
+its own warm pool. Runs whose checks were recorded as worker-observed (no elapsed
+detail) are not in the table, so N differs per command.
+
+**Sum:** 1207 + 208 + 35 + 37 + 47 + 10 ≈ **1544 s (25.7 min)** for a run that
+matches the slow-e2e `[paths]` entry (today's worst case), and ≈ **1336 s
+(22.3 min)** when the gated suites are skipped. `cargo test --workspace` is **78 %
+of the worst case and 90 % of the gated-out case**; every other command together
+is under 5.5 min.
+
+Implications for the plan, before any of my own timing:
+
+1. The lever is `cargo test --workspace`. Cutting anything else is noise by
+   comparison (step 10's path skips already remove entire commands, which is why
+   they pay off most).
+2. *Within* `cargo test`, the build+link vs test split is still unknown — that is
+   exactly what (a) adds. If build+link dominates, nextest cannot help much (it
+   shares cargo's build) and the bigger lever is fewer/lighter test binaries;
+   if the test phase dominates, (c)'s nextest comparison is the lever.
+3. clippy is cheap when warm (1.5–30 s) and only ~1 min when the branch touched
+   the app crates; it is not the bottleneck.
+4. The gated slow-e2e suites cost 3.5 min; keeping them out of non-touching
+   changes (step 11) is worth more than any single test fix.
+
+Sanity check from transcript fragments (tool output in
+`.coding/mnemo2/transcripts/*.json` is truncated, so only fragments survive): the
+`mnemo_app` lib binary alone took 35.4–59.9 s (once 131.1 s under load) in six
+runs, and `mcp_cli_e2e` 60.05 s — consistent with many minutes spread over ~15
+binaries, not with one pathological binary.
+
 ## (a) Per-binary wall time, build vs test
+
+The ledger totals above bound this measurement: my per-binary test times plus the
+measured build must reconcile with a whole-command wall time of ~20 min, and any
+large gap is link time or harness overhead.
 
 Method (after the lead's go, on a quiet machine, warm `target/` in this pool —
 the cold build is paid once, separately, and reported as such):

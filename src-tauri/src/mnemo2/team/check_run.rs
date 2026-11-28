@@ -1979,7 +1979,7 @@ mod tests {
         );
         let node_checkout = std::path::PathBuf::from(&remote.path);
         assert_eq!(
-            super::super::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
                 .await
                 .expect("the node tip"),
             tip,

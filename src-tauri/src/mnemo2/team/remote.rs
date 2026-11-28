@@ -31,6 +31,7 @@ use mnemo::remote::repo::{
     FetchBranch, FetchStart, HaveAnswer, HaveRequest, PushBegin, PushChunk, PushEnd, PushStarted,
     RepoTip, TipAnswer, BUNDLE_CHUNK, DEFAULT_NODE_SLOTS,
 };
+use mnemo::project::git_seam::{Git, GitError, Untracked};
 use mnemo::remote::{RemoteError, CODE_LINK_DOWN, CODE_TIMEOUT};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -320,15 +321,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Run one git command in `root` and return its trimmed stdout.
-pub(super) async fn git_value(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| format!("could not run git: {error}"))?;
+/// A git error in the words this module's messages have always used:
+/// `git <args>: <stderr>`.
+fn git_message(error: GitError) -> String {
+    match error {
+        GitError::Failed { args, stderr, .. } => {
+            format!("git {}: {}", args.join(" "), stderr.trim())
+        }
+        GitError::Spawn { message, .. } => format!("could not run git: {message}"),
+        other => other.to_string(),
+    }
+}
+
+/// `git <args>` through the seam's passthrough: trimmed stdout on success,
+/// [`git_message`]'s words otherwise.
+async fn run_value(git: &dyn Git, root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git.run(root, args).await.map_err(git_message)?;
     if !output.status.success() {
         return Err(format!(
             "git {}: {}",
@@ -843,7 +851,10 @@ impl RemoteWorkers {
         let outcome = self
             .push_bundle_bytes(node, sha, &reference, &bundle, &had.tips)
             .await;
-        let _ = git_value(&self.workspace_root, &["update-ref", "-d", &reference]).await;
+        let _ = self
+            .git
+            .delete_ref(&self.workspace_root, &reference, None)
+            .await;
         let _ = std::fs::remove_file(&bundle);
         outcome
     }
@@ -857,14 +868,17 @@ impl RemoteWorkers {
         bundle: &Path,
         excludes: &[String],
     ) -> Result<(), String> {
-        git_value(&self.workspace_root, &["update-ref", reference, sha]).await?;
+        self.git
+            .update_ref(&self.workspace_root, reference, sha, None)
+            .await
+            .map_err(git_message)?;
         let path = bundle.to_string_lossy().into_owned();
         let mut args: Vec<&str> = vec!["bundle", "create", &path, reference];
         let exclusions: Vec<String> = excludes.iter().map(|tip| format!("^{tip}")).collect();
         for exclusion in &exclusions {
             args.push(exclusion.as_str());
         }
-        git_value(&self.workspace_root, &args).await?;
+        run_value(&*self.git, &self.workspace_root, &args).await?;
         let bytes = std::fs::read(bundle)
             .map_err(|error| format!("could not read {}: {error}", bundle.display()))?;
         let size = bytes.len() as u64;
@@ -1142,19 +1156,33 @@ impl RemoteWorkers {
             });
         }
         let start = self.fetch_into_shadow(&node, record, remote).await?;
-        let local = git_value(&record.worktree, &["status", "--porcelain"]).await?;
-        if !local.trim().is_empty() {
+        let local = self
+            .git
+            .status(&record.worktree, Untracked::Normal)
+            .await
+            .map_err(git_message)?;
+        if !local.is_empty() {
             return Err(format!(
                 "the hub copy {} of worker '{}' has local changes; Mnemo will not overwrite it",
                 record.worktree.display(),
                 record.id
             ));
         }
-        let branch = git_value(&record.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
-        if branch.trim() != record.branch {
-            git_value(&record.worktree, &["checkout", "-B", &record.branch]).await?;
+        let branch = self
+            .git
+            .current_branch(&record.worktree)
+            .await
+            .map_err(git_message)?;
+        if branch.as_deref() != Some(record.branch.as_str()) {
+            self.git
+                .checkout_reset_branch(&record.worktree, &record.branch, None)
+                .await
+                .map_err(git_message)?;
         }
-        git_value(&record.worktree, &["reset", "--hard", &start.tip]).await?;
+        self.git
+            .reset_hard(&record.worktree, Some(&start.tip))
+            .await
+            .map_err(git_message)?;
         self.remember_sync(&record.id, &start.tip);
         self.note_synced(record, &start.tip).await;
         Ok(ShadowSync {
@@ -1223,10 +1251,12 @@ impl RemoteWorkers {
         let target = format!("+refs/heads/{}:refs/mnemo/remote/{}", record.branch, record.id);
         let fetched = {
             let _fetch = self.fetch_lock.lock().await;
-            let verified = git_value(&self.workspace_root, &["bundle", "verify", &path]).await;
+            let verified =
+                run_value(&*self.git, &self.workspace_root, &["bundle", "verify", &path]).await;
             match verified {
                 Ok(_) => {
-                    git_value(
+                    run_value(
+                        &*self.git,
                         &self.workspace_root,
                         &["fetch", "--no-tags", &path, &target],
                     )
@@ -1249,7 +1279,7 @@ impl RemoteWorkers {
                 haves.push(tip);
             }
         }
-        if let Ok(head) = git_value(&self.workspace_root, &["rev-parse", "HEAD"]).await {
+        if let Ok(head) = self.git.head(&self.workspace_root).await {
             if !head.is_empty() && !haves.contains(&head) {
                 haves.push(head);
             }
@@ -1397,7 +1427,11 @@ impl RemoteWorkers {
     async fn run_qualification(&self, node_id: &str) -> Result<(), String> {
         let commands = super::spawn::load_check_commands(&self.workspace_root);
         let hash = checks_hash(&commands);
-        let base = git_value(&self.workspace_root, &["rev-parse", "HEAD"]).await?;
+        let base = self
+            .git
+            .head(&self.workspace_root)
+            .await
+            .map_err(git_message)?;
         let remote = self
             .prepare_checkout(node_id, QUALIFY_BRANCH, &base, false)
             .await?;
@@ -1801,7 +1835,7 @@ mod tests {
         }
 
         async fn base(&self) -> String {
-            git_value(self.root.path(), &["rev-parse", "HEAD"])
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, self.root.path())
                 .await
                 .expect("base commit")
         }
@@ -2183,7 +2217,7 @@ mod tests {
         run_git(&node_checkout, &["config", "user.email", "mnemo2@example.invalid"]);
         run_git(&node_checkout, &["add", "-A"]);
         run_git(&node_checkout, &["commit", "-q", "-m", "remote work"]);
-        let tip = git_value(&node_checkout, &["rev-parse", "HEAD"])
+        let tip = crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
             .await
             .expect("the node tip");
         assert_ne!(tip, base);
@@ -2345,7 +2379,7 @@ mod tests {
         run_git(&node_checkout, &["config", "user.email", "mnemo2@example.invalid"]);
         run_git(&node_checkout, &["add", "-A"]);
         run_git(&node_checkout, &["commit", "-q", "-m", "remote work"]);
-        let tip = git_value(&node_checkout, &["rev-parse", "HEAD"])
+        let tip = crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
             .await
             .expect("the node tip");
 

@@ -100,7 +100,7 @@ fn truncate_for_brief(text: &str, limit: usize) -> String {
 /// intent brief, and the target diff. It never includes the implementation
 /// worker's own summary, findings, or review — the reviewer starts
 /// unanchored to the implementer's conclusions.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the git seam joins the audit brief inputs")]
 async fn audit_brief_text(
     git: &dyn Git,
     root: &Path,

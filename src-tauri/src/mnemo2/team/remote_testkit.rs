@@ -240,7 +240,7 @@ impl Rig {
     }
 
     pub(super) async fn base(&self) -> String {
-        crate::mnemo2::team::remote::git_value(self.root.path(), &["rev-parse", "HEAD"])
+        crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, self.root.path())
             .await
             .expect("base commit")
     }
@@ -292,7 +292,7 @@ impl Rig {
             run_git(&node_checkout, &["config", "user.email", "mnemo2@example.invalid"]);
             run_git(&node_checkout, &["add", "-A"]);
             run_git(&node_checkout, &["commit", "-q", "-m", "remote work"]);
-            crate::mnemo2::team::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
                 .await
                 .expect("the node tip")
         } else {

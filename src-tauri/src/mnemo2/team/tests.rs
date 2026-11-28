@@ -23197,7 +23197,7 @@ async fn remote_agent_workers_use_host_slots_not_local() {
 
 /// The project's current tip, the base a node checkout is prepared on.
 async fn remote_project_tip(team: &super::TeamRuntime) -> String {
-    crate::mnemo2::team::remote::git_value(&team.workspace_root, &["rev-parse", "HEAD"])
+    phase3::git_value(&team.workspace_root, &["rev-parse", "HEAD"])
         .await
         .expect("the project tip")
 }
@@ -23338,7 +23338,7 @@ async fn block_node_checkout(
 async fn unblock_node_checkout(blocked: &(std::path::PathBuf, std::path::PathBuf)) {
     std::fs::remove_file(&blocked.0).expect("free the checkout path");
     let text = blocked.1.to_string_lossy().into_owned();
-    crate::mnemo2::team::remote::git_value(
+    phase3::git_value(
         blocked.1.parent().expect("the node home"),
         &["--git-dir", &text, "worktree", "prune"],
     )
@@ -24691,7 +24691,7 @@ async fn a_live_remote_workers_branch_survives_reconcile_and_releases() {
     let id = "livebr01";
     let branch = format!("wt/agent-{id}");
     let root = team.workspace_root.clone();
-    let base = super::remote::git_value(&root, &["rev-parse", "HEAD"])
+    let base = phase3::git_value(&root, &["rev-parse", "HEAD"])
         .await
         .expect("base commit");
     let shadow = root.join(".worktrees").join(format!("agent-{id}"));
@@ -24754,7 +24754,7 @@ async fn a_live_remote_workers_branch_survives_reconcile_and_releases() {
     ] {
         run_git(&node_checkout, args);
     }
-    let tip = super::remote::git_value(&node_checkout, &["rev-parse", "HEAD"])
+    let tip = phase3::git_value(&node_checkout, &["rev-parse", "HEAD"])
         .await
         .expect("the node tip");
 

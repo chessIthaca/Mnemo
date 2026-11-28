@@ -2214,6 +2214,7 @@ mod tests {
                         config_dir: Some(config_dir.path().to_path_buf()),
                         state_dir: state_dir.path().to_path_buf(),
                         model: None,
+                        git: mnemo::project::git_seam::cli_git(),
                     },
                     Some(Arc::new(QuietLlm {
                         caps: Capabilities::openai(),

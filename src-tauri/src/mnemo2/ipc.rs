@@ -628,6 +628,7 @@ pub async fn lead_open(
         config_dir: config_dir.map(PathBuf::from),
         state_dir: project_state,
         model,
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     {

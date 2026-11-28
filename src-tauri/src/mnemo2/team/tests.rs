@@ -1993,6 +1993,7 @@ models = [\"scripted-a\", \"scripted-b\"]
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the test team")
@@ -6323,6 +6324,7 @@ async fn report_streak_team(
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the team");
@@ -6807,6 +6809,7 @@ async fn nudge_fixture_with_classifier(
         slots: Some(2),
         models: Vec::new(),
         pricing: Vec::new(),
+        git: mnemo::project::git_seam::cli_git(),
     })
     .await
     .expect("open the team");
@@ -14714,6 +14717,7 @@ async fn scripted_proof_fixture(
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the scripted team"),

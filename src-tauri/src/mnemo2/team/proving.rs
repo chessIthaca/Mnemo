@@ -1812,6 +1812,7 @@ mod tests {
                 state.to_path_buf(),
                 records,
                 live,
+                mnemo::project::git_seam::cli_git(),
             )),
         }
     }

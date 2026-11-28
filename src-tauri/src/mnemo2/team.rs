@@ -24,6 +24,7 @@ use mnemo::headless::{
 use mnemo::EmbedderGetter;
 use mnemo::RouteKnn;
 use mnemo::memory::classifier::ClassifierSlot;
+use mnemo::project::git_seam::Git;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
@@ -381,6 +382,9 @@ pub struct TeamRuntimeOptions {
     pub models: Vec<LeadModel>,
     /// Configured per-model prices used to estimate real worker cost.
     pub pricing: Vec<mnemo::config::PricingEntry>,
+    /// The git every team component runs (plan 347f4f78): production passes
+    /// [`mnemo::project::git_seam::cli_git`]; logic tests pass the fake.
+    pub git: Arc<dyn Git>,
 }
 
 struct LiveWorker {
@@ -527,6 +531,8 @@ pub struct TeamRuntime {
     external: std::sync::Mutex<ExternalLead>,
     /// Wakes [`TeamRuntime::wait_external_notices`] on a push or a detach.
     external_wake: tokio::sync::Notify,
+    /// The git every team component runs ([`TeamRuntimeOptions::git`]).
+    git: Arc<dyn Git>,
 }
 
 /// Upper bound for concurrently live worker sessions in one project.
@@ -771,6 +777,7 @@ impl TeamRuntime {
             options.state_dir.clone(),
             records.clone(),
             live.clone(),
+            options.git.clone(),
         ));
         let runtime = Self {
             engine: std::sync::RwLock::new(Some(options.engine)),
@@ -812,6 +819,7 @@ impl TeamRuntime {
             hosts: std::sync::RwLock::new(None),
             external: std::sync::Mutex::new(ExternalLead::away_since(unix_ms())),
             external_wake: tokio::sync::Notify::new(),
+            git: options.git,
         };
         runtime.persist().await?;
         // A grace of 0 hands back at once, as before the grace existed; the
@@ -834,6 +842,12 @@ impl TeamRuntime {
         // grace period an unlaunched or stalled one is handed back.
         runtime.ensure_agent_watch().await;
         Ok(runtime)
+    }
+
+    /// The git every team component runs.
+    #[allow(dead_code)] // first used by the team tests (plan 347f4f78 step 6)
+    pub(crate) fn git(&self) -> &Arc<dyn Git> {
+        &self.git
     }
 
     /// Subscribe to every worker event.

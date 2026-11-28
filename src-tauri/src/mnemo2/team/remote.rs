@@ -430,6 +430,10 @@ pub struct RemoteWorkers {
     /// (tests only; `None` keeps the production values).
     #[cfg(test)]
     host_timing: StdMutex<Option<(Duration, Duration)>>,
+    /// The team's git (plan 347f4f78). The hub's bundle and fetch calls move
+    /// onto it with the remote step of the seam; until then nothing reads it.
+    #[allow(dead_code)]
+    git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
 /// A test's hold on the next reconcile pass: the pass that takes it signals
@@ -463,6 +467,7 @@ impl RemoteWorkers {
         state_dir: PathBuf,
         records: Arc<Mutex<Vec<WorkerRecord>>>,
         live: Arc<Mutex<HashMap<String, super::LiveWorker>>>,
+        git: Arc<dyn mnemo::project::git_seam::Git>,
     ) -> Self {
         let project = project_key(&workspace_root);
         let suitability = HostSuitability::load(&state_dir);
@@ -492,6 +497,7 @@ impl RemoteWorkers {
             checkout_list_delay: StdMutex::new(Duration::ZERO),
             #[cfg(test)]
             host_timing: StdMutex::new(None),
+            git,
         }
     }
 
@@ -1776,6 +1782,7 @@ mod tests {
                 state.path().to_path_buf(),
                 records.clone(),
                 live,
+                mnemo::project::git_seam::cli_git(),
             ));
             workers.attach(Arc::new(TestHosts {
                 server: hub.clone(),
@@ -1959,6 +1966,7 @@ mod tests {
             state.path().to_path_buf(),
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            mnemo::project::git_seam::cli_git(),
         );
         let hash = checks_hash(&["cargo test --workspace".to_string()]);
         assert_eq!(workers.qualification("n1", &hash), Qualification::Pending);
@@ -2003,6 +2011,7 @@ mod tests {
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the test team")

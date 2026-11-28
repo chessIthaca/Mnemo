@@ -745,6 +745,7 @@ impl Rig {
                     default_effort: None,
                 }],
                 pricing: Vec::new(),
+                git: mnemo::project::git_seam::cli_git(),
             })
             .await
             .expect("open the team"),

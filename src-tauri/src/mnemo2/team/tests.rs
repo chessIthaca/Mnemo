@@ -1673,6 +1673,7 @@ fn cleanup_worker(
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
     let repo = tempfile::tempdir().expect("repo");
     let state = tempfile::tempdir().expect("state");
@@ -2694,6 +2695,7 @@ fn create_directory_link(link: &std::path::Path, target: &std::path::Path) {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_half_removed_checkout_is_finished_after_merge() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -2717,6 +2719,7 @@ async fn a_half_removed_checkout_is_finished_after_merge() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_leftover_checkout_does_not_block_deleting_its_worker() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -2789,6 +2792,7 @@ async fn a_leftover_checkout_does_not_block_deleting_its_worker() {
 /// workers from being deleted: the flow reports that worker's error and
 /// still listed, and removes every other worker.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn delete_workers_continues_past_a_failed_worker() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -2849,6 +2853,7 @@ async fn delete_workers_continues_past_a_failed_worker() {
 /// the file-by-file removal of a large checkout. The renamed folder is
 /// removed by the trash sweep.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -2890,6 +2895,7 @@ async fn a_deleted_checkout_is_renamed_to_trash_and_deregistered() {
 /// The trash sweep removes every renamed-away checkout folder, one
 /// locked folder never keeping the others.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn the_trash_sweep_removes_renamed_checkouts() {
     let root = tempfile::tempdir().expect("workspace");
     init_git(root.path());
@@ -2915,6 +2921,7 @@ async fn the_trash_sweep_removes_renamed_checkouts() {
 /// The streamed preview emits one update per worker as each finishes,
 /// while the returned previews stay in request order.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deletion_preview_streams_each_worker_as_it_checks() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -2954,6 +2961,7 @@ async fn deletion_preview_streams_each_worker_as_it_checks() {
 /// still deletes every other worker in the batch.
 #[cfg(windows)]
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -3010,6 +3018,7 @@ async fn a_held_checkout_falls_back_to_the_foreground_removal_and_reports_it() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn leftover_removal_never_leaves_the_worker_folder() {
     let root = tempfile::tempdir().expect("workspace");
     let outside = tempfile::tempdir().expect("outside");
@@ -3161,6 +3170,7 @@ async fn stop_close_error_is_persisted_and_retryable() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_close_error_returns_to_review_and_retries_cleanup() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -3370,6 +3380,7 @@ async fn merge_deletes_the_merged_branch_and_keeps_the_work() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn delete_merged_branch_deletes_a_fully_merged_branch() {
     let root = tempfile::tempdir().expect("workspace");
     init_git(root.path());
@@ -3382,6 +3393,7 @@ async fn delete_merged_branch_deletes_a_fully_merged_branch() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn delete_merged_branch_refuses_a_branch_that_is_not_fully_merged() {
     let root = tempfile::tempdir().expect("workspace");
     init_git(root.path());
@@ -3403,6 +3415,7 @@ async fn delete_merged_branch_refuses_a_branch_that_is_not_fully_merged() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn delete_merged_branch_skips_a_branch_the_worker_does_not_own() {
     let root = tempfile::tempdir().expect("workspace");
     init_git(root.path());
@@ -3421,6 +3434,7 @@ async fn delete_merged_branch_skips_a_branch_the_worker_does_not_own() {
 /// The leftover branch of an earlier merged worker — its checkout already
 /// gone — is deleted by the next merge's sweep.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -3473,6 +3487,7 @@ async fn a_later_merge_sweeps_an_earlier_merged_workers_leftover_branch() {
 /// unreleased checkout, and a branch with commits that never reached the
 /// lead branch.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn the_sweep_keeps_reverted_held_and_unmerged_branches() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -3582,6 +3597,7 @@ async fn ready_to_merge(root: &std::path::Path, id: &str) -> WorkerRecord {
 /// removal clears the note, and the existing branch sweep then deletes the
 /// branch the stuck checkout was blocking.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_later_merge_retries_an_earlier_merged_workers_stuck_checkout() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -3645,6 +3661,7 @@ async fn a_later_merge_retries_an_earlier_merged_workers_stuck_checkout() {
 /// `.worktrees`) keeps its exact note, its checkout and its branch through
 /// every retry, and the outside folder is never touched.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stuck_checkout_that_still_cannot_be_removed_keeps_its_note_and_branch() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -3718,6 +3735,7 @@ async fn the_retry_ignores_a_merged_worker_whose_error_is_not_a_checkout_note() 
 /// App start retries a checkout a previous run could not remove, clears the
 /// note and sweeps the branch the stuck checkout was blocking.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn open_retries_a_stuck_checkout_left_by_an_earlier_run() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -3825,6 +3843,7 @@ fn porcelain_worktree_paths_are_nul_delimited_and_fail_closed() {
 /// a forged record. The legacy checkout is built with plain git — no Mnemo2
 /// code path may recreate it.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn cleanup_never_touches_mnemo1_runall_worktrees() {
     let repo = tempfile::tempdir().expect("repo");
     let state = tempfile::tempdir().expect("state");
@@ -9391,6 +9410,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
 /// A revert appends a `reverted` row that pairs with the merge's `outcome`
 /// row, which carries the merge commit (plan dac2028d).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn revert_merge_appends_a_reverted_row() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -12967,6 +12987,7 @@ async fn two_live_workers_get_different_pool_checkouts() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn concurrent_dispatches_never_share_a_pool() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13165,6 +13186,7 @@ async fn a_merged_workers_screenshot_still_opens() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_worker_removes_its_screenshot_archive() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13196,6 +13218,7 @@ async fn deleting_a_worker_removes_its_screenshot_archive() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_failed_worker_discards_and_frees_its_pool() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13240,6 +13263,7 @@ async fn deleting_a_failed_worker_discards_and_frees_its_pool() {
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn legacy_agent_checkouts_still_merge_and_delete() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13282,6 +13306,7 @@ async fn legacy_agent_checkouts_still_merge_and_delete() {
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_free_pool_is_never_reused() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13311,6 +13336,7 @@ async fn a_dirty_free_pool_is_never_reused() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_pool_held_by_another_record_is_blocked_in_preview_and_deletion() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13362,6 +13388,7 @@ fn assert_saved_worktree_empty(state: &std::path::Path, worker_id: &str) {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn retry_after_a_lost_detach_save_persists_and_reuses_the_pool() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13397,6 +13424,7 @@ async fn retry_after_a_lost_detach_save_persists_and_reuses_the_pool() {
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merging_recovery_after_a_lost_detach_save_persists_and_reuses_the_pool() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13455,6 +13483,7 @@ async fn merging_recovery_after_a_lost_detach_save_persists_and_reuses_the_pool(
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13506,6 +13535,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_detached_pool_keeps_its_merged_record() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13538,6 +13568,7 @@ async fn a_dirty_detached_pool_keeps_its_merged_record() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_missing_held_pool_still_reserves_its_index() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13603,6 +13634,7 @@ async fn assert_detached_pool_can_be_deleted(dirty: bool) {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn detached_failed_worker_pools_can_be_deleted_clean_or_dirty_and_reused() {
     assert_detached_pool_can_be_deleted(false).await;
     assert_detached_pool_can_be_deleted(true).await;
@@ -13610,6 +13642,7 @@ async fn detached_failed_worker_pools_can_be_deleted_clean_or_dirty_and_reused()
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn retry_save_failure_is_best_effort_for_the_merge_caller() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13675,6 +13708,7 @@ async fn retry_save_failure_is_best_effort_for_the_merge_caller() {
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13737,6 +13771,7 @@ async fn an_unregistered_pool_is_left_alone_and_never_touches_the_lead_edit() {
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_detached_pool_behind_its_branch_refuses_to_merge() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -13830,6 +13865,7 @@ async fn merge_tip_pins_the_reviewed_commit_after_the_branch_advances() {
 
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn unregistered_pool_is_rejected_before_worker_cleanliness_or_tip_probes() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -14086,6 +14122,7 @@ async fn proof_fixture_with_change(
 /// refuses with one message naming the proof, and the merge gate refuses even
 /// when it is reached directly.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_refuses_while_proving() {
     let (_root, _state, team, worker_id) = proof_fixture("proveBusy01").await;
     assert!(team.proof_ctx().proving.hold_for_test(&worker_id));
@@ -14205,6 +14242,7 @@ async fn red_outcome_records_a_passed_check_and_notice() {
 /// A regression test that still passes without the fix opens the high finding
 /// naming the file, and the gate then refuses the merge.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn not_red_outcome_opens_a_high_finding() {
     let (_root, _state, team, worker_id) = proof_fixture("proveNotRed01").await;
     let proofs = ScriptedProofs::new(proof::RedOutcome::NotRed {
@@ -14278,6 +14316,7 @@ async fn mutation_tool_refuses_without_config() {
 /// underneath a turn that edits the same checkout (finding claimRace). The
 /// refused claim leaves nothing behind — no claim, no marker.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn claim_refuses_a_busy_worker() {
     let (_root, _state, team, worker_id) = proof_fixture("proveBusyRace1").await;
     team.update_worker(&worker_id, |current| {
@@ -14305,6 +14344,7 @@ async fn claim_refuses_a_busy_worker() {
 /// claim and the turn start are serialized on it, so the guard cannot miss a
 /// claim that happened between the lock and the check (finding claimRace).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn message_after_claim_is_refused_under_lock() {
     let (_root, _state, team, worker_id) = proof_fixture("proveClaimLock1").await;
     assert!(team.proof_ctx().proving.hold_for_test(&worker_id));
@@ -14321,6 +14361,7 @@ async fn message_after_claim_is_refused_under_lock() {
 /// then mutation — the second job is never dropped by the first claim (finding
 /// secondJobDropped). Each job records its own result.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn turn_end_runs_both_owed_proofs() {
     let (_root, _state, team, worker_id) = proof_fixture("proveBothJobs1").await;
     team.update_worker(&worker_id, |current| {
@@ -14365,6 +14406,7 @@ async fn turn_end_runs_both_owed_proofs() {
 /// text: the deletion would trash the checkout the proof is restoring (finding
 /// deleteDuringProof).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn delete_refuses_while_proving() {
     let (_root, _state, team, worker_id) = proof_fixture("proveDelete1").await;
     assert!(team.proof_ctx().proving.hold_for_test(&worker_id));
@@ -14388,6 +14430,7 @@ async fn delete_refuses_while_proving() {
 /// is the reviewer's, and its findings are the deliverable (finding
 /// auditKindFilter).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn proof_tools_refuse_audit_workers() {
     let (_root, _state, team, worker_id) = proof_fixture("proveAuditKind1").await;
     team.update_worker(&worker_id, |current| {
@@ -14413,6 +14456,7 @@ async fn proof_tools_refuse_audit_workers() {
 /// again: the open finding is updated in place, and a Red result closes it as
 /// fixed with the tip it was proven at (finding proofPerTip).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn reproof_at_new_tip_runs_and_closes_old_finding() {
     let (_root, _state, team, worker_id) = proof_fixture("proveTipMove1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -14484,6 +14528,7 @@ async fn reproof_at_new_tip_runs_and_closes_old_finding() {
 /// red check at the tip being merged. Only a wontfix — a written reason —
 /// waives (finding proofPerTip).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn fixed_finding_does_not_waive_the_gate() {
     let (_root, _state, team, worker_id) = proof_fixture("proveFixedGate1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -14545,6 +14590,7 @@ async fn fixed_finding_does_not_waive_the_gate() {
 /// whose checkout moved past its tip is never touched (finding
 /// restartWhileProving).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn startup_repairs_an_interrupted_proof() {
     let (root, _state, team, worker_id) = proof_fixture("proveRepair1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -14811,6 +14857,7 @@ async fn manual_pump_worker(
 /// even though the plan, the diff and the missing red check would owe one
 /// (finding parkedTrigger).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn parked_turn_end_triggers_no_proof() {
     let (_root, _state, _config, team, worker_id) =
         scripted_proof_fixture("proveParkedEnd1").await;
@@ -14865,6 +14912,7 @@ async fn parked_turn_end_triggers_no_proof() {
 /// proof like any other turn end — the deadline branch continues and never
 /// reaches the natural trigger below it (finding steerTimeoutTrigger).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn steer_timeout_completion_triggers_proof() {
     let (_root, _state, _config, team, worker_id) =
         scripted_proof_fixture("proveSteerGrace1").await;
@@ -14903,6 +14951,7 @@ async fn steer_timeout_completion_triggers_proof() {
 /// A wontfix waives the gate only for the tip its finding names: the same
 /// wontfix at an earlier tip does not cover a later one (finding staleWaiver).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn waiver_is_scoped_to_its_tip() {
     let (_root, _state, team, worker_id) = proof_fixture("proveWaiverTip1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -14950,6 +14999,7 @@ async fn waiver_is_scoped_to_its_tip() {
 /// the earlier tip: the closure described that tip, and the re-opened
 /// finding's detail names the new one (finding staleWaiver).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn not_red_at_new_tip_reopens_closed_finding() {
     let (_root, _state, team, worker_id) = proof_fixture("proveReopen1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -15042,6 +15092,7 @@ fn mutant_ids_are_stable_by_content() {
 /// it no longer reports; a mutant it reports again keeps its finding (finding
 /// mutantIds).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn later_run_reports_new_mutant_and_closes_gone_one() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantIds1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -15113,6 +15164,7 @@ async fn later_run_reports_new_mutant_and_closes_gone_one() {
 /// Cleanup skips a worker whose proof is running and says so with the proof's
 /// refusal text; the checkout survives (finding cleanupDuringProof).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn cleanup_skips_a_proving_worker() {
     let (_root, _state, team, worker_id) = proof_fixture("proveCleanup1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -15141,6 +15193,7 @@ async fn cleanup_skips_a_proving_worker() {
 /// ends with the skip notice and never runs its proof (finding
 /// engineTurnUnderClaim).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn job_skips_when_worker_became_busy() {
     let (_root, _state, _config, team, worker_id) =
         scripted_proof_fixture("proveBusyMidJob1").await;
@@ -15194,6 +15247,7 @@ async fn job_skips_when_worker_became_busy() {
 /// it: Mnemo2 generated it, and only the proof or an explicit resolution
 /// closes it (finding reviewDropsProofFindings).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn review_keeps_unmentioned_proof_findings() {
     let (_root, _state, team, worker_id) = proof_fixture("proveReviewKeep1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -15275,6 +15329,7 @@ fn scripted_mutant(line: u32, text: &str) -> proof::Mutant {
 /// they are no longer reported — and records the clean check (findings
 /// mutantCloseOnEmpty and mutantMoreStale).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn empty_mutation_run_closes_previous_mutants() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantEmpty1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -15323,6 +15378,7 @@ async fn empty_mutation_run_closes_previous_mutants() {
 /// A mutant still uncaught past the 20-finding cap is not closed: the reported
 /// set is every mutant of the run, not the capped list (finding mutantCapClose).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn mutant_past_cap_is_not_closed() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantCap1").await;
     // Run 1: three mutants, A first, so its finding exists and is open.
@@ -15380,6 +15436,7 @@ async fn mutant_past_cap_is_not_closed() {
 /// The overflow marker closes when a run no longer overflows (finding
 /// mutantMoreStale).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn mutant_more_closes_when_overflow_ends() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantMore1").await;
     let worker = team.worker(&worker_id).await.expect("worker");
@@ -15432,6 +15489,7 @@ async fn mutant_more_closes_when_overflow_ends() {
 /// run: the justification is about that code change, which its id names
 /// (finding mutantWontfixReopen).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn wontfix_mutant_survives_rerun() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantWontfix1").await;
     run_mutation_round(&team, &worker_id, vec![scripted_mutant(1, "a == 1")]).await;
@@ -15522,6 +15580,7 @@ fn notice_with(
 /// automatic run names it once per session; the lead's own request is always
 /// answered, even about a tool already reported.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn missing_mutation_tool_is_a_notice_not_a_worker_error() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantMissing1").await;
     high_risk(&team, &worker_id).await;
@@ -15592,6 +15651,7 @@ async fn missing_mutation_tool_is_a_notice_not_a_worker_error() {
 /// worker is not at fault for a command that could not run (decision
 /// 2026-11-19).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn failed_mutation_run_with_clean_checkout_is_a_notice() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantFail1").await;
     high_risk(&team, &worker_id).await;
@@ -15624,6 +15684,7 @@ async fn failed_mutation_run_with_clean_checkout_is_a_notice() {
 /// A run that leaves the checkout dirty is still the worker's error: the
 /// checkout itself is off its tip, which is what `fail` was written for.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn mutation_run_leaving_a_dirty_checkout_still_fails_the_worker() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantDirty1").await;
     high_risk(&team, &worker_id).await;
@@ -15650,6 +15711,7 @@ async fn mutation_run_leaving_a_dirty_checkout_still_fails_the_worker() {
 /// A second turn end at the same tip starts no second mutation run: the session
 /// already mutated that tip (decision 2026-11-19).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn automatic_mutation_skips_an_unchanged_tip() {
     let (_root, _state, team, worker_id) = proof_fixture("proveMutantSameTip1").await;
     high_risk(&team, &worker_id).await;
@@ -15685,6 +15747,7 @@ async fn automatic_mutation_skips_an_unchanged_tip() {
 /// new code for the tool to change. The lead's own request still runs
 /// (decision 2026-11-19).
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn automatic_mutation_skips_a_test_only_change() {
     let (_root, _state, team, worker_id) =
         proof_fixture_with_change("proveMutantTests1", "tests/x.rs").await;
@@ -17950,6 +18013,7 @@ async fn team_run_checks_does_not_count_a_command_that_changes_files() {
 /// A turn-end proof cannot claim a checkout while Mnemo's check run measures
 /// it: the proof's edit and restore would taint what the checks see.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_proof_cannot_claim_during_a_check_run() {
     let (_root, _state, team, worker_id) = proof_fixture("proveVsChecks1").await;
     assert!(team.check_runs.hold_for_test(&worker_id));
@@ -18473,6 +18537,7 @@ mod merge_train {
     /// each one's checks carry its own tip and the train detail, and team_merge
     /// accepts both.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn two_waiting_workers_pass_as_one_train_and_both_can_merge() {
         let (root, _state, config, team, first) =
             check_run_fixture("train01", &["git --version", "git status"]).await;
@@ -18543,6 +18608,7 @@ mod merge_train {
     /// A worker whose tip conflicts with the train leaves it and runs its own
     /// checks next; the others still pass as a train.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_conflicting_worker_leaves_the_train_and_runs_alone() {
         let (root, _state, config, team, first) =
             check_run_fixture("train03", &["git --version"]).await;
@@ -18604,6 +18670,7 @@ mod merge_train {
     /// script interpreter starts, so a loaded machine does not stretch the
     /// three runs past the notice budget.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_failed_train_records_nothing_and_falls_back_to_single_runs() {
         let command = "git symbolic-ref -q HEAD".to_string();
         let (root, _state, config, team, first) =
@@ -18668,6 +18735,7 @@ mod merge_train {
     /// A remote worker's checks run on its node: its run takes no seat, never
     /// joins the train, and the local workers' train names only them.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_remote_worker_never_joins_a_train() {
         let rig = Rig::start().await;
         let (mut remote, _node, remote_tip) = rig.worker_on_node("abcd1299", true).await;
@@ -18752,6 +18820,7 @@ mod merge_train {
     /// A worker whose tip moves while it waits leaves the line with a notice and
     /// keeps no claim; the others still pass as a train.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_worker_that_changes_while_queued_leaves_the_train() {
         let (_root, _state, config, team, first) =
             check_run_fixture("train08", &["git --version"]).await;
@@ -18793,6 +18862,7 @@ mod merge_train {
     /// that queued with different command lists are never trained together:
     /// each runs alone and records its own list.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn workers_with_different_command_lists_are_not_trained_together() {
         let (root, _state, config, team, first) =
             check_run_fixture("train11", &["git --version"]).await;
@@ -18857,6 +18927,7 @@ mod merge_train {
     /// tip while the train's turn still runs a worker alone, its new run keeps
     /// its seat (the head's old handle never takes it), runs and notifies.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_worker_reseated_during_a_train_still_runs_and_notifies() {
         let marks = tempfile::tempdir().expect("marks dir");
         let command = sleepy_check(marks.path(), 2);
@@ -18899,6 +18970,7 @@ mod merge_train {
     /// A train checkout whose registration broke is re-created once, keeping
     /// its target/ folder, and the next train still forms.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_broken_train_checkout_is_repaired_and_the_next_train_forms() {
         let (root, _state, config, team, first) =
             check_run_fixture("train16", &["git --version"]).await;
@@ -20151,6 +20223,7 @@ async fn agent_phase_is_not_written_to_team_json() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_detached_lead_hands_back_an_unlaunched_agent_worker() {
     let (fixture, _projects, _transcript) = agent_watch_fixture("handBack01").await;
     let team = &fixture.team;
@@ -21707,6 +21780,7 @@ async fn integrate(fixture: &RoutingFixture, branch: &str) -> ToolResult {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_integrate_merges_a_branch_into_the_worker() {
     let (fixture, _notices) = nudge_fixture(Vec::new()).await;
     let root = fixture._root.path();
@@ -21748,6 +21822,7 @@ async fn team_integrate_merges_a_branch_into_the_worker() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_integrate_reports_conflicts_and_changes_nothing() {
     let (fixture, _notices) = nudge_fixture(Vec::new()).await;
     let root = fixture._root.path();
@@ -21778,6 +21853,7 @@ async fn team_integrate_reports_conflicts_and_changes_nothing() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_integrate_refuses_a_busy_or_dirty_worker() {
     let (fixture, _notices) = nudge_fixture(Vec::new()).await;
     let root = fixture._root.path();
@@ -21823,6 +21899,7 @@ async fn team_integrate_refuses_a_busy_or_dirty_worker() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn the_next_prompt_names_the_integration() {
     let (fixture, _notices) = nudge_fixture(Vec::new()).await;
     let root = fixture._root.path();
@@ -21856,6 +21933,7 @@ async fn the_next_prompt_names_the_integration() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn integrating_the_lead_branch_clears_stale_base() {
     let (fixture, _notices) = nudge_fixture(Vec::new()).await;
     let root = fixture._root.path();
@@ -21881,6 +21959,7 @@ async fn integrating_the_lead_branch_clears_stale_base() {
 // --- plan 4d920eec step 2: the WorktreeCreate hook's claim ---
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
     let (fixture, projects, transcript) = agent_watch_fixture("claimOne01").await;
     let team = &fixture.team;
@@ -21915,6 +21994,7 @@ async fn worktree_claim_hands_the_waiting_agent_worker_its_pool() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn worktree_claim_without_a_waiting_worker_falls_back() {
     let fixture = agent_fixture(
         RoutingMode::Off,
@@ -22065,6 +22145,7 @@ async fn stopped_pool_worker() -> (RoutingFixture, std::path::PathBuf) {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_reported_audit_releases_its_pool() {
     let (fixture, pool) = stopped_pool_worker().await;
     fixture
@@ -22085,6 +22166,7 @@ async fn a_reported_audit_releases_its_pool() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stopped_worker_on_a_done_step_releases_its_pool() {
     let (fixture, pool) = stopped_pool_worker().await;
     let board = fixture.team.board().expect("board");
@@ -22097,6 +22179,7 @@ async fn a_stopped_worker_on_a_done_step_releases_its_pool() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_stopped_worker_on_an_open_step_keeps_its_pool() {
     let (fixture, pool) = stopped_pool_worker().await;
     fixture.team.release_idle_checkouts().await;
@@ -22106,6 +22189,7 @@ async fn a_stopped_worker_on_an_open_step_keeps_its_pool() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_released_audit_pool_is_reused_warm() {
     let (fixture, pool) = stopped_pool_worker().await;
     let root = fixture._root.path().to_path_buf();
@@ -22301,6 +22385,7 @@ async fn an_unreported_audit_stays_open_after_its_target_merges() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_target_stops_its_audit() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -22340,6 +22425,7 @@ async fn merge_and_stop_refresh_the_board() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn lowering_slots_trims_idle_pools_above_the_new_count() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -22754,6 +22840,7 @@ fn sample_remote_checkout(ssh: Option<&str>) -> super::record::RemoteCheckout {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_dispatch_answers_claude_session_block() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -22859,6 +22946,7 @@ async fn remote_agent_dispatch_answers_claude_session_block() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn unlinked_agent_dispatch_keeps_claude_agent_block() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -22905,6 +22993,7 @@ async fn unlinked_agent_dispatch_keeps_claude_agent_block() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_worker_is_not_the_waiting_local_worker() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -22951,6 +23040,7 @@ async fn remote_agent_worker_is_not_the_waiting_local_worker() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_workers_use_host_slots_not_local() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -23140,6 +23230,7 @@ async fn unblock_node_checkout(blocked: &(std::path::PathBuf, std::path::PathBuf
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn dispatch_agent_fallback_respects_the_waiting_worker() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -23204,6 +23295,7 @@ async fn dispatch_agent_fallback_respects_the_waiting_worker() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn agent_retry_after_busy_slots_stays_an_agent() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -23251,6 +23343,7 @@ async fn agent_retry_after_busy_slots_stays_an_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn agent_retry_with_auto_tier_stays_an_agent() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -23292,6 +23385,7 @@ async fn agent_retry_with_auto_tier_stays_an_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn agent_retry_on_node_respects_the_cap() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -23368,6 +23462,7 @@ fn remote_agent_record(root: &std::path::Path, id: &str, node_id: &str) -> Worke
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_worker_survives_link_loss_past_budget() {
     let rig = Rig::start().await;
     let team = rig.team().await;
@@ -23482,6 +23577,7 @@ async fn remote_agent_worker_survives_link_loss_past_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn revoking_a_host_fails_its_remote_agent_workers() {
     let rig = Rig::start().await;
     let team = rig.team().await;
@@ -23537,6 +23633,7 @@ async fn revoking_a_host_fails_its_remote_agent_workers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn pinned_agent_prepare_failure_retry_stays_an_agent() {
     let rig = Rig::start().await;
     let (team, plan_id, _plans) = remote_agent_team(&rig).await;
@@ -23726,6 +23823,7 @@ fn age_remote_session(path: &std::path::Path, by: std::time::Duration) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_session_is_discovered_and_registered() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -23773,6 +23871,7 @@ async fn remote_agent_session_is_discovered_and_registered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_turn_end_finishes_with_last_text() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -23804,6 +23903,7 @@ async fn remote_agent_turn_end_finishes_with_last_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_stall_notice_after_silence() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -23840,6 +23940,7 @@ async fn remote_agent_stall_notice_after_silence() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_continue_block_names_session() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -23896,6 +23997,7 @@ async fn remote_agent_continue_block_names_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_team_agent_started_records_session_handle() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -23967,6 +24069,7 @@ async fn remote_agent_team_agent_started_records_session_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_continue_does_not_finish_on_the_old_turn_end() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24014,6 +24117,7 @@ async fn remote_agent_continue_does_not_finish_on_the_old_turn_end() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_hand_back_checks_node_dirty() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24057,6 +24161,7 @@ async fn remote_agent_hand_back_checks_node_dirty() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_agent_resume_local_gives_claude_agent_block() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24153,6 +24258,7 @@ async fn stage_worker_on_node(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn remote_handoff_without_ssh_link_is_refused() {
     let rig = Rig::start().await;
     let (team, _plan_id, _plans) = remote_agent_team(&rig).await;
@@ -24215,6 +24321,7 @@ async fn remote_handoff_without_ssh_link_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn agent_refusal_retry_hint_covers_both_refusals() {
     let rig = Rig::start().await;
     let team = rig.team().await;
@@ -24250,6 +24357,7 @@ async fn agent_refusal_retry_hint_covers_both_refusals() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn handoff_after_unlink_is_refused() {
     let rig = Rig::start().await;
     let (team, _plan_id, _plans) = remote_agent_team(&rig).await;
@@ -24296,6 +24404,7 @@ async fn handoff_after_unlink_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn reused_dispatch_after_unlink_gives_no_session_block() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24329,6 +24438,7 @@ async fn reused_dispatch_after_unlink_gives_no_session_block() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn relocate_local_refuses_while_another_local_agent_waits() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24360,6 +24470,7 @@ async fn relocate_local_refuses_while_another_local_agent_waits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn reused_dispatch_after_relink_names_the_live_connection() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24400,6 +24511,7 @@ async fn reused_dispatch_after_relink_names_the_live_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn reconcile_releases_a_merged_remote_workers_checkout() {
     let rig = Rig::start().await;
     let team = rig.team().await;
@@ -24450,6 +24562,7 @@ async fn reconcile_releases_a_merged_remote_workers_checkout() {
 /// dropped its reservation, must not take the fresh checkout for an orphan:
 /// the live worker keeps its branch, and a later bundle of it succeeds.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_live_remote_workers_branch_survives_reconcile_and_releases() {
     let rig = Rig::start().await;
     let team = rig.team().await;
@@ -24575,6 +24688,7 @@ fn without_pairing_noise(mut value: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn hosts_action_matches_the_team_hosts_tool_output() {
     let rig = Rig::start().await;
     let (team, _plan_id, _plans) = remote_agent_team(&rig).await;
@@ -24621,6 +24735,7 @@ async fn hosts_action_matches_the_team_hosts_tool_output() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn hosts_action_link_unlink_round_trip() {
     let rig = Rig::start().await;
     let (team, _plan_id, _plans) = remote_agent_team(&rig).await;
@@ -24658,6 +24773,7 @@ async fn hosts_action_link_unlink_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn hosts_action_unknown_action_errors() {
     let rig = Rig::start().await;
     let (team, _plan_id, _plans) = remote_agent_team(&rig).await;
@@ -24672,6 +24788,7 @@ async fn hosts_action_unknown_action_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn continue_after_relink_names_the_live_connection() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24727,6 +24844,7 @@ async fn continue_after_relink_names_the_live_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn continue_after_unlink_explains_the_missing_link() {
     let fixture = remote_session_rig().await;
     let team = &fixture.team;
@@ -24765,6 +24883,7 @@ async fn continue_after_unlink_explains_the_missing_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merged_remote_worker_has_no_offline_mark() {
     let rig = Rig::start().await;
     let team = rig.team().await;
@@ -24819,6 +24938,7 @@ async fn merged_remote_worker_has_no_offline_mark() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn team_status_hides_host_offline_for_finished_workers() {
     let root = tempfile::tempdir().expect("workspace");
     let state = tempfile::tempdir().expect("state");
@@ -25032,6 +25152,7 @@ async fn a_mnemo_led_audit_keeps_the_tier_model() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_claude_audit_checkout_fails_the_audit() {
     let fixture = agent_fixture(
         RoutingMode::Off,

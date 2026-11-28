@@ -3655,6 +3655,7 @@ async fn lead_merges_from_inside_its_own_turn() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_detaches_the_live_session_before_worktree_cleanup() {
     use crate::mnemo2::team::WorkerStatus;
 
@@ -3763,6 +3764,7 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
@@ -3836,6 +3838,7 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
@@ -4092,6 +4095,7 @@ async fn dispatch_rollback_removes_only_untouched_fresh_worktrees() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_requires_tip_checks_and_supports_local_revert() {
     use crate::mnemo2::team::{TeamRuntime, TeamRuntimeOptions, WorkerStatus};
 
@@ -5341,6 +5345,7 @@ async fn worker_message_parent_round_trips_to_the_lead_inbox() {
 /// UI, and every worker folded the lead's usage and errors into its own
 /// record.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn worker_events_stay_out_of_the_lead_stream_and_host_tools() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
@@ -5853,6 +5858,7 @@ async fn parallel_dispatch_needs_contracts_and_adds_an_integration_step() {
 /// lead is told; a revert reopens the step; the snapshot shows the workers
 /// per step and a project-relative report path.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn merge_ticks_and_closes_the_plan_then_a_revert_reopens_it() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
@@ -5937,6 +5943,7 @@ async fn merge_ticks_and_closes_the_plan_then_a_revert_reopens_it() {
 
 /// A step with two tasks ticks only after both are closed.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn a_step_with_two_tasks_ticks_only_after_both_close() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
@@ -7249,6 +7256,7 @@ fn branch_exists(root: &std::path::Path, branch: &str) -> bool {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes_its_branch() {
     use crate::mnemo2::team::WorkerStatus;
 
@@ -7297,6 +7305,7 @@ async fn deleting_a_worker_stops_it_and_releases_its_record_checkout_and_deletes
 }
 
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_unmerged_worker_work_requires_confirmation() {
     use crate::mnemo2::team::WorkerStatus;
 
@@ -7362,6 +7371,7 @@ async fn deleting_unmerged_worker_work_requires_confirmation() {
 /// The commit count stays honest — the commit really is missing from the
 /// lead branch — and a record on a different step is never superseded.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deletion_preview_names_the_worker_that_landed_the_step() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");
@@ -7474,6 +7484,7 @@ async fn deletion_preview_names_the_worker_that_landed_the_step() {
 /// therefore one branch and checkout (`wt/agent-00000003`). Deleting one
 /// such record must never destroy the other's work.
 #[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
 async fn deleting_a_worker_keeps_a_branch_another_record_still_uses() {
     let root = tempfile::tempdir().expect("workspace");
     let config = tempfile::tempdir().expect("config");

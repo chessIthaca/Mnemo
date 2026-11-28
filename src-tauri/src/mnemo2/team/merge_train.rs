@@ -28,7 +28,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
 use tokio::sync::oneshot;
@@ -108,6 +108,9 @@ pub(super) struct Seat {
 /// A seat in the line, with the sender whose drop tells its run that a train
 /// took it (or that it left the line).
 struct Waiting {
+    /// This seat's own token: a worker re-seated later gets a new one, so an
+    /// old handle never takes the new seat.
+    token: u64,
     seat: Seat,
     _leave: oneshot::Sender<()>,
 }
@@ -116,6 +119,8 @@ struct Waiting {
 #[derive(Clone, Default)]
 pub(super) struct TrainSeats {
     seats: Arc<StdMutex<Vec<Waiting>>>,
+    /// The next seat token.
+    next: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for TrainSeats {
@@ -134,32 +139,41 @@ impl TrainSeats {
     /// taken, so the seats keep the line's order.
     pub(super) fn sit(&self, seat: Seat) -> SeatHandle {
         let (leave, left) = oneshot::channel();
+        let token = self.next.fetch_add(1, Ordering::SeqCst);
         let handle = SeatHandle {
             seats: self.clone(),
-            worker_id: seat.worker_id.clone(),
+            token,
             tip: seat.tip.clone(),
             commands: seat.commands.clone(),
             left,
         };
         self.lock().push(Waiting {
+            token,
             seat,
             _leave: leave,
         });
         handle
     }
 
-    /// Take `worker_id`'s seat out of the line; its run sees it left.
-    fn take(&self, worker_id: &str) -> Option<Seat> {
+    /// Take the seat with `token` out of the line; its run sees it left.
+    fn take(&self, token: u64) -> Option<Seat> {
         let mut seats = self.lock();
-        let index = seats.iter().position(|w| w.seat.worker_id == worker_id)?;
+        let index = seats.iter().position(|w| w.token == token)?;
         Some(seats.remove(index).seat)
     }
 
-    /// The waiting seats (worker id, tip, commands), in line order.
-    fn waiting(&self) -> Vec<(String, String, Vec<String>)> {
+    /// The waiting seats (token, worker id, tip, commands), in line order.
+    fn waiting(&self) -> Vec<(u64, String, String, Vec<String>)> {
         self.lock()
             .iter()
-            .map(|w| (w.seat.worker_id.clone(), w.seat.tip.clone(), w.seat.commands.clone()))
+            .map(|w| {
+                (
+                    w.token,
+                    w.seat.worker_id.clone(),
+                    w.seat.tip.clone(),
+                    w.seat.commands.clone(),
+                )
+            })
             .collect()
     }
 
@@ -170,7 +184,7 @@ impl TrainSeats {
     /// The seated worker ids, in line order. Tests only.
     #[cfg(test)]
     pub(super) fn waiting_for_test(&self) -> Vec<String> {
-        self.waiting().into_iter().map(|(id, _, _)| id).collect()
+        self.waiting().into_iter().map(|(_, id, _, _)| id).collect()
     }
 }
 
@@ -178,7 +192,7 @@ impl TrainSeats {
 /// was cancelled) gives the seat up, and with it the worker's claim.
 pub(super) struct SeatHandle {
     seats: TrainSeats,
-    worker_id: String,
+    token: u64,
     tip: String,
     commands: Vec<String>,
     left: oneshot::Receiver<()>,
@@ -187,13 +201,13 @@ pub(super) struct SeatHandle {
 impl SeatHandle {
     /// Take the seat back to run it: `None` when a train took it meanwhile.
     fn take_back(&self) -> Option<Seat> {
-        self.seats.take(&self.worker_id)
+        self.seats.take(self.token)
     }
 }
 
 impl Drop for SeatHandle {
     fn drop(&mut self) {
-        drop(self.seats.take(&self.worker_id));
+        drop(self.seats.take(self.token));
     }
 }
 
@@ -231,20 +245,74 @@ async fn train_git_ok(checkout: &Path, args: &[&str]) -> Result<(), String> {
 /// Put the train checkout on `lead_tip`: create it detached when it is missing,
 /// otherwise force it there and clean everything but `target/`, which stays
 /// warm between trains.
+///
+/// A checkout that cannot be prepared (its registration broke, or its folder
+/// is no longer a worktree) is repaired once: stale registrations are pruned,
+/// the folder is re-created with `worktree add --detach`, and its `target/` is
+/// moved aside and back so the build cache survives.
 async fn prepare_checkout(workspace_root: &Path, lead_tip: &str) -> Result<PathBuf, String> {
     let checkout = train_checkout(workspace_root);
-    if checkout.join(".git").exists() {
-        train_git_ok(&checkout, &["checkout", "--detach", "--force", lead_tip]).await?;
-        train_git_ok(&checkout, &["clean", "-fdx", "-e", "target/"]).await?;
-    } else {
-        let path = checkout.to_string_lossy().into_owned();
-        train_git_ok(
-            workspace_root,
-            &["worktree", "add", "--detach", &path, lead_tip],
-        )
-        .await?;
+    match reuse_checkout(workspace_root, &checkout, lead_tip).await {
+        Ok(()) => Ok(checkout),
+        Err(error) => {
+            eprintln!("team: repairing the merge train checkout: {error}");
+            repair_checkout(workspace_root, &checkout, lead_tip)
+                .await
+                .map_err(|repair| format!("{error}; the repair failed too: {repair}"))?;
+            Ok(checkout)
+        }
     }
-    Ok(checkout)
+}
+
+/// Create the train checkout, or put the existing one on `lead_tip`.
+async fn reuse_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str) -> Result<(), String> {
+    if checkout.join(".git").exists() {
+        train_git_ok(checkout, &["checkout", "--detach", "--force", lead_tip]).await?;
+        train_git_ok(checkout, &["clean", "-fdx", "-e", "target/"]).await
+    } else {
+        add_checkout(workspace_root, checkout, lead_tip).await
+    }
+}
+
+/// `git worktree add --detach <checkout> <lead tip>` from the workspace.
+async fn add_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str) -> Result<(), String> {
+    let path = checkout.to_string_lossy().into_owned();
+    train_git_ok(
+        workspace_root,
+        &["worktree", "add", "--detach", &path, lead_tip],
+    )
+    .await
+}
+
+/// Where the train checkout's `target/` waits while the checkout is re-created.
+fn parked_target(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".worktrees").join(format!("{TRAIN_DIR}-target"))
+}
+
+/// Re-create the train checkout once, keeping its `target/`.
+async fn repair_checkout(workspace_root: &Path, checkout: &Path, lead_tip: &str) -> Result<(), String> {
+    let parked = parked_target(workspace_root);
+    let target = checkout.join("target");
+    if target.is_dir() {
+        if parked.exists() {
+            std::fs::remove_dir_all(&parked)
+                .map_err(|error| format!("cannot clear {}: {error}", parked.display()))?;
+        }
+        std::fs::rename(&target, &parked)
+            .map_err(|error| format!("cannot move {} aside: {error}", target.display()))?;
+    }
+    if checkout.exists() {
+        std::fs::remove_dir_all(checkout)
+            .map_err(|error| format!("cannot remove {}: {error}", checkout.display()))?;
+    }
+    // With the folder gone, its registration is stale and the prune drops it.
+    train_git_ok(workspace_root, &["worktree", "prune"]).await?;
+    add_checkout(workspace_root, checkout, lead_tip).await?;
+    if parked.is_dir() && !target.exists() {
+        std::fs::rename(&parked, &target)
+            .map_err(|error| format!("cannot move {} back: {error}", target.display()))?;
+    }
+    Ok(())
 }
 
 /// Merge `tip` into the train checkout. A merge that fails is aborted; the
@@ -326,10 +394,8 @@ impl CheckCtx {
 
     /// Lead a train from `head` and the seats waiting behind it, under `head`'s
     /// machine turn, then run alone whoever must, in queue order.
-    async fn run_train(&self, head: Seat, mut ticket: MachineTicket) {
-        // The wait belongs to no single notice of a train.
-        ticket.forget_wait();
-        let ticket = Some(ticket);
+    async fn run_train(&self, head: Seat, ticket: MachineTicket) {
+        let mut ticket = Some(ticket);
         let mut queue = vec![head];
         // Each seat taken hands its claim to this train: a panic or a cancel
         // must still tell the lead about each of them.
@@ -337,14 +403,14 @@ impl CheckCtx {
             signals: self.signals.clone(),
             pending: Vec::new(),
         };
-        for (worker_id, tip, commands) in self.check_runs.train.waiting() {
+        for (token, worker_id, tip, commands) in self.check_runs.train.waiting() {
             // The train's results are recorded on every member, so a member
             // must have queued with exactly the head's command list; a worker
             // with another list keeps its seat and runs alone.
             if commands != queue[0].commands || self.skips_everything(&tip, &commands).await {
                 continue;
             }
-            if let Some(seat) = self.check_runs.train.take(&worker_id) {
+            if let Some(seat) = self.check_runs.train.take(token) {
                 watch.pending.push(worker_id);
                 queue.push(seat);
             }
@@ -422,6 +488,10 @@ impl CheckCtx {
         // Every command, strictly: no [paths] skips, no flake rerun, and never
         // the lead checkout's forgiving rule.
         let commands = seats[0].0.commands.clone();
+        // The wait belongs to no single notice of a train.
+        if let Some(ticket) = ticket.as_mut() {
+            ticket.forget_wait();
+        }
         let outcome = run_all(&checkout, &commands, &self.config_dir, false).await;
         match outcome {
             Ok(report) if report.all_passed() => {
@@ -481,6 +551,11 @@ impl CheckCtx {
             let worker_id = seat.worker_id.clone();
             self.run_worker_turn(seat, &mut ticket, index + 1 == last).await;
             watch.done(&worker_id);
+            // The wait note went out with the first run; the others under the
+            // same turn did not wait.
+            if let Some(ticket) = ticket.as_mut() {
+                ticket.forget_wait();
+            }
         }
     }
 

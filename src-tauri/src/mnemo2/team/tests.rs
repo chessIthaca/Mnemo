@@ -18865,6 +18865,119 @@ mod merge_train {
         }
         team.shutdown().await;
     }
+
+    /// A check command that sleeps `seconds` and writes nothing. A check
+    /// command may not chain, so the sleep lives in a script in `dir`.
+    fn sleepy_check(dir: &std::path::Path, seconds: u32) -> String {
+        if cfg!(windows) {
+            let script = dir.join("sleep.ps1");
+            std::fs::write(&script, format!("Start-Sleep -Seconds {seconds}\n"))
+                .expect("sleep.ps1");
+            format!(
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+                script.display()
+            )
+        } else {
+            let script = dir.join("sleep.sh");
+            std::fs::write(&script, format!("sleep {seconds}\n")).expect("sleep.sh");
+            format!("sh \"{}\"", script.display())
+        }
+    }
+
+    /// A train member whose notice went out is free again: re-reviewed at a new
+    /// tip while the train's turn still runs a worker alone, its new run keeps
+    /// its seat (the head's old handle never takes it), runs and notifies.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_reseated_during_a_train_still_runs_and_notifies() {
+        let marks = tempfile::tempdir().expect("marks dir");
+        let command = sleepy_check(marks.path(), 3);
+        let (_root, _state, config, team, first) =
+            check_run_fixture("train13", &[command.as_str()]).await;
+        let first = team.worker(&first).await.expect("worker");
+        let second = add_checked_worker(&team, "train14").await;
+        let third = add_checked_worker(&team, "train15").await;
+        commit_in(&second, "conflict.txt", "second\n").await;
+        commit_in(&third, "conflict.txt", "third\n").await;
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        for worker in [&first, &second, &third] {
+            review_clean(&team, &worker.id).await;
+        }
+        drop(lock);
+        gather_notices(&mut notices, &[(&first.id, "on merge train")]).await;
+        // The head's train notice freed it; the third worker now runs alone
+        // under the same turn while the head is reviewed again.
+        let new_tip = commit_in(&first, "again.txt", "again\n").await;
+        let answer = review_clean(&team, &first.id).await;
+        assert!(answer.contains("Mnemo is running the missing checks"), "{answer}");
+        let again = format!("Mnemo ran the checks for {} at {}", first.id, &new_tip[..8]);
+        let alone = format!("Mnemo ran the checks for {} at", third.id);
+        let texts = gather_notices(&mut notices, &[(&third.id, &alone), (&first.id, &again)]).await;
+        let notice = &texts[find_notice_in(&texts, &first.id, &again).expect("again")];
+        assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+        let current = team.worker(&first.id).await.expect("worker");
+        assert!(
+            current
+                .checks
+                .iter()
+                .any(|check| check.tip == new_tip && check.status == "passed"),
+            "{:?}",
+            current.checks
+        );
+        team.shutdown().await;
+    }
+
+    /// A train checkout whose registration broke is re-created once, keeping
+    /// its target/ folder, and the next train still forms.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_train_checkout_is_repaired_and_the_next_train_forms() {
+        let (root, _state, config, team, first) =
+            check_run_fixture("train16", &["git --version"]).await;
+        let first = team.worker(&first).await.expect("worker");
+        let second = add_checked_worker(&team, "train17").await;
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        for worker in [&first, &second] {
+            review_clean(&team, &worker.id).await;
+        }
+        drop(lock);
+        gather_notices(
+            &mut notices,
+            &[(&first.id, "on merge train"), (&second.id, "on merge train")],
+        )
+        .await;
+        let checkout = crate::mnemo2::team::merge_train::train_checkout(root.path());
+        std::fs::create_dir_all(checkout.join("target")).expect("target dir");
+        std::fs::write(checkout.join("target/warm.txt"), "warm\n").expect("warm cache");
+        // The checkout's link to the repository breaks.
+        std::fs::write(checkout.join(".git"), "gitdir: nowhere\n").expect("break .git");
+        let third = add_checked_worker(&team, "train18").await;
+        let fourth = add_checked_worker(&team, "train19").await;
+        let lock = hold_check_run_lock(config.path());
+        for worker in [&third, &fourth] {
+            review_clean(&team, &worker.id).await;
+        }
+        drop(lock);
+        let texts = gather_notices(
+            &mut notices,
+            &[(&third.id, "on merge train"), (&fourth.id, "on merge train")],
+        )
+        .await;
+        let notice = &texts[find_notice_in(&texts, &third.id, "on merge train").expect("train")];
+        assert!(notice.contains(&format!("with {}", fourth.id)), "{notice}");
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("target/warm.txt")).expect("the cache stayed"),
+            "warm\n"
+        );
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&checkout)
+            .output()
+            .expect("git rev-parse");
+        assert!(head.status.success(), "{}", String::from_utf8_lossy(&head.stderr));
+        assert!(!root.path().join(".worktrees/check-train-target").exists());
+        team.shutdown().await;
+    }
 }
 
 // --- Claude Code agent workers are observable (plan ca7f2177, step 1) -------

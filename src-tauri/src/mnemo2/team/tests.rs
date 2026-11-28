@@ -18886,6 +18886,55 @@ mod merge_train {
         team.shutdown().await;
     }
 
+    /// Two reviewed workers re-queued with team_run_checks behind a held
+    /// machine are checked together, as their missing-check runs would be.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn explicit_runs_for_two_reviewed_workers_form_one_train() {
+        let (_root, _state, config, team, first) =
+            check_run_fixture("trainX01", &["git --version"]).await;
+        let first = team.worker(&first).await.expect("worker");
+        let second = add_checked_worker(&team, "trainX02").await;
+        // Reviewed at their tips without a team_review, so no missing-check
+        // run starts on its own: only the explicit runs below queue.
+        for worker in [&first, &second] {
+            let tip = phase3::tip(&worker.worktree).await.expect("tip");
+            team.update_worker(&worker.id, |current| {
+                current.review = Some(ReviewRecord {
+                    summary: "reviewed".into(),
+                    tip,
+                    reviewed_at_ms: 1,
+                    evidence: Some(evidence()),
+                    lane: None,
+                });
+            })
+            .await;
+        }
+        let lock = hold_check_run_lock(config.path());
+        let mut notices = team.subscribe_board();
+        for worker in [&first, &second] {
+            let answer = team
+                .handle_lead_host_tool("team_run_checks", json!({"worker_id": worker.id}))
+                .await;
+            assert!(answer.success, "{answer:?}");
+        }
+        assert_eq!(
+            team.check_runs.train.waiting_for_test(),
+            vec![first.id.clone(), second.id.clone()]
+        );
+        drop(lock);
+        let texts = gather_notices(
+            &mut notices,
+            &[(&first.id, "on merge train"), (&second.id, "on merge train")],
+        )
+        .await;
+        for worker in [&first, &second] {
+            let notice = &texts[find_notice_in(&texts, &worker.id, "on merge train").expect("notice")];
+            assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+        }
+        team.shutdown().await;
+    }
+
     /// A train that fails records nothing on its members, names the train sha and
     /// the failed command, and every member then runs alone, in queue order.
     ///

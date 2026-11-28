@@ -18891,14 +18891,14 @@ mod merge_train {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn explicit_runs_for_two_reviewed_workers_form_one_train() {
-        let (_root, _state, config, team, first) =
-            check_run_fixture("trainX01", &["git --version"]).await;
+        let (_root, _state, config, team, first, _git) =
+            check_run_fixture_on(TestGit::Real, "trainX01", &["git --version"]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "trainX02").await;
         // Reviewed at their tips without a team_review, so no missing-check
         // run starts on its own: only the explicit runs below queue.
         for worker in [&first, &second] {
-            let tip = phase3::tip(&worker.worktree).await.expect("tip");
+            let tip = phase3::tip(&CliGit, &worker.worktree).await.expect("tip");
             team.update_worker(&worker.id, |current| {
                 current.review = Some(ReviewRecord {
                     summary: "reviewed".into(),

@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use mnemo::project::git_seam::Git;
+
 use super::record::WorkerRecord;
 use crate::mnemo2::phase3;
 
@@ -85,8 +87,22 @@ pub(super) fn started_outside_pool_note(worker: &WorkerRecord) -> String {
     )
 }
 
-async fn git_ok(dir: &Path, args: &[&str]) -> Result<bool, String> {
-    Ok(phase3::git(dir, args).await?.status.success())
+async fn git_ok(git: &dyn Git, dir: &Path, args: &[&str]) -> Result<bool, String> {
+    Ok(run(git, dir, args).await?.status.success())
+}
+
+/// `git <args>` in `dir` through the seam's passthrough.
+async fn run(git: &dyn Git, dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    git.run(dir, args).await.map_err(|error| error.to_string())
+}
+
+/// The trimmed stdout of a successful `git <args>` in `dir`.
+async fn value(git: &dyn Git, dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = run(git, dir, args).await?;
+    if !output.status.success() {
+        return Err(phase3::git_error(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// What folding an agent's stray worktree did, for the lead.
@@ -110,7 +126,7 @@ impl Folded {
 /// onto the worker's branch in its pool, when the agent ran outside the pool
 /// (see the module docs). `None` when it ran in the pool, or its folder is
 /// gone. Called under the merge lock, before the run is closed.
-pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded> {
+pub(super) async fn fold_stray_worktree(git: &dyn Git, worker: &WorkerRecord) -> Option<Folded> {
     let stray = stray_worktree(worker)?;
     if !stray.exists() {
         return None;
@@ -134,7 +150,8 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
         return left("Mnemo touches only Claude Code's own .claude/worktrees folders, so it left that folder alone.".to_string());
     }
     let common = |dir: PathBuf| async move {
-        phase3::git_value(
+        value(
+            git,
             &dir,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
@@ -155,7 +172,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
             return left(format!("Mnemo could not read its repository: {error}."));
         }
     }
-    match phase3::git_value(&stray, &["status", "--porcelain"]).await {
+    match value(git, &stray, &["status", "--porcelain"]).await {
         Ok(status) if status.is_empty() => {}
         Ok(_) => {
             return left(
@@ -164,7 +181,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
         }
         Err(error) => return left(format!("Mnemo could not read its status: {error}.")),
     }
-    let (stray_tip, pool_tip) = match (phase3::tip(&stray).await, phase3::tip(pool).await) {
+    let (stray_tip, pool_tip) = match (phase3::tip(git, &stray).await, phase3::tip(git, pool).await) {
         (Ok(stray_tip), Ok(pool_tip)) => (stray_tip, pool_tip),
         (Err(error), _) | (_, Err(error)) => {
             return left(format!("Mnemo could not read the commits: {error}."));
@@ -172,6 +189,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
     };
     let short = |sha: &str| sha.chars().take(12).collect::<String>();
     let moved = if git_ok(
+        git,
         pool,
         &["merge-base", "--is-ancestor", &stray_tip, &pool_tip],
     )
@@ -181,6 +199,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
         // Already on the worker's branch (or no commits of its own).
         false
     } else if git_ok(
+        git,
         pool,
         &["merge-base", "--is-ancestor", &pool_tip, &stray_tip],
     )
@@ -188,7 +207,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
     .unwrap_or(false)
     {
         let args = ["merge", "--ff-only", "-q", stray_tip.as_str()];
-        match phase3::git(pool, &args).await {
+        match run(git, pool, &args).await {
             Ok(output) if output.status.success() => true,
             Ok(output) => {
                 return left(format!(
@@ -208,7 +227,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
             short(&pool_tip)
         ));
     };
-    let branch = phase3::git_value(&stray, &["branch", "--show-current"])
+    let branch = value(git, &stray, &["branch", "--show-current"])
         .await
         .unwrap_or_default();
     let stray_text = stray.to_string_lossy().into_owned();
@@ -222,7 +241,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
     } else {
         format!("{head}: its commits were already on {}", worker.branch)
     };
-    let removed = phase3::git(pool, &["worktree", "remove", &stray_text]).await;
+    let removed = run(git, pool, &["worktree", "remove", &stray_text]).await;
     if !matches!(&removed, Ok(output) if output.status.success()) {
         let why = match removed {
             Ok(output) => phase3::git_error(&["worktree", "remove", &stray_text], &output),
@@ -233,7 +252,7 @@ pub(super) async fn fold_stray_worktree(worker: &WorkerRecord) -> Option<Folded>
         )));
     }
     if branch.starts_with("worktree-") {
-        let _ = phase3::git(pool, &["branch", "-D", &branch]).await;
+        let _ = run(git, pool, &["branch", "-D", &branch]).await;
         Some(Folded::Folded(format!(
             "{what}, and removed that worktree and its branch {branch}."
         )))

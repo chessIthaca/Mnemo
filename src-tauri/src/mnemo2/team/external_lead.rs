@@ -1144,7 +1144,7 @@ impl TeamRuntime {
         if record.kind == "audit" {
             return;
         }
-        let Some(folded) = super::fallback_worktree::fold_stray_worktree(record).await else {
+        let Some(folded) = super::fallback_worktree::fold_stray_worktree(&*self.git, record).await else {
             return;
         };
         let _ = self.signals.send(super::BoardSignal::Notice {

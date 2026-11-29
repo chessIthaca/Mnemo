@@ -37,7 +37,6 @@ use super::nudge::{
     nudge_ignored_row,
 };
 use super::pump::{pump_worker, snapshot_model};
-use super::spawn::load_check_commands;
 use super::record::{
     ChangeSource, InboxEntry, InboxKind, MessageSender, WorkerRecord, WorkerStatus, append_inbox,
     agent_continue_prompt, agent_resume_refusal, agent_worker_refusal, audit_finished, audit_finished_error,
@@ -1277,7 +1276,7 @@ impl TeamRuntime {
         // spawning there.
         let record = Box::pin(self.rehome_remote_checkout(worker_id, record)).await?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let check_commands = load_check_commands(&self.workspace_root);
+        let check_commands = super::check_run::worker_scope_commands(&self.workspace_root);
         let session = self
             .spawn_worker_session(WorkerSessionSpec {
                 model: record.model.clone(),

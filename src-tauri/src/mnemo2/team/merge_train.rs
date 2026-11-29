@@ -14,8 +14,10 @@
 //!    the lead branch tip;
 //! 2. each waiting worker's tip is merged into it, in queue order (a worker that
 //!    conflicts leaves the train and runs alone next);
-//! 3. every `.coding/checks.toml` command runs once there (no `[paths]` skips,
-//!    no flake rerun, the strict worker counting rule);
+//! 3. every worker-scope `.coding/checks.toml` command runs once there, except
+//!    those whose `[paths]` globs match none of the files the members' merges
+//!    changed (recorded as passed with the skip reason); no flake rerun, the
+//!    strict worker counting rule;
 //! 4. on a pass each command is recorded as passed on EACH member's own tip, so
 //!    `team_merge` accepts each of them as it does after a single run. On a
 //!    failure nothing is recorded and every member runs alone, in queue order.
@@ -37,14 +39,14 @@ use crate::mnemo2::phase3;
 
 use super::check_run::activity::{CheckRunKind, RunSubject};
 use super::check_run::{
-    cancelled_reason, run_all_observed, short, skip_reasons, worker_changes, CheckCtx, CheckRunGuard,
-    MachineTicket, RunReport,
+    cancelled_reason, commands_to_run, path_notes, run_all_observed, scope_notes, short, skip_reasons,
+    skipped_report, with_skipped, worker_changes, CheckCtx, CheckRunGuard, MachineTicket, RunReport,
 };
 use super::now_key;
 use super::pump::save_workers;
 use super::record::{WorkerCheck, WorkerStatus};
 use super::review::CheckRecorder;
-use super::spawn::load_check_paths;
+use super::spawn::{load_check_paths, load_check_scopes};
 
 /// The train checkout's folder under `.worktrees`. Never a `pool-<n>` name, so
 /// the pool bookkeeping never counts, reuses or trims it.
@@ -56,6 +58,30 @@ const TRAIN_EMAIL: &str = "train@mnemo.invalid";
 
 /// Why a worker whose merge into the train conflicts left it.
 pub(super) const CONFLICTS: &str = "conflicts with the train";
+
+/// The files the train's merges changed against the lead tip: the union of its
+/// members' changes, read as a diff from the merge base of `lead_tip` and
+/// `train_tip` (the lead tip itself, as the train descends from it). `None` on
+/// any git error: then nothing is skipped.
+pub(super) async fn train_changes(
+    git: &dyn Git,
+    checkout: &Path,
+    lead_tip: &str,
+    train_tip: &str,
+) -> Option<Vec<phase3::ChangedPath>> {
+    let base = git.merge_base(checkout, lead_tip, train_tip).await.ok()??;
+    phase3::changed_paths(git, checkout, &base, train_tip).await.ok()
+}
+
+/// The detail a member's check carries: the train's, led by the skip reason for
+/// a command the train did not run.
+pub(super) fn member_check_detail(skipped: bool, headline: &str, train_detail: &str) -> String {
+    if skipped {
+        format!("{headline}; {train_detail}")
+    } else {
+        train_detail.to_string()
+    }
+}
 
 /// The one reused train checkout: `<workspace>/.worktrees/check-train`.
 #[cfg(test)]
@@ -583,30 +609,45 @@ impl CheckCtx {
                 ),
             );
         }
-        // Every command, strictly: no [paths] skips, no flake rerun, and never
-        // the lead checkout's forgiving rule.
+        // Never the lead checkout's forgiving rule and no flake rerun; the
+        // worker-scope list, with the commands the members' union of changes
+        // cannot affect skipped like a worker run skips them.
         let commands = seats[0].0.commands.clone();
+        let paths = load_check_paths(&self.workspace_root);
+        let changes = train_changes(&*self.git, &checkout, &train.lead_tip, &train.train_tip).await;
+        let reasons = skip_reasons(&commands, &paths, changes.as_deref());
+        let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
+        let to_run = commands_to_run(&commands, &reasons);
         // The wait belongs to no single notice of a train.
         if let Some(ticket) = ticket.as_mut() {
             ticket.forget_wait();
         }
-        let run = self.check_runs.activity.begin(
-            RunSubject {
-                kind: CheckRunKind::Train,
-                worker_ids: train.member_ids().into_iter().map(str::to_string).collect(),
-                tip: None,
-                train_sha: Some(train.train_tip.clone()),
-                lead_tip: Some(train.lead_tip.clone()),
-            },
-            &commands,
-        );
+        let run = (!to_run.is_empty()).then(|| {
+            self.check_runs.activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Train,
+                    worker_ids: train.member_ids().into_iter().map(str::to_string).collect(),
+                    tip: None,
+                    train_sha: Some(train.train_tip.clone()),
+                    lead_tip: Some(train.lead_tip.clone()),
+                },
+                &to_run,
+            )
+        });
         // A member's stop cancels the train's commands (plan f8088ffd step
         // 25): the rest run alone, as after a failed train.
         let member_ids: Vec<String> = train.members.iter().map(|(id, _)| id.clone()).collect();
-        let outcome = tokio::select! {
-            biased;
-            () = self.check_runs.cancelled_any(&member_ids) => None,
-            outcome = run_all_observed(&checkout, &commands, &self.config_dir, Some(&run)) => Some(outcome),
+        let outcome = if to_run.is_empty() {
+            Some(Ok(skipped_report(&commands, &reasons, notes)))
+        } else {
+            tokio::select! {
+                biased;
+                () = self.check_runs.cancelled_any(&member_ids) => None,
+                outcome = run_all_observed(&checkout, &to_run, &self.config_dir, run.as_ref()) => {
+                    Some(outcome.map(|report| with_skipped(&commands, &reasons, report, notes)))
+                }
+            }
         };
         let Some(outcome) = outcome else {
             let stopped: Vec<String> = member_ids
@@ -614,11 +655,15 @@ impl CheckCtx {
                 .filter(|id| self.check_runs.is_cancelled(id))
                 .cloned()
                 .collect();
-            run.finish(Err(&cancelled_reason(&stopped)));
+            if let Some(run) = &run {
+                run.finish(Err(&cancelled_reason(&stopped)));
+            }
             self.train_stopped(&train, seats, ticket, &mut watch).await;
             return;
         };
-        run.finish(outcome.as_ref().map_err(String::as_str));
+        if let Some(run) = &run {
+            run.finish(outcome.as_ref().map_err(String::as_str));
+        }
         match outcome {
             Ok(report) if report.all_passed() => {
                 let mut alone = Vec::new();
@@ -822,7 +867,11 @@ impl CheckCtx {
                 let check = WorkerCheck {
                     name: outcome.command.clone(),
                     status: "passed".to_string(),
-                    detail: Some(train.detail(&worker_id)),
+                    detail: Some(member_check_detail(
+                        outcome.skipped,
+                        &outcome.headline,
+                        &train.detail(&worker_id),
+                    )),
                     tip: tip.clone(),
                 };
                 if let Err(error) = recorder.record_at_tip(&worker_id, check).await {

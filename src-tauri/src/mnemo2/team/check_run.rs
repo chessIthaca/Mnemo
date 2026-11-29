@@ -47,7 +47,8 @@ use super::record::{RemoteCheckout, WorkerCheck, WorkerRecord, WorkerStatus};
 use super::remote::{checks_hash, environmental_failure, RemoteWorkers};
 use super::review::CheckRecorder;
 use super::spawn::{
-    glob_matches, load_check_commands, load_check_paths, parse_check_commands, CheckPaths,
+    glob_matches, load_check_commands, load_check_paths, load_check_scopes, parse_check_commands,
+    CheckPaths, CheckScope, CheckScopes,
 };
 use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 
@@ -614,15 +615,16 @@ pub(super) struct CommandOutcome {
     /// Whether it exited 0.
     pub(super) passed: bool,
     /// The block's headline inside the parentheses: `exit 0, 1.2s`.
-    headline: String,
+    pub(super) headline: String,
     /// The failing lines `run_checks` extracted, one per line; empty on a pass.
     failing: String,
     /// The command exited 0 but the pump's counting rule rejected it (it
     /// changed the checkout's files), so it is recorded as failed.
     changed_files: bool,
-    /// The command was not run: the change is documentation-only. It is
+    /// The command was not run: the change is documentation-only or no changed
+    /// file matches its paths. It is
     /// recorded as passed, with [`SKIPPED_DOCS_ONLY`] as its detail.
-    skipped: bool,
+    pub(super) skipped: bool,
     /// The tests this `cargo test` command failed on that then passed on one
     /// rerun of just those tests ([`rerun_failed_tests`]); empty when none did.
     /// Such a command is recorded as passed, with [`flake_phrase`] as its
@@ -661,7 +663,7 @@ fn skipped_outcome(command: &str, reason: &str) -> CommandOutcome {
 }
 
 /// The report of a run that ran nothing: every command skipped for `reasons`.
-fn skipped_report(
+pub(super) fn skipped_report(
     commands: &[String],
     reasons: &[Option<&'static str>],
     notes: Vec<String>,
@@ -744,26 +746,69 @@ pub(super) struct BranchChecks {
     pub(super) note: Option<String>,
 }
 
-/// The commands a worker's `tip` is checked with: the lead's list plus every
-/// command present only in the tip's `.coding/checks.toml`, read through the
-/// git seam from `checkout` (the worker's checkout, or a remote worker's hub
-/// shadow). A branch can only add: a command it removed still runs, and
-/// `[paths]` always come from the lead. A malformed or unreadable branch file
-/// is ignored with a note; a tip without the file adds nothing.
+/// The worker-scope commands of the lead's `.coding/checks.toml`: what a
+/// worker session's own `run_checks` tool may run and record.
+pub(super) fn worker_scope_commands(workspace_root: &Path) -> Arc<Vec<String>> {
+    Arc::new(scoped(
+        &load_check_commands(workspace_root),
+        &load_check_scopes(workspace_root),
+        CheckAudience::Worker,
+    ))
+}
+
+/// Who a command list is for:[`scoped`] keeps the commands of its scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckAudience {
+    /// A worker run, merge train, missing-check run or merge gate.
+    Worker,
+    /// The lead check: worker and lead scope.
+    Lead,
+    /// The lead check with `on_request`: every command.
+    LeadOnRequest,
+}
+
+/// `commands` filtered to what `audience` runs, in their order. Worker keeps
+/// worker scope, Lead adds lead scope, LeadOnRequest keeps everything.
+pub(super) fn scoped(
+    commands: &[String],
+    scopes: &CheckScopes,
+    audience: CheckAudience,
+) -> Vec<String> {
+    commands
+        .iter()
+        .filter(|command| match scopes.scope_of(command) {
+            CheckScope::Worker => true,
+            CheckScope::Lead => audience != CheckAudience::Worker,
+            CheckScope::OnRequest => audience == CheckAudience::LeadOnRequest,
+        })
+        .cloned()
+        .collect()
+}
+
+/// The commands a worker's `tip` is checked with: the lead's worker-scope
+/// list plus every command present only in the tip's `.coding/checks.toml`,
+/// read through the git seam from `checkout` (the worker's checkout, or a
+/// remote worker's hub shadow). A branch can only add: a command it removed
+/// still runs, and `[paths]` and `[scope]` always come from the lead (a
+/// command the lead scopes to lead or on_request stays out even when the
+/// branch lists it; a command only the branch lists is a worker check). A
+/// malformed or unreadable branch file is ignored with a note; a tip without
+/// the file adds nothing.
 pub(super) async fn branch_checks(
     git: &dyn mnemo::project::git_seam::Git,
     lead_root: &Path,
     checkout: &Path,
     tip: &str,
 ) -> BranchChecks {
-    let mut commands = load_check_commands(lead_root).as_ref().clone();
+    let lead = load_check_commands(lead_root);
+    let mut commands = scoped(&lead, &load_check_scopes(lead_root), CheckAudience::Worker);
     let spec = format!("{tip}:.coding/checks.toml");
     let note = match git.run(checkout, &["show", &spec]).await {
         Ok(output) if output.status.success() => {
             match parse_check_commands(&String::from_utf8_lossy(&output.stdout)) {
                 Ok(branch) => {
                     for command in branch {
-                        if !commands.contains(&command) {
+                        if !lead.contains(&command) && !commands.contains(&command) {
                             commands.push(command);
                         }
                     }
@@ -802,7 +847,7 @@ pub(super) fn first_unpassed<'a>(
 }
 
 /// The notes a run's notice carries about its `[paths]` table.
-fn path_notes(paths: &CheckPaths) -> Vec<String> {
+pub(super) fn path_notes(paths: &CheckPaths) -> Vec<String> {
     paths
         .malformed
         .iter()
@@ -812,8 +857,35 @@ fn path_notes(paths: &CheckPaths) -> Vec<String> {
         .collect()
 }
 
+const ON_REQUEST_WITH_WORKER: &str = "on_request applies only to the lead check; omit worker_id.";
+
+/// The notes a lead check's notice carries about scope: a malformed `[scope]`
+/// table, and the on_request commands left out (one line).
+pub(super) fn scope_notes(scopes: &CheckScopes) -> Vec<String> {
+    scopes
+        .malformed
+        .iter()
+        .map(|reason| {
+            format!("The [scope] table of .coding/checks.toml is malformed ({reason}); it was ignored and every command ran as a worker check.")
+        })
+        .collect()
+}
+
+fn lead_scope_notes(all: &[String], run: &[String], scopes: &CheckScopes) -> Vec<String> {
+    let mut notes = scope_notes(scopes);
+    let left_out: Vec<&str> = all
+        .iter()
+        .filter(|command| !run.contains(command) && scopes.scope_of(command) == CheckScope::OnRequest)
+        .map(String::as_str)
+        .collect();
+    if !left_out.is_empty() {
+        notes.push(format!("Not run (on request only): {}", left_out.join(", ")));
+    }
+    notes
+}
+
 /// The commands that still run, given `reasons`.
-fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec<String> {
+pub(super) fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec<String> {
     commands
         .iter()
         .zip(reasons)
@@ -824,7 +896,7 @@ fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec
 
 /// The run's report with the skipped commands put back in their place, each
 /// recorded as passed with its reason.
-fn with_skipped(
+pub(super) fn with_skipped(
     commands: &[String],
     reasons: &[Option<&'static str>],
     mut report: RunReport,
@@ -1743,6 +1815,7 @@ impl CheckCtx {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
         notes.extend(
             branch_checks(&*self.git, &self.workspace_root, worktree, tip)
                 .await
@@ -1815,6 +1888,7 @@ impl CheckCtx {
         let host = remote.node_name.clone();
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
         notes.extend(self.remote_branch_note(worker_id, &tip).await);
         let changes = self.remote_changes(worker_id, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
@@ -1892,10 +1966,11 @@ impl CheckCtx {
                 Ok(report) => {
                     // The run measured the host, whatever the worker's tip does
                     // next: a shell or tool the host lacks disqualifies it; a red
-                    // test does not.
+                    // test does not. The hash is the lead's worker-scope list, the one
+                    // placement and team_hosts compare against, not the branch's.
                     self.remote.note_check(
                         &remote.node_id,
-                        &checks_hash(all_commands),
+                        &checks_hash(&worker_scope_commands(&self.workspace_root)),
                         report.outcomes.iter().any(|outcome| outcome.passed),
                         environmental_reason(&answer.result, &report),
                     );
@@ -2013,7 +2088,7 @@ impl CheckCtx {
         &self,
         tip: String,
         branch: String,
-        commands: Vec<String>,
+        (commands, scope_notes): (Vec<String>, Vec<String>),
         guard: CheckRunGuard,
         mut ticket: MachineTicket,
     ) {
@@ -2047,6 +2122,7 @@ impl CheckCtx {
                     short(&tip)
                 ),
                 Ok(mut report) => {
+                    report.notes.extend(scope_notes);
                     let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
                     if now != tip {
                         report.notes.push(format!(
@@ -2102,16 +2178,28 @@ impl TeamRuntime {
     /// A worker reviewed at its current tip with no open finding takes a seat
     /// a merge train may fill, like a missing-check run; any other worker
     /// runs alone, and a lead run never trains.
+    #[cfg(test)]
     pub(super) fn run_checks_tool<'a>(
         &'a self,
         worker_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        self.run_checks_with(worker_id, false)
+    }
+
+    /// [`TeamRuntime::run_checks_tool`] with the tool's `on_request` argument:
+    /// the lead check also runs the on_request commands (refused with a
+    /// worker).
+    pub(super) fn run_checks_with<'a>(
+        &'a self,
+        worker_id: Option<&'a str>,
+        on_request: bool,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let train = match worker_id {
                 Some(worker_id) => self.reviewed_at_tip(worker_id).await,
                 None => false,
             };
-            self.start_checks(worker_id, train)
+            self.start_checks(worker_id, train, on_request)
                 .await
                 .map(|(answer, _ahead)| answer)
         })
@@ -2146,12 +2234,21 @@ impl TeamRuntime {
         &'a self,
         worker_id: Option<&'a str>,
         train: bool,
+        on_request: bool,
     ) -> BoxFuture<'a, Result<(String, usize), String>> {
         Box::pin(async move {
             let Some(worker_id) = worker_id else {
-                // The lead branch is checked with the lead's own list.
-                let commands: Vec<String> =
-                    load_check_commands(&self.workspace_root).as_ref().clone();
+                // The lead branch is checked with the lead's own list: worker
+                // and lead scope, plus on_request ones when asked.
+                let all = load_check_commands(&self.workspace_root);
+                let scopes = load_check_scopes(&self.workspace_root);
+                let audience = if on_request {
+                    CheckAudience::LeadOnRequest
+                } else {
+                    CheckAudience::Lead
+                };
+                let commands = scoped(&all, &scopes, audience);
+                let notes = lead_scope_notes(&all, &commands, &scopes);
                 if commands.is_empty() {
                     return Err(NO_CHECKS.to_string());
                 }
@@ -2166,7 +2263,7 @@ impl TeamRuntime {
                 let signals = ctx.signals.clone();
                 let (ticket, ahead) = self.check_runs.enqueue(LEAD_KEY);
                 let run = tokio::spawn(async move {
-                    ctx.run_lead(tip, branch, commands, guard, ticket).await
+                    ctx.run_lead(tip, branch, (commands, notes), guard, ticket).await
                 });
                 supervise(
                     signals,
@@ -2182,6 +2279,9 @@ impl TeamRuntime {
                     ahead,
                 ));
             };
+            if on_request {
+                return Err(ON_REQUEST_WITH_WORKER.to_string());
+            }
             // The merge lock serializes this claim with every entry point that
             // takes the checkout (they check `proving_guard` after taking it).
             let _lock = self.merge_lock.lock().await;
@@ -2328,7 +2428,7 @@ impl TeamRuntime {
             let tip = reviewed.review.as_ref()?.tip.clone();
             let commands = self.check_list_at(&reviewed.worktree, &tip).await;
             first_unpassed(&commands, &reviewed.checks, &tip)?;
-            match self.start_checks(Some(&reviewed.id), true).await {
+            match self.start_checks(Some(&reviewed.id), true, false).await {
                 Ok((_, ahead)) => Some(format!(
                     "Mnemo is running the missing checks at {}{}; merge after its notice.",
                     short(&tip),
@@ -2348,6 +2448,85 @@ impl TeamRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scopes_of(text: &str) -> CheckScopes {
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+        std::fs::write(root.path().join(".coding/checks.toml"), text).expect("checks.toml");
+        load_check_scopes(root.path())
+    }
+
+    const SCOPED: &str = "commands = []\n[scope]\n\"b\" = \"lead\"\n\"c\" = \"on_request\"\n";
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// A plain lead check adds lead-scope commands and leaves on_request ones out.
+    #[test]
+    fn scoped_lead_adds_lead_commands_not_on_request() {
+        crate::mnemo2::test_budget::within_budget_sync("scoped_lead_adds_lead_commands_not_on_request", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["a", "b", "c", "d"]);
+            assert_eq!(scoped(&all, &scopes, CheckAudience::Lead), names(&["a", "b", "d"]));
+            assert_eq!(scoped(&all, &scopes, CheckAudience::Worker), names(&["a", "d"]));
+        });
+    }
+
+    /// The lead notice names the on_request commands it left out in one line,
+    /// and says so when the `[scope]` table is malformed; a run that kept
+    /// everything says nothing.
+    #[test]
+    fn lead_notes_name_left_out_commands_and_a_malformed_table() {
+        crate::mnemo2::test_budget::within_budget_sync("lead_notes_name_left_out_commands_and_a_malformed_table", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["a", "b", "c"]);
+            let run = scoped(&all, &scopes, CheckAudience::Lead);
+            assert_eq!(
+                lead_scope_notes(&all, &run, &scopes),
+                vec!["Not run (on request only): c".to_string()]
+            );
+            let everything = scoped(&all, &scopes, CheckAudience::LeadOnRequest);
+            assert!(lead_scope_notes(&all, &everything, &scopes).is_empty());
+            let bad = scopes_of("commands = []\n[scope]\n\"b\" = \"sometimes\"\n");
+            let notes = lead_scope_notes(&all, &all, &bad);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with("The [scope] table of .coding/checks.toml is malformed ("), "{notes:?}");
+            assert!(notes[0].ends_with("it was ignored and every command ran as a worker check."), "{notes:?}");
+            // Worker and train runs carry the same malformed note, nothing else.
+            assert_eq!(scope_notes(&bad), notes);
+            assert!(scope_notes(&scopes).is_empty());
+        });
+    }
+
+    /// A train member's detail for a skipped command leads with the reason.
+    #[test]
+    fn a_skipped_train_command_detail_leads_with_the_reason() {
+        crate::mnemo2::test_budget::within_budget_sync("a_skipped_train_command_detail_leads_with_the_reason", move || {
+            use super::super::merge_train::member_check_detail;
+            assert_eq!(
+                member_check_detail(true, "skipped: no changed file matches its paths", "passed on merge train abc with x"),
+                "skipped: no changed file matches its paths; passed on merge train abc with x"
+            );
+            assert_eq!(
+                member_check_detail(false, "exit 0, 1s", "passed on merge train abc with x"),
+                "passed on merge train abc with x"
+            );
+        });
+    }
+
+    /// `on_request` keeps every command, in order.
+    #[test]
+    fn scoped_lead_on_request_keeps_every_command() {
+        crate::mnemo2::test_budget::within_budget_sync("scoped_lead_on_request_keeps_every_command", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["c", "a", "b"]);
+            assert_eq!(scoped(&all, &scopes, CheckAudience::LeadOnRequest), all);
+            // A malformed table is ignored: everything is a worker check.
+            let bad = scopes_of("commands = []\n[scope]\n\"b\" = \"sometimes\"\n");
+            assert_eq!(scoped(&all, &bad, CheckAudience::Worker), all);
+        });
+    }
 
     fn entry(command: &str, checkout: &Path) -> Value {
         json!({
@@ -2702,7 +2881,7 @@ mod tests {
         .await
         .expect("the check run posts its notice");
 
-        let commands = load_check_commands(rig.root.path());
+        let commands = worker_scope_commands(rig.root.path());
         let hash = checks_hash(&commands);
         assert_eq!(
             team.remote.qualification(&rig.node_id, &hash),

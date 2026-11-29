@@ -5547,6 +5547,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Adds an automatic cleanup of finished workers and its setting; no existing specified requirement changes (deletion keeps using delete_workers, which never discards unmerged work without confirmation)."
+    },
+    {
+      "id": "5f0ef726",
+      "status": "open",
+      "created_at_ms": 1795956677428,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Fills a field that was left at 0 for agent workers; no specified requirement changes."
     }
   ]
 }

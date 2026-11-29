@@ -5232,6 +5232,154 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Test isolation and a check-run guard; no specified behaviour changes."
+    },
+    {
+      "id": "45986677",
+      "status": "open",
+      "created_at_ms": 1795946714938,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Mnemo runs the full checks for the lead",
+              "text": "The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks \"lead\" SHALL run only on the lead check; a command marked \"on_request\" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.",
+              "scenarios": [
+                {
+                  "name": "Clean review triggers the checks",
+                  "when": [
+                    "the lead records a review with no open findings",
+                    "the tip has no passing checks"
+                  ],
+                  "then": [
+                    "Mnemo runs the worker checks and sends a notice"
+                  ],
+                  "and": [
+                    "team_merge succeeds once they passed"
+                  ]
+                },
+                {
+                  "name": "Merge waits",
+                  "when": [
+                    "Mnemo is running or queuing a worker's checks",
+                    "the lead calls team_merge"
+                  ],
+                  "then": [
+                    "the merge is refused until the notice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Documentation-only change",
+                  "when": [
+                    "a worker's change touches only Markdown files"
+                  ],
+                  "then": [
+                    "every check is recorded as passed with a skipped detail"
+                  ],
+                  "and": [
+                    "no check command runs",
+                    "the notice says the checks were skipped as a documentation-only change"
+                  ]
+                },
+                {
+                  "name": "A test passes on rerun",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "those tests pass on one rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as passed with a detail naming the flaky tests"
+                  ],
+                  "and": [
+                    "a backlog item records each flaky test"
+                  ]
+                },
+                {
+                  "name": "A test fails again",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "one of them fails again on the rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as failed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "One check run at a time",
+                  "when": [
+                    "two local workers' checks start together"
+                  ],
+                  "then": [
+                    "the second runs its commands only after the first finished"
+                  ],
+                  "and": [
+                    "its start answer says it is queued behind one check run"
+                  ]
+                },
+                {
+                  "name": "Merge train passes",
+                  "when": [
+                    "two local reviewed workers wait for their checks when the run frees"
+                  ],
+                  "then": [
+                    "Mnemo checks them in one run on a train from the lead tip"
+                  ],
+                  "and": [
+                    "each worker's checks are recorded passed on its own tip naming the train",
+                    "team_merge succeeds for both"
+                  ]
+                },
+                {
+                  "name": "Lead-only and on-request commands",
+                  "when": [
+                    "checks.toml marks a command lead and another on_request"
+                  ],
+                  "then": [
+                    "a worker run and a merge train run neither",
+                    "the lead check runs the lead command and reports the on_request one as not run",
+                    "a lead check with on_request true runs both"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Train skips by paths",
+                  "when": [
+                    "a merge train's members changed only files no [paths] entry of a command matches"
+                  ],
+                  "then": [
+                    "that command is recorded passed as skipped on every member without running"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Lanes run together",
+                  "when": [
+                    "checks.toml puts clippy in lane clippy and cargo test in main"
+                  ],
+                  "then": [
+                    "both run at the same time",
+                    "clippy builds in <checkout>/target/lane-clippy"
+                  ],
+                  "and": [
+                    "the notice lists results in checks.toml order"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "spawn.rs is touched only for the checks.toml parsers (CheckPaths' neighbours); dispatch routing, the tier ladder and the worker brief are unchanged. The changed check-run behaviour is covered by the external-lead delta."
     }
   ]
 }

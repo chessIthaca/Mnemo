@@ -1057,33 +1057,42 @@ impl TeamRuntime {
     /// worker it refuses simply stays. Takes the merge lock through
     /// [`TeamRuntime::delete_workers`]: NEVER call it while holding the merge
     /// lock. Never fails its caller: a problem goes to stderr.
-    pub(super) async fn prune_finished_sessions(&self) {
-        let kept = self.persistence.finished_kept.load(Ordering::SeqCst);
-        let doomed = {
-            let records = self.records.lock().await;
-            finished_beyond(&records, kept)
-        };
-        if doomed.is_empty() {
-            return;
-        }
-        match self.delete_workers(&doomed, false).await {
-            Ok(outcome) => {
-                for result in outcome.results {
-                    match result.error {
-                        None => eprintln!(
-                            "team: deleted the finished session {} beyond the {kept} kept",
-                            result.name
-                        ),
-                        Some(error) => eprintln!(
-                            "team: kept the finished session {}: {error}",
-                            result.name
-                        ),
+    ///
+    /// A plain `fn` returning the boxed work, not an `async fn`: its callers
+    /// (merge, review, open) sit inside large futures, and holding the
+    /// deletion inline in them overflowed a debug test thread's stack.
+    pub(super) fn prune_finished_sessions(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let kept = self.persistence.finished_kept.load(Ordering::SeqCst);
+            let doomed = {
+                let records = self.records.lock().await;
+                finished_beyond(&records, kept)
+            };
+            if doomed.is_empty() {
+                return;
+            }
+            let results = match Box::pin(self.delete_workers(&doomed, false)).await {
+                Ok(outcome) => outcome.results,
+                Err(error) => {
+                    eprintln!("team: could not prune the finished sessions: {error}");
+                    return;
+                }
+            };
+            for result in results {
+                match result.error {
+                    None => eprintln!(
+                        "team: deleted the finished session {} beyond the {kept} kept",
+                        result.name
+                    ),
+                    Some(error) => {
+                        eprintln!("team: kept the finished session {}: {error}", result.name)
                     }
                 }
-                self.signal_board_changed();
             }
-            Err(error) => eprintln!("team: could not prune the finished sessions: {error}"),
-        }
+            self.signal_board_changed();
+        })
     }
 
     /// The decision for one worker's preview: `Ok` deletes it, an `Err`

@@ -1030,7 +1030,10 @@ impl TeamRuntime {
                 );
                 match (evidence, findings) {
                     (Ok(evidence), Ok(findings)) => {
-                        self.review(worker_id, summary.to_string(), findings, evidence)
+                        // Boxed: the review (with its finished-session
+                        // pruning) is large, and inlining it into this tool
+                        // dispatch overflowed a debug test thread's stack.
+                        Box::pin(self.review(worker_id, summary.to_string(), findings, evidence))
                             .await
                     }
                     (Ok(_), Err(err)) => Err(format!("invalid findings: {err}")),
@@ -1088,7 +1091,7 @@ impl TeamRuntime {
             }
             // The lead's own turn is parked on this call, so its busy flag
             // does not mean it is editing the branch.
-            "team_merge" => self.merge_as(worker_id, true).await,
+            "team_merge" => Box::pin(self.merge_as(worker_id, true)).await,
             "team_revert_merge" => self.revert_merge_as(worker_id, true).await,
             _ => Err(format!("unknown team host tool '{name}'")),
         };

@@ -1138,8 +1138,10 @@ impl TeamRuntime {
     /// of its worker's pool (bug 471525a2), fold its commits onto the
     /// worker's branch as a clean fast-forward and remove that worktree, or
     /// leave everything as it is; either way the lead gets a notice saying
-    /// which. The caller holds the merge lock. An audit never commits, so it
-    /// is skipped.
+    /// which. An agent that started in another folder, typically the lead
+    /// checkout (bug 428191c9), gets a notice only when it made no commits and
+    /// that folder is dirty. The caller holds the merge lock. An audit never
+    /// commits, so it is skipped.
     async fn fold_stray_agent_worktree(&self, record: &WorkerRecord) {
         if record.kind == "audit" {
             return;

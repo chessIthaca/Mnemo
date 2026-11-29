@@ -248,6 +248,8 @@ export interface Project {
   description: string;
   lastSession: string;
   workerSlots: number;
+  /** How many finished worker sessions the project keeps (0–100, default 5). */
+  finishedKept: number;
   available?: boolean;
   unfinishedWorkers?: number;
   reviewWorkers?: number;

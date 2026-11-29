@@ -426,3 +426,31 @@ export function setWorkerSlots(workerSlots: number): void {
     });
   }).catch(noteTeamError);
 }
+
+/**
+ * Change how many finished worker sessions the project keeps. The host prunes
+ * the oldest ones beyond the new cap before it returns the snapshot.
+ */
+export function setFinishedKept(finishedKept: number): void {
+  if (!Number.isInteger(finishedKept) || finishedKept < 0 || finishedKept > 100) {
+    app.update((state) => withToast(state, "Finished sessions kept must be a whole number from 0 to 100.", "error"));
+    return;
+  }
+  const transport = requireTeam();
+  if (!transport) return;
+  const projectId = get(app).projectId;
+  void transport.setFinishedKept(finishedKept).then((snapshot) => {
+    app.update((state) => {
+      if (state.projectId !== projectId) return state;
+      return {
+        ...state,
+        teamSlots: snapshot.slots,
+        teamActive: snapshot.active,
+        projectUsage: projectUsageFrom(snapshot.usage),
+        projects: state.projects.map((project) => project.id === state.projectId
+          ? { ...project, finishedKept: snapshot.finished_kept ?? finishedKept }
+          : project),
+      };
+    });
+  }).catch(noteTeamError);
+}

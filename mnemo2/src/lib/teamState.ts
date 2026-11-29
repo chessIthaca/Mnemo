@@ -325,6 +325,8 @@ export interface TeamDeleteOutcome {
 export interface TeamSnapshot {
   workers: TeamWorkerRecord[];
   slots: number;
+  /** How many finished worker sessions the project keeps; absent from hosts that predate it. */
+  finished_kept?: number;
   active: number;
   /** Durable usage for the whole project, including lead and deleted workers. */
   usage: ProjectUsageView;

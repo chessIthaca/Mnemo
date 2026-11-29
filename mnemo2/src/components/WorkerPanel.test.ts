@@ -138,6 +138,7 @@ function makeTeamTransport(records: TeamWorkerRecord[]): TeamTransport & { emit:
       active: 1,
       usage: emptyProjectUsageView(),
     })),
+    setFinishedKept: vi.fn(),
     deletePreview: vi.fn(async (ids: string[]) =>
       ids.map((id) => ({
         worker_id: id,

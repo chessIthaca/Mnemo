@@ -149,6 +149,7 @@ function makeTransport(initial: TeamWorkerRecord) {
     }),
     stopAll: vi.fn(async () => {}),
     setSlots: vi.fn(async () => ({ workers: [current], slots: 3, active: 1, usage: emptyProjectUsageView() })),
+    setFinishedKept: vi.fn(),
     deletePreview: vi.fn(async (ids: string[]) => ids.map((id) => ({
       worker_id: id,
       name: current.name,

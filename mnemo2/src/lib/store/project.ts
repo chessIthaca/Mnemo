@@ -42,6 +42,7 @@ function projectFromRecord(record: ProjectRecord): Project {
       ? new Date(record.last_session_ms).toLocaleString()
       : "No saved session",
     workerSlots: record.worker_slots ?? 3,
+    finishedKept: record.finished_kept ?? 5,
     available: record.available ?? true,
     unfinishedWorkers: record.unfinished_workers ?? 0,
     reviewWorkers: record.review_workers ?? record.unfinished_workers ?? 0,

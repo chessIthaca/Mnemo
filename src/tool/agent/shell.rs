@@ -1033,6 +1033,22 @@ pub(crate) async fn run_command(
     log: Option<JobLogTap>,
     slots: Option<&HeavySlots>,
 ) -> (RunOutcome, Duration) {
+    run_command_with_env(command, cwd, limits, sink, log, slots, &[]).await
+}
+
+/// [`run_command`] with `env` added to the command's environment (each pair
+/// overrides an inherited variable of that name). `run_checks`' lanes use it to
+/// give each non-main lane its own `CARGO_TARGET_DIR`; an empty `env` is
+/// exactly [`run_command`].
+pub(crate) async fn run_command_with_env(
+    command: &str,
+    cwd: &Path,
+    limits: RunLimits,
+    sink: Option<OutputSink>,
+    log: Option<JobLogTap>,
+    slots: Option<&HeavySlots>,
+    env: &[(&str, PathBuf)],
+) -> (RunOutcome, Duration) {
     // Take the machine slot before anything else: the clocks below start after
     // this returns, and the live view hears about the wait exactly once.
     let announce_sink = sink.clone();
@@ -1103,6 +1119,9 @@ pub(crate) async fn run_command(
     // the machine has one. Inert for a non-cargo command, and it never
     // overrides a wrapper the user chose.
     sccache::apply_env(&mut cmd);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
 
     let started = Instant::now();
     let mut child = match cmd.spawn() {
@@ -1771,6 +1790,17 @@ pub(crate) fn test_sleep(duration: Duration) -> String {
         format!("Start-Sleep -Milliseconds {}", duration.as_millis())
     } else {
         format!("sleep {:.1}", duration.as_secs_f64())
+    }
+}
+
+/// A shell command that prints the environment variable `name` (an empty
+/// line when it is unset).
+#[cfg(test)]
+pub(crate) fn test_print_env(name: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output \"[$env:{name}]\"")
+    } else {
+        format!("echo \"[${name}]\"")
     }
 }
 

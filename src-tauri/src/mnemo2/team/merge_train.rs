@@ -39,14 +39,15 @@ use crate::mnemo2::phase3;
 
 use super::check_run::activity::{CheckRunKind, RunSubject};
 use super::check_run::{
-    cancelled_reason, commands_to_run, path_notes, run_all_observed, scope_notes, short, skip_reasons,
+    cancelled_reason, command_lanes, commands_to_run, lane_notes, path_notes, run_all_observed,
+    scope_notes, short, skip_reasons,
     skipped_report, with_skipped, worker_changes, CheckCtx, CheckRunGuard, MachineTicket, RunReport,
 };
 use super::now_key;
 use super::pump::save_workers;
 use super::record::{WorkerCheck, WorkerStatus};
 use super::review::CheckRecorder;
-use super::spawn::{load_check_paths, load_check_scopes};
+use super::spawn::{load_check_lanes, load_check_paths, load_check_scopes};
 
 /// The train checkout's folder under `.worktrees`. Never a `pool-<n>` name, so
 /// the pool bookkeeping never counts, reuses or trims it.
@@ -618,7 +619,9 @@ impl CheckCtx {
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
         let mut notes = path_notes(&paths);
         notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
+        notes.extend(lane_notes(&load_check_lanes(&self.workspace_root)));
         let to_run = commands_to_run(&commands, &reasons);
+        let lanes = command_lanes(&self.workspace_root, &to_run);
         // The wait belongs to no single notice of a train.
         if let Some(ticket) = ticket.as_mut() {
             ticket.forget_wait();
@@ -644,7 +647,7 @@ impl CheckCtx {
             tokio::select! {
                 biased;
                 () = self.check_runs.cancelled_any(&member_ids) => None,
-                outcome = run_all_observed(&checkout, &to_run, &self.config_dir, run.as_ref()) => {
+                outcome = run_all_observed(&checkout, &to_run, &lanes, &self.config_dir, run.as_ref()) => {
                     Some(outcome.map(|report| with_skipped(&commands, &reasons, report, notes)))
                 }
             }

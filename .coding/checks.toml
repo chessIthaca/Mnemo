@@ -36,6 +36,21 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # `mnemo2::` leaves out the `mnemo` lib's own ignored tests.
 "cargo test --workspace --lib -- --ignored mnemo2::" = "on_request"
 
+[lanes]
+# command -> lane name (1-32 of a-z, 0-9, -). Commands in different lanes run at
+# the same time in a local check run; within a lane they run in the order of
+# `commands`. Unlisted commands run in lane "main" with the checkout's normal
+# target folder. Every other lane builds in its own CARGO_TARGET_DIR,
+# <checkout>/target/lane-<name>, so cargo's target lock never makes one lane
+# wait for another. That costs disk: the clippy lane keeps its own full set of
+# build artifacts in each checkout (the pool trim counts it with target/). The
+# npm commands build nothing with cargo; their lane only lets them run beside
+# cargo test. A remote worker's run on its node ignores this table.
+"cargo clippy --workspace --all-targets" = "clippy"
+"cargo clippy -p mnemo2-app --features slow-e2e --all-targets" = "clippy"
+"npm test --workspace mnemo2" = "node"
+"npm run check --workspace mnemo2" = "node"
+
 [regression]
 # Runs one test by name; {name} is the plan's regression_test.
 command = "cargo test --workspace -- {name} --include-ignored"

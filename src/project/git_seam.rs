@@ -238,7 +238,8 @@ pub trait Git: Send + Sync + 'static {
     /// whatever the exit code. For everything the fake does not model:
     /// bundles, fetch, `apply -R`, `revert`, unified diffs, `diff --stat`,
     /// `log --oneline`, `diff-tree`, `for-each-ref` with `ahead-behind`,
-    /// bare-repo commands. `FakeGit` answers only stubbed prefixes.
+    /// bare-repo commands. `FakeGit` answers stubbed prefixes, `show
+    /// <rev>:<path>` and `worktree list --porcelain -z`.
     async fn run(&self, root: &Path, args: &[&str]) -> GitResult<Output>;
 }
 

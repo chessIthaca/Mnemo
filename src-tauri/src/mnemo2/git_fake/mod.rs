@@ -1434,6 +1434,31 @@ impl FakeState {
         Ok(())
     }
 
+    /// `show <rev>:<path>`: the file's bytes at `rev`. A revision or path
+    /// that does not exist is git's exit 128 as a `Failed` error: an
+    /// `ExitStatus` cannot be built platform-neutrally, so the fake reports
+    /// the failure the way its typed calls do.
+    fn show_blob(&self, root: &Path, args: &[&str]) -> GitResult<Output> {
+        let (r, w) = self.locate(root)?;
+        let repo = &self.repos[r];
+        let (rev, path) = args[1].split_once(':').unwrap_or((args[1], ""));
+        let Some(sha) = repo.resolve(w, rev)? else {
+            return Err(failed(args, 128, format!("fatal: invalid object name '{rev}'.")));
+        };
+        match repo.commits[&sha].tree.get(path) {
+            Some(bytes) => Ok(Output {
+                status: ExitStatus::default(),
+                stdout: bytes.to_vec(),
+                stderr: Vec::new(),
+            }),
+            None => Err(failed(
+                args,
+                128,
+                format!("fatal: path '{path}' does not exist in '{rev}'"),
+            )),
+        }
+    }
+
     fn run(&self, args: &[&str]) -> GitResult<Output> {
         self.stubs
             .iter()
@@ -1841,6 +1866,9 @@ impl Git for FakeGit {
             // A stub wins; `worktree list --porcelain -z` is otherwise answered
             // from the fake's own registry (the deletion preview reads it raw).
             match state.run(args) {
+                Err(_) if args.len() == 2 && args[0] == "show" && args[1].contains(':') => {
+                    state.show_blob(root, args)
+                }
                 Err(_) if args == ["worktree", "list", "--porcelain", "-z"] => {
                     Ok(Output {
                         status: ExitStatus::default(),
@@ -2060,6 +2088,21 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"abc first\n");
         is_unsupported(git.run(&root, &["diff", "--stat"]).await, "run");
+    }
+
+    #[tokio::test]
+    async fn run_shows_a_file_at_a_revision() {
+        let (_dir, root, fake) = seeded();
+        let git: &dyn Git = &*fake;
+        let tip = fake.tip(&root);
+        let shown = git.run(&root, &["show", &format!("{tip}:README.md")]).await.unwrap();
+        assert!(shown.status.success());
+        assert_eq!(shown.stdout, b"seed
+");
+        let missing = git.run(&root, &["show", &format!("{tip}:nope.txt")]).await;
+        assert!(matches!(missing, Err(GitError::Failed { code: Some(128), .. })), "{missing:?}");
+        let unknown = git.run(&root, &["show", "refs/heads/nope:README.md"]).await;
+        assert!(matches!(unknown, Err(GitError::Failed { code: Some(128), .. })), "{unknown:?}");
     }
 
     #[tokio::test]

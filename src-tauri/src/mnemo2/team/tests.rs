@@ -18633,6 +18633,241 @@ fn hold_all_slots(config: &std::path::Path) -> Vec<mnemo::machine_slots::SlotGua
         .collect()
 }
 
+const LEAD_A: &str = "mnemo-lead-a --version";
+const LEAD_B: &str = "mnemo-lead-b --version";
+const BRANCH_C: &str = "mnemo-branch-c --version";
+
+/// A `.coding/checks.toml` text listing `commands`, then `extra` verbatim.
+fn checks_toml(commands: &[&str], extra: &str) -> String {
+    let list = commands
+        .iter()
+        .map(|command| format!("{command:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("commands = [{list}]\n{extra}")
+}
+
+/// Commit `checks` as the worker's own `.coding/checks.toml` (the team seed
+/// ignores `.coding/`, so the commit un-ignores it, as the real repository
+/// tracks it) plus `files`; returns the new tip.
+fn commit_branch_checks(
+    git: &TestGit,
+    worktree: &std::path::Path,
+    checks: &str,
+    files: &[(&str, &str)],
+) -> String {
+    let mut all = vec![(".gitignore", ".worktrees/\n"), (".coding/checks.toml", checks)];
+    all.extend_from_slice(files);
+    git.commit_files(worktree, "branch checks", &all)
+}
+
+/// A branch whose checks.toml adds a command is checked with it: after the
+/// lead's commands, in the lead's order. A review whose tip passed every lead
+/// command still starts a run for it (plan f8088ffd step 15).
+#[tokio::test]
+async fn a_branch_that_adds_a_check_runs_it() {
+    crate::mnemo2::test_budget::within_budget("a_branch_that_adds_a_check_runs_it", async move {
+        let (_root, _state, config, team, worker_id, git) =
+            check_run_fixture("branchAdd01", &[LEAD_A, LEAD_B]).await;
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let tip = commit_branch_checks(
+            &git,
+            &worker.worktree,
+            &checks_toml(&[LEAD_B, BRANCH_C, LEAD_A], ""),
+            &[],
+        );
+        assert_eq!(
+            team.check_list_at(&worker.worktree, &tip).await,
+            vec![LEAD_A.to_string(), LEAD_B.to_string(), BRANCH_C.to_string()],
+        );
+
+        // Every lead command passed on the reviewed tip: only the branch's
+        // command is missing, and the review starts the run for it. The held
+        // slots keep that run waiting, so no command is spawned.
+        let _slots = hold_all_slots(config.path());
+        team.update_worker(&worker_id, |current| {
+            current.status = WorkerStatus::InReview;
+            current.checks = [LEAD_A, LEAD_B]
+                .iter()
+                .map(|name| WorkerCheck {
+                    name: (*name).to_string(),
+                    status: "passed".into(),
+                    detail: None,
+                    tip: tip.clone(),
+                })
+                .collect();
+            current.review = Some(ReviewRecord {
+                summary: "reviewed".into(),
+                tip: tip.clone(),
+                reviewed_at_ms: 1,
+                evidence: Some(evidence()),
+                lane: None,
+            });
+        })
+        .await;
+        let reviewed = team.worker(&worker_id).await.expect("worker");
+        let line = team
+            .start_missing_checks(&reviewed)
+            .await
+            .expect("the branch's command is missing, so a run starts");
+        assert!(line.contains("Mnemo is running the missing checks"), "{line}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// End to end: a worker check run of a branch that adds a command runs and
+/// records it after the lead's command.
+// Real-git tier: the check run spawns its commands and hashes the tree with real git.
+#[tokio::test]
+#[ignore = "real-git tier: the check run spawns its commands"]
+async fn a_branch_that_adds_a_check_runs_it_for_real() {
+    let (_root, _state, _config, team, worker_id, git) =
+        check_run_fixture_on(TestGit::Real, "branchAdd02", &["git --version"]).await;
+    let worker = team.worker(&worker_id).await.expect("worker");
+    commit_branch_checks(&git, &worker.worktree, &checks_toml(&["git status"], ""), &[]);
+    let (notice, checks, tip) = run_worker_checks_for_test(&team, &worker_id).await;
+    let names: Vec<&str> = checks.iter().map(|check| check.name.as_str()).collect();
+    assert_eq!(names, vec!["git --version", "git status"], "{notice}");
+    assert!(checks.iter().all(|check| check.status == "passed" && check.tip == tip), "{checks:?}");
+    team.shutdown().await;
+}
+
+/// A branch whose checks.toml leaves out a lead command is still checked with
+/// it: a branch can only add. A malformed branch file is ignored with a note.
+#[tokio::test]
+async fn a_branch_cannot_drop_a_lead_check() {
+    crate::mnemo2::test_budget::within_budget("a_branch_cannot_drop_a_lead_check", async move {
+        let (_root, _state, _config, team, worker_id, git) =
+            check_run_fixture("branchDrop01", &[LEAD_A, LEAD_B]).await;
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let tip = commit_branch_checks(&git, &worker.worktree, &checks_toml(&[LEAD_B], ""), &[]);
+        assert_eq!(
+            team.check_list_at(&worker.worktree, &tip).await,
+            vec![LEAD_A.to_string(), LEAD_B.to_string()],
+        );
+
+        let tip = commit_branch_checks(&git, &worker.worktree, "commands = [oops\n", &[]);
+        let checks = super::check_run::branch_checks(
+            &*team.git,
+            &team.workspace_root,
+            &worker.worktree,
+            &tip,
+        )
+        .await;
+        assert_eq!(checks.commands, vec![LEAD_A.to_string(), LEAD_B.to_string()]);
+        let note = checks.note.expect("a malformed branch file leaves a note");
+        assert!(note.contains("is malformed"), "{note}");
+        assert!(note.contains("the lead's commands ran"), "{note}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// `[paths]` come from the lead only: a branch whose own checks.toml would let
+/// a lead command skip its change still runs that command.
+#[tokio::test]
+async fn a_branch_cannot_loosen_a_paths_entry() {
+    crate::mnemo2::test_budget::within_budget("a_branch_cannot_loosen_a_paths_entry", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        git.create_branch(root.path(), "wt/mnemo");
+        // The branch forks from a lead whose committed checks.toml lets A skip
+        // a src/ change; the lead's live file then drops A's entry, and the
+        // branch's diff never touches checks.toml.
+        let loose = checks_toml(
+            &[LEAD_A, LEAD_B],
+            &format!("[paths]\n{LEAD_A:?} = [\"never/**\"]\n{LEAD_B:?} = [\"src/**\"]\n"),
+        );
+        git.commit_files(
+            root.path(),
+            "loose paths",
+            &[(".gitignore", ".worktrees/\n"), (".coding/checks.toml", &loose)],
+        );
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        let worker = provision_pool_worker(&team, "branchPaths01").await;
+        let tip = git.commit_files(&worker.worktree, "worker change", &[("src/lib.rs", "fn a() {}\n")]);
+        std::fs::write(
+            root.path().join(".coding/checks.toml"),
+            checks_toml(&[LEAD_A, LEAD_B], &format!("[paths]\n{LEAD_B:?} = [\"src/**\"]\n")),
+        )
+        .expect("the lead's live checks.toml");
+
+        let commands = team.check_list_at(&worker.worktree, &tip).await;
+        assert_eq!(commands, vec![LEAD_A.to_string(), LEAD_B.to_string()]);
+        let paths = super::spawn::load_check_paths(&team.workspace_root);
+        assert!(paths.globs_for(LEAD_A).is_none(), "the lead's entry, not the branch's");
+        let changes = super::check_run::worker_changes(&*team.git, &team.workspace_root, &tip).await;
+        assert_eq!(
+            super::check_run::skip_reasons(&commands, &paths, changes.as_deref()),
+            vec![None, None],
+            "both commands run for the src/ change"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// team_merge requires every command of the tip's list, the branch's added
+/// one included, to have passed on that tip.
+#[tokio::test]
+async fn merge_requires_the_branchs_added_check() {
+    crate::mnemo2::test_budget::within_budget("merge_requires_the_branchs_added_check", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        git.create_branch(root.path(), "wt/mnemo");
+        std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+        std::fs::write(root.path().join(".coding/checks.toml"), checks_toml(&[LEAD_A], ""))
+            .expect("the lead's checks.toml");
+        let mut worker = worker(root.path(), "00000001500000000015");
+        worker.status = WorkerStatus::InReview;
+        provision_agent_worktree(
+            git.as_git(),
+            root.path().to_path_buf(),
+            worker.id.clone(),
+            "wt/mnemo".to_string(),
+        )
+        .await
+        .expect("provision worker");
+        let tip = commit_branch_checks(
+            &git,
+            &worker.worktree,
+            &checks_toml(&[LEAD_A, BRANCH_C], ""),
+            &[("merged.txt", "merged\n")],
+        );
+        let passed = |name: &str| WorkerCheck {
+            name: name.to_string(),
+            status: "passed".into(),
+            detail: None,
+            tip: tip.clone(),
+        };
+        worker.checks = vec![passed(LEAD_A)];
+        worker.review = Some(ReviewRecord {
+            summary: "reviewed".into(),
+            tip: tip.clone(),
+            reviewed_at_ms: 1,
+            evidence: Some(evidence()),
+            lane: None,
+        });
+        let team = open_test_team(&git, root.path(), state.path(), vec![worker.clone()]).await;
+
+        let refused = team.merge(&worker.id).await.expect_err("the branch's check never ran");
+        assert!(refused.contains(BRANCH_C), "{refused}");
+        assert_eq!(team.worker(&worker.id).await.expect("worker").status, WorkerStatus::InReview);
+
+        team.update_worker(&worker.id, |current| current.checks.push(passed(BRANCH_C)))
+            .await;
+        let merged = team.merge(&worker.id).await.expect("every command passed");
+        assert_eq!(merged.status, WorkerStatus::Merged);
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// Mnemo's check run records one check per command on the tip it started at,
 /// names the exit code and run time in the detail, and the notice reports
 /// each command and the next move.

@@ -46,7 +46,9 @@ use super::pump::save_workers;
 use super::record::{RemoteCheckout, WorkerCheck, WorkerRecord, WorkerStatus};
 use super::remote::{checks_hash, environmental_failure, RemoteWorkers};
 use super::review::CheckRecorder;
-use super::spawn::{glob_matches, load_check_commands, load_check_paths, CheckPaths};
+use super::spawn::{
+    glob_matches, load_check_commands, load_check_paths, parse_check_commands, CheckPaths,
+};
 use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 
 #[cfg(test)]
@@ -730,6 +732,73 @@ pub(super) fn skip_reasons(
             (!matched).then_some(SKIPPED_NO_PATH)
         })
         .collect()
+}
+
+/// The command list a worker tip is checked with, and the note its notice
+/// carries about the branch's own `.coding/checks.toml` (plan f8088ffd step 15).
+pub(super) struct BranchChecks {
+    /// The lead's commands in the lead's order, then each command only the
+    /// branch lists, in the branch's order.
+    pub(super) commands: Vec<String>,
+    /// Why the branch's list was ignored, when it was.
+    pub(super) note: Option<String>,
+}
+
+/// The commands a worker's `tip` is checked with: the lead's list plus every
+/// command present only in the tip's `.coding/checks.toml`, read through the
+/// git seam from `checkout` (the worker's checkout, or a remote worker's hub
+/// shadow). A branch can only add: a command it removed still runs, and
+/// `[paths]` always come from the lead. A malformed or unreadable branch file
+/// is ignored with a note; a tip without the file adds nothing.
+pub(super) async fn branch_checks(
+    git: &dyn mnemo::project::git_seam::Git,
+    lead_root: &Path,
+    checkout: &Path,
+    tip: &str,
+) -> BranchChecks {
+    let mut commands = load_check_commands(lead_root).as_ref().clone();
+    let spec = format!("{tip}:.coding/checks.toml");
+    let note = match git.run(checkout, &["show", &spec]).await {
+        Ok(output) if output.status.success() => {
+            match parse_check_commands(&String::from_utf8_lossy(&output.stdout)) {
+                Ok(branch) => {
+                    for command in branch {
+                        if !commands.contains(&command) {
+                            commands.push(command);
+                        }
+                    }
+                    None
+                }
+                Err(reason) => Some(format!(
+                    "The branch's .coding/checks.toml at {} is malformed ({}); it was ignored and the lead's commands ran.",
+                    short(tip),
+                    reason.trim()
+                )),
+            }
+        }
+        // The tip has no such file: the branch adds nothing. (The fake git
+        // reports that exit as a `Failed` error.)
+        Ok(_) | Err(mnemo::project::git_seam::GitError::Failed { .. }) => None,
+        Err(error) => Some(format!(
+            "Mnemo could not read the branch's .coding/checks.toml at {}: {error}; the lead's commands ran.",
+            short(tip)
+        )),
+    };
+    BranchChecks { commands, note }
+}
+
+/// The first of `commands` without a passed check on `tip`: what keeps a
+/// merge (or a review's missing-check run) waiting.
+pub(super) fn first_unpassed<'a>(
+    commands: &'a [String],
+    checks: &[WorkerCheck],
+    tip: &str,
+) -> Option<&'a String> {
+    commands.iter().find(|command| {
+        !checks
+            .iter()
+            .any(|check| &check.name == *command && check.status == "passed" && check.tip == tip)
+    })
 }
 
 /// The notes a run's notice carries about its `[paths]` table.
@@ -1673,7 +1742,12 @@ impl CheckCtx {
     ) -> (Result<RunReport, String>, Duration) {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
-        let notes = path_notes(&paths);
+        let mut notes = path_notes(&paths);
+        notes.extend(
+            branch_checks(&*self.git, &self.workspace_root, worktree, tip)
+                .await
+                .note,
+        );
         let changes = worker_changes(&*self.git, &self.workspace_root, tip).await;
         let reasons = skip_reasons(commands, &paths, changes.as_deref());
         let mut outcomes = if reasons.iter().all(Option::is_some) {
@@ -1740,7 +1814,8 @@ impl CheckCtx {
         let header = format!("worker_id={worker_id}");
         let host = remote.node_name.clone();
         let paths = load_check_paths(&self.workspace_root);
-        let notes = path_notes(&paths);
+        let mut notes = path_notes(&paths);
+        notes.extend(self.remote_branch_note(worker_id, &tip).await);
         let changes = self.remote_changes(worker_id, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
         let text = if reasons.iter().all(Option::is_some) {
@@ -1773,6 +1848,21 @@ impl CheckCtx {
             Ok(shadow) if shadow == tip => worker_changes(&*self.git, &self.workspace_root, tip).await,
             _ => None,
         }
+    }
+
+    /// The note about a remote worker's own `.coding/checks.toml`, read from
+    /// its hub shadow at `tip`.
+    async fn remote_branch_note(&self, worker_id: &str, tip: &str) -> Option<String> {
+        let shadow = {
+            let records = self.records.lock().await;
+            records
+                .iter()
+                .find(|worker| worker.id == worker_id)
+                .map(|worker| worker.worktree.clone())
+        }?;
+        branch_checks(&*self.git, &self.workspace_root, &shadow, tip)
+            .await
+            .note
     }
 
     /// Run the commands on the node and record what they measured.
@@ -2058,11 +2148,13 @@ impl TeamRuntime {
         train: bool,
     ) -> BoxFuture<'a, Result<(String, usize), String>> {
         Box::pin(async move {
-            let commands: Vec<String> = load_check_commands(&self.workspace_root).as_ref().clone();
-            if commands.is_empty() {
-                return Err(NO_CHECKS.to_string());
-            }
             let Some(worker_id) = worker_id else {
+                // The lead branch is checked with the lead's own list.
+                let commands: Vec<String> =
+                    load_check_commands(&self.workspace_root).as_ref().clone();
+                if commands.is_empty() {
+                    return Err(NO_CHECKS.to_string());
+                }
                 let Some(guard) = self.check_runs.claim(LEAD_KEY) else {
                     return Err("Mnemo is already running the checks on the lead branch; wait for its notice.".to_string());
                 };
@@ -2133,6 +2225,9 @@ impl TeamRuntime {
                     ));
                 }
                 let tip = sync.tip;
+                // The hub shadow holds the node's tip: the branch's own list
+                // is read there, through the git seam.
+                let commands = self.worker_commands(&worker.worktree, &tip).await?;
                 let ctx = self.check_ctx();
                 let id = worker_id.to_string();
                 let started = short(&tip).to_string();
@@ -2158,6 +2253,7 @@ impl TeamRuntime {
             }
             let tip = self.worker_tip(&worker).await?;
             let worktree = worker.worktree.clone();
+            let commands = self.worker_commands(&worktree, &tip).await?;
             let ctx = self.check_ctx();
             let id = worker_id.to_string();
             let started = short(&tip).to_string();
@@ -2197,6 +2293,25 @@ impl TeamRuntime {
         })
     }
 
+    /// The commands a worker's `tip` is checked with, read from `checkout`
+    /// (its checkout, or a remote worker's hub shadow): the lead's list plus
+    /// what only the branch adds ([`branch_checks`]). The same list decides
+    /// the run, a review's missing checks and the merge.
+    pub(super) async fn check_list_at(&self, checkout: &Path, tip: &str) -> Vec<String> {
+        branch_checks(&*self.git, &self.workspace_root, checkout, tip)
+            .await
+            .commands
+    }
+
+    /// [`TeamRuntime::check_list_at`], refused when nothing is configured.
+    async fn worker_commands(&self, checkout: &Path, tip: &str) -> Result<Vec<String>, String> {
+        let commands = self.check_list_at(checkout, tip).await;
+        if commands.is_empty() {
+            return Err(NO_CHECKS.to_string());
+        }
+        Ok(commands)
+    }
+
     /// After a review with no open findings: start the missing checks. The
     /// answer is the line the `team_review` result appends, `None` when no run
     /// was needed or none could start.
@@ -2211,15 +2326,8 @@ impl TeamRuntime {
                 return None;
             }
             let tip = reviewed.review.as_ref()?.tip.clone();
-            let commands = load_check_commands(&self.workspace_root);
-            let missing = commands.iter().any(|command| {
-                !reviewed.checks.iter().any(|check| {
-                    &check.name == command && check.status == "passed" && check.tip == tip
-                })
-            });
-            if !missing {
-                return None;
-            }
+            let commands = self.check_list_at(&reviewed.worktree, &tip).await;
+            first_unpassed(&commands, &reviewed.checks, &tip)?;
             match self.start_checks(Some(&reviewed.id), true).await {
                 Ok((_, ahead)) => Some(format!(
                     "Mnemo is running the missing checks at {}{}; merge after its notice.",

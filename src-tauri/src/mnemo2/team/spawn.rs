@@ -70,24 +70,27 @@ struct CheckCommandsConfig {
 pub(super) fn load_check_commands(workspace_root: &Path) -> Arc<Vec<String>> {
     let commands = std::fs::read_to_string(workspace_root.join(".coding/checks.toml"))
         .ok()
-        .and_then(|text| toml::from_str::<CheckCommandsConfig>(&text).ok())
-        .map(|config| {
-            config
-                .commands
-                .into_iter()
-                .filter_map(|command| match validated_check_command(&command) {
-                    Some(command) => Some(command.to_string()),
-                    None => {
-                        eprintln!(
-                            "Mnemo2: ignoring invalid automatic check command {command:?}"
-                        );
-                        None
-                    }
-                })
-                .collect()
-        })
+        .and_then(|text| parse_check_commands(&text).ok())
         .unwrap_or_default();
     Arc::new(commands)
+}
+
+/// The valid commands of a `.coding/checks.toml` text, in its order; an
+/// invalid command is left out (and logged). `Err` says why a text that does
+/// not parse was rejected.
+pub(super) fn parse_check_commands(text: &str) -> Result<Vec<String>, String> {
+    let config = toml::from_str::<CheckCommandsConfig>(text).map_err(|error| error.message().to_string())?;
+    Ok(config
+        .commands
+        .into_iter()
+        .filter_map(|command| match validated_check_command(&command) {
+            Some(command) => Some(command.to_string()),
+            None => {
+                eprintln!("Mnemo2: ignoring invalid automatic check command {command:?}");
+                None
+            }
+        })
+        .collect())
 }
 
 /// The `[paths]` table of `.coding/checks.toml`: for an exact check command,

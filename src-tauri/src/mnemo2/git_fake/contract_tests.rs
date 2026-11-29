@@ -1186,7 +1186,14 @@ async fn fake_checkout_is_not_a_real_repository() {
             "real git must not see a repository in {}",
             checkout.display()
         );
-        assert!(stderr.contains("not a git repository"), "{stderr}");
+        // Git words the refusal differently across versions: "not a git
+        // repository" locally, "gitfile does not point to a valid
+        // repository" on newer releases. Either means it saw no repository.
+        assert!(
+            stderr.contains("not a git repository")
+                || stderr.contains("does not point to a valid repository"),
+            "{stderr}"
+        );
         let toplevel = must(
             "stray rev-parse",
             CliGit

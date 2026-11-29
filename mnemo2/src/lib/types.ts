@@ -44,6 +44,16 @@ export interface CheckCommandResult {
   detail: string | null;
 }
 
+/** One command that runs now, with its own live output. */
+export interface RunningCommand {
+  /** Its place in the run's command list. */
+  index: number;
+  command: string;
+  startedMs: number;
+  /** The last lines of its output. */
+  outputTail: string;
+}
+
 /** The check run on this machine now. */
 export interface RunningCheck {
   kind: CheckRunKind;
@@ -55,13 +65,15 @@ export interface RunningCheck {
   startedMs: number;
   /** Every command this run runs, in order. */
   commands: string[];
-  /** The command that runs now; null before the first one starts. */
+  /** The command that started last; null before the first one starts. */
   commandIndex: number | null;
   command: string | null;
   commandStartedMs: number | null;
-  /** The last lines of the running command's output. */
+  /** The last lines of the output of the command that started last. */
   outputTail: string;
-  /** The commands that ended, in order. */
+  /** Every command that runs now (several at once in a run with lanes), in the order they started. */
+  runningCommands: RunningCommand[];
+  /** The commands that ended, in the order they ended. */
   finished: CheckCommandResult[];
 }
 
@@ -236,6 +248,8 @@ export interface Project {
   description: string;
   lastSession: string;
   workerSlots: number;
+  /** How many finished worker sessions the project keeps (0–100, default 5). */
+  finishedKept: number;
   available?: boolean;
   unfinishedWorkers?: number;
   reviewWorkers?: number;
@@ -388,7 +402,7 @@ export interface WorkerRouting {
   cleared: boolean;
   /** The tier the lead passed or the mode fell back to, when one was used. */
   lead_tier: string | null;
-  /** Who selected the running tier: `lead`, `laya`, or `lead_override`. */
+  /** Who selected the running tier: `lead`, `laya`, `lead_override`, or `fallback` (Auto fell back because Laya could not decide). */
   routed_by: string;
   /** The tier the worker actually started on at dispatch. */
   ran_tier: string | null;

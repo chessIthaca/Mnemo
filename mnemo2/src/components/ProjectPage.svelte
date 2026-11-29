@@ -5,10 +5,10 @@
   /**
    * The Project page — the first page of the settings dialog, and the one the
    * top bar's gear opens. Everything here belongs to one project: the worker
-   * slot cap the team runs on, the lead's model, and the merge policy this app
-   * enforces. It reads the open project from the store, so it needs no
-   * transport — but it does need a project, and without one it says so (the
-   * dialog then opens on Endpoints instead).
+   * slot cap the team runs on, how many finished sessions it keeps, the lead's
+   * model, and the merge policy this app enforces. It reads the open project
+   * from the store, so it needs no transport — but it does need a project, and
+   * without one it says so (the dialog then opens on Endpoints instead).
    */
   const project = $derived($currentProject);
 
@@ -16,6 +16,12 @@
   function setSlots(event: Event) {
     const slots = (event.currentTarget as HTMLInputElement).valueAsNumber;
     if (Number.isFinite(slots)) actions.setWorkerSlots(slots);
+  }
+
+  /** The store action validates the range; a cleared or fractional box is ignored. */
+  function setFinishedKept(event: Event) {
+    const kept = (event.currentTarget as HTMLInputElement).valueAsNumber;
+    if (Number.isFinite(kept)) actions.setFinishedKept(kept);
   }
 </script>
 
@@ -29,6 +35,13 @@
           <small>Maximum concurrent workers for this project.</small>
         </div>
         <input aria-label="Project worker slots" type="number" min="1" max="32" step="1" value={project.workerSlots} onchange={setSlots} />
+      </div>
+      <div class="page-row">
+        <div class="page-text">
+          <strong>Finished sessions kept</strong>
+          <small>Older merged workers and used audits are deleted automatically.</small>
+        </div>
+        <input aria-label="Project finished sessions kept" type="number" min="0" max="100" step="1" value={project.finishedKept} onchange={setFinishedKept} />
       </div>
       <div class="page-row">
         <div class="page-text">

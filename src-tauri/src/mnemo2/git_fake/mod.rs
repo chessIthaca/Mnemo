@@ -50,7 +50,21 @@ struct FakeState {
     failures: Vec<(&'static str, PathBuf, GitError)>,
     /// Canned answers for `run`: (args prefix, Output).
     stubs: Vec<(Vec<String>, Output)>,
+    /// Scripted changes that land before a later call answers.
+    hooks: Vec<Hook>,
     next_commit: u64,
+}
+
+/// A scripted change to the fake's state: `change` runs just before the
+/// `nth` (1-based, counted from when the hook was added) call of `op` under
+/// `root` answers, as if someone else had acted on the repository between two
+/// calls (an agent committing on a branch while a check run reads HEAD).
+struct Hook {
+    op: &'static str,
+    root: PathBuf,
+    /// Matching calls still to pass before `change` runs.
+    remaining: usize,
+    change: Box<dyn FnOnce(&mut FakeState) + Send>,
 }
 
 struct Repo {
@@ -1218,7 +1232,7 @@ impl FakeState {
         let target = match rev {
             Some(rev) => repo.require(w, rev, &args)?,
             None => match repo.refs.get(&format!("refs/heads/{branch}")) {
-                Some(sha) if op == "checkout_branch" => sha.clone(),
+                Some(sha) if op == "checkout_branch" || op == "switch_branch" => sha.clone(),
                 _ => repo.require(w, "HEAD", &args)?,
             },
         };
@@ -1238,6 +1252,34 @@ impl FakeState {
         let repo = &mut self.repos[r];
         repo.refs.insert(format!("refs/heads/{branch}"), target);
         repo.worktrees[w].head = Head::Branch(branch.to_string());
+        Ok(())
+    }
+
+    /// `switch <branch>` onto an existing branch, which keeps its commit.
+    fn switch_branch(&mut self, root: &Path, branch: &str) -> GitResult<()> {
+        let (r, _) = self.locate(root)?;
+        if !self.repos[r]
+            .refs
+            .contains_key(&format!("refs/heads/{branch}"))
+        {
+            return Err(failed(
+                &["switch", "--quiet", branch],
+                128,
+                format!("fatal: invalid reference: {branch}"),
+            ));
+        }
+        self.checkout_branch(root, branch, None, "switch_branch")
+    }
+
+    /// `reset --keep <rev>`: HEAD (its branch, or the detached HEAD) moves to
+    /// `rev` and the tracked files follow. The fake models it only without
+    /// dirty tracked files (git keeps those it does not have to touch).
+    fn reset_keep(&mut self, root: &Path, rev: &str) -> GitResult<()> {
+        let (r, w) = self.locate(root)?;
+        let args = ["reset", "--quiet", "--keep", rev];
+        let target = self.repos[r].require(w, rev, &args)?;
+        self.move_head(r, w, &target, "reset_keep")?;
+        self.repos[r].set_head_commit(w, target);
         Ok(())
     }
 
@@ -1525,6 +1567,22 @@ impl FakeGit {
         let mut state = self.lock();
         let key = normalized(root);
         state.calls.push((op, key.clone()));
+        let mut due = Vec::new();
+        let mut index = 0;
+        while index < state.hooks.len() {
+            let hook = &mut state.hooks[index];
+            if hook.op == op && hook.root == key {
+                if hook.remaining <= 1 {
+                    due.push(state.hooks.remove(index));
+                    continue;
+                }
+                hook.remaining -= 1;
+            }
+            index += 1;
+        }
+        for hook in due {
+            (hook.change)(&mut state);
+        }
         if let Some(position) = state
             .failures
             .iter()
@@ -1634,6 +1692,68 @@ impl FakeGit {
             prefix.iter().map(|arg| (*arg).to_string()).collect(),
             output,
         ));
+    }
+
+    /// Run `change` just before the `nth` (1-based) call of `op` under `root`
+    /// from now on answers.
+    fn before_call(
+        &self,
+        op: &'static str,
+        root: &Path,
+        nth: usize,
+        change: impl FnOnce(&mut FakeState) + Send + 'static,
+    ) {
+        self.lock().hooks.push(Hook {
+            op,
+            root: normalized(root),
+            remaining: nth.max(1),
+            change: Box::new(change),
+        });
+    }
+
+    /// Commit `files` on `checkout`'s current branch (as [`Self::commit_files`]
+    /// does) just before the `nth` call of `op` under `checkout` answers: a
+    /// commit landing between two reads, e.g. while a check command runs.
+    pub(crate) fn commit_files_before(
+        &self,
+        op: &'static str,
+        nth: usize,
+        checkout: &Path,
+        message: &str,
+        files: &[(&str, &str)],
+    ) {
+        let root = checkout.to_path_buf();
+        let message = message.to_string();
+        let files: Vec<(String, String)> = files
+            .iter()
+            .map(|(path, contents)| ((*path).to_string(), (*contents).to_string()))
+            .collect();
+        self.before_call(op, checkout, nth, move |state| {
+            for (path, contents) in &files {
+                write_file(&root, path, contents.as_bytes()).expect("write file");
+            }
+            let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+            state.stage(&root, &paths).expect("fake stage");
+            state.commit(&root, &message).expect("fake commit");
+        });
+    }
+
+    /// Switch `root` to the existing `branch` just before the `nth` call of
+    /// `op` under `root` answers: a command moving the checkout mid-run.
+    pub(crate) fn checkout_branch_before(
+        &self,
+        op: &'static str,
+        nth: usize,
+        root: &Path,
+        branch: &str,
+    ) {
+        let checkout = root.to_path_buf();
+        let branch = branch.to_string();
+        self.before_call(op, root, nth, move |state| {
+            state
+                .switch_branch(&checkout, &branch)
+                .expect("fake switch");
+        });
     }
 
     /// The recorded calls of `op`.
@@ -1813,6 +1933,16 @@ impl Git for FakeGit {
         self.call("checkout_reset_branch", root, |state| {
             state.checkout_branch(root, branch, rev, "checkout_reset_branch")
         })
+    }
+
+    async fn switch_branch(&self, root: &Path, branch: &str) -> GitResult<()> {
+        self.call("switch_branch", root, |state| {
+            state.switch_branch(root, branch)
+        })
+    }
+
+    async fn reset_keep(&self, root: &Path, rev: &str) -> GitResult<()> {
+        self.call("reset_keep", root, |state| state.reset_keep(root, rev))
     }
 
     async fn branch_delete(&self, root: &Path, branch: &str, force: bool) -> GitResult<()> {

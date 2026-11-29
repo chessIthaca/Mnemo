@@ -109,6 +109,7 @@ function makeTeam() {
     revertMerge: vi.fn(),
     stopAll: vi.fn(),
     setSlots: vi.fn(async (): Promise<TeamSnapshot> => next),
+    setFinishedKept: vi.fn(),
     deletePreview: vi.fn(async () => []),
     deleteWorkers: vi.fn(
       async (): Promise<TeamDeleteOutcome> => ({ results: [], snapshot: next }),

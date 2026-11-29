@@ -1425,7 +1425,7 @@ impl RemoteWorkers {
 
     /// One qualification run: prepare, measure, record, release.
     async fn run_qualification(&self, node_id: &str) -> Result<(), String> {
-        let commands = super::spawn::load_check_commands(&self.workspace_root);
+        let commands = super::check_run::worker_scope_commands(&self.workspace_root);
         let hash = checks_hash(&commands);
         let base = self
             .git
@@ -1857,7 +1857,7 @@ mod tests {
             let team = Arc::new(
                 open_test_team(self.root.path(), self._state.path(), self._config.path()).await,
             );
-            let commands = super::super::spawn::load_check_commands(self.root.path());
+            let commands = super::super::check_run::worker_scope_commands(self.root.path());
             team.remote
                 .note_check(&self.node_id, &checks_hash(&commands), true, None);
             team

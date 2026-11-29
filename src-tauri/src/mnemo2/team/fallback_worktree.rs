@@ -12,13 +12,19 @@
 //! agent finishes Mnemo folds its commits onto the worker's branch, but only
 //! as a clean fast-forward; anything else is reported to the lead, never
 //! forced. A folded folder and its branch are removed.
+//!
+//! Any other first `cwd` (bug 428191c9) is typically the lead's own checkout:
+//! the lead launched the agent without isolation and told it to work in the
+//! pool, so it is no stray folder. It gets no registration note, and at the
+//! finish only the case where the worker's branch got no commits while the
+//! lead checkout has uncommitted changes is reported.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use mnemo::project::git_seam::Git;
+use mnemo::project::git_seam::{Git, Untracked};
 
 use super::record::WorkerRecord;
 use crate::mnemo2::phase3;
@@ -71,10 +77,12 @@ fn claude_worktree_shape(dir: &Path) -> bool {
     parts.len() >= 3 && parts[parts.len() - 3] == ".claude" && parts[parts.len() - 2] == "worktrees"
 }
 
-/// The sentence `team_agent_started` adds when the agent runs outside the
-/// worker's pool. Empty when it runs in the pool (or that is not known yet).
+/// The sentence `team_agent_started` adds when the agent runs in a worktree
+/// of Claude Code's own instead of the worker's pool. Empty when it runs in
+/// the pool, that is not known yet, or its first folder is any other one
+/// (typically the lead checkout it was launched from, bug 428191c9).
 pub(super) fn started_outside_pool_note(worker: &WorkerRecord) -> String {
-    let Some(stray) = stray_worktree(worker) else {
+    let Some(stray) = stray_worktree(worker).filter(|stray| claude_worktree_shape(stray)) else {
         return String::new();
     };
     format!(
@@ -122,14 +130,46 @@ impl Folded {
     }
 }
 
+/// The finish notice for an agent whose first folder was not its pool and
+/// not a Claude Code worktree, typically the lead checkout it was launched
+/// from (bug 428191c9). Only when the worker's branch has no commits past
+/// its dispatch base and that folder has uncommitted changes is the agent
+/// suspected of editing the wrong folder. `None` in every other case,
+/// including any git read that fails.
+async fn lead_checkout_notice(git: &dyn Git, worker: &WorkerRecord, root: &Path) -> Option<Folded> {
+    let base = worker.base_commit.as_deref()?;
+    let commits = git
+        .count_commits(&worker.worktree, base, &worker.branch)
+        .await
+        .ok()?;
+    if commits > 0 {
+        return None;
+    }
+    let changes = git.status(root, Untracked::Normal).await.ok()?;
+    if changes.is_empty() {
+        return None;
+    }
+    Some(Folded::Left(format!(
+        "{}'s agent {} made no commits on {}; the lead checkout {} has uncommitted changes it may have made.",
+        worker.id,
+        worker.claude_agent_id.as_deref().unwrap_or("?"),
+        worker.branch,
+        root.display()
+    )))
+}
+
 /// Fold the commits of the worker's agent from the stray worktree it ran in
-/// onto the worker's branch in its pool, when the agent ran outside the pool
-/// (see the module docs). `None` when it ran in the pool, or its folder is
+/// onto the worker's branch in its pool, when the agent ran in a worktree of
+/// Claude Code's own (see the module docs). Any other first folder only gets
+/// [`lead_checkout_notice`]. `None` when it ran in the pool, or its folder is
 /// gone. Called under the merge lock, before the run is closed.
 pub(super) async fn fold_stray_worktree(git: &dyn Git, worker: &WorkerRecord) -> Option<Folded> {
     let stray = stray_worktree(worker)?;
     if !stray.exists() {
         return None;
+    }
+    if !claude_worktree_shape(&stray) {
+        return lead_checkout_notice(git, worker, &stray).await;
     }
     let agent = worker.claude_agent_id.as_deref().unwrap_or("?");
     let pool = worker.worktree.as_path();
@@ -146,9 +186,6 @@ pub(super) async fn fold_stray_worktree(git: &dyn Git, worker: &WorkerRecord) ->
             pool.display()
         )))
     };
-    if !claude_worktree_shape(&stray) {
-        return left("Mnemo touches only Claude Code's own .claude/worktrees folders, so it left that folder alone.".to_string());
-    }
     let common = |dir: PathBuf| async move {
         value(
             git,

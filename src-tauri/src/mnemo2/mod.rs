@@ -836,6 +836,7 @@ pub fn run() {
             ipc::team_revert_merge,
             ipc::team_stop_all,
             ipc::team_set_slots,
+            ipc::team_set_finished_kept,
             ipc::team_delete_preview,
             ipc::team_delete,
             ipc::team_messages,

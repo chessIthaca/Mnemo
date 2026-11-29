@@ -50,8 +50,9 @@ use crate::codegraph::query::GraphView;
 use crate::codegraph::store::{
     now_millis, ContentHit, FileData, FileMeta, GraphStats, MetaTouch, Store, UpsertEntry,
 };
-use crate::codegraph::walk::{is_code_extension, walk_searchable, Lang};
+use crate::codegraph::walk::{is_code_extension, walk_searchable, walk_searchable_any_size, Lang};
 use crate::error::Result;
+use crate::tool::agent::search::SEARCH_MAX_FILE_BYTES;
 
 /// The outcome of one indexing pass — returned to the caller and surfaced via
 /// the IPC status command.
@@ -566,6 +567,13 @@ pub struct ReindexOutcome {
     /// recorded test name is real and passes with a note instead of
     /// erroring on a test that exists on disk.
     pub matched_unparsed: usize,
+    /// Code files over the 1 MB index limit whose on-disk bytes contain
+    /// the needle (plan 8f1e3a8c). The graph never indexes them (the
+    /// guard keeps minified bundles and huge files out), so their symbols
+    /// can never resolve; like [`Self::matched_unparsed`], the gate treats
+    /// `matched_oversize > 0` as disk-containment evidence. Never
+    /// re-parsed or upserted.
+    pub matched_oversize: usize,
     /// Files actually re-parsed + upserted. A store write failure drops a
     /// matched file from this count — the caller must treat
     /// `matched > 0 && reparsed == 0` as inconclusive (the refresh
@@ -1383,7 +1391,10 @@ impl CodeGraph {
     /// [`Self::reindex_one`]) — while non-parseable code files (a language
     /// no grammar is wired for) count as
     /// [`ReindexOutcome::matched_unparsed`]: disk-containment evidence for
-    /// the gate, since their symbols can never resolve. Returns the
+    /// the gate, since their symbols can never resolve. The walk ignores
+    /// the 1 MB size cap ([`walk_searchable_any_size`], plan 8f1e3a8c): a
+    /// code file over it counts as [`ReindexOutcome::matched_oversize`]
+    /// evidence and is never re-parsed (the graph keeps its guard). Returns the
     /// outcome: `matched` counts parseable source files whose on-disk
     /// bytes contain the needle; `matched_unparsed` counts non-parseable
     /// code files containing it; `reparsed` counts
@@ -1404,6 +1415,7 @@ impl CodeGraph {
             return Ok(ReindexOutcome {
                 matched: 0,
                 matched_unparsed: 0,
+                matched_oversize: 0,
                 reparsed: 0,
                 capped: false,
             });
@@ -1417,13 +1429,19 @@ impl CodeGraph {
             .unwrap_or_else(|_| self.root.clone());
         let mut matched = 0usize;
         let mut matched_unparsed = 0usize;
+        let mut matched_oversize = 0usize;
         let mut reparsed = 0usize;
         let mut capped = false;
         let mut touched_source = false;
         // This escalation forces a re-parse, but its rows still record a
         // pass clock (plan f56d7f6a) taken before the first read.
         let pass_started_ms = now_millis();
-        for path in walk_searchable(&self.root) {
+        // Size-agnostic walk (plan 8f1e3a8c): a regression test can live in
+        // a code file over the 1 MB cap `search` and the indexer apply
+        // (team/tests.rs is ~1.2 MB). Reading one is bounded by the code
+        // extension filter below and happens only in this last-chance
+        // escalation.
+        for path in walk_searchable_any_size(&self.root) {
             let Some(rel) = relpath(&self.root, &path) else {
                 continue;
             };
@@ -1453,6 +1471,14 @@ impl CodeGraph {
             // semantics identical for non-UTF-8 files.
             let contains = contains_whole_identifier(&bytes, needle.as_bytes());
             if !contains {
+                continue;
+            }
+            if bytes.len() as u64 > SEARCH_MAX_FILE_BYTES {
+                // A code file over the index size limit: the graph never
+                // indexes it (the 1 MB guard stays for the graph), so the
+                // symbol can never resolve — count it as oversize
+                // containment evidence for the gate and never upsert it.
+                matched_oversize += 1;
                 continue;
             }
             if !parseable {
@@ -1514,6 +1540,7 @@ impl CodeGraph {
         Ok(ReindexOutcome {
             matched,
             matched_unparsed,
+            matched_oversize,
             reparsed,
             capped,
         })
@@ -2611,6 +2638,53 @@ mod tests {
             partial.matched_unparsed, 0,
             "substring hits inside a longer identifier are not containment"
         );
+    }
+
+    /// Writes a `.rs` file of just over 1 MB whose only real item is
+    /// `fn {marker}() {}` (the rest is comment padding) at `path`.
+    fn write_oversize_rs(path: &std::path::Path, marker: &str) {
+        let mut body = format!("fn {marker}() {{}}\n");
+        let line = "// padding line to push the file past the 1 MB index limit\n";
+        while body.len() <= 1_000_000 {
+            body.push_str(line);
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn a_regression_test_in_a_file_over_one_megabyte_counts_as_on_disk() {
+        // Plan 8f1e3a8c: the containment scan walked with should_search,
+        // which skips every file over 1 MB — so a regression test in a big
+        // test file (team/tests.rs is ~1.2 MB) could never close a bug
+        // plan. The scan must read the big file and report it as disk
+        // evidence, without upserting it into the graph.
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big_tests.rs");
+        write_oversize_rs(&big, "big_file_regression_marker");
+        assert!(std::fs::metadata(&big).unwrap().len() > 1_000_000);
+        let graph = CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap();
+        let outcome = graph
+            .reindex_files_containing("big_file_regression_marker")
+            .unwrap();
+        assert_eq!(
+            outcome.matched_oversize, 1,
+            "the file over 1 MB counts as disk-containment evidence: {outcome:?}"
+        );
+        assert_eq!(outcome.matched, 0, "oversize files are not parse matches");
+        assert_eq!(outcome.reparsed, 0, "oversize files are never re-parsed");
+        assert!(
+            graph
+                .view()
+                .unwrap()
+                .resolve("big_file_regression_marker")
+                .is_empty(),
+            "the graph keeps its 1 MB guard: the big file is not upserted"
+        );
+        // Word-boundary containment still applies to big files.
+        let partial = graph
+            .reindex_files_containing("big_file_regression_marke")
+            .unwrap();
+        assert_eq!(partial.matched_oversize, 0);
     }
 
     #[test]

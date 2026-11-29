@@ -347,12 +347,27 @@ impl TeamRuntime {
 
     /// `by_lead` is true when the lead itself asked, from inside its turn.
     pub(super) async fn merge_as(&self, worker_id: &str, by_lead: bool) -> Result<WorkerRecord, String> {
+        // The review's linked audit gets the same on-demand finish as at
+        // review time, before the merge lock is taken (plan 7f1db4c0).
+        let linked_audit = self.worker(worker_id).await.ok().and_then(|worker| {
+            worker
+                .review?
+                .evidence?
+                .independent_reviewer_id
+                .filter(|id| !id.trim().is_empty())
+        });
+        if let Some(audit_id) = linked_audit.as_deref() {
+            self.finish_ended_audit_agent(audit_id).await;
+        }
         let worker = self.merge_locked(worker_id, by_lead).await?;
         // A reported audit of the merged worker has nothing left to do; an
         // unreported one keeps running (plan aa4903ac).
         self.close_audits_of(worker_id, false).await;
         self.after_merge(&worker).await;
         self.signal_board_changed();
+        // The finished sessions beyond the kept count go (plan a5029cc9);
+        // every lock is released here, and a failure is only logged.
+        self.prune_finished_sessions().await;
         Ok(worker)
     }
 

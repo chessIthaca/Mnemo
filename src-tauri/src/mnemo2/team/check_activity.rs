@@ -8,7 +8,8 @@
 //! [`CheckActivity`] is a memory-only picture kept beside the machine's line of
 //! check runs ([`super::CheckRuns`]): the run on this machine now (a worker, a
 //! merge train with its members, or the lead checkout) with its command list,
-//! the command that runs, and a capped live tail of its output; the runs that
+//! the commands that run (several at once when the run has lanes), each with a
+//! capped live tail of its output; the runs that
 //! wait in line, in order; and the last [`RECENT_RUNS`] finished runs with each
 //! command's result and run time. Nothing here is persisted.
 //!
@@ -75,6 +76,18 @@ pub struct CommandSummary {
     pub detail: Option<String>,
 }
 
+/// One command that runs now, with its own live output.
+#[derive(Clone, Debug, Serialize)]
+pub struct RunningCommand {
+    /// Its place in the run's command list.
+    pub index: usize,
+    pub command: String,
+    pub started_ms: u64,
+    /// The last lines of its output (at most [`TAIL_LINES`] lines and
+    /// [`TAIL_BYTES`] bytes).
+    pub output_tail: String,
+}
+
 /// The check run on this machine now.
 #[derive(Clone, Debug, Serialize)]
 pub struct RunningCheck {
@@ -90,14 +103,18 @@ pub struct RunningCheck {
     pub started_ms: u64,
     /// The commands this run runs, in order.
     pub commands: Vec<String>,
-    /// The command that runs now; `None` before the first starts.
+    /// The command that started last; `None` before the first starts.
     pub command_index: Option<usize>,
     pub command: Option<String>,
     pub command_started_ms: Option<u64>,
-    /// The last lines of the running command's output (at most
-    /// [`TAIL_LINES`] lines and [`TAIL_BYTES`] bytes).
+    /// The last lines of the output of the command that started last, and of
+    /// what runs before any command (at most [`TAIL_LINES`] lines and
+    /// [`TAIL_BYTES`] bytes).
     pub output_tail: String,
-    /// The commands that ended, in order.
+    /// Every command that runs now, in the order they started: one in a run
+    /// without lanes, one per busy lane in a run with lanes.
+    pub running_commands: Vec<RunningCommand>,
+    /// The commands that ended, in the order they ended.
     pub finished: Vec<CommandSummary>,
     #[serde(skip)]
     id: u64,
@@ -260,6 +277,11 @@ impl CheckActivity {
         let mut value = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
         if let Some(running) = value.get_mut("running").and_then(Value::as_object_mut) {
             running.remove("output_tail");
+            if let Some(commands) = running.get_mut("running_commands").and_then(Value::as_array_mut) {
+                for command in commands.iter_mut().filter_map(Value::as_object_mut) {
+                    command.remove("output_tail");
+                }
+            }
         }
         value
     }
@@ -317,6 +339,7 @@ impl CheckActivity {
                 command: None,
                 command_started_ms: None,
                 output_tail: String::new(),
+                running_commands: Vec::new(),
                 finished: Vec::new(),
                 id,
             });
@@ -373,10 +396,18 @@ impl CheckActivity {
             };
             match step {
                 CheckProgress::CommandStarted { index, command } => {
+                    let started_ms = now_ms();
                     running.command_index = Some(index);
                     running.command = Some(command.to_string());
-                    running.command_started_ms = Some(now_ms());
+                    running.command_started_ms = Some(started_ms);
                     running.output_tail.clear();
+                    running.running_commands.retain(|running| running.index != index);
+                    running.running_commands.push(RunningCommand {
+                        index,
+                        command: command.to_string(),
+                        started_ms,
+                        output_tail: String::new(),
+                    });
                     #[cfg(test)]
                     {
                         panic_now = self
@@ -384,18 +415,32 @@ impl CheckActivity {
                             .swap(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
-                CheckProgress::Output(text) => push_tail(&mut running.output_tail, text),
+                CheckProgress::Output { index, text } => {
+                    if index.is_none() || index == running.command_index {
+                        push_tail(&mut running.output_tail, text);
+                    }
+                    if let Some(command) = running
+                        .running_commands
+                        .iter_mut()
+                        .find(|command| Some(command.index) == index)
+                    {
+                        push_tail(&mut command.output_tail, text);
+                    }
+                }
                 CheckProgress::CommandFinished {
+                    index,
                     command,
                     passed,
                     elapsed,
-                    ..
-                } => running.finished.push(CommandSummary {
-                    command: command.to_string(),
-                    status: if passed { "passed" } else { "failed" },
-                    duration_ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
-                    detail: None,
-                }),
+                } => {
+                    running.running_commands.retain(|running| running.index != index);
+                    running.finished.push(CommandSummary {
+                        command: command.to_string(),
+                        status: if passed { "passed" } else { "failed" },
+                        duration_ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+                        detail: None,
+                    });
+                }
             }
         }
         self.signal();
@@ -579,6 +624,53 @@ mod tests {
         assert_eq!(snapshot.recent[0].note.as_deref(), Some(STOPPED));
         activity.left_queue("first");
         assert_eq!(describe(&activity.snapshot())["queue"], json!(["third"]));
+        });
+    }
+
+    /// Commands of different lanes run at once: each is listed with its own
+    /// output tail until it ends, and the compact picture drops the tails.
+    #[test]
+    fn running_lane_commands_keep_their_own_output() {
+        within_budget_sync("running_lane_commands_keep_their_own_output", || {
+            let activity = CheckActivity::default();
+            let commands = ["cargo test".to_string(), "npm test".to_string()];
+            let run = activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Worker,
+                    worker_ids: vec!["w1".into()],
+                    tip: None,
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &commands,
+            );
+            let progress = run.progress();
+            progress(CheckProgress::Output { index: None, text: "installing\n" });
+            progress(CheckProgress::CommandStarted { index: 0, command: "cargo test" });
+            progress(CheckProgress::CommandStarted { index: 1, command: "npm test" });
+            progress(CheckProgress::Output { index: Some(0), text: "test a ... ok\n" });
+            progress(CheckProgress::Output { index: Some(1), text: "vitest\n" });
+            let running = activity.snapshot().running.expect("running");
+            let tails: Vec<(usize, &str)> = running
+                .running_commands
+                .iter()
+                .map(|command| (command.index, command.output_tail.as_str()))
+                .collect();
+            assert_eq!(tails, vec![(0, "test a ... ok\n"), (1, "vitest\n")]);
+            assert_eq!(running.command_index, Some(1));
+            assert!(!activity.compact().to_string().contains("output_tail"));
+
+            progress(CheckProgress::CommandFinished {
+                index: 1,
+                command: "npm test",
+                passed: true,
+                elapsed: std::time::Duration::from_millis(5),
+            });
+            let running = activity.snapshot().running.expect("running");
+            assert_eq!(running.running_commands.len(), 1);
+            assert_eq!(running.running_commands[0].command, "cargo test");
+            assert_eq!(running.finished[0].command, "npm test");
+            run.finish(Err("done"));
         });
     }
 

@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemo::app::worktrees::current_branch;
+use mnemo::project::git_seam::Git;
 use mnemo::machine_slots::{human_duration, HeavySlots, SlotGuard, REPORT_WAIT_AFTER};
 use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
@@ -47,7 +48,8 @@ use super::record::{RemoteCheckout, WorkerCheck, WorkerRecord, WorkerStatus};
 use super::remote::{checks_hash, environmental_failure, RemoteWorkers};
 use super::review::CheckRecorder;
 use super::spawn::{
-    glob_matches, load_check_commands, load_check_paths, parse_check_commands, CheckPaths,
+    glob_matches, load_check_commands, load_check_lanes, load_check_paths, load_check_scopes,
+    parse_check_commands, CheckLanes, CheckPaths, CheckScope, CheckScopes, MAIN_LANE,
 };
 use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 
@@ -614,15 +616,16 @@ pub(super) struct CommandOutcome {
     /// Whether it exited 0.
     pub(super) passed: bool,
     /// The block's headline inside the parentheses: `exit 0, 1.2s`.
-    headline: String,
+    pub(super) headline: String,
     /// The failing lines `run_checks` extracted, one per line; empty on a pass.
     failing: String,
     /// The command exited 0 but the pump's counting rule rejected it (it
     /// changed the checkout's files), so it is recorded as failed.
     changed_files: bool,
-    /// The command was not run: the change is documentation-only. It is
+    /// The command was not run: the change is documentation-only or no changed
+    /// file matches its paths. It is
     /// recorded as passed, with [`SKIPPED_DOCS_ONLY`] as its detail.
-    skipped: bool,
+    pub(super) skipped: bool,
     /// The tests this `cargo test` command failed on that then passed on one
     /// rerun of just those tests ([`rerun_failed_tests`]); empty when none did.
     /// Such a command is recorded as passed, with [`flake_phrase`] as its
@@ -661,7 +664,7 @@ fn skipped_outcome(command: &str, reason: &str) -> CommandOutcome {
 }
 
 /// The report of a run that ran nothing: every command skipped for `reasons`.
-fn skipped_report(
+pub(super) fn skipped_report(
     commands: &[String],
     reasons: &[Option<&'static str>],
     notes: Vec<String>,
@@ -744,26 +747,69 @@ pub(super) struct BranchChecks {
     pub(super) note: Option<String>,
 }
 
-/// The commands a worker's `tip` is checked with: the lead's list plus every
-/// command present only in the tip's `.coding/checks.toml`, read through the
-/// git seam from `checkout` (the worker's checkout, or a remote worker's hub
-/// shadow). A branch can only add: a command it removed still runs, and
-/// `[paths]` always come from the lead. A malformed or unreadable branch file
-/// is ignored with a note; a tip without the file adds nothing.
+/// The worker-scope commands of the lead's `.coding/checks.toml`: what a
+/// worker session's own `run_checks` tool may run and record.
+pub(super) fn worker_scope_commands(workspace_root: &Path) -> Arc<Vec<String>> {
+    Arc::new(scoped(
+        &load_check_commands(workspace_root),
+        &load_check_scopes(workspace_root),
+        CheckAudience::Worker,
+    ))
+}
+
+/// Who a command list is for:[`scoped`] keeps the commands of its scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckAudience {
+    /// A worker run, merge train, missing-check run or merge gate.
+    Worker,
+    /// The lead check: worker and lead scope.
+    Lead,
+    /// The lead check with `on_request`: every command.
+    LeadOnRequest,
+}
+
+/// `commands` filtered to what `audience` runs, in their order. Worker keeps
+/// worker scope, Lead adds lead scope, LeadOnRequest keeps everything.
+pub(super) fn scoped(
+    commands: &[String],
+    scopes: &CheckScopes,
+    audience: CheckAudience,
+) -> Vec<String> {
+    commands
+        .iter()
+        .filter(|command| match scopes.scope_of(command) {
+            CheckScope::Worker => true,
+            CheckScope::Lead => audience != CheckAudience::Worker,
+            CheckScope::OnRequest => audience == CheckAudience::LeadOnRequest,
+        })
+        .cloned()
+        .collect()
+}
+
+/// The commands a worker's `tip` is checked with: the lead's worker-scope
+/// list plus every command present only in the tip's `.coding/checks.toml`,
+/// read through the git seam from `checkout` (the worker's checkout, or a
+/// remote worker's hub shadow). A branch can only add: a command it removed
+/// still runs, and `[paths]` and `[scope]` always come from the lead (a
+/// command the lead scopes to lead or on_request stays out even when the
+/// branch lists it; a command only the branch lists is a worker check). A
+/// malformed or unreadable branch file is ignored with a note; a tip without
+/// the file adds nothing.
 pub(super) async fn branch_checks(
     git: &dyn mnemo::project::git_seam::Git,
     lead_root: &Path,
     checkout: &Path,
     tip: &str,
 ) -> BranchChecks {
-    let mut commands = load_check_commands(lead_root).as_ref().clone();
+    let lead = load_check_commands(lead_root);
+    let mut commands = scoped(&lead, &load_check_scopes(lead_root), CheckAudience::Worker);
     let spec = format!("{tip}:.coding/checks.toml");
     let note = match git.run(checkout, &["show", &spec]).await {
         Ok(output) if output.status.success() => {
             match parse_check_commands(&String::from_utf8_lossy(&output.stdout)) {
                 Ok(branch) => {
                     for command in branch {
-                        if !commands.contains(&command) {
+                        if !lead.contains(&command) && !commands.contains(&command) {
                             commands.push(command);
                         }
                     }
@@ -802,7 +848,7 @@ pub(super) fn first_unpassed<'a>(
 }
 
 /// The notes a run's notice carries about its `[paths]` table.
-fn path_notes(paths: &CheckPaths) -> Vec<String> {
+pub(super) fn path_notes(paths: &CheckPaths) -> Vec<String> {
     paths
         .malformed
         .iter()
@@ -812,8 +858,64 @@ fn path_notes(paths: &CheckPaths) -> Vec<String> {
         .collect()
 }
 
+/// The notes a local run's notice carries about its `[lanes]` table.
+pub(super) fn lane_notes(lanes: &CheckLanes) -> Vec<String> {
+    lanes
+        .malformed
+        .iter()
+        .map(|reason| {
+            format!("The [lanes] table of .coding/checks.toml is malformed ({reason}); it was ignored and the commands ran one after another.")
+        })
+        .collect()
+}
+
+/// The lane of each of `commands`, from the lead's `[lanes]` table. A command
+/// the lead's own list does not have (one only the branch adds) runs in the
+/// main lane, and so does every command when the table is malformed.
+pub(super) fn command_lanes(workspace_root: &Path, commands: &[String]) -> Vec<String> {
+    let lanes = load_check_lanes(workspace_root);
+    let lead = load_check_commands(workspace_root);
+    commands
+        .iter()
+        .map(|command| {
+            if lead.contains(command) {
+                lanes.lane_of(command).to_string()
+            } else {
+                MAIN_LANE.to_string()
+            }
+        })
+        .collect()
+}
+
+const ON_REQUEST_WITH_WORKER: &str = "on_request applies only to the lead check; omit worker_id.";
+
+/// The notes a lead check's notice carries about scope: a malformed `[scope]`
+/// table, and the on_request commands left out (one line).
+pub(super) fn scope_notes(scopes: &CheckScopes) -> Vec<String> {
+    scopes
+        .malformed
+        .iter()
+        .map(|reason| {
+            format!("The [scope] table of .coding/checks.toml is malformed ({reason}); it was ignored and every command ran as a worker check.")
+        })
+        .collect()
+}
+
+fn lead_scope_notes(all: &[String], run: &[String], scopes: &CheckScopes) -> Vec<String> {
+    let mut notes = scope_notes(scopes);
+    let left_out: Vec<&str> = all
+        .iter()
+        .filter(|command| !run.contains(command) && scopes.scope_of(command) == CheckScope::OnRequest)
+        .map(String::as_str)
+        .collect();
+    if !left_out.is_empty() {
+        notes.push(format!("Not run (on request only): {}", left_out.join(", ")));
+    }
+    notes
+}
+
 /// The commands that still run, given `reasons`.
-fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec<String> {
+pub(super) fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec<String> {
     commands
         .iter()
         .zip(reasons)
@@ -824,7 +926,7 @@ fn commands_to_run(commands: &[String], reasons: &[Option<&'static str>]) -> Vec
 
 /// The run's report with the skipped commands put back in their place, each
 /// recorded as passed with its reason.
-fn with_skipped(
+pub(super) fn with_skipped(
     commands: &[String],
     reasons: &[Option<&'static str>],
     mut report: RunReport,
@@ -953,21 +1055,97 @@ fn failing_test_names(text: &str) -> Vec<String> {
     names
 }
 
+/// Whether `line` is libtest's `running N test(s)` banner: a test binary
+/// accepted its arguments and started its tests.
+fn is_running_banner(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().collect::<Vec<_>>().as_slice(),
+        ["running", count, "test" | "tests"] if count.parse::<usize>().is_ok()
+    )
+}
+
+/// Whether `line` is cargo's heading for one test binary it is about to run:
+/// `Running <target> (<path>)` or `Doc-tests <crate>`.
+fn is_test_binary_heading(line: &str) -> bool {
+    let line = line.trim();
+    (line.starts_with("Running ") && line.ends_with(')')) || line.starts_with("Doc-tests ")
+}
+
 /// Whether a `cargo test` block shows a build or harness failure rather than
-/// failing tests: a rustc diagnostic, a failed build, or a harness-level error.
-/// Such a block names no test a rerun could address, and the check fails as it
-/// does today.
+/// failing tests. Such a block names no test a rerun could address, and the
+/// check fails as it does today.
+///
+/// - A rustc diagnostic or a failed build (`error[E`, `could not compile`,
+///   `linking with`, `failed to run custom build command`) always counts.
+/// - An argument-parser line (`error: Unrecognized option`, `error: unexpected
+///   argument`, `error: Couldn't parse`) counts only when a test binary
+///   rejected its own arguments: the output has no `running N tests` banner
+///   at all, or fewer banners than cargo's `Running`/`Doc-tests` headings (a
+///   binary that refuses its arguments never prints its banner). When every
+///   binary started its tests, the line came from a test's child process
+///   (plan e2c09c46: a test spawning a binary with a bad flag) and is that
+///   test's output. Counting, not position, decides: the check tool records
+///   stderr (cargo's headings, a child's inherited stderr) before stdout
+///   (libtest's banners), so the line's place says nothing about its source.
 fn is_build_or_harness_error(text: &str) -> bool {
-    text.lines().any(|line| {
+    let build_error = text.lines().any(|line| {
         let line = line.trim_start();
         line.starts_with("error[E")
             || line.starts_with("error: could not compile")
             || line.starts_with("error: linking with")
             || line.starts_with("error: failed to run custom build command")
-            || line.starts_with("error: Unrecognized option")
+    });
+    let argument_error = text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error: Unrecognized option")
             || line.starts_with("error: unexpected argument")
             || line.starts_with("error: Couldn't parse")
-    })
+    });
+    build_error || (argument_error && a_test_binary_never_started(text))
+}
+
+/// Whether some test binary in a `cargo test` output never started its tests:
+/// no `running N tests` banner at all, or fewer banners than test binary
+/// headings.
+fn a_test_binary_never_started(text: &str) -> bool {
+    let banners = text.lines().filter(|line| is_running_banner(line)).count();
+    let headings = text.lines().filter(|line| is_test_binary_heading(line)).count();
+    banners == 0 || banners < headings
+}
+
+/// Whether `line` is the test budget's overrun panic: `<name> exceeded the N s
+/// test budget` (test_budget.rs).
+fn is_budget_overrun_line(line: &str) -> bool {
+    line.contains(" exceeded the ") && line.trim_end().ends_with(" s test budget")
+}
+
+/// The `names` whose failure is a test-budget overrun: their `---- <name>
+/// stdout ----` section in `text` carries the budget's overrun panic. In the
+/// order of `names`.
+fn budget_overrun_names(text: &str, names: &[String]) -> Vec<String> {
+    let mut overran: Vec<&str> = Vec::new();
+    let mut section: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed
+            .strip_prefix("---- ")
+            .and_then(|rest| rest.strip_suffix(" stdout ----"))
+        {
+            section = Some(name);
+        } else if trimmed == "failures:"
+            || trimmed.starts_with("test result:")
+            || is_running_banner(trimmed)
+        {
+            section = None;
+        } else if let Some(name) = section.filter(|_| is_budget_overrun_line(trimmed)) {
+            overran.push(name);
+        }
+    }
+    names
+        .iter()
+        .filter(|name| overran.contains(&name.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// The failing tests one rerun may address for a failed `cargo test` command,
@@ -1001,19 +1179,60 @@ fn flake_phrase(names: &[String]) -> String {
 /// The longest first-failure excerpt a `Flaky test` backlog idea carries.
 const MAX_FLAKE_EXCERPT_CHARS: usize = 1000;
 
-/// Record one `Flaky test: <name>` backlog idea per test that flaked, skipping a
-/// name that already has an open idea (plan f8088ffd step 2).
+/// What every grouped budget-overrun idea's title says after its count.
+const BUDGET_FLAKE_PHRASE: &str = "exceeded the 10 s budget under load and passed on a rerun";
+
+/// How many names a grouped budget-overrun idea's title lists.
+const BUDGET_FLAKE_TITLE_NAMES: usize = 10;
+
+/// The longest grouped budget-overrun idea, under the backlog's own cap.
+const MAX_BUDGET_FLAKE_CHARS: usize = 1900;
+
+/// The title of the one idea that groups a run's budget overruns that passed
+/// on the rerun: `N tests exceeded the 10 s budget under load and passed on a
+/// rerun: <first 10 names>...`.
+fn budget_flake_title(names: &[String]) -> String {
+    let count = names.len();
+    let noun = if count == 1 { "test" } else { "tests" };
+    let shown: Vec<&str> = names
+        .iter()
+        .take(BUDGET_FLAKE_TITLE_NAMES)
+        .map(String::as_str)
+        .collect();
+    let more = if count > BUDGET_FLAKE_TITLE_NAMES { ", ..." } else { "" };
+    format!("{count} {noun} {BUDGET_FLAKE_PHRASE}: {}{more}", shown.join(", "))
+}
+
+/// Whether `title` is a grouped budget-overrun idea's title, whatever its count
+/// and names.
+fn is_budget_flake_title(title: &str) -> bool {
+    title.split_once(' ').is_some_and(|(count, rest)| {
+        count.parse::<usize>().is_ok()
+            && rest
+                .strip_prefix("tests ")
+                .or_else(|| rest.strip_prefix("test "))
+                .is_some_and(|rest| rest.starts_with(BUDGET_FLAKE_PHRASE))
+    })
+}
+
+/// Record the backlog ideas for the tests that flaked (plan f8088ffd step 2,
+/// plan e2c09c46).
 ///
-/// Each idea carries the worker id and the first failure's excerpt, so the lead
-/// can see what flaked without the run's notice. A backlog that cannot be read
-/// or written never fails the check: the detail and the notice still name the
-/// tests.
+/// A test whose first failure was not a budget overrun gets one `Flaky test:
+/// <name>` idea, skipped when that name already has an open idea; each carries
+/// the worker id and the first failure's excerpt, so the lead can see what
+/// flaked without the run's notice. The `budget_overruns` (tests that exceeded
+/// the 10 s budget, typically many at once on a loaded machine) share ONE idea
+/// per run ([`budget_flake_title`]), skipped while any grouped idea is open. A
+/// backlog that cannot be read or written never fails the check: the detail and
+/// the notice still name the tests.
 fn record_flaky_backlog_entries(
     workspace_root: &Path,
     worker_id: &str,
     command: &str,
     excerpt: &str,
     names: &[String],
+    budget_overruns: &[String],
 ) {
     let path = backlog::backlog_file(workspace_root);
     // The titles of the ideas still waiting or being worked: a done, failed or
@@ -1033,7 +1252,7 @@ fn record_flaky_backlog_entries(
         .chars()
         .take(MAX_FLAKE_EXCERPT_CHARS)
         .collect();
-    for name in names {
+    for name in names.iter().filter(|name| !budget_overruns.contains(name)) {
         let title = format!("Flaky test: {name}");
         if open.contains(&title) {
             continue;
@@ -1043,6 +1262,19 @@ fn record_flaky_backlog_entries(
         );
         let _ = backlog::add_item(&path, &text);
     }
+    if budget_overruns.is_empty() || open.iter().any(|title| is_budget_flake_title(title)) {
+        return;
+    }
+    let text = format!(
+        "{}\n\nworker: {worker_id}\ncommand: {command}\nAll of them:\n{}",
+        budget_flake_title(budget_overruns),
+        budget_overruns.join("\n")
+    );
+    let mut text: String = text.chars().take(MAX_BUDGET_FLAKE_CHARS).collect();
+    if text.chars().count() == MAX_BUDGET_FLAKE_CHARS {
+        text.push_str("\n...");
+    }
+    let _ = backlog::add_item(&path, &text);
 }
 
 impl CommandOutcome {
@@ -1243,9 +1475,15 @@ fn environmental_reason(result: &ToolResult, report: &RunReport) -> Option<Strin
 ///
 /// The rerun of a failed test set ([`rerun_flakes`]) builds its tool here too,
 /// so it waits for the same machine slot the run that failed held.
+///
+/// `lanes` names each command's lane ([`command_lanes`]); empty runs them all
+/// one after another. Only local runs have lanes: a remote worker's run on its
+/// node stays sequential.
 fn check_tool(
+    git: Arc<dyn Git>,
     checkout: &Path,
     commands: &[String],
+    lanes: &[String],
     config_dir: &Path,
 ) -> Result<RunChecksTool, String> {
     let sandbox = Sandbox::new(checkout.to_path_buf())
@@ -1255,7 +1493,9 @@ fn check_tool(
     // remaining commands test another tree.
     let mut tool = RunChecksTool::new(sandbox)
         .with_check_commands(commands.to_vec())
+        .with_lanes(lanes.to_vec())
         .with_head_guard()
+        .with_git(git)
         .with_full_output();
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
@@ -1290,18 +1530,22 @@ pub(super) async fn run_all(
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    run_all_observed(checkout, commands, config_dir, None).await
+    run_all_observed(mnemo::project::git_seam::cli_git(), checkout, commands, &[], config_dir, None)
+        .await
 }
 
-/// [`run_all`], reporting each command's start, output and end to the Checks
-/// view through `run`'s observer.
+/// [`run_all`] in `lanes` (one per command, [`command_lanes`]), reporting each
+/// command's start, output and end to the Checks view through `run`'s
+/// observer.
 pub(super) async fn run_all_observed(
+    git: Arc<dyn Git>,
     checkout: &Path,
     commands: &[String],
+    lanes: &[String],
     config_dir: &Path,
     run: Option<&ActivityRun>,
 ) -> Result<RunReport, String> {
-    let mut tool = check_tool(checkout, commands, config_dir)?;
+    let mut tool = check_tool(git, checkout, commands, lanes, config_dir)?;
     if let Some(run) = run {
         tool = tool.with_progress(run.progress());
     }
@@ -1311,6 +1555,14 @@ pub(super) async fn run_all_observed(
         return Err(result.output);
     }
     build_report(checkout, commands, &args, &result)
+}
+
+/// The rerun of `command`'s failing `names`: the command with [`exact_filter`]
+/// appended, in the ORIGINAL command's lane, so it builds in the same target
+/// folder the failing run used.
+fn rerun_plan(workspace_root: &Path, command: &str, names: &[String]) -> (Vec<String>, Vec<String>) {
+    let lane = command_lanes(workspace_root, &[command.to_string()]);
+    (vec![format!("{command} {}", exact_filter(names))], lane)
 }
 
 /// The suffix libtest needs to run exactly `names`, and nothing else.
@@ -1332,10 +1584,13 @@ fn exact_filter(names: &[String]) -> String {
 ///
 /// When every named test passes on the rerun, the command's outcome becomes a
 /// pass whose detail is [`flake_phrase`] plus the rerun's own output, and each
-/// name gets a `Flaky test: <name>` backlog idea. When a named test fails again,
+/// name gets a `Flaky test: <name>` backlog idea, except the 10 s budget
+/// overruns, which share one grouped idea ([`record_flaky_backlog_entries`]).
+/// When a named test fails again,
 /// or the rerun changed the checkout's files, the outcome is left exactly as the
 /// failing run recorded it.
 async fn rerun_flakes(
+    git: Arc<dyn Git>,
     checkout: &Path,
     workspace_root: &Path,
     worker_id: &str,
@@ -1360,8 +1615,13 @@ async fn rerun_flakes(
     };
     let failing = report.outcomes[index].failing.clone();
     let command = report.outcomes[index].command.clone();
-    let rerun_commands = vec![format!("{command} {}", exact_filter(&names))];
-    let Ok(tool) = check_tool(checkout, &rerun_commands, config_dir) else {
+    let budget_overruns = report.outcomes[index]
+        .full_output
+        .as_deref()
+        .map(|full| budget_overrun_names(full, &names))
+        .unwrap_or_default();
+    let (rerun_commands, rerun_lanes) = rerun_plan(workspace_root, &command, &names);
+    let Ok(tool) = check_tool(git, checkout, &rerun_commands, &rerun_lanes, config_dir) else {
         return;
     };
     let args = json!({"purpose": "Mnemo rerunning the failing tests once"});
@@ -1394,7 +1654,14 @@ async fn rerun_flakes(
     }
     outcome.passed = true;
     outcome.flaky = names.clone();
-    record_flaky_backlog_entries(workspace_root, worker_id, &command, &failing, &names);
+    record_flaky_backlog_entries(
+        workspace_root,
+        worker_id,
+        &command,
+        &failing,
+        &names,
+        &budget_overruns,
+    );
 }
 
 /// Turn the `run_checks` result into one outcome per `data.checks` entry. Split
@@ -1743,6 +2010,8 @@ impl CheckCtx {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
+        notes.extend(lane_notes(&load_check_lanes(&self.workspace_root)));
         notes.extend(
             branch_checks(&*self.git, &self.workspace_root, worktree, tip)
                 .await
@@ -1773,7 +2042,8 @@ impl CheckCtx {
                 },
                 &to_run,
             ));
-            run_all_observed(worktree, &to_run, &self.config_dir, Some(run))
+            let lanes = command_lanes(&self.workspace_root, &to_run);
+            run_all_observed(self.git.clone(), worktree, &to_run, &lanes, &self.config_dir, Some(run))
                 .await
                 .map(|report| with_skipped(commands, &reasons, report, notes))
         };
@@ -1781,6 +2051,7 @@ impl CheckCtx {
         // machine turn, and only for a command that actually ran.
         if let Ok(report) = outcomes.as_mut() {
             rerun_flakes(
+                self.git.clone(),
                 worktree,
                 &self.workspace_root,
                 worker_id,
@@ -1799,6 +2070,8 @@ impl CheckCtx {
     /// at the node's tip, and the hub shadow is refreshed onto that tip so the
     /// review, diff and merge read it locally. It takes no place in this
     /// machine's line of check runs: the commands cost the node's CPU.
+    /// The `[lanes]` table does not apply: a node runs the commands one after
+    /// another.
     async fn run_worker_remote(
         &self,
         worker_id: &str,
@@ -1815,6 +2088,7 @@ impl CheckCtx {
         let host = remote.node_name.clone();
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
         notes.extend(self.remote_branch_note(worker_id, &tip).await);
         let changes = self.remote_changes(worker_id, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
@@ -1892,10 +2166,11 @@ impl CheckCtx {
                 Ok(report) => {
                     // The run measured the host, whatever the worker's tip does
                     // next: a shell or tool the host lacks disqualifies it; a red
-                    // test does not.
+                    // test does not. The hash is the lead's worker-scope list, the one
+                    // placement and team_hosts compare against, not the branch's.
                     self.remote.note_check(
                         &remote.node_id,
-                        &checks_hash(all_commands),
+                        &checks_hash(&worker_scope_commands(&self.workspace_root)),
                         report.outcomes.iter().any(|outcome| outcome.passed),
                         environmental_reason(&answer.result, &report),
                     );
@@ -2013,7 +2288,7 @@ impl CheckCtx {
         &self,
         tip: String,
         branch: String,
-        commands: Vec<String>,
+        (commands, scope_notes): (Vec<String>, Vec<String>),
         guard: CheckRunGuard,
         mut ticket: MachineTicket,
     ) {
@@ -2040,13 +2315,22 @@ impl CheckCtx {
                 )
             }
             Ok(snapshot) => match run.finished(
-                run_all_observed(&snapshot, &commands, &self.config_dir, Some(&run)).await,
+                run_all_observed(
+                    self.git.clone(),
+                    &snapshot,
+                    &commands,
+                    &command_lanes(&self.workspace_root, &commands),
+                    &self.config_dir,
+                    Some(&run),
+                )
+                .await,
             ) {
                 Err(error) => format!(
                     "Mnemo could not run the checks on {branch} at {}: {error}",
                     short(&tip)
                 ),
                 Ok(mut report) => {
+                    report.notes.extend(scope_notes);
                     let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
                     if now != tip {
                         report.notes.push(format!(
@@ -2102,16 +2386,28 @@ impl TeamRuntime {
     /// A worker reviewed at its current tip with no open finding takes a seat
     /// a merge train may fill, like a missing-check run; any other worker
     /// runs alone, and a lead run never trains.
+    #[cfg(test)]
     pub(super) fn run_checks_tool<'a>(
         &'a self,
         worker_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        self.run_checks_with(worker_id, false)
+    }
+
+    /// [`TeamRuntime::run_checks_tool`] with the tool's `on_request` argument:
+    /// the lead check also runs the on_request commands (refused with a
+    /// worker).
+    pub(super) fn run_checks_with<'a>(
+        &'a self,
+        worker_id: Option<&'a str>,
+        on_request: bool,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let train = match worker_id {
                 Some(worker_id) => self.reviewed_at_tip(worker_id).await,
                 None => false,
             };
-            self.start_checks(worker_id, train)
+            self.start_checks(worker_id, train, on_request)
                 .await
                 .map(|(answer, _ahead)| answer)
         })
@@ -2146,12 +2442,22 @@ impl TeamRuntime {
         &'a self,
         worker_id: Option<&'a str>,
         train: bool,
+        on_request: bool,
     ) -> BoxFuture<'a, Result<(String, usize), String>> {
         Box::pin(async move {
             let Some(worker_id) = worker_id else {
-                // The lead branch is checked with the lead's own list.
-                let commands: Vec<String> =
-                    load_check_commands(&self.workspace_root).as_ref().clone();
+                // The lead branch is checked with the lead's own list: worker
+                // and lead scope, plus on_request ones when asked.
+                let all = load_check_commands(&self.workspace_root);
+                let scopes = load_check_scopes(&self.workspace_root);
+                let audience = if on_request {
+                    CheckAudience::LeadOnRequest
+                } else {
+                    CheckAudience::Lead
+                };
+                let commands = scoped(&all, &scopes, audience);
+                let mut notes = lead_scope_notes(&all, &commands, &scopes);
+                notes.extend(lane_notes(&load_check_lanes(&self.workspace_root)));
                 if commands.is_empty() {
                     return Err(NO_CHECKS.to_string());
                 }
@@ -2166,7 +2472,7 @@ impl TeamRuntime {
                 let signals = ctx.signals.clone();
                 let (ticket, ahead) = self.check_runs.enqueue(LEAD_KEY);
                 let run = tokio::spawn(async move {
-                    ctx.run_lead(tip, branch, commands, guard, ticket).await
+                    ctx.run_lead(tip, branch, (commands, notes), guard, ticket).await
                 });
                 supervise(
                     signals,
@@ -2182,6 +2488,9 @@ impl TeamRuntime {
                     ahead,
                 ));
             };
+            if on_request {
+                return Err(ON_REQUEST_WITH_WORKER.to_string());
+            }
             // The merge lock serializes this claim with every entry point that
             // takes the checkout (they check `proving_guard` after taking it).
             let _lock = self.merge_lock.lock().await;
@@ -2328,7 +2637,7 @@ impl TeamRuntime {
             let tip = reviewed.review.as_ref()?.tip.clone();
             let commands = self.check_list_at(&reviewed.worktree, &tip).await;
             first_unpassed(&commands, &reviewed.checks, &tip)?;
-            match self.start_checks(Some(&reviewed.id), true).await {
+            match self.start_checks(Some(&reviewed.id), true, false).await {
                 Ok((_, ahead)) => Some(format!(
                     "Mnemo is running the missing checks at {}{}; merge after its notice.",
                     short(&tip),
@@ -2348,6 +2657,124 @@ impl TeamRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scopes_of(text: &str) -> CheckScopes {
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+        std::fs::write(root.path().join(".coding/checks.toml"), text).expect("checks.toml");
+        load_check_scopes(root.path())
+    }
+
+    const SCOPED: &str = "commands = []\n[scope]\n\"b\" = \"lead\"\n\"c\" = \"on_request\"\n";
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// A plain lead check adds lead-scope commands and leaves on_request ones out.
+    #[test]
+    fn scoped_lead_adds_lead_commands_not_on_request() {
+        crate::mnemo2::test_budget::within_budget_sync("scoped_lead_adds_lead_commands_not_on_request", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["a", "b", "c", "d"]);
+            assert_eq!(scoped(&all, &scopes, CheckAudience::Lead), names(&["a", "b", "d"]));
+            assert_eq!(scoped(&all, &scopes, CheckAudience::Worker), names(&["a", "d"]));
+        });
+    }
+
+    /// The lead notice names the on_request commands it left out in one line,
+    /// and says so when the `[scope]` table is malformed; a run that kept
+    /// everything says nothing.
+    #[test]
+    fn lead_notes_name_left_out_commands_and_a_malformed_table() {
+        crate::mnemo2::test_budget::within_budget_sync("lead_notes_name_left_out_commands_and_a_malformed_table", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["a", "b", "c"]);
+            let run = scoped(&all, &scopes, CheckAudience::Lead);
+            assert_eq!(
+                lead_scope_notes(&all, &run, &scopes),
+                vec!["Not run (on request only): c".to_string()]
+            );
+            let everything = scoped(&all, &scopes, CheckAudience::LeadOnRequest);
+            assert!(lead_scope_notes(&all, &everything, &scopes).is_empty());
+            let bad = scopes_of("commands = []\n[scope]\n\"b\" = \"sometimes\"\n");
+            let notes = lead_scope_notes(&all, &all, &bad);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with("The [scope] table of .coding/checks.toml is malformed ("), "{notes:?}");
+            assert!(notes[0].ends_with("it was ignored and every command ran as a worker check."), "{notes:?}");
+            // Worker and train runs carry the same malformed note, nothing else.
+            assert_eq!(scope_notes(&bad), notes);
+            assert!(scope_notes(&scopes).is_empty());
+        });
+    }
+
+    /// A flaky test reruns in its command's own lane, so it builds in the
+    /// target folder the failing run used; a main-lane or branch-only command
+    /// reruns in the main lane.
+    #[test]
+    fn a_flake_rerun_uses_the_commands_lane() {
+        crate::mnemo2::test_budget::within_budget_sync("a_flake_rerun_uses_the_commands_lane", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                "commands = [\"cargo test --no-fail-fast\", \"cargo test -p side --no-fail-fast\"]\n\
+                 [lanes]\n\"cargo test -p side --no-fail-fast\" = \"side\"\n\"cargo test -p other\" = \"other\"\n",
+            )
+            .expect("checks.toml");
+            let failing = names(&["a::one", "b::two"]);
+
+            let (commands, lanes) = rerun_plan(root.path(), "cargo test -p side --no-fail-fast", &failing);
+            assert_eq!(commands, names(&["cargo test -p side --no-fail-fast -- --exact a::one b::two"]));
+            assert_eq!(lanes, names(&["side"]));
+            let (_, lanes) = rerun_plan(root.path(), "cargo test --no-fail-fast", &failing);
+            assert_eq!(lanes, names(&[MAIN_LANE]));
+            // Only the branch adds it: the lead's lane entry does not apply.
+            let (_, lanes) = rerun_plan(root.path(), "cargo test -p other", &failing);
+            assert_eq!(lanes, names(&[MAIN_LANE]));
+
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                "commands = [\"cargo test -p side --no-fail-fast\"]\n[lanes]\n\"cargo test -p side --no-fail-fast\" = \"Side\"\n",
+            )
+            .expect("checks.toml");
+            let (_, lanes) = rerun_plan(root.path(), "cargo test -p side --no-fail-fast", &failing);
+            assert_eq!(lanes, names(&[MAIN_LANE]), "a malformed table runs everything in main");
+            let notes = lane_notes(&load_check_lanes(root.path()));
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with("The [lanes] table of .coding/checks.toml is malformed ("), "{notes:?}");
+            assert!(notes[0].ends_with("it was ignored and the commands ran one after another."), "{notes:?}");
+        });
+    }
+
+    /// A train member's detail for a skipped command leads with the reason.
+    #[test]
+    fn a_skipped_train_command_detail_leads_with_the_reason() {
+        crate::mnemo2::test_budget::within_budget_sync("a_skipped_train_command_detail_leads_with_the_reason", move || {
+            use super::super::merge_train::member_check_detail;
+            assert_eq!(
+                member_check_detail(true, "skipped: no changed file matches its paths", "passed on merge train abc with x"),
+                "skipped: no changed file matches its paths; passed on merge train abc with x"
+            );
+            assert_eq!(
+                member_check_detail(false, "exit 0, 1s", "passed on merge train abc with x"),
+                "passed on merge train abc with x"
+            );
+        });
+    }
+
+    /// `on_request` keeps every command, in order.
+    #[test]
+    fn scoped_lead_on_request_keeps_every_command() {
+        crate::mnemo2::test_budget::within_budget_sync("scoped_lead_on_request_keeps_every_command", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["c", "a", "b"]);
+            assert_eq!(scoped(&all, &scopes, CheckAudience::LeadOnRequest), all);
+            // A malformed table is ignored: everything is a worker check.
+            let bad = scopes_of("commands = []\n[scope]\n\"b\" = \"sometimes\"\n");
+            assert_eq!(scoped(&all, &bad, CheckAudience::Worker), all);
+        });
+    }
 
     fn entry(command: &str, checkout: &Path) -> Value {
         json!({
@@ -2429,6 +2856,112 @@ mod tests {
             !checkout.join("later.txt").exists(),
             "no command runs after HEAD moved"
         );
+    }
+
+    /// A fake checkout on the worker-like branch `wt/agent-guard` one commit
+    /// past `main`'s base, under `target/`, and a config folder. The folders
+    /// live as long as the returned guards.
+    fn fake_guard_checkout() -> (
+        Vec<tempfile::TempDir>,
+        Arc<crate::mnemo2::git_fake::FakeGit>,
+        PathBuf,
+        PathBuf,
+    ) {
+        let parent = flake_target_dir();
+        let make = || tempfile::tempdir_in(&parent).expect("fixture folder");
+        let (checkout_dir, config_dir) = (make(), make());
+        let checkout = plain_path(&checkout_dir);
+        let config = plain_path(&config_dir);
+        let fake = crate::mnemo2::git_fake::FakeGit::new();
+        fake.seed(&checkout, "main", "base", &[("a.txt", "one
+")]);
+        fake.create_branch(&checkout, "wt/agent-guard");
+        fake.commit_files(&checkout, "worker change", &[("change.txt", "change
+")]);
+        (vec![checkout_dir, config_dir], fake, checkout, config)
+    }
+
+    /// One Mnemo check run of `commands` in `checkout` through `git`.
+    async fn run_all_on(
+        git: Arc<crate::mnemo2::git_fake::FakeGit>,
+        checkout: &Path,
+        config: &Path,
+    ) -> Result<RunReport, String> {
+        let commands = vec!["git --version".to_string()];
+        run_all_observed(git, checkout, &commands, &[], config, None).await
+    }
+
+    /// Plan be229950: an agent committing on the worker's branch while Mnemo
+    /// checks it moves HEAD forward on the same branch. The run is discarded
+    /// with the forward-move error, records nothing, and the branch keeps the
+    /// new commit: nothing is switched or reset.
+    #[tokio::test]
+    async fn a_commit_landing_during_a_check_run_is_not_rewound() {
+        crate::mnemo2::test_budget::within_budget("a_commit_landing_during_a_check_run_is_not_rewound", async move {
+            let (_folders, fake, checkout, config) = fake_guard_checkout();
+            let start = fake.tip(&checkout);
+            // The guard reads HEAD once before the run and again after the
+            // command: the commit lands in between, while the command runs.
+            fake.commit_files_before("head", 2, &checkout, "agent commit", &[("agent.txt", "agent
+")]);
+
+            let result = run_all_on(fake.clone(), &checkout, &config).await;
+
+            let Err(error) = result else {
+                panic!("a run whose branch moved forward must fail, but it returned a report");
+            };
+            let landed = fake.tip(&checkout);
+            assert_ne!(landed, start, "the agent's commit landed");
+            assert!(
+                error.contains(&format!(
+                    "the branch wt/agent-guard moved forward from {} to {} during the run (a commit \
+                     landed); the run was discarded and the branch left as it is",
+                    &start[..8],
+                    &landed[..8]
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                fake.current_branch(&checkout).await.expect("branch").as_deref(),
+                Some("wt/agent-guard")
+            );
+            assert!(fake.calls_to("reset_keep").is_empty(), "nothing was reset");
+            assert!(fake.calls_to("switch_branch").is_empty(), "nothing was switched");
+            assert!(fake.calls_to("switch_detach").is_empty(), "nothing was detached");
+        })
+        .await;
+    }
+
+    /// A command that switches the checkout to another branch is still put
+    /// back, as before plan be229950, and the run fails with the HEAD error.
+    #[tokio::test]
+    async fn a_branch_switch_during_a_check_run_is_still_restored() {
+        crate::mnemo2::test_budget::within_budget("a_branch_switch_during_a_check_run_is_still_restored", async move {
+            let (_folders, fake, checkout, config) = fake_guard_checkout();
+            let start = fake.tip(&checkout);
+            fake.checkout_branch_before("head", 2, &checkout, "main");
+
+            let result = run_all_on(fake.clone(), &checkout, &config).await;
+
+            let Err(error) = result else {
+                panic!("a run whose command switched the branch must fail, but it returned a report");
+            };
+            assert!(
+                error.contains("a check command changed the checkout's HEAD from branch wt/agent-guard at "),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("the checkout was restored to branch wt/agent-guard at {}", &start[..8])),
+                "{error}"
+            );
+            assert_eq!(
+                fake.current_branch(&checkout).await.expect("branch").as_deref(),
+                Some("wt/agent-guard")
+            );
+            assert_eq!(fake.tip(&checkout), start);
+            assert_eq!(fake.calls_to("switch_branch").len(), 1, "the guard switched back");
+        })
+        .await;
     }
 
     /// An outcome per data entry, a cut-off block never reads as a clean run,
@@ -2702,7 +3235,7 @@ mod tests {
         .await
         .expect("the check run posts its notice");
 
-        let commands = load_check_commands(rig.root.path());
+        let commands = worker_scope_commands(rig.root.path());
         let hash = checks_hash(&commands);
         assert_eq!(
             team.remote.qualification(&rig.node_id, &hash),
@@ -2804,7 +3337,15 @@ mod tests {
 
         /// The flake rerun on a report, as worker `w1`.
         async fn rerun(&self, report: &mut RunReport) {
-            rerun_flakes(&self.checkout, &self.root, "w1", &self.config, report).await;
+            rerun_flakes(
+                mnemo::project::git_seam::cli_git(),
+                &self.checkout,
+                &self.root,
+                "w1",
+                &self.config,
+                report,
+            )
+            .await;
         }
 
         /// The titles of the project's backlog ideas.
@@ -3039,6 +3580,124 @@ mod tests {
         let mut flaky = outcome.flaky.clone();
         flaky.sort();
         assert_eq!(flaky, names);
+    }
+
+    /// A realistic `cargo test --workspace --no-fail-fast` output as the check
+    /// tool records it (stderr first, then stdout): two library tests overran
+    /// the 10 s budget under load, and a later binary's test spawned a child
+    /// that rejected `--no-such-flag` with libtest's own wording on the
+    /// inherited stderr.
+    const BUDGET_OVERRUN_OUTPUT: &str = "[stderr]\n   Compiling mnemo v0.1.0\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 02s\n     Running unittests src/lib.rs (target\\debug\\deps\\mnemo-1a2b.exe)\nerror: test failed, to rerun pass `-p mnemo --lib`\n     Running unittests src/bin/mnemo2_mcp.rs (target\\debug\\deps\\mnemo2_mcp-3c4d.exe)\nerror: Unrecognized option: 'no-such-flag'\n   Doc-tests mnemo\nerror: 1 target failed:\n    `-p mnemo --lib`\n\n[stdout]\n\nrunning 3 tests\ntest mnemo2::runtime::tests::a_slow_start ... FAILED\ntest mnemo2::runtime::tests::steady ... ok\ntest mnemo2::team::tests::a_slow_merge ... FAILED\n\nfailures:\n\n---- mnemo2::runtime::tests::a_slow_start stdout ----\n\nthread 'mnemo2::runtime::tests::a_slow_start' panicked at src\\mnemo2\\test_budget.rs:80:42:\na_slow_start exceeded the 10 s test budget\n\n---- mnemo2::team::tests::a_slow_merge stdout ----\n\nthread 'mnemo2::team::tests::a_slow_merge' panicked at src\\mnemo2\\test_budget.rs:57:30:\na_slow_merge exceeded the 10 s test budget\n\n\nfailures:\n    mnemo2::runtime::tests::a_slow_start\n    mnemo2::team::tests::a_slow_merge\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.30s\n\n\nrunning 2 tests\ntest tests::a_delegated_hook_that_fails_hands_the_job_back ... ok\ntest tests::wait_args_parse ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n";
+
+    /// A child process's `error: Unrecognized option` line inside a test
+    /// binary's run is that test's output, not the command rejecting its own
+    /// arguments: the two budget overruns are still rerun (plan e2c09c46).
+    #[test]
+    fn a_childs_unrecognized_option_line_does_not_block_the_flake_rerun() {
+        crate::mnemo2::test_budget::within_budget_sync("a_childs_unrecognized_option_line_does_not_block_the_flake_rerun", move || {
+            let outcome = failed_cargo_test("test mnemo2::runtime::tests::a_slow_start ... FAILED", Some(BUDGET_OVERRUN_OUTPUT));
+            assert_eq!(
+                rerun_candidates(&outcome),
+                Some(names(&[
+                    "mnemo2::runtime::tests::a_slow_start",
+                    "mnemo2::team::tests::a_slow_merge"
+                ]))
+            );
+        });
+    }
+
+    /// A test binary that rejects its own arguments (a bad rerun filter) never
+    /// prints its `running N tests` banner: that argument-parser line is still
+    /// a harness error, and nothing is rerun.
+    #[test]
+    fn a_bad_rerun_filter_is_still_a_harness_error() {
+        crate::mnemo2::test_budget::within_budget_sync("a_bad_rerun_filter_is_still_a_harness_error", move || {
+            // One binary, which refused its arguments: no banner at all.
+            let alone = "[stderr]\n     Running unittests src/lib.rs (target\\debug\\deps\\mnemo-1a2b.exe)\nerror: Unrecognized option: 'bogus'\nerror: test failed, to rerun pass `--lib`\n";
+            assert!(is_build_or_harness_error(alone));
+            // Two binaries: the first ran (and failed a test), the second
+            // refused its arguments, so one banner for two headings.
+            let second = "[stderr]\n     Running unittests src/lib.rs (target\\debug\\deps\\mnemo-1a2b.exe)\nerror: test failed, to rerun pass `--lib`\n     Running tests/flow.rs (target\\debug\\deps\\flow-5e6f.exe)\nerror: unexpected argument '--bogus' found\nerror: test failed, to rerun pass `--test flow`\n[stdout]\n\nrunning 2 tests\ntest unit_fails ... FAILED\ntest steady ... ok\n\nfailures:\n    unit_fails\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+            assert!(is_build_or_harness_error(second));
+            assert_eq!(rerun_candidates(&failed_cargo_test("test unit_fails ... FAILED", Some(second))), None);
+            // Every binary started: the same line is a test's child output.
+            assert!(!is_build_or_harness_error(BUDGET_OVERRUN_OUTPUT));
+            assert!(is_running_banner("running 1 test"));
+            assert!(is_running_banner("running 12 tests"));
+            assert!(!is_running_banner("running the tests"));
+        });
+    }
+
+    /// A project root under `target/` for a backlog-only test.
+    fn backlog_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir_in(flake_target_dir()).expect("backlog folder");
+        let root = plain_path(&dir);
+        (dir, root)
+    }
+
+    /// The titles of the backlog ideas under `root`.
+    fn backlog_titles_at(root: &Path) -> Vec<String> {
+        backlog::read_items(&backlog::backlog_file(root))
+            .into_iter()
+            .filter_map(|item| item.text.lines().next().map(str::to_string))
+            .collect()
+    }
+
+    /// Several budget overruns that passed on the rerun make exactly one
+    /// grouped backlog item naming the first ten; a later run's overruns do not
+    /// add a second one while it is open.
+    #[test]
+    fn budget_overrun_flakes_make_one_backlog_item() {
+        crate::mnemo2::test_budget::within_budget_sync("budget_overrun_flakes_make_one_backlog_item", move || {
+            assert_eq!(
+                budget_overrun_names(
+                    BUDGET_OVERRUN_OUTPUT,
+                    &names(&["mnemo2::runtime::tests::a_slow_start", "mnemo2::team::tests::a_slow_merge"])
+                ),
+                names(&["mnemo2::runtime::tests::a_slow_start", "mnemo2::team::tests::a_slow_merge"])
+            );
+            let (_dir, root) = backlog_root();
+            let slow: Vec<String> = (1..=12).map(|n| format!("runtime::tests::slow_{n}")).collect();
+            record_flaky_backlog_entries(&root, "w1", "cargo test --no-fail-fast", "excerpt", &slow, &slow);
+            let titles = backlog_titles_at(&root);
+            assert_eq!(titles.len(), 1, "{titles:?}");
+            let shown: Vec<String> = slow.iter().take(10).cloned().collect();
+            assert_eq!(
+                titles[0],
+                format!(
+                    "12 tests exceeded the 10 s budget under load and passed on a rerun: {}, ...",
+                    shown.join(", ")
+                )
+            );
+            let items = backlog::read_items(&backlog::backlog_file(&root));
+            assert!(items[0].text.contains("worker: w1"), "{}", items[0].text);
+            assert!(items[0].text.contains("runtime::tests::slow_12"), "{}", items[0].text);
+
+            let later = names(&["other::slow_a", "other::slow_b"]);
+            record_flaky_backlog_entries(&root, "w2", "cargo test --no-fail-fast", "excerpt", &later, &later);
+            assert_eq!(backlog_titles_at(&root), titles, "an open grouped item is not duplicated");
+            assert!(is_budget_flake_title(&budget_flake_title(&names(&["one"]))));
+            assert!(!is_budget_flake_title("Flaky test: one"));
+        });
+    }
+
+    /// A flake that was not a budget overrun keeps its own `Flaky test` item
+    /// beside the run's grouped budget item.
+    #[test]
+    fn a_non_budget_flake_keeps_its_own_backlog_item() {
+        crate::mnemo2::test_budget::within_budget_sync("a_non_budget_flake_keeps_its_own_backlog_item", move || {
+            let (_dir, root) = backlog_root();
+            let flaked = names(&["team::merge_races", "runtime::tests::slow_start"]);
+            let overran = names(&["runtime::tests::slow_start"]);
+            record_flaky_backlog_entries(&root, "w1", "cargo test --no-fail-fast", "index.lock exists", &flaked, &overran);
+            assert_eq!(
+                backlog_titles_at(&root),
+                names(&[
+                    "Flaky test: team::merge_races",
+                    "1 test exceeded the 10 s budget under load and passed on a rerun: runtime::tests::slow_start",
+                ])
+            );
+        });
     }
 
     /// Only plain test paths go into a rerun command, the failed counts must

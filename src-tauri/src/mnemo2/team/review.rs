@@ -210,11 +210,20 @@ impl TeamRuntime {
             .independent_reviewer_id
             .clone()
             .filter(|id| !id.trim().is_empty());
+        // An audit whose Claude Code agent already ended is finished now,
+        // not on the next watcher pass, before the link check reads it; no
+        // lock is held here (plan 7f1db4c0).
+        if let Some(audit_id) = used_audit.as_deref() {
+            self.finish_ended_audit_agent(audit_id).await;
+        }
         let reviewed = self
             .review_locked(worker_id, summary, findings, evidence)
             .await?;
         if let Some(audit_id) = used_audit {
             self.close_used_audit(&audit_id).await;
+            // A closed audit may now be a finished session beyond the kept
+            // count (plan a5029cc9); no lock is held here.
+            self.prune_finished_sessions().await;
         }
         Ok(reviewed)
     }

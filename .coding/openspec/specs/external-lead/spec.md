@@ -110,12 +110,12 @@ team_status SHALL report, for an unmerged implementation worker, how many lead-b
 - **THEN** the dispatch result warns and names .coding/notes.md
 
 ### Requirement: Mnemo runs the full checks for the lead
-The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. Mnemo SHALL start this run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker whose change against its merge base touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.
+The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks "lead" SHALL run only on the lead check; a command marked "on_request" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.
 
 #### Scenario: Clean review triggers the checks
 - **WHEN** the lead records a review with no open findings
 - **WHEN** the tip has no passing checks
-- **THEN** Mnemo runs the checks and sends a notice
+- **THEN** Mnemo runs the worker checks and sends a notice
 - **AND** team_merge succeeds once they passed
 
 #### Scenario: Merge waits
@@ -151,10 +151,21 @@ The lead tool team_run_checks SHALL run every .coding/checks.toml command in a w
 - **AND** each worker's checks are recorded passed on its own tip naming the train
 - **AND** team_merge succeeds for both
 
-#### Scenario: Merge train fails
-- **WHEN** a merge train's checks fail
-- **THEN** nothing is recorded on its members
-- **AND** each member runs its own checks next
+#### Scenario: Lead-only and on-request commands
+- **WHEN** checks.toml marks a command lead and another on_request
+- **THEN** a worker run and a merge train run neither
+- **AND** the lead check runs the lead command and reports the on_request one as not run
+- **AND** a lead check with on_request true runs both
+
+#### Scenario: Train skips by paths
+- **WHEN** a merge train's members changed only files no [paths] entry of a command matches
+- **THEN** that command is recorded passed as skipped on every member without running
+
+#### Scenario: Lanes run together
+- **WHEN** checks.toml puts clippy in lane clippy and cargo test in main
+- **THEN** both run at the same time
+- **AND** clippy builds in <checkout>/target/lane-clippy
+- **AND** the notice lists results in checks.toml order
 
 ### Requirement: The lead can read the live tier setup
 The lead tool team_tiers SHALL return every tier's models in order with their health, effort, run as and current resolution. Mnemo SHALL tell the external lead when the tiers changed since it last read them, and its tool descriptions SHALL refresh through a tools/list_changed notification when the tool list changes, including after Mnemo2 restarts.

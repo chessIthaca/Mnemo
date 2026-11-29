@@ -100,6 +100,51 @@ describe("ChecksView", () => {
     expect(within(now).getByLabelText("Elapsed time 1:45")).toBeTruthy();
   });
 
+  it("shows_every_running_lane_command", () => {
+    const wire = wireActivity();
+    if (!wire.running) throw new Error("running");
+    wire.running.command_index = 2;
+    wire.running.command = "npm test";
+    wire.running.command_started_ms = NOW - 20_000;
+    wire.running.output_tail = "vitest run\n";
+    wire.running.running_commands = [
+      { index: 1, command: "cargo test --workspace", started_ms: NOW - 65_000, output_tail: "test alpha ... ok\n" },
+      { index: 2, command: "npm test", started_ms: NOW - 20_000, output_tail: "vitest run\n" },
+    ];
+    const mapped = checkActivityFrom(wire);
+    render(ChecksView, { activity: mapped });
+    const now = screen.getByRole("region", { name: "Now" });
+
+    const rows = within(within(now).getByRole("list", { name: "Commands" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.getAttribute("data-state"))).toEqual(["done", "running", "running"]);
+    expect(within(rows[1]).getByLabelText("Elapsed time 1:05")).toBeTruthy();
+    expect(within(rows[2]).getByLabelText("Elapsed time 0:20")).toBeTruthy();
+
+    expect(within(now).getByLabelText("Output tail of cargo test --workspace").textContent).toBe("test alpha ... ok\n");
+    expect(within(now).getByLabelText("Output tail of npm test").textContent).toBe("vitest run\n");
+    expect(within(now).queryByLabelText("Output tail")).toBeNull();
+    expect(within(now).getAllByRole("button", { name: /Pause scroll/ })).toHaveLength(1);
+  });
+
+  it("matches finished lane commands by name, not by finish order", () => {
+    const wire = wireActivity();
+    if (!wire.running) throw new Error("running");
+    // npm test (index 2) ended first while cargo test (index 1) still runs.
+    wire.running.finished = [
+      { command: "cargo build", status: "passed", duration_ms: 30_000, detail: null },
+      { command: "npm test", status: "failed", duration_ms: 9_000, detail: null },
+    ];
+    wire.running.running_commands = [
+      { index: 1, command: "cargo test --workspace", started_ms: NOW - 65_000, output_tail: "" },
+    ];
+    render(ChecksView, { activity: checkActivityFrom(wire) });
+    const now = screen.getByRole("region", { name: "Now" });
+    const rows = within(within(now).getByRole("list", { name: "Commands" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.getAttribute("data-state"))).toEqual(["done", "running", "done"]);
+    expect(rows[2].textContent).toContain("failed · 9.0 s");
+    expect(within(now).getByLabelText("Output tail").textContent).toBe("Waiting for output…");
+  });
+
   it("pauses and resumes following the output", async () => {
     render(ChecksView, { activity: activity() });
     const pause = screen.getByRole("button", { name: /Pause scroll/ });

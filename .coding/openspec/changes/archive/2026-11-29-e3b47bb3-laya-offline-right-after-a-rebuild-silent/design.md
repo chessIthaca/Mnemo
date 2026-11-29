@@ -1,0 +1,4 @@
+## Decisions
+
+- 2026-11-29: no spec impact: Only dispatch routing behaviour changes, and the dispatch-routing delta (added via plan_update) covers it. external-lead, tier-ladder and worker-brief requirements are untouched: tier resolution, fold-down and the brief are unchanged.
+- 2026-11-29: Bug 1 is folded into this plan, with the lead's approval. When Laya answers but is unsure (not cleared) in Auto mode, the fallback follows the same risk rule as offline: a dispatch with review_risk "high", or on a bug_fixing plan, resolves the "high" tier. Every other dispatch keeps fallback_tier. The answer line for this case reads "Laya: unsure (<conf>); ran on the <tier> tier (fallback)." and routed_by is "fallback". Extra test: an_unsure_laya_on_a_bug_fixing_plan_runs_on_high. The offline fallback also treats a bug_fixing plan as high.

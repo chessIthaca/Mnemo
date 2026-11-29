@@ -5,6 +5,7 @@ import { fixtureState } from "../test/fixtures";
 import ProjectPage from "./ProjectPage.svelte";
 
 const slotsInput = () => screen.getByLabelText("Project worker slots") as HTMLInputElement;
+const finishedKeptInput = () => screen.getByLabelText("Project finished sessions kept") as HTMLInputElement;
 
 describe("ProjectPage", () => {
   beforeEach(() => {
@@ -24,6 +25,17 @@ describe("ProjectPage", () => {
     await fireEvent.change(slotsInput(), { target: { value: "5" } });
 
     expect(setSlots).toHaveBeenCalledWith(5);
+  });
+
+  it("shows and saves finished sessions kept", async () => {
+    const setFinishedKept = vi.spyOn(actions, "setFinishedKept").mockImplementation(() => {});
+    render(ProjectPage);
+
+    expect(finishedKeptInput().value).toBe("5");
+
+    await fireEvent.change(finishedKeptInput(), { target: { value: "2" } });
+
+    expect(setFinishedKept).toHaveBeenCalledWith(2);
   });
 
   it("shows the lead model picker and the merge policy the app enforces", () => {

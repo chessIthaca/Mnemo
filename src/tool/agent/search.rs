@@ -163,15 +163,39 @@ pub(crate) fn is_coding_data_file(rel: &Path) -> bool {
         .is_some_and(|name| DATA_FILES.contains(&name))
 }
 
+/// The per-file size cap of `search`, `search_read` and the graph indexer:
+/// files over 1 MB are likely minified bundles or data files.
+pub(crate) const SEARCH_MAX_FILE_BYTES: u64 = 1_000_000;
+
 /// Whether a file should be searched: skip ignored dirs, the app's own data
 /// stores under `.coding/`, the path-scoped `.coding/logs` + `.coding/tmp`
-/// (backlog c439dda0), and files that are likely huge.
+/// (backlog c439dda0), and files that are likely huge
+/// ([`SEARCH_MAX_FILE_BYTES`]).
 ///
 /// Fails CLOSED: if `path` does not lie under `root` (strip_prefix fails), the
 /// file is NOT searched. This is defense-in-depth against a glob that escapes
 /// the sandbox root — an escaped path must never be read, even if the upstream
 /// glob validation is somehow bypassed.
 pub(crate) fn should_search(path: &Path, root: &Path) -> bool {
+    if !should_search_ignoring_size(path, root) {
+        return false;
+    }
+    // Skip files over 1 MB — likely minified bundles or data files.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > SEARCH_MAX_FILE_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every rule of [`should_search`] except the size cap: the path lies under
+/// `root` (fail closed), passes through no ignored directory, is not under
+/// `.coding/logs` or `.coding/tmp`, and is not one of the app's own data
+/// stores. Only the finish gate's containment scan
+/// (`CodeGraph::reindex_files_containing`, plan 8f1e3a8c) uses it directly —
+/// a regression test can live in a code file over 1 MB.
+pub(crate) fn should_search_ignoring_size(path: &Path, root: &Path) -> bool {
     // Skip any path that passes through an ignored directory. If the path is
     // not under root at all, fail closed (return false) — never search a file
     // outside the sandbox.
@@ -196,16 +220,7 @@ pub(crate) fn should_search(path: &Path, root: &Path) -> bool {
     // Never scan the app's own SQLite stores under `.coding/` — see
     // `is_coding_data_file`, the predicate the file watcher SHARES so the
     // index's coverage and the watcher's trigger set cannot drift apart.
-    if is_coding_data_file(rel) {
-        return false;
-    }
-    // Skip files over 1 MB — likely minified bundles or data files.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > 1_000_000 {
-            return false;
-        }
-    }
-    true
+    !is_coding_data_file(rel)
 }
 
 /// Validate a user-supplied glob pattern so it cannot escape the sandbox root.
@@ -2145,6 +2160,33 @@ mod tests {
 
     fn make_tool(dir: &std::path::Path) -> SearchTool {
         SearchTool::new(Sandbox::new(dir).unwrap(), None)
+    }
+
+    #[test]
+    fn search_still_skips_files_over_one_megabyte() {
+        // Plan 8f1e3a8c: only the finish gate's containment scan drops the
+        // size cap; search keeps it, while the size-agnostic predicate
+        // keeps every other rule.
+        let dir = tempdir().unwrap();
+        let big = dir.path().join("big.rs");
+        std::fs::write(&big, "x".repeat(1_000_001)).unwrap();
+        let small = dir.path().join("small.rs");
+        std::fs::write(&small, "fn small() {}").unwrap();
+        assert!(!should_search(&big, dir.path()), "search skips files over 1 MB");
+        assert!(should_search(&small, dir.path()));
+        assert!(should_search_ignoring_size(&big, dir.path()));
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        let ignored = dir.path().join("target/big.rs");
+        std::fs::write(&ignored, "fn t() {}").unwrap();
+        assert!(
+            !should_search_ignoring_size(&ignored, dir.path()),
+            "ignored dirs stay ignored"
+        );
+        let other = tempdir().unwrap();
+        assert!(
+            !should_search_ignoring_size(&small, other.path()),
+            "fails closed outside root"
+        );
     }
 
     /// A tool backed by a freshly indexed in-memory graph (index path).

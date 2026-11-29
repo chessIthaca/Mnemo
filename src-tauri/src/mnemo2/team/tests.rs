@@ -618,6 +618,7 @@ fn legacy_ledger_without_usage_decodes_with_an_empty_accumulator() {
             .save(&PersistedTeam {
                 workers: Vec::new(),
                 slots: Some(4),
+                finished_kept: None,
                 usage: usage.clone(),
             })
             .expect("usage-bearing save");
@@ -638,6 +639,7 @@ fn ledger_saves_are_compact_json() {
             .save(&PersistedTeam {
                 workers: vec![worker(root.path(), "00000004000000000004")],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("compact save");
@@ -676,6 +678,7 @@ fn a_crash_leftover_temp_is_swept_on_load() {
             .save(&PersistedTeam {
                 workers: vec![worker(root.path(), "00000005000000000005")],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("compact save");
@@ -702,6 +705,7 @@ fn a_young_ledger_temp_survives_a_load() {
             .save(&PersistedTeam {
                 workers: vec![worker(root.path(), "00000006000000000006")],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("compact save");
@@ -725,6 +729,7 @@ fn a_reader_never_sees_the_ledger_missing() {
         let team = PersistedTeam {
             workers: vec![worker(root.path(), "00000007000000000007")],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -905,6 +910,7 @@ fn transcripts_are_saved_beside_the_ledger() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -940,6 +946,7 @@ fn an_unchanged_transcript_is_not_rewritten() {
         let team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -977,6 +984,7 @@ fn a_deleted_transcript_file_is_written_again() {
         let team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1010,6 +1018,7 @@ fn a_legacy_embedded_transcript_migrates_to_its_file() {
         let legacy = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         std::fs::write(
@@ -1050,6 +1059,7 @@ fn a_transcript_file_wins_over_the_embedded_one() {
             serde_json::to_vec(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("ledger JSON"),
@@ -1091,6 +1101,7 @@ fn a_removed_worker_loses_its_transcript_file() {
             .save(&PersistedTeam {
                 workers: vec![keep.clone(), drop],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1102,6 +1113,7 @@ fn a_removed_worker_loses_its_transcript_file() {
             .save(&PersistedTeam {
                 workers: vec![keep],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("second save");
@@ -1127,6 +1139,7 @@ fn a_failed_transcript_removal_is_retried() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1139,6 +1152,7 @@ fn a_failed_transcript_removal_is_retried() {
             .save(&PersistedTeam {
                 workers: Vec::new(),
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("a failed removal does not fail the save");
@@ -1149,6 +1163,7 @@ fn a_failed_transcript_removal_is_retried() {
             .save(&PersistedTeam {
                 workers: Vec::new(),
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("the retried removal succeeds");
@@ -1170,6 +1185,7 @@ fn a_transcript_this_instance_never_knew_survives_a_save() {
         let team = PersistedTeam {
             workers: vec![mine],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1208,6 +1224,7 @@ fn a_corrupt_transcript_file_keeps_the_embedded_one() {
             serde_json::to_vec(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("ledger JSON"),
@@ -1255,6 +1272,7 @@ fn a_worker_whose_transcript_is_damaged_is_quarantined_not_deleted() {
             .save(&PersistedTeam {
                 workers: vec![damaged, healthy],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1322,6 +1340,7 @@ fn a_corrupt_transcript_is_kept_aside() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1374,6 +1393,7 @@ fn a_lost_conversation_keeps_the_earlier_error_too() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1413,6 +1433,7 @@ fn a_transcript_that_became_empty_rewrites_its_file() {
         let mut team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1455,6 +1476,7 @@ fn a_missing_conversation_is_flagged_not_recreated() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1512,6 +1534,7 @@ fn a_new_worker_is_not_flagged_and_gets_no_file() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -1551,6 +1574,7 @@ fn a_worker_interrupted_in_its_first_turn_is_not_flagged() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -1584,6 +1608,7 @@ fn a_damaged_transcript_that_cannot_be_moved_refuses_to_load() {
         let ledger = PersistedTeam {
             workers: vec![worker(root.path(), "stuck00001")],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         std::fs::write(
@@ -1629,6 +1654,7 @@ fn a_transcript_read_failure_refuses_to_load() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1661,6 +1687,7 @@ fn a_non_alphanumeric_worker_id_stays_embedded() {
             .save(&PersistedTeam {
                 workers: vec![odd, plain],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -1693,6 +1720,7 @@ fn a_failed_transcript_write_leaves_the_ledger_untouched() {
         let mut team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1816,6 +1844,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
         .save(&PersistedTeam {
             workers: vec![clean.clone(), dirty.clone()],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("ledger");
@@ -2065,9 +2094,21 @@ models = [\"scripted-a\", \"scripted-b\"]
         .save(&PersistedTeam {
             workers,
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
+    open_saved_test_team(git, root, state, config).await
+}
+
+/// Open a test team on the ledger already saved in `state`, without
+/// rewriting it: a reopen after a shutdown reads what the first run saved.
+async fn open_saved_test_team(
+    git: &TestGit,
+    root: &std::path::Path,
+    state: &std::path::Path,
+    config: &std::path::Path,
+) -> TeamRuntime {
     let engine = mnemo::headless::Engine::start(mnemo::headless::EngineOptions {
         workspace: mnemo::workspace::Workspace::new(root),
         config_dir: Some(config.to_path_buf()),
@@ -4060,6 +4101,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
         .save(&PersistedTeam {
             workers: vec![agent, forged],
             slots: None,
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("ledger");
@@ -6203,6 +6245,10 @@ struct StubDispatchClassifier {
     gate: Option<(usize, tokio::sync::watch::Receiver<bool>)>,
     /// Every text Laya was asked about, in call order.
     texts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Calls numbered up to this (1-based) answer `None`, as a classifier
+    /// whose model server is still loading does; later calls answer
+    /// normally.
+    blank_first: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl StubDispatchClassifier {
@@ -6214,7 +6260,14 @@ impl StubDispatchClassifier {
             delay: std::time::Duration::ZERO,
             gate: None,
             texts: std::sync::Arc::default(),
+            blank_first: std::sync::Arc::default(),
         }
+    }
+
+    /// Make the first `calls` calls answer `None` (a Laya still starting).
+    fn answer_none_first(&self, calls: usize) {
+        self.blank_first
+            .store(calls, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A classifier that answers `answer` when the classified text contains
@@ -6285,6 +6338,9 @@ impl mnemo::memory::Classifier for StubDispatchClassifier {
             }
         }
         tokio::time::sleep(self.delay).await;
+        if call <= self.blank_first.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.rules
             .iter()
             .find(|(marker, _)| state.contains(marker.as_str()))
@@ -6330,6 +6386,48 @@ impl RoutingFixture {
         }
         if let Some(model) = model {
             args["model"] = json!(model);
+        }
+        self.team.handle_lead_host_tool("team_dispatch", args).await
+    }
+
+    /// Add a plan to the fixture's board with the fixture plan's step text:
+    /// `kind` and `acceptance` let a test dispatch high-stakes work.
+    fn add_plan(
+        &self,
+        kind: mnemo::memory::plan_format::PlanKind,
+        acceptance: Vec<String>,
+    ) -> String {
+        let board = self.team.board().expect("board");
+        let bug = (kind == mnemo::memory::plan_format::PlanKind::BugFixing)
+            .then(|| "A dispatch right after a rebuild runs on the routine tier".to_string());
+        board
+            .create(mnemo::app::plan_board::PlanDraft {
+                title: "High-stakes routing test".into(),
+                goal: "Exercise the risk-aware Auto fallback through the real worker lifecycle".into(),
+                context: "A persisted board step supplies the exact implementation text and worker brief. \
+                          Regression test: the routing test in src-tauri/src/mnemo2/team/tests.rs \
+                          fails without the fix."
+                    .into(),
+                kind,
+                bug,
+                steps: vec!["Implement the requested routing behavior in src-tauri/src/mnemo2/team.rs and verify it with focused regression tests".into()],
+                acceptance,
+                ..mnemo::app::plan_board::PlanDraft::default()
+            })
+            .expect("create plan")
+            .id
+    }
+
+    /// Dispatch the routing worker on `plan_id` step 1 with no tier.
+    async fn dispatch_on(&self, plan_id: &str, review_risk: Option<&str>) -> ToolResult {
+        let mut args = json!({
+            "worker_id": "routingworker",
+            "plan_id": plan_id,
+            "step": 1,
+            "brief": "Implement the step exactly and run its focused regression tests.",
+        });
+        if let Some(review_risk) = review_risk {
+            args["review_risk"] = json!(review_risk);
         }
         self.team.handle_lead_host_tool("team_dispatch", args).await
     }
@@ -6609,6 +6707,7 @@ async fn report_streak_team_on(
         .save(&PersistedTeam {
             workers: Vec::new(),
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
@@ -7140,6 +7239,7 @@ async fn nudge_fixture_on(
         .save(&PersistedTeam {
             workers: Vec::new(),
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
@@ -9424,10 +9524,14 @@ async fn auto_mode_falls_back_when_unsure() {
         .await;
         let result = fixture.dispatch(None, None).await;
         assert!(result.success, "{}", result.output);
-        assert!(result.output.contains("Laya: unsure (0.39)."));
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the routine tier (fallback)."),
+            "{}",
+            result.output
+        );
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.tier.as_deref(), Some("routine"));
-        assert_eq!(worker.routing.expect("routing").routed_by, "lead");
+        assert_eq!(worker.routing.expect("routing").routed_by, "fallback");
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -9488,9 +9592,15 @@ async fn slow_laya_times_out_as_offline() {
         let result = fixture.dispatch(None, None).await;
         let elapsed = started.elapsed();
         assert!(result.success, "{}", result.output);
-        assert!(elapsed >= std::time::Duration::from_secs(3), "{elapsed:?}");
-        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
-        assert!(result.output.contains("Laya: offline."));
+        // Every 3-second attempt times out; the startup grace retries
+        // until 30 s have passed, then the last attempt times out too.
+        assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
+        assert!(elapsed <= std::time::Duration::from_secs(33), "{elapsed:?}");
+        assert!(
+            result.output.contains("Laya: offline; ran on the routine tier (fallback)."),
+            "{}",
+            result.output
+        );
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -9498,6 +9608,194 @@ async fn slow_laya_times_out_as_offline() {
                 ..
             }] if reason == "offline"
         ));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offline_laya_at_startup_is_waited_for_before_the_fallback() {
+    crate::mnemo2::test_budget::within_budget("an_offline_laya_at_startup_is_waited_for_before_the_fallback", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+            true,
+        )
+        .await;
+        // The model server is still loading: two blank answers, then a
+        // cleared hard decision.
+        fixture.classifier.answer_none_first(2);
+        let result = fixture.dispatch(None, None).await;
+        assert!(result.success, "{}", result.output);
+        assert_eq!(fixture.classifier.calls(), 3);
+        assert!(result.output.contains("Laya: routed to high (0.91)."), "{}", result.output);
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        let routing = worker.routing.expect("routing");
+        assert_eq!(routing.routed_by, "laya");
+        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert!(matches!(
+            fixture.rows().as_slice(),
+            [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
+                skip: None,
+                cleared: true,
+                ran_tier: Some(ran),
+                ..
+            }] if ran == "high"
+        ));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn team_dispatch_timeout_outlasts_the_laya_startup_grace() {
+    crate::mnemo2::test_budget::within_budget("team_dispatch_timeout_outlasts_the_laya_startup_grace", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            false,
+        )
+        .await;
+        let spec = fixture
+            .team
+            .lead_host_tools()
+            .into_iter()
+            .find(|spec| spec.name == "team_dispatch")
+            .expect("team_dispatch spec");
+        let routing = super::routing::ROUTING_STARTUP_GRACE + super::routing::ROUTING_ATTEMPT_TIMEOUT;
+        let timeout = std::time::Duration::from_millis(spec.timeout_ms.expect("timeout_ms"));
+        assert!(timeout > routing, "{timeout:?} must exceed routing's {routing:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_high_risk_dispatch_with_laya_offline_runs_on_high() {
+    crate::mnemo2::test_budget::within_budget("a_high_risk_dispatch_with_laya_offline_runs_on_high", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            true,
+        )
+        .await;
+        let plan_id = fixture.add_plan(
+            mnemo::memory::plan_format::PlanKind::Implementation,
+            vec!["A high-risk dispatch with Laya offline runs on the high tier".into()],
+        );
+        let result = fixture.dispatch_on(&plan_id, Some("high")).await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("Laya: offline; ran on the high tier (fallback)."),
+            "{}",
+            result.output
+        );
+        assert!(fixture.classifier.calls() > 1, "the grace window retried Laya");
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        assert_eq!(worker.routing.expect("routing").routed_by, "fallback");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standard_dispatch_with_laya_offline_runs_on_the_fallback_tier_and_says_so() {
+    crate::mnemo2::test_budget::within_budget("a_standard_dispatch_with_laya_offline_runs_on_the_fallback_tier_and_says_so", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            true,
+        )
+        .await;
+        let started = tokio::time::Instant::now();
+        let result = fixture.dispatch(None, None).await;
+        let elapsed = started.elapsed();
+        assert!(result.success, "{}", result.output);
+        // The whole startup grace passed before the fallback.
+        assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
+        assert!(
+            result.output.contains("Laya: offline; ran on the routine tier (fallback)."),
+            "{}",
+            result.output
+        );
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("routine"));
+        let routing = worker.routing.expect("routing");
+        assert_eq!(routing.routed_by, "fallback");
+        assert_eq!(routing.ran_tier.as_deref(), Some("routine"));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_rows_stay_out_of_routing_training() {
+    crate::mnemo2::test_budget::within_budget("fallback_rows_stay_out_of_routing_training", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            true,
+        )
+        .await;
+        let result = fixture.dispatch(None, None).await;
+        assert!(result.success, "{}", result.output);
+        let mut rows = fixture.rows();
+        assert!(matches!(
+            rows.as_slice(),
+            [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
+                skip: Some(reason),
+                ..
+            }] if reason == "offline"
+        ));
+        // Even once the worker merges with a label, the fallback dispatch
+        // is no training case: its tier was never a decision.
+        rows.push(crate::mnemo2::dispatch_routing::DispatchRoutingRow::Outcome {
+            ts: unix_ms(),
+            worker_id: "routingworker".into(),
+            plan_id: fixture.plan_id.clone(),
+            step: 1,
+            status: "merged".into(),
+            final_tier: "routine".into(),
+            models_used: vec!["test/scripted-average".into()],
+            review_rounds: 1,
+            fix_rounds: 0,
+            findings: 0,
+            findings_high: 0,
+            audits: 0,
+            cost_micros: 0,
+            label: Some("routine".into()),
+            merge_commit: None,
+        });
+        assert!(crate::mnemo2::route_eval::outcome_cases(&rows).is_empty());
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unsure_laya_on_a_bug_fixing_plan_runs_on_high() {
+    crate::mnemo2::test_budget::within_budget("an_unsure_laya_on_a_bug_fixing_plan_runs_on_high", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.39),
+            true,
+        )
+        .await;
+        let plan_id = fixture.add_plan(mnemo::memory::plan_format::PlanKind::BugFixing, Vec::new());
+        let result = fixture.dispatch_on(&plan_id, None).await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the high tier (fallback)."),
+            "{}",
+            result.output
+        );
+        // An unsure answer is an answer: no retry.
+        assert_eq!(fixture.classifier.calls(), 1);
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        assert_eq!(worker.routing.expect("routing").routed_by, "fallback");
         fixture.team.shutdown().await;
     })
     .await;
@@ -10881,7 +11179,7 @@ async fn team_dispatch_schema_declares_every_argument_its_handler_reads() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn suggest_auto_refuses_when_laya_returns_no_answer() {
     crate::mnemo2::test_budget::within_budget("suggest_auto_refuses_when_laya_returns_no_answer", async move {
         let fixture = routing_fixture(
@@ -10893,7 +11191,8 @@ async fn suggest_auto_refuses_when_laya_returns_no_answer() {
         let result = fixture.dispatch(Some("auto"), None).await;
         assert!(!result.success);
         assert_eq!(result.output, "Laya is not running; pass a tier");
-        assert_eq!(fixture.classifier.calls(), 1);
+        // The refusal comes only after the startup grace retried Laya.
+        assert!(fixture.classifier.calls() > 1, "{}", fixture.classifier.calls());
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -10980,8 +11279,10 @@ async fn permit_wait_counts_toward_laya_timeout() {
             review_risk: None,
             read_back: false,
         };
+        // Every attempt waits on the held permit until its 3 s budget runs
+        // out; the startup grace retries for 30 s, then falls back.
         let routed = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(40),
             fixture.team.route_implementation_dispatch(
                 &request,
                 "Implement the requested routing behavior in src-tauri/src/mnemo2/team.rs and verify it with focused regression tests",
@@ -10989,7 +11290,7 @@ async fn permit_wait_counts_toward_laya_timeout() {
             ),
         )
         .await
-        .expect("the permit wait is inside Laya's 3 s timeout")
+        .expect("the permit wait is inside each attempt's 3 s timeout")
         .expect("routing decision");
         assert_eq!(routed.tier.as_deref(), Some("routine"));
         assert_eq!(fixture.classifier.calls(), 0);
@@ -11071,11 +11372,16 @@ async fn auto_fallback_without_that_tier_folds_down() {
         let result = fixture.dispatch(None, None).await;
         assert!(result.success, "{}", result.output);
         assert!(result.output.contains("routine has no model; ran on trivial"));
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the trivial tier (fallback)."),
+            "{}",
+            result.output
+        );
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.model.as_deref(), Some("test/scripted-model"));
         assert_eq!(worker.tier.as_deref(), Some("trivial"));
         let routing = worker.routing.expect("routing");
-        assert_eq!(routing.routed_by, "lead");
+        assert_eq!(routing.routed_by, "fallback");
         assert_eq!(routing.lead_tier.as_deref(), Some("routine"));
         assert_eq!(routing.ran_tier.as_deref(), Some("trivial"));
         assert_eq!(fixture.classifier.calls(), 1);
@@ -11750,7 +12056,11 @@ async fn auto_below_gate_with_a_different_fallback_reports_unsure() {
         .await;
         let result = fixture.dispatch(None, None).await;
         assert!(result.success, "{}", result.output);
-        assert!(result.output.contains("Laya: unsure (0.39)."));
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the high tier (fallback)."),
+            "{}",
+            result.output
+        );
         assert!(!result.output.contains("routed to difficult"));
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.tier.as_deref(), Some("high"));
@@ -14311,6 +14621,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
         .save(&PersistedTeam {
             workers: vec![stale.clone()],
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save stale cleanup record");
@@ -15497,6 +15808,7 @@ async fn scripted_proof_fixture(
         .save(&PersistedTeam {
             workers: Vec::new(),
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
@@ -18868,6 +19180,176 @@ async fn merge_requires_the_branchs_added_check() {
     .await;
 }
 
+/// A scope table for the fixtures: B is lead scope, C on_request.
+const SCOPE_TABLE: &str = "[scope]\n\"mnemo-lead-b --version\" = \"lead\"\n\"mnemo-branch-c --version\" = \"on_request\"\n";
+
+/// Rewrite the fixture's live `.coding/checks.toml`.
+fn set_checks(root: &std::path::Path, commands: &[&str], extra: &str) {
+    std::fs::write(root.join(".coding/checks.toml"), checks_toml(commands, extra))
+        .expect("the lead's checks.toml");
+}
+
+/// A worker's check list (the run, the review's missing checks and the merge
+/// all read it) leaves out the commands the lead's `[scope]` marks lead or
+/// on_request.
+#[tokio::test]
+async fn worker_checks_leave_out_lead_and_on_request_commands() {
+    crate::mnemo2::test_budget::within_budget("worker_checks_leave_out_lead_and_on_request_commands", async move {
+        let (root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("scopeW01", &[LEAD_A, LEAD_B, BRANCH_C]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B, BRANCH_C], SCOPE_TABLE);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let tip = team.worker_tip(&worker).await.expect("tip");
+        assert_eq!(team.check_list_at(&worker.worktree, &tip).await, vec![LEAD_A.to_string()]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The list every worker session (spawn, resume and takeover) gets for its own
+/// `run_checks` tool leaves out the lead and on_request commands.
+#[tokio::test]
+async fn worker_sessions_get_only_worker_scope_commands() {
+    crate::mnemo2::test_budget::within_budget("worker_sessions_get_only_worker_scope_commands", async move {
+        let (root, _state, _config, team, _worker_id, _git) =
+            check_run_fixture("scopeS01", &[LEAD_A, LEAD_B, BRANCH_C]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B, BRANCH_C], SCOPE_TABLE);
+        let commands = super::check_run::worker_scope_commands(&team.workspace_root);
+        assert_eq!(commands.as_slice(), [LEAD_A.to_string()]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A command only the branch's checks.toml adds is a worker check; one the
+/// lead scopes to lead or on_request stays out even when the branch lists it.
+#[tokio::test]
+async fn branch_added_commands_stay_worker_scope() {
+    crate::mnemo2::test_budget::within_budget("branch_added_commands_stay_worker_scope", async move {
+        let (root, _state, _config, team, worker_id, git) =
+            check_run_fixture("scopeB01", &[LEAD_A, LEAD_B]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B], SCOPE_TABLE);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let branch_only = "mnemo-branch-d --version";
+        let tip = commit_branch_checks(
+            &git,
+            &worker.worktree,
+            &checks_toml(&[LEAD_A, LEAD_B, BRANCH_C, branch_only], ""),
+            &[],
+        );
+        assert_eq!(
+            team.check_list_at(&worker.worktree, &tip).await,
+            vec![LEAD_A.to_string(), BRANCH_C.to_string(), branch_only.to_string()],
+            "C and D are only the branch's here (the lead's list lacks them); B stays the lead's"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The merge gate asks for the scoped list only: a tip with every worker
+/// command passed is mergeable though no lead-scope command ever passed on it.
+#[tokio::test]
+async fn the_merge_gate_ignores_lead_scope_commands() {
+    crate::mnemo2::test_budget::within_budget("the_merge_gate_ignores_lead_scope_commands", async move {
+        let (root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("scopeG01", &[LEAD_A, LEAD_B, BRANCH_C]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B, BRANCH_C], SCOPE_TABLE);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let tip = team.worker_tip(&worker).await.expect("tip");
+        let commands = team.check_list_at(&worker.worktree, &tip).await;
+        let passed = vec![WorkerCheck {
+            name: LEAD_A.to_string(),
+            status: "passed".into(),
+            detail: None,
+            tip: tip.clone(),
+        }];
+        assert_eq!(super::check_run::first_unpassed(&commands, &passed, &tip), None);
+        assert_eq!(
+            super::check_run::first_unpassed(&commands, &[], &tip),
+            Some(&LEAD_A.to_string())
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// `on_request` belongs to the lead check: with a worker it is refused before
+/// anything starts.
+#[tokio::test]
+async fn on_request_with_a_worker_is_refused() {
+    crate::mnemo2::test_budget::within_budget("on_request_with_a_worker_is_refused", async move {
+        let (_root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("scopeR01", &[LEAD_A]).await;
+        let message = "on_request applies only to the lead check; omit worker_id.";
+        assert_eq!(
+            team.start_checks(Some(&worker_id), false, true).await.err().as_deref(),
+            Some(message)
+        );
+        assert_eq!(
+            team.run_checks_with(Some(&worker_id), true).await.err().as_deref(),
+            Some(message)
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A merge train skips a command whose `[paths]` match none of the files its
+/// members' merges changed (the train tip against the lead tip).
+#[tokio::test]
+async fn a_train_skips_commands_no_member_change_touches() {
+    crate::mnemo2::test_budget::within_budget("a_train_skips_commands_no_member_change_touches", async move {
+        let (root, _state, _config, team, worker_id, git) =
+            check_run_fixture("trainS01", &[LEAD_A, LEAD_B]).await;
+        set_checks(
+            root.path(),
+            &[LEAD_A, LEAD_B],
+            &format!("[paths]\n{LEAD_A:?} = [\"mnemo2/**\"]\n{LEAD_B:?} = [\"src/**\"]\n"),
+        );
+        let worker = team.worker(&worker_id).await.expect("worker");
+        // The fixture worker already holds a change.txt commit: the base is its tip.
+        let lead_tip = phase3::tip(&*team.git, &worker.worktree).await.expect("base tip");
+        let train_tip = git.commit_files(&worker.worktree, "frontend", &[("mnemo2/src/a.svelte", "a\n")]);
+        let changes = super::merge_train::train_changes(&*team.git, &worker.worktree, &lead_tip, &train_tip).await;
+        assert!(changes.is_some(), "the train's changes are readable");
+        let paths = super::spawn::load_check_paths(&team.workspace_root);
+        let commands = vec![LEAD_A.to_string(), LEAD_B.to_string()];
+        let reasons = super::check_run::skip_reasons(&commands, &paths, changes.as_deref());
+        assert_eq!(reasons.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, true]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A train whose members changed only Markdown skips every command.
+#[tokio::test]
+async fn a_docs_only_train_skips_everything() {
+    crate::mnemo2::test_budget::within_budget("a_docs_only_train_skips_everything", async move {
+        let (root, _state, _config, team, worker_id, git) =
+            check_run_fixture("trainS02", &[LEAD_A, LEAD_B]).await;
+        set_checks(
+            root.path(),
+            &[LEAD_A, LEAD_B],
+            &format!("[paths]\n{LEAD_A:?} = [\"mnemo2/**\"]\n{LEAD_B:?} = [\"src/**\"]\n"),
+        );
+        let worker = team.worker(&worker_id).await.expect("worker");
+        // The fixture worker already holds a change.txt commit: the base is its tip.
+        let lead_tip = phase3::tip(&*team.git, &worker.worktree).await.expect("base tip");
+        let train_tip = git.commit_files(&worker.worktree, "docs", &[("NOTES.md", "notes\n")]);
+        let changes = super::merge_train::train_changes(&*team.git, &worker.worktree, &lead_tip, &train_tip).await;
+        let paths = super::spawn::load_check_paths(&team.workspace_root);
+        let commands = vec![LEAD_A.to_string(), LEAD_B.to_string()];
+        let reasons = super::check_run::skip_reasons(&commands, &paths, changes.as_deref());
+        assert!(reasons.iter().all(Option::is_some), "{reasons:?}");
+        // Unknown changes run everything.
+        let unknown = super::check_run::skip_reasons(&commands, &paths, None);
+        assert!(unknown.iter().all(Option::is_none));
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// Mnemo's check run records one check per command on the tip it started at,
 /// names the exit code and run time in the detail, and the notice reports
 /// each command and the next move.
@@ -21196,6 +21678,92 @@ async fn a_non_fast_forward_fallback_is_reported_not_forced() {
     team.shutdown().await;
 }
 
+/// Bug 428191c9: an agent worker whose agent the lead launched without
+/// isolation from its own checkout (the fixture's root) and told to work in
+/// the pool. Its transcript's first `cwd` is the lead checkout, never a
+/// `.claude/worktrees` folder. Returns the fixture, its projects folder, the
+/// pool and the lead checkout.
+async fn lead_started_agent(
+    worker_id: &str,
+) -> (RoutingFixture, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (fixture, projects, transcript) = agent_watch_fixture(worker_id).await;
+    let pool = fixture.team.worker(worker_id).await.expect("worker").worktree;
+    let lead = fixture._root.path().to_path_buf();
+    let first = serde_json::json!({
+        "type": "user",
+        "cwd": lead.to_string_lossy(),
+        "message": {"role": "user", "content": "do the step"},
+    });
+    write_agent_transcript(&transcript, &format!("{first}\n{AGENT_TRANSCRIPT}"));
+    (fixture, projects, pool, lead)
+}
+
+#[tokio::test]
+async fn an_agent_started_in_the_lead_checkout_gets_no_stray_note() {
+    crate::mnemo2::test_budget::within_budget("an_agent_started_in_the_lead_checkout_gets_no_stray_note", async move {
+        let (fixture, _projects, _pool, _lead) = lead_started_agent("agentStray01").await;
+        let team = &fixture.team;
+        let started = start_agent(team, "agentStray01", serde_json::json!({})).await;
+        assert!(started.success, "{}", started.output);
+        assert!(started.output.contains("follows its transcript"), "{}", started.output);
+        assert!(!started.output.contains("runs in"), "{}", started.output);
+        assert!(!started.output.contains("not in agentStray01's pool"), "{}", started.output);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_agent_with_pool_commits_gets_no_bring_commits_notice() {
+    crate::mnemo2::test_budget::within_budget("a_finished_agent_with_pool_commits_gets_no_bring_commits_notice", async move {
+        let (fixture, _projects, pool, lead) = lead_started_agent("agentStray02").await;
+        let team = &fixture.team;
+        assert!(start_agent(team, "agentStray02", serde_json::json!({})).await.success);
+        // The agent committed in its pool; the lead checkout is dirty with
+        // the lead's own edits, which say nothing about the agent.
+        fixture.git.commit_files(&pool, "the step", &[("stray-pool.txt", "agent work\n")]);
+        std::fs::write(lead.join("lead-edit.txt"), "lead\n").expect("dirty the lead checkout");
+        let mut notices = team.subscribe_board();
+        let done = team
+            .agent_done("agentStray02", "done".to_string(), false)
+            .await
+            .expect("finish the agent worker");
+        assert_eq!(done.status, WorkerStatus::Completed);
+        assert!(count_notices(&mut notices, "worker_id=agentStray02\n").iter().all(|text| {
+            !text.contains("by hand") && !text.contains("made no commits") && !text.contains("not in its pool")
+        }));
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_agent_with_no_commits_and_a_dirty_lead_checkout_is_reported() {
+    crate::mnemo2::test_budget::within_budget("an_agent_with_no_commits_and_a_dirty_lead_checkout_is_reported", async move {
+        let (fixture, _projects, _pool, lead) = lead_started_agent("agentStray03").await;
+        let team = &fixture.team;
+        let branch = team.worker("agentStray03").await.expect("worker").branch;
+        assert!(start_agent(team, "agentStray03", serde_json::json!({})).await.success);
+        // No commit on the worker's branch, but the lead checkout has changes.
+        std::fs::write(lead.join("agent-edit.txt"), "wrong folder\n").expect("dirty the lead checkout");
+        let mut notices = team.subscribe_board();
+        team.agent_done("agentStray03", "done".to_string(), false)
+            .await
+            .expect("finish the agent worker");
+        let found = count_notices(&mut notices, "made no commits");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("worker_id=agentStray03\n"), "{}", found[0]);
+        let wanted = format!(
+            "made no commits on {branch}; the lead checkout {} has uncommitted changes it may have made.",
+            lead.display()
+        );
+        assert!(found[0].contains(&wanted), "missing {wanted:?} in {}", found[0]);
+        assert!(!found[0].contains("by hand"), "{}", found[0]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn team_status_shows_agent_activity_from_the_transcript() {
     crate::mnemo2::test_budget::within_budget("team_status_shows_agent_activity_from_the_transcript", async move {
@@ -21269,6 +21837,37 @@ async fn agent_watch_prices_an_opus_agent_in_team_status() {
         assert_eq!(record.cost_micros, Some(5_000), "the session's spend is kept");
         assert_eq!(record.agent_cost_micros, Some(70_000));
         assert_eq!(record.total_cost_micros(), Some(75_000));
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_agent_workers_elapsed_follows_its_transcript() {
+    crate::mnemo2::test_budget::within_budget("an_agent_workers_elapsed_follows_its_transcript", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentElapsed01").await;
+        let team = &fixture.team;
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        assert!(start_agent(team, "agentElapsed01", serde_json::json!({})).await.success);
+        // Created 30 minutes ago, nothing seen since; the agent last wrote
+        // its transcript 12 minutes after the worker was created.
+        let created_at_ms = crate::mnemo2::phase3::now_ms() - 30 * 60_000;
+        if let Some(record) = team.records.lock().await.iter_mut().find(|r| r.id == "agentElapsed01") {
+            record.created_at_ms = created_at_ms;
+            record.last_activity_ms = created_at_ms;
+            record.elapsed_ms = 0;
+        }
+        age_transcript(&transcript, 18 * 60);
+        team.agent_watch_tick().await;
+        let record = team.worker("agentElapsed01").await.expect("the worker");
+        assert!(record.last_activity_ms > created_at_ms, "{}", record.last_activity_ms);
+        assert_eq!(record.elapsed_ms, record.last_activity_ms - created_at_ms);
+        let twelve_minutes: u128 = 12 * 60_000;
+        assert!(
+            record.elapsed_ms.abs_diff(twelve_minutes) < 5_000,
+            "elapsed {} ms, expected about 12 minutes",
+            record.elapsed_ms
+        );
         team.shutdown().await;
     })
     .await;
@@ -27599,6 +28198,128 @@ async fn a_mnemo_led_audit_keeps_the_tier_model() {
     .await;
 }
 
+/// A 100,000-byte target diff with its stat and changed-file list (FakeGit
+/// stubs; the `diff` stub comes last so the more specific ones win), and
+/// 25 KB of filler appended to the fixture's plan document.
+fn stub_large_audit_change(fixture: &RoutingFixture) {
+    let fake = fixture.git.as_fake();
+    fake.stub_run(&["diff", "--stat"], " src/big.rs | 2000 ++++\n 1 file changed\n");
+    fake.stub_run(
+        &["diff", "--name-status"],
+        "M\tsrc/big.rs\nA\tsrc/new_module.rs\n",
+    );
+    let mut diff = String::from("diff --git a/src/big.rs b/src/big.rs\n");
+    while diff.len() < 100_000 {
+        diff.push_str("+ one added line of the large change\n");
+    }
+    diff.truncate(100_000);
+    fake.stub_run(&["diff"], &diff);
+    let plan = fixture
+        ._root
+        .path()
+        .join(".coding/plans")
+        .join(format!("{}.md", fixture.plan_id));
+    let mut doc = std::fs::read_to_string(&plan).expect("the plan document");
+    doc.push('\n');
+    while doc.len() < 26_000 {
+        doc.push_str("PLAN-CONTEXT-FILLER a verified fact about the code under change.\n");
+    }
+    std::fs::write(&plan, doc).expect("grow the plan document");
+}
+
+#[tokio::test]
+async fn a_claude_agent_audit_prompt_fits_the_lead_tool_output() {
+    crate::mnemo2::test_budget::within_budget("a_claude_agent_audit_prompt_fits_the_lead_tool_output", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let target = audit_target_in(&fixture, "tgtbig0001").await;
+        stub_large_audit_change(&fixture);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_audit_dispatch",
+                json!({
+                    "worker_id": target.id,
+                    "reviewer_id": "bigaudit0001",
+                    "brief": "Audit the step independently.",
+                }),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(answer.success, "{}", answer.output);
+        let answer_json: Value =
+            serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
+                .expect("the audit answer JSON");
+        let prompt = answer_json["result"]["claude_agent"]["prompt"]
+            .as_str()
+            .expect("the audit prompt");
+        let chars = prompt.chars().count();
+        assert!(chars <= 30_000, "the prompt is {chars} chars");
+        assert!(prompt.contains("### Changed files (read them in your checkout)"), "{prompt}");
+        assert!(prompt.contains("A\tsrc/new_module.rs"), "{prompt}");
+        assert!(
+            prompt.contains("[truncated — 12000 of 100000 bytes shown; read the remainder in your checkout at the audited tip]"),
+            "the diff cut is visible: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("read .coding/plans/{}.md in your checkout]", fixture.plan_id)),
+            "the plan cut is visible: {prompt}"
+        );
+        // The header, the lead's instructions and the closing rules stay whole.
+        assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
+        assert!(prompt.contains("Audit the step independently."), "{prompt}");
+        assert!(prompt.contains("## Your task"), "{prompt}");
+        assert!(prompt.contains("End your turn with your findings"), "{prompt}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_mnemo_model_audit_brief_keeps_the_48k_diff() {
+    crate::mnemo2::test_budget::within_budget("a_mnemo_model_audit_brief_keeps_the_48k_diff", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        let target = audit_target_in(&fixture, "tgtbig0002").await;
+        stub_large_audit_change(&fixture);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool(
+                "team_audit_dispatch",
+                json!({ "worker_id": target.id, "reviewer_id": "bigaudit0002" }),
+            )
+            .await;
+        assert!(answer.success, "{}", answer.output);
+        let audit = fixture.team.worker("bigaudit0002").await.expect("the audit record");
+        assert!(audit.claude_agent.is_none());
+        assert!(
+            audit.brief.contains("[truncated — 48000 of 100000 bytes shown; read the remainder in your checkout at the audited tip]"),
+            "a model audit keeps the 48,000-byte diff"
+        );
+        assert!(!audit.brief.contains("### Changed files"), "no changed-files list");
+        assert!(!audit.brief.contains(".coding/plans/"), "the plan context is never cut");
+        let filler = "PLAN-CONTEXT-FILLER a verified fact about the code under change.\n";
+        assert!(audit.brief.matches(filler).count() > 300, "the whole plan context");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_claude_audit_checkout_fails_the_audit() {
@@ -28004,6 +28725,143 @@ async fn a_dirty_claude_audit_fails_when_mnemo_finishes_it() {
         let report = after.report.clone().unwrap_or_default();
         assert!(report.starts_with("Audit failed:"), "{report}");
         assert_eq!(after.status, WorkerStatus::Failed);
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// A Claude Code audit whose agent is registered and whose transcript is
+/// written; with `ended`, the agent handed back and Claude Code flagged it
+/// finished. No watcher pass has run (plan 7f1db4c0).
+async fn registered_claude_audit(
+    fixture: &RoutingFixture,
+    target_id: &str,
+    audit_id: &str,
+    ended: bool,
+) -> (WorkerRecord, tempfile::TempDir) {
+    let audit = claude_audit_in(fixture, target_id, audit_id).await;
+    let projects = tempfile::tempdir().expect("projects folder");
+    fixture
+        .team
+        .agent_watch
+        .set_projects_root_for_test(projects.path().to_path_buf());
+    let transcript = std::fs::canonicalize(projects.path())
+        .expect("canonical projects folder")
+        .join("D--proj")
+        .join("session1")
+        .join("subagents")
+        .join("agent-a1b2c3.jsonl");
+    write_agent_transcript(&transcript, FINISHED_TRANSCRIPT);
+    // Registered as the gated WorktreeCreate claim does (team_agent_started
+    // refuses an audit's agent).
+    fixture
+        .team
+        .update_worker(audit_id, |worker| {
+            worker.claude_agent_id = Some("a1b2c3".into());
+            worker.launch_token = None;
+        })
+        .await;
+    fixture.team.drain_external_notices();
+    if ended {
+        append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+        std::fs::write(
+            transcript.with_extension("meta.json"),
+            "{\"agentType\":\"mnemo:mnemo-audit\",\"finished\":true}",
+        )
+        .expect("meta");
+    }
+    let audit = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(audit.status, WorkerStatus::Working, "{audit:?}");
+    assert!(audit.claude_agent_id.is_some(), "{audit:?}");
+    (audit, projects)
+}
+
+/// Evidence linking audit `audit_id`.
+fn linking_evidence(audit_id: &str) -> ReviewEvidence {
+    ReviewEvidence {
+        independent_reviewer_id: Some(audit_id.to_string()),
+        audit_adjudication: Some("accepted: no findings".into()),
+        ..evidence()
+    }
+}
+
+fn audit_finished_notices(team: &TeamRuntime, audit_id: &str) -> Vec<String> {
+    team.drain_external_notices()
+        .into_iter()
+        .filter(|notice| notice.contains(audit_id) && notice.contains("finished its read-only audit"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_ended_audit_agent_can_be_linked_before_the_watcher_pass() {
+    crate::mnemo2::test_budget::within_budget("an_ended_audit_agent_can_be_linked_before_the_watcher_pass", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (audit, _projects) = registered_claude_audit(&fixture, "linktgt0013", "linkaudit13", true).await;
+        let target = audit.audit_target.clone().expect("the target");
+        fixture
+            .team
+            .review(&target, "reviewed with the audit".into(), Vec::new(), linking_evidence(&audit.id))
+            .await
+            .expect("the ended audit is linked without a watcher pass");
+        let reviewed = fixture.team.worker(&target).await.expect("the target");
+        let linked = reviewed.review.as_ref().and_then(|review| review.evidence.as_ref());
+        assert_eq!(
+            linked.and_then(|evidence| evidence.independent_reviewer_id.as_deref()),
+            Some(audit.id.as_str())
+        );
+        let audit = fixture.team.worker(&audit.id).await.expect("the audit");
+        assert!(audit.report_delivered, "{audit:?}");
+        assert_eq!(audit.report.as_deref(), Some("Committed abc1234; the tests pass."));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_running_audit_agent_is_still_refused() {
+    crate::mnemo2::test_budget::within_budget("a_running_audit_agent_is_still_refused", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (audit, _projects) = registered_claude_audit(&fixture, "runtgt00014", "runaudit14", false).await;
+        let target = audit.audit_target.clone().expect("the target");
+        let refused = fixture
+            .team
+            .review(&target, "reviewed with the audit".into(), Vec::new(), linking_evidence(&audit.id))
+            .await
+            .expect_err("a running audit is not linked");
+        assert_eq!(
+            refused,
+            "the audit worker 'runaudit14' is Working, not completed; let it finish before linking it"
+        );
+        let audit = fixture.team.worker(&audit.id).await.expect("the audit");
+        assert_eq!(audit.status, WorkerStatus::Working, "{audit:?}");
+        assert!(audit_finished_notices(&fixture.team, &audit.id).is_empty());
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_finished_notice_is_sent_once_when_the_watcher_pass_follows() {
+    crate::mnemo2::test_budget::within_budget("the_finished_notice_is_sent_once_when_the_watcher_pass_follows", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (audit, _projects) = registered_claude_audit(&fixture, "oncetgt0015", "onceaudit15", true).await;
+        let target = audit.audit_target.clone().expect("the target");
+        fixture
+            .team
+            .review(&target, "reviewed with the audit".into(), Vec::new(), linking_evidence(&audit.id))
+            .await
+            .expect("the ended audit is linked");
+        let mut sent = audit_finished_notices(&fixture.team, &audit.id);
+        fixture.team.agent_watch_tick().await;
+        fixture.team.agent_watch_tick().await;
+        sent.extend(audit_finished_notices(&fixture.team, &audit.id));
+        assert_eq!(sent.len(), 1, "{sent:?}");
         fixture.team.shutdown().await;
     })
     .await;
@@ -28507,4 +29365,202 @@ fn dirty_paths_text_escapes_control_characters_and_caps_length() {
         assert!(text.contains(&format!("{}…", "x".repeat(200))), "{text}");
         assert!(!text.contains(&"x".repeat(201)), "{text}");
     });
+}
+
+/// A merged implementation worker with no checkout or branch left, last
+/// active at `activity_ms` (plan a5029cc9).
+fn finished_merged_worker(root: &Path, id: &str, activity_ms: u128) -> WorkerRecord {
+    let mut record = worker(root, id);
+    record.status = WorkerStatus::Merged;
+    record.created_at_ms = 1;
+    record.last_activity_ms = activity_ms;
+    record
+}
+
+async fn ledger_ids(team: &TeamRuntime) -> Vec<String> {
+    let mut ids: Vec<String> = team
+        .records
+        .lock()
+        .await
+        .iter()
+        .map(|record| record.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn only_the_newest_finished_sessions_are_kept() {
+    crate::mnemo2::test_budget::within_budget("only_the_newest_finished_sessions_are_kept", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        // Seven merged workers, the oldest first; pushed out of order so the
+        // ledger order cannot decide.
+        let ids: Vec<String> = (1..=7).map(|index| format!("merged{index:04}aaaa")).collect();
+        for index in [3usize, 0, 6, 1, 5, 2, 4] {
+            team.records.lock().await.push(finished_merged_worker(
+                root.path(),
+                &ids[index],
+                1_000 * (index as u128 + 1),
+            ));
+        }
+
+        let snapshot = team.set_finished_kept(5).await.expect("keep five");
+
+        assert_eq!(snapshot.finished_kept, 5);
+        let mut newest: Vec<String> = ids[2..].to_vec();
+        newest.sort();
+        assert_eq!(ledger_ids(&team).await, newest, "the two oldest are deleted");
+        assert_eq!(snapshot.workers.len(), 5);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unfinished_workers_are_never_pruned() {
+    crate::mnemo2::test_budget::within_budget("unfinished_workers_are_never_pruned", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        let statuses = [
+            WorkerStatus::Stopped,
+            WorkerStatus::Failed,
+            WorkerStatus::Cancelled,
+            WorkerStatus::Completed,
+            WorkerStatus::InReview,
+        ];
+        let mut kept = Vec::new();
+        for (index, status) in statuses.into_iter().enumerate() {
+            let mut record = worker(root.path(), &format!("unfinished{index:04}"));
+            record.status = status;
+            record.last_activity_ms = 1;
+            kept.push(record.id.clone());
+            team.records.lock().await.push(record);
+        }
+        // One merged worker proves the pruning ran.
+        team.records
+            .lock()
+            .await
+            .push(finished_merged_worker(root.path(), "mergedgone0001", 99));
+
+        team.set_finished_kept(0).await.expect("keep none");
+
+        kept.sort();
+        assert_eq!(ledger_ids(&team).await, kept);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_audit_is_pruned_only_after_its_worker_merged() {
+    crate::mnemo2::test_budget::within_budget("an_audit_is_pruned_only_after_its_worker_merged", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        let mut target = worker(root.path(), "audittarget01");
+        target.status = WorkerStatus::InReview;
+        target.last_activity_ms = 10;
+        let audit = reported_audit(&target.id, "tip");
+        assert!(audit_finished(&audit));
+        // A finished audit whose worker is gone is a finished session too.
+        let mut orphan = reported_audit("vanished0001", "tip");
+        orphan.id = "orphanaudit01".into();
+        orphan.branch = agent_branch(&orphan.id);
+        team.records
+            .lock()
+            .await
+            .extend([target.clone(), audit.clone(), orphan.clone()]);
+
+        team.set_finished_kept(0).await.expect("keep none");
+        let mut waiting = vec![target.id.clone(), audit.id.clone()];
+        waiting.sort();
+        assert_eq!(
+            ledger_ids(&team).await,
+            waiting,
+            "the audit of an unmerged worker stays; the orphaned one goes"
+        );
+
+        team.update_worker(&target.id, |worker| worker.status = WorkerStatus::Merged)
+            .await;
+        team.set_finished_kept(0).await.expect("keep none again");
+        assert!(ledger_ids(&team).await.is_empty(), "the merged worker and its audit go");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_merge_prunes_beyond_the_setting() {
+    crate::mnemo2::test_budget::within_budget("a_merge_prunes_beyond_the_setting", async move {
+        let (root, _state, team, target, _git) = mergeable_with_audits(|_, _| Vec::new()).await;
+        team.update_worker(&target.id, |worker| worker.last_activity_ms = 1_000)
+            .await;
+        for index in 1..=5u128 {
+            team.records.lock().await.push(finished_merged_worker(
+                root.path(),
+                &format!("earlier{index:04}aaa"),
+                index,
+            ));
+        }
+        // A worker with unmerged work is never touched.
+        let mut open_work = worker(root.path(), "openwork0001");
+        open_work.status = WorkerStatus::Stopped;
+        team.records.lock().await.push(open_work.clone());
+
+        let merged = team.merge(&target.id).await.expect("merge the sixth worker");
+
+        assert_eq!(merged.status, WorkerStatus::Merged);
+        let ids = ledger_ids(&team).await;
+        assert!(!ids.contains(&"earlier0001aaa".to_string()), "the oldest goes: {ids:?}");
+        assert!(ids.contains(&target.id), "{ids:?}");
+        assert!(ids.contains(&open_work.id), "{ids:?}");
+        assert_eq!(ids.len(), 6, "five finished sessions and the open one: {ids:?}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finished_kept_persists_and_validates() {
+    crate::mnemo2::test_budget::within_budget("finished_kept_persists_and_validates", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        let config = tempfile::tempdir().expect("config");
+        init_git(&git, root.path());
+        let team =
+            open_test_team_with_config(&git, root.path(), state.path(), Vec::new(), config.path())
+                .await;
+        assert_eq!(team.snapshot().await.finished_kept, 5, "the default when absent");
+        for kept in [0, 100, 7] {
+            let snapshot = team.set_finished_kept(kept).await.expect("a valid count");
+            assert_eq!(snapshot.finished_kept, kept);
+        }
+        let refused = team.set_finished_kept(101).await.expect_err("101 is refused");
+        assert!(refused.contains("between 0 and 100"), "{refused}");
+        let snapshot = team.snapshot().await;
+        assert_eq!(snapshot.finished_kept, 7);
+        let wire = serde_json::to_value(&snapshot).expect("snapshot JSON");
+        assert_eq!(wire["finished_kept"], 7);
+        team.shutdown().await;
+        let saved = TeamPersistence::new(state.path())
+            .load()
+            .expect("load")
+            .expect("a ledger");
+        assert_eq!(saved.finished_kept, Some(7));
+
+        let reopened = open_saved_test_team(&git, root.path(), state.path(), config.path()).await;
+        assert_eq!(reopened.snapshot().await.finished_kept, 7, "survives a restart");
+        reopened.shutdown().await;
+    })
+    .await;
 }

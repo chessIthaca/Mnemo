@@ -1986,6 +1986,7 @@ pub(crate) async fn bug_fixing_gate(
                     if !found {
                         if outcome.matched == 0
                             && outcome.matched_unparsed == 0
+                            && outcome.matched_oversize == 0
                         {
                             // The name is absent from every code
                             // file on disk — the wrong-test-name
@@ -2024,6 +2025,18 @@ pub(crate) async fn bug_fixing_gate(
                                  parse; symbol check satisfied by disk \
                                  containment",
                                 outcome.matched_unparsed
+                            ));
+                        } else if outcome.matched_oversize > 0 {
+                            // Plan 8f1e3a8c: the name is on disk in
+                            // code file(s) over the 1 MB index limit
+                            // — the graph never indexes them, so the
+                            // symbol can never resolve. Same class of
+                            // word-bounded disk evidence as the
+                            // unparsed-language tier above.
+                            found = true;
+                            notes.push(format!(
+                                "regression test symbol '{test}' not                                  graph-indexed — found on disk in {} code                                  file(s) over the 1 MB index limit; symbol                                  check satisfied by disk containment",
+                                outcome.matched_oversize
                             ));
                         } else if outcome.reparsed == 0 {
                             // (review LOW-1, 2026-09-08) Files
@@ -6856,6 +6869,48 @@ mod tests {
         assert!(
             res.output.contains("disk containment"),
             "the pass must carry the disk-containment note: {}",
+            res.output
+        );
+        assert_eq!(
+            wf.lock().await.state(),
+            crate::app::workflow::WorkflowState::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_passes_when_regression_test_is_in_a_file_over_one_megabyte() {
+        // Plan 8f1e3a8c: a regression test in a code file over the 1 MB
+        // index limit (team/tests.rs is ~1.2 MB) is never in the graph, and
+        // the containment scan used to skip it too — so the bug plan could
+        // never close. The gate must pass by disk containment with the
+        // oversize note, mirroring the unparsed-language tier.
+        let dir = tempdir().unwrap();
+        let wf = make_workflow(dir.path());
+        bug_plan_to_reviewing(&wf, Some("big_file_regression_marker")).await;
+        let report = write_pass_report(dir.path());
+
+        let graph = Arc::new(
+            crate::codegraph::CodeGraph::open_in_memory(dir.path().to_path_buf()).unwrap(),
+        );
+        let mut body = String::from("#[test]
+fn big_file_regression_marker() {}
+");
+        while body.len() <= 1_000_000 {
+            body.push_str("// padding line to push the file past the 1 MB index limit
+");
+        }
+        std::fs::write(dir.path().join("big_tests.rs"), body).unwrap();
+        graph.index(None).unwrap();
+
+        let finish = FinishTool::new(wf.clone(), dir.path().join("reviews")).with_codegraph(graph);
+        let res = finish
+            .execute(json!({"review_report": report.to_string_lossy()}))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output.contains("over the 1 MB index limit")
+                && res.output.contains("disk containment"),
+            "the pass must carry the oversize disk-containment note: {}",
             res.output
         );
         assert_eq!(

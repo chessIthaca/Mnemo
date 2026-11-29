@@ -187,7 +187,8 @@ only the app.
   `team_interrupt`, `team_stop`, `team_resume`, `team_compact`, `team_review`,
   `team_record_check`, `team_resolve_finding`, `team_review_fix`,
   `team_route_fix`, `team_merge`, `team_revert_merge`, `team_stop_all`,
-  `team_set_slots`, `team_delete_preview`, `team_delete`, and `team_messages`.
+  `team_set_slots`, `team_set_finished_kept`, `team_delete_preview`,
+  `team_delete`, and `team_messages`.
 - **Host tools.** The lead gets `team_dispatch`, `team_message`, `team_status`,
   `team_stop`, `team_resume`, `team_compact`, `team_review`, `team_check`,
   `team_resolve_finding`, `review_fix`, `team_route_fix`, `team_audit_dispatch`,
@@ -264,8 +265,8 @@ only the app.
   Chat links open the Browser pane.
 - **Persistence** keeps each project's state in its own `.coding/mnemo2/` (see
   **State** under Native lead). Transcripts carry project identity and
-  timestamps; worker slots and workbench preferences survive restart with
-  backup recovery.
+  timestamps; worker slots, the finished-session cap and workbench preferences
+  survive restart with backup recovery.
 - **Lifecycle** includes real Git/session metadata, New project, Resume,
   Review, and Clean. Opening a second live instance on one project requires
   confirmation. Closing active work asks before stopping it. Cleanup removes

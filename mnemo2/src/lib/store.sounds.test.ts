@@ -92,6 +92,7 @@ vi.mock("./teamEngine", () => ({
     revertMerge: vi.fn(),
     stopAll: vi.fn(),
     setSlots: vi.fn(),
+    setFinishedKept: vi.fn(),
     deletePreview: vi.fn(),
     deleteWorkers: vi.fn(),
     compact: vi.fn(),

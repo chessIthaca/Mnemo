@@ -29,7 +29,7 @@ use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
 use crate::mnemo2::usage::ProjectUsage;
 
 use super::record::WorkerRecord;
-use super::DEFAULT_SLOTS;
+use super::{DEFAULT_FINISHED_KEPT, DEFAULT_SLOTS};
 
 /// The persisted worker ledger inside the team's state directory.
 pub(super) const TEAM_STATE_FILE: &str = "team.json";
@@ -54,6 +54,10 @@ pub(super) struct PersistedTeam {
     pub(super) workers: Vec<WorkerRecord>,
     #[serde(default)]
     pub(super) slots: Option<usize>,
+    /// How many finished worker sessions the project keeps (plan a5029cc9);
+    /// `None` on ledgers written before it, which keep the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) finished_kept: Option<usize>,
     /// Raw per-model usage accumulated from live lead and worker events.
     /// The `#[serde(default)]` keeps ledgers written before this field
     /// (legacy `team.json`) decodable, starting them at an empty accumulator.
@@ -71,6 +75,8 @@ static SAVE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct TeamPersistence {
     pub(super) path: PathBuf,
     pub(super) slots: Arc<AtomicUsize>,
+    /// The finished worker sessions kept, saved as `finished_kept`.
+    pub(super) finished_kept: Arc<AtomicUsize>,
     /// Set while a coalesced telemetry flush is pending (see
     /// [`save_workers_soon`](super::pump::save_workers_soon)).
     pub(super) flush_scheduled: Arc<AtomicBool>,
@@ -95,6 +101,7 @@ impl TeamPersistence {
         Self {
             path: state_dir.join(TEAM_STATE_FILE),
             slots: Arc::new(AtomicUsize::new(DEFAULT_SLOTS)),
+            finished_kept: Arc::new(AtomicUsize::new(DEFAULT_FINISHED_KEPT)),
             flush_scheduled: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             written: Arc::new(Mutex::new(HashMap::new())),
@@ -409,6 +416,7 @@ impl TeamPersistence {
                 })
                 .collect(),
             slots: team.slots,
+            finished_kept: team.finished_kept,
             usage: team.usage.clone(),
         }
     }

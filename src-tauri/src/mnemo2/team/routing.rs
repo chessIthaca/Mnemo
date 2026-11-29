@@ -28,6 +28,14 @@ use super::dispatch::{
 use super::pump::save_workers;
 use super::{status_name, unix_ms, TeamRuntime};
 
+/// How long an offline Laya is retried before a dispatch falls back: the
+/// model server needs a moment after a rebuild restarts it, and a dispatch
+/// in that window would otherwise run on the fallback tier at once.
+pub(super) const ROUTING_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The budget of one classification attempt, routing permit wait included.
+pub(super) const ROUTING_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// A dispatch handed to the lead's own Claude Code agent instead of a Mnemo
 /// worker session: the Claude model to run (`opus`, `sonnet`, `haiku`,
 /// `fable`), the agent effort the tier sets (if any), and the tier routing
@@ -1065,27 +1073,44 @@ impl TeamRuntime {
             } else if enabled.offered().count() < 2 {
                 (None, Some("one_tier"))
             } else if let Some(classifier) = classifier {
-                let attempt = async {
-                    let _permit = self
-                        .routing_permit
-                        .acquire()
-                        .await
-                        .map_err(|_| "Laya routing is closed".to_string())?;
-                    Ok::<Option<DispatchRoutingDecision>, String>(
-                        classify_dispatch(
-                            classifier.as_ref(),
-                            self.route_knn.as_deref(),
-                            classified_text.as_deref().unwrap_or(""),
-                            enabled,
-                            &settings,
+                // A missing answer or a timeout is retried with backoff for
+                // up to ROUTING_STARTUP_GRACE while the answer can change
+                // what runs (Auto, or Suggest with tier auto): right after a
+                // rebuild the model server is still loading. The permit is
+                // held per attempt only, never across the sleeps.
+                let wait_for_laya = settings.mode == RoutingMode::Auto
+                    || (settings.mode == RoutingMode::Suggest && requested_tier == Some("auto"));
+                let deadline = tokio::time::Instant::now() + ROUTING_STARTUP_GRACE;
+                let mut backoff = std::time::Duration::from_secs(1);
+                loop {
+                    let attempt = async {
+                        let _permit = self
+                            .routing_permit
+                            .acquire()
+                            .await
+                            .map_err(|_| "Laya routing is closed".to_string())?;
+                        Ok::<Option<DispatchRoutingDecision>, String>(
+                            classify_dispatch(
+                                classifier.as_ref(),
+                                self.route_knn.as_deref(),
+                                classified_text.as_deref().unwrap_or(""),
+                                enabled,
+                                &settings,
+                            )
+                            .await,
                         )
-                        .await,
-                    )
-                };
-                match tokio::time::timeout(std::time::Duration::from_secs(3), attempt).await {
-                    Ok(Ok(Some(decision))) => (Some(decision), None),
-                    Ok(Ok(None)) | Err(_) => (None, Some("offline")),
-                    Ok(Err(error)) => return Err(error),
+                    };
+                    match tokio::time::timeout(ROUTING_ATTEMPT_TIMEOUT, attempt).await {
+                        Ok(Ok(Some(decision))) => break (Some(decision), None),
+                        Ok(Ok(None)) | Err(_) => {}
+                        Ok(Err(error)) => return Err(error),
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !wait_for_laya || remaining.is_zero() {
+                        break (None, Some("offline"));
+                    }
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                    backoff = backoff.saturating_mul(2);
                 }
             } else {
                 (None, Some("offline"))
@@ -1094,6 +1119,24 @@ impl TeamRuntime {
             .as_ref()
             .filter(|decision| decision.cleared)
             .and_then(|decision| decision.tier);
+        // Laya was asked but gave no usable tier: offline after the grace
+        // window, or an answer under its threshold. Auto then falls back,
+        // and high-stakes work (review_risk high, or a bug_fixing plan)
+        // falls back to the high tier instead of the configured one.
+        let laya_unanswered = skip_reason == Some("offline")
+            || (decision.is_some() && cleared_tier.is_none());
+        let high_stakes = laya_unanswered
+            && (request.review_risk.as_deref() == Some("high")
+                || request.plan.as_ref().is_some_and(|plan| {
+                    self.board()
+                        .and_then(|board| board.get(&plan.plan_id).ok())
+                        .is_some_and(|plan| plan.kind == "bug_fixing")
+                }));
+        let fallback_tier = if high_stakes {
+            "high".to_string()
+        } else {
+            settings.fallback_tier.clone()
+        };
 
         let mut refusal = None;
         let (chosen_model, chosen_tier) = if has_explicit_choice {
@@ -1115,11 +1158,10 @@ impl TeamRuntime {
             });
             (None, None)
         } else if settings.mode == RoutingMode::Auto {
-            let tier = settings.fallback_tier.clone();
             if self.tiered_models().is_empty() {
                 (self.lead_model_choice(None, None)?, None)
             } else {
-                let (ran_tier, choice) = self.resolve_tier_choice(&tier)?;
+                let (ran_tier, choice) = self.resolve_tier_choice(&fallback_tier)?;
                 (Some(choice.spec), Some(ran_tier))
             }
         } else {
@@ -1140,7 +1182,7 @@ impl TeamRuntime {
         {
             cleared_tier
         } else if settings.mode == RoutingMode::Auto && !self.tiered_models().is_empty() {
-            Some(settings.fallback_tier.as_str())
+            Some(fallback_tier.as_str())
         } else {
             None
         };
@@ -1148,7 +1190,7 @@ impl TeamRuntime {
             && settings.mode == RoutingMode::Auto
             && cleared_tier.is_none()
             && chosen_tier.is_some())
-        .then(|| settings.fallback_tier.clone());
+        .then(|| fallback_tier.clone());
         let routed_by = if has_explicit_choice {
             let lead_tier = if request.model.is_some() {
                 chosen_tier.as_deref()
@@ -1166,6 +1208,10 @@ impl TeamRuntime {
                 || (settings.mode == RoutingMode::Suggest && requested_tier == Some("auto")))
         {
             "laya"
+        } else if auto_fallback_tier.is_some() && laya_unanswered {
+            // The tier came from Auto's fallback because Laya could not
+            // decide — not from the lead.
+            "fallback"
         } else {
             "lead"
         };

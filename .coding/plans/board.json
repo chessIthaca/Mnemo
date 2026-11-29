@@ -5232,6 +5232,332 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Test isolation and a check-run guard; no specified behaviour changes."
+    },
+    {
+      "id": "45986677",
+      "status": "closed",
+      "created_at_ms": 1795946714938,
+      "closed_at_ms": 1795961714834,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-45986677-20261129-141514.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Mnemo runs the full checks for the lead",
+              "text": "The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks \"lead\" SHALL run only on the lead check; a command marked \"on_request\" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.",
+              "scenarios": [
+                {
+                  "name": "Clean review triggers the checks",
+                  "when": [
+                    "the lead records a review with no open findings",
+                    "the tip has no passing checks"
+                  ],
+                  "then": [
+                    "Mnemo runs the worker checks and sends a notice"
+                  ],
+                  "and": [
+                    "team_merge succeeds once they passed"
+                  ]
+                },
+                {
+                  "name": "Merge waits",
+                  "when": [
+                    "Mnemo is running or queuing a worker's checks",
+                    "the lead calls team_merge"
+                  ],
+                  "then": [
+                    "the merge is refused until the notice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Documentation-only change",
+                  "when": [
+                    "a worker's change touches only Markdown files"
+                  ],
+                  "then": [
+                    "every check is recorded as passed with a skipped detail"
+                  ],
+                  "and": [
+                    "no check command runs",
+                    "the notice says the checks were skipped as a documentation-only change"
+                  ]
+                },
+                {
+                  "name": "A test passes on rerun",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "those tests pass on one rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as passed with a detail naming the flaky tests"
+                  ],
+                  "and": [
+                    "a backlog item records each flaky test"
+                  ]
+                },
+                {
+                  "name": "A test fails again",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "one of them fails again on the rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as failed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "One check run at a time",
+                  "when": [
+                    "two local workers' checks start together"
+                  ],
+                  "then": [
+                    "the second runs its commands only after the first finished"
+                  ],
+                  "and": [
+                    "its start answer says it is queued behind one check run"
+                  ]
+                },
+                {
+                  "name": "Merge train passes",
+                  "when": [
+                    "two local reviewed workers wait for their checks when the run frees"
+                  ],
+                  "then": [
+                    "Mnemo checks them in one run on a train from the lead tip"
+                  ],
+                  "and": [
+                    "each worker's checks are recorded passed on its own tip naming the train",
+                    "team_merge succeeds for both"
+                  ]
+                },
+                {
+                  "name": "Lead-only and on-request commands",
+                  "when": [
+                    "checks.toml marks a command lead and another on_request"
+                  ],
+                  "then": [
+                    "a worker run and a merge train run neither",
+                    "the lead check runs the lead command and reports the on_request one as not run",
+                    "a lead check with on_request true runs both"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Train skips by paths",
+                  "when": [
+                    "a merge train's members changed only files no [paths] entry of a command matches"
+                  ],
+                  "then": [
+                    "that command is recorded passed as skipped on every member without running"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Lanes run together",
+                  "when": [
+                    "checks.toml puts clippy in lane clippy and cargo test in main"
+                  ],
+                  "then": [
+                    "both run at the same time",
+                    "clippy builds in <checkout>/target/lane-clippy"
+                  ],
+                  "and": [
+                    "the notice lists results in checks.toml order"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "spawn.rs is touched only for the checks.toml parsers (CheckPaths' neighbours); dispatch routing, the tier ladder and the worker brief are unchanged. The changed check-run behaviour is covered by the external-lead delta."
+    },
+    {
+      "id": "e3b47bb3",
+      "status": "closed",
+      "created_at_ms": 1795950047334,
+      "closed_at_ms": 1795960518228,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-e3b47bb3-20261129-135518.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "dispatch-routing",
+          "added": [
+            {
+              "requirement": "Offline fallback follows the review risk",
+              "text": "When Laya is offline in auto mode and the lead named no tier or model, the system SHALL run a review_risk high dispatch on the high tier and any other dispatch on the configured fallback tier, and the dispatch answer SHALL name the tier it fell back to.",
+              "scenarios": [
+                {
+                  "name": "High-risk dispatch with Laya offline",
+                  "when": [
+                    "routing mode is auto",
+                    "Laya is offline",
+                    "the lead dispatches with review_risk high and no tier"
+                  ],
+                  "then": [
+                    "the worker runs on the high tier"
+                  ],
+                  "and": [
+                    "the answer says Laya was offline and names the high tier as the fallback"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "One classification per dispatch",
+              "text": "The system SHALL settle at most one classification per implementation dispatch, from the step text plus the brief, before the merge lock is taken. Each attempt SHALL have a 3 second budget; a missing answer or a timeout counts as offline. While Laya is offline the system SHALL retry with backoff for up to 30 seconds in total before treating the dispatch as offline. Audits SHALL never be classified.",
+              "scenarios": [
+                {
+                  "name": "Laya times out",
+                  "when": [
+                    "Laya gives no answer for 30 seconds of retries"
+                  ],
+                  "then": [
+                    "the dispatch proceeds as if Laya were offline"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Laya answers after its model server starts",
+                  "when": [
+                    "Laya has no answer on the first attempt",
+                    "it answers within 30 seconds"
+                  ],
+                  "then": [
+                    "the dispatch uses that answer"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Audit dispatch",
+                  "when": [
+                    "the lead dispatches a read-only audit"
+                  ],
+                  "then": [
+                    "no routing classification runs and no route row is logged"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only dispatch routing behaviour changes, and the dispatch-routing delta (added via plan_update) covers it. external-lead, tier-ladder and worker-brief requirements are untouched: tier resolution, fold-down and the brief are unchanged."
+    },
+    {
+      "id": "93ce1473",
+      "status": "closed",
+      "created_at_ms": 1795950319324,
+      "closed_at_ms": 1795960526066,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-93ce1473-20261129-135526.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only the size of the audit brief's diff section changes; what an audit receives (plan, intent brief, diff, never the worker's summary) is unchanged."
+    },
+    {
+      "id": "7f1db4c0",
+      "status": "closed",
+      "created_at_ms": 1795950371636,
+      "closed_at_ms": 1795960544457,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-7f1db4c0-20261129-135544.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Linking rules are unchanged (only a completed audit with its report can be linked); the change only finishes an already-ended agent run on demand instead of on the next minute tick."
+    },
+    {
+      "id": "428191c9",
+      "status": "closed",
+      "created_at_ms": 1795950398075,
+      "closed_at_ms": 1795960534912,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-428191c9-20261129-135534.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The fold of a real Claude Code worktree (.claude/worktrees/<name>) is unchanged; only the false notices for a lead-checkout start are dropped."
+    },
+    {
+      "id": "d4da0d53",
+      "status": "closed",
+      "created_at_ms": 1795950425336,
+      "closed_at_ms": 1795954865278,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-d4da0d53-20261129-122105.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Test-only change: close_and_wait's behaviour is unchanged; its full-queue branch gets a deterministic test."
+    },
+    {
+      "id": "e2c09c46",
+      "status": "closed",
+      "created_at_ms": 1795954107706,
+      "closed_at_ms": 1795957541746,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-e2c09c46-20261129-130541.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The flake-rerun requirement (external-lead 'Mnemo runs the full checks for the lead') already says failing tests that pass on one rerun are recorded as passed with a flaky detail; this restores that behaviour. Budget-overrun backlog grouping is an implementation detail of the backlog record."
+    },
+    {
+      "id": "8f1e3a8c",
+      "status": "closed",
+      "created_at_ms": 1795954930399,
+      "closed_at_ms": 1795956751691,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-8f1e3a8c-20261129-125231.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the documented finish-gate behaviour (a test that exists on disk satisfies the check); no specified requirement changes."
+    },
+    {
+      "id": "be229950",
+      "status": "closed",
+      "created_at_ms": 1795956378708,
+      "closed_at_ms": 1795960144365,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-be229950-20261129-134904.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The head-guard behaviour (a run whose checkout moved records nothing) is unchanged; only the restore step skips a pure fast-forward of the same branch so no commit is lost. Covered by the existing check-run requirement's 'nothing is recorded' rule."
+    },
+    {
+      "id": "a5029cc9",
+      "status": "closed",
+      "created_at_ms": 1795956437421,
+      "closed_at_ms": 1795961716675,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-a5029cc9-20261129-141516.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds an automatic cleanup of finished workers and its setting; no existing specified requirement changes (deletion keeps using delete_workers, which never discards unmerged work without confirmation)."
+    },
+    {
+      "id": "5f0ef726",
+      "status": "closed",
+      "created_at_ms": 1795956677428,
+      "closed_at_ms": 1795960554225,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-5f0ef726-20261129-135554.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Fills a field that was left at 0 for agent workers; no specified requirement changes."
     }
   ]
 }

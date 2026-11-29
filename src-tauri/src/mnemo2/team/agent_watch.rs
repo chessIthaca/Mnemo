@@ -1163,6 +1163,38 @@ impl TeamRuntime {
             self.agent_watch.retry_finish(run);
         }
     }
+
+    /// Before a review or merge links audit `reviewer_id` (plan 7f1db4c0):
+    /// when it is a Claude Code audit still Working with its agent
+    /// registered, look at that agent now, as the next watcher pass would,
+    /// and finish the run if the agent already ended, with its one finished
+    /// notice. A later pass finds the run handled and sends nothing again.
+    /// An agent still at work, a Mnemo-model audit and any other worker are
+    /// left as they are. The caller holds no lock: the look takes the
+    /// records lock and the finish the merge lock.
+    pub(super) async fn finish_ended_audit_agent(&self, reviewer_id: &str) {
+        let audit = self
+            .records
+            .lock()
+            .await
+            .iter()
+            .find(|worker| {
+                worker.id == reviewer_id
+                    && worker.kind == "audit"
+                    && worker.status == WorkerStatus::Working
+                    && worker.claude_agent.is_some()
+                    && worker.claude_agent_id.is_some()
+            })
+            .cloned();
+        let Some(audit) = audit else {
+            return;
+        };
+        let (run, _stalled) =
+            look_worker(&self.records, &self.signals, &self.agent_watch, &audit).await;
+        if let Some(run) = run {
+            self.finish_agent_run(&run).await;
+        }
+    }
 }
 
 /// A registered agent worker whose agent still owes the lead something.
@@ -1199,7 +1231,7 @@ async fn refresh(
                     record.claude_agent_transcript = Some(path);
                 }
                 if let Some(last) = last {
-                    record.last_activity_ms = record.last_activity_ms.max(last);
+                    record.touch(last);
                 }
                 // The agent's whole cost as priced now, replacing the last
                 // look's: kept apart from the sessions' `cost_micros`, so a
@@ -1246,87 +1278,105 @@ async fn tick(
     let mut finished = Vec::new();
     let mut any_stalled = false;
     for worker in workers {
-        let Some(view) = refresh(records, watch, &worker).await else {
-            continue;
-        };
-        let now = phase3::now_ms();
-        let mut notice = None;
-        // A local agent's hand-back to read its report from, outside the lock.
-        let mut handback_from = None;
-        {
-            let mut inner = watch.lock();
-            // A remote worker's host already read the report.
-            let remote_report = worker
-                .remote
-                .is_some()
-                .then(|| {
-                    inner
-                        .remote_seen
-                        .get(&worker.id)
-                        .and_then(|seen| seen.last_text.clone())
-                })
-                .flatten();
-            let Some(observed) = inner.states.get_mut(&worker.id) else {
-                continue;
-            };
-            if view.finished {
-                // Once per agent run (worker, agent, turn): the runtime
-                // finishes the worker, and the lead gets its finished notice.
-                // A continued run counts once its transcript grew past where
-                // the run started, even if no pass saw it unfinished.
-                let new_run = observed.handled_turns != Some(worker.turns);
-                let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
-                if new_run && grown {
-                    observed.handled_turns = Some(worker.turns);
-                    // A remote worker's transcript path is the host's, never
-                    // read here.
-                    let (transcript, report) = if worker.remote.is_some() {
-                        (None, remote_report)
-                    } else {
-                        if observed.handed_back() {
-                            handback_from = view.transcript.clone();
-                        }
-                        (view.transcript.clone(), None)
-                    };
-                    finished.push(FinishedRun {
-                        worker_id: worker.id.clone(),
-                        agent_id: view.id.clone(),
-                        turns: worker.turns,
-                        transcript,
-                        report,
-                    });
-                }
-            } else if view.stalled {
-                any_stalled = true;
-                if !observed.stall_noticed {
-                    observed.stall_noticed = true;
-                    let last = view.last_activity_ms.unwrap_or(observed.registered_ms);
-                    let minutes = now.saturating_sub(last) / 60_000;
-                    notice = Some((
-                        format!("agent-stall:{}:{now}", worker.id),
-                        format!(
-                            "worker_id={id}\n{id}'s Claude Code agent has written nothing for {minutes} minutes; it may have stalled or stopped. Check it, then continue it with SendMessage, or mark the run failed with team_agent_done.",
-                            id = worker.id
-                        ),
-                    ));
-                }
-            } else {
-                // Activity resumed: the next silence is a new episode.
-                observed.stall_noticed = false;
-            }
-        }
-        if let Some(path) = handback_from {
-            // The hand-back's message is the run's report; without one in the
-            // file's tail the agent's last message stands in.
-            if let Some(run) = finished.last_mut() {
-                run.report = agent_log::last_handback_message_of(Path::new(&path));
-            }
-        }
-        if let Some((key, text)) = notice {
-            let _ = signals.send(BoardSignal::Notice { key, text });
-        }
+        let (run, stalled) = look_worker(records, signals, watch, &worker).await;
+        finished.extend(run);
+        any_stalled |= stalled;
     }
     (true, finished, any_stalled)
+}
+
+/// One watched worker's share of a pass ([`tick`]): read its agent's
+/// transcript and send the stall notice that is due. Returns the agent run
+/// that ended, once per run (worker, agent, turn), for the runtime to finish,
+/// and whether the agent is stalled.
+async fn look_worker(
+    records: &Arc<Mutex<Vec<WorkerRecord>>>,
+    signals: &broadcast::Sender<BoardSignal>,
+    watch: &AgentWatch,
+    worker: &WorkerRecord,
+) -> (Option<FinishedRun>, bool) {
+    let Some(view) = refresh(records, watch, worker).await else {
+        return (None, false);
+    };
+    let mut finished = None;
+    let mut stalled = false;
+    let now = phase3::now_ms();
+    let mut notice = None;
+    // A local agent's hand-back to read its report from, outside the lock.
+    let mut handback_from = None;
+    {
+        let mut inner = watch.lock();
+        // A remote worker's host already read the report.
+        let remote_report = worker
+            .remote
+            .is_some()
+            .then(|| {
+                inner
+                    .remote_seen
+                    .get(&worker.id)
+                    .and_then(|seen| seen.last_text.clone())
+            })
+            .flatten();
+        let Some(observed) = inner.states.get_mut(&worker.id) else {
+            return (None, false);
+        };
+        if view.finished {
+            // Once per agent run (worker, agent, turn): the runtime
+            // finishes the worker, and the lead gets its finished notice.
+            // A continued run counts once its transcript grew past where
+            // the run started, even if no pass saw it unfinished.
+            let new_run = observed.handled_turns != Some(worker.turns);
+            let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
+            if new_run && grown {
+                observed.handled_turns = Some(worker.turns);
+                // A remote worker's transcript path is the host's, never
+                // read here.
+                let (transcript, report) = if worker.remote.is_some() {
+                    (None, remote_report)
+                } else {
+                    if observed.handed_back() {
+                        handback_from = view.transcript.clone();
+                    }
+                    (view.transcript.clone(), None)
+                };
+                finished = Some(FinishedRun {
+                    worker_id: worker.id.clone(),
+                    agent_id: view.id.clone(),
+                    turns: worker.turns,
+                    transcript,
+                    report,
+                });
+            }
+        } else if view.stalled {
+            stalled = true;
+            if !observed.stall_noticed {
+                observed.stall_noticed = true;
+                let last = view.last_activity_ms.unwrap_or(observed.registered_ms);
+                let minutes = now.saturating_sub(last) / 60_000;
+                notice = Some((
+                    format!("agent-stall:{}:{now}", worker.id),
+                    format!(
+                        "worker_id={id}\n{id}'s Claude Code agent has written nothing for {minutes} minutes; it may have stalled or stopped. Check it, then continue it with SendMessage, or mark the run failed with team_agent_done.",
+                        id = worker.id
+                    ),
+                ));
+            }
+        } else {
+            // Activity resumed: the next silence is a new episode.
+            observed.stall_noticed = false;
+        }
+    }
+    if let Some(path) = handback_from {
+        // The hand-back's message is the run's report; without one in the
+        // file's tail the agent's last message stands in.
+        if let Some(run) = finished.as_mut() {
+            run.report = agent_log::last_handback_message_of(Path::new(&path));
+        }
+    }
+    if let Some((key, text)) = notice {
+        let _ = signals.send(BoardSignal::Notice { key, text });
+    }
+    (finished, stalled)
 }
 
 /// Ask every remote agent worker's host about its Claude Code session
@@ -2111,7 +2161,7 @@ impl TeamRuntime {
             record.claude_agent_run_floor = None;
             // The launch is activity: an agent whose transcript never shows
             // up stalls ten minutes from now, also across a restart.
-            record.last_activity_ms = record.last_activity_ms.max(phase3::now_ms());
+            record.touch(phase3::now_ms());
         }
         // A new registration reads its transcript from the start.
         self.agent_watch.forget(worker_id);
@@ -2199,7 +2249,7 @@ impl TeamRuntime {
                 replaced = true;
             }
             record.claude_session = Some(session.to_string());
-            record.last_activity_ms = record.last_activity_ms.max(phase3::now_ms());
+            record.touch(phase3::now_ms());
             record
                 .remote
                 .as_ref()

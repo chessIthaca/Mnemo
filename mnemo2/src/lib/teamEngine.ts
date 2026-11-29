@@ -100,6 +100,8 @@ export interface TeamTransport {
   revertMerge(workerId: string): Promise<TeamWorkerRecord>;
   stopAll(): Promise<void>;
   setSlots(slots: number): Promise<TeamSnapshot>;
+  /** How many finished worker sessions the project keeps (0–100); the host prunes on change. */
+  setFinishedKept(finishedKept: number): Promise<TeamSnapshot>;
   deletePreview(workerIds: string[]): Promise<WorkerDeletionPreview[]>;
   deleteWorkers(workerIds: string[], discardWork: boolean): Promise<TeamDeleteOutcome>;
   messages(): Promise<TeamMessage[]>;
@@ -187,6 +189,8 @@ export function createTauriTeamTransport(
       bindings.invoke<TeamWorkerRecord>("team_revert_merge", { workerId }),
     stopAll: () => bindings.invoke<void>("team_stop_all"),
     setSlots: (slots) => bindings.invoke<TeamSnapshot>("team_set_slots", { slots }),
+    setFinishedKept: (finishedKept) =>
+      bindings.invoke<TeamSnapshot>("team_set_finished_kept", { finishedKept }),
     deletePreview: (workerIds) =>
       bindings.invoke<WorkerDeletionPreview[]>("team_delete_preview", { workerIds }),
     deleteWorkers: (workerIds, discardWork) =>

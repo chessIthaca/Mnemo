@@ -1,6 +1,6 @@
 <script lang="ts">
   import { CircleCheck, CircleDashed, CircleX, LoaderCircle, Pause, Play } from "@lucide/svelte";
-  import type { CheckActivity, CheckCommandResult, CheckRunKind, RunningCheck } from "../lib/types";
+  import type { CheckActivity, CheckCommandResult, CheckRunKind, RunningCheck, RunningCommand } from "../lib/types";
   import ElapsedTime from "./ElapsedTime.svelte";
 
   /** What the machine's check runs are doing; null until the team reports it. */
@@ -11,15 +11,41 @@
   const recent = $derived(activity?.recent ?? []);
   const empty = $derived(!running && queue.length === 0 && recent.length === 0);
 
-  /** Whether the output tail follows new lines; the user pauses it to read. */
+  /** Whether the output tails follow new lines; the user pauses them to read. */
   let following = $state(true);
-  let tailEl = $state<HTMLPreElement | null>(null);
+  let tailEls = $state<(HTMLPreElement | null)[]>([]);
+
+  /**
+   * The commands that run now, each with its own output: several at once in a
+   * run with lanes. A host that predates lanes sends only the command that
+   * started last.
+   */
+  function runningNow(run: RunningCheck): RunningCommand[] {
+    if (run.runningCommands.length > 0) return run.runningCommands;
+    if (run.commandIndex === null || run.command === null || finishedResult(run, run.command)) return [];
+    return [
+      {
+        index: run.commandIndex,
+        command: run.command,
+        startedMs: run.commandStartedMs ?? run.startedMs,
+        outputTail: run.outputTail,
+      },
+    ];
+  }
+
+  const tails = $derived(running ? runningNow(running) : []);
 
   $effect(() => {
     // Re-run on every new tail while following.
-    void running?.outputTail;
-    if (following && tailEl) tailEl.scrollTop = tailEl.scrollHeight;
+    void tails.map((tail) => tail.outputTail);
+    if (!following) return;
+    for (const el of tailEls) if (el) el.scrollTop = el.scrollHeight;
   });
+
+  /** The result of a command that ended (matched by name: lanes end out of order). */
+  function finishedResult(run: RunningCheck, command: string): CheckCommandResult | null {
+    return run.finished.find((result) => result.command === command) ?? null;
+  }
 
   function short(sha: string | null): string {
     return sha ? sha.slice(0, 8) : "";
@@ -46,15 +72,21 @@
     return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
   }
 
-  type Step = { command: string; state: "done" | "running" | "pending"; result: CheckCommandResult | null };
+  type Step = {
+    command: string;
+    state: "done" | "running" | "pending";
+    result: CheckCommandResult | null;
+    startedMs: number | null;
+  };
 
   /** Each command of the running run, marked done, running or pending. */
-  function steps(run: RunningCheck): Step[] {
+  function steps(run: RunningCheck, now: RunningCommand[]): Step[] {
     return run.commands.map((command, index) => {
-      const result = run.finished[index] ?? null;
-      if (result) return { command, state: "done", result };
-      if (run.commandIndex === index) return { command, state: "running", result: null };
-      return { command, state: "pending", result: null };
+      const result = finishedResult(run, command);
+      if (result) return { command, state: "done", result, startedMs: null };
+      const live = now.find((tail) => tail.index === index);
+      if (live) return { command, state: "running", result: null, startedMs: live.startedMs };
+      return { command, state: "pending", result: null, startedMs: null };
     });
   }
 </script>
@@ -85,7 +117,7 @@
           <span class="run-clock"><ElapsedTime startedAtMs={running.startedMs} prefix="" title="Run time so far" /></span>
         </div>
         <ol class="command-list" aria-label="Commands">
-          {#each steps(running) as step, index (index)}
+          {#each steps(running, tails) as step, index (index)}
             <li class="command-row" data-state={step.state}>
               {#if step.state === "done"}
                 {#if step.result?.status === "failed"}<CircleX size={13} />{:else}<CircleCheck size={13} />{/if}
@@ -98,8 +130,8 @@
               <span class="command-meta">
                 {#if step.state === "done"}
                   {step.result?.status} · {duration(step.result?.durationMs ?? null)}
-                {:else if step.state === "running" && running.commandStartedMs !== null}
-                  running · <ElapsedTime startedAtMs={running.commandStartedMs} prefix="" title="Command time so far" />
+                {:else if step.state === "running" && step.startedMs !== null}
+                  running · <ElapsedTime startedAtMs={step.startedMs} prefix="" title="Command time so far" />
                 {:else}
                   pending
                 {/if}
@@ -107,18 +139,44 @@
             </li>
           {/each}
         </ol>
-        <div class="tail-head">
-          <span>Output{running.command ? ` · ${running.command}` : ""}</span>
-          <button
-            class="button button-quiet"
-            type="button"
-            aria-pressed={!following}
-            onclick={() => (following = !following)}
-          >
-            {#if following}<Pause size={11} /> Pause scroll{:else}<Play size={11} /> Follow output{/if}
-          </button>
-        </div>
-        <pre class="output-tail" aria-label="Output tail" bind:this={tailEl}>{running.outputTail || "Waiting for output…"}</pre>
+        {#if tails.length === 0}
+          <div class="tail-head">
+            <span>Output</span>
+            <button
+              class="button button-quiet"
+              type="button"
+              aria-pressed={!following}
+              onclick={() => (following = !following)}
+            >
+              {#if following}<Pause size={11} /> Pause scroll{:else}<Play size={11} /> Follow output{/if}
+            </button>
+          </div>
+          <pre class="output-tail" aria-label="Output tail">{running.outputTail || "Waiting for output…"}</pre>
+        {/if}
+        {#each tails as tail, position (tail.index)}
+          <div class="tail-head">
+            <span>Output · {tail.command}</span>
+            {#if tails.length > 1}
+              <span class="tail-clock">
+                <ElapsedTime startedAtMs={tail.startedMs} prefix="" title="Command time so far" />
+              </span>
+            {/if}
+            {#if position === 0}
+              <button
+                class="button button-quiet"
+                type="button"
+                aria-pressed={!following}
+                onclick={() => (following = !following)}
+              >
+                {#if following}<Pause size={11} /> Pause scroll{:else}<Play size={11} /> Follow output{/if}
+              </button>
+            {/if}
+          </div>
+          <pre
+            class="output-tail"
+            aria-label={tails.length === 1 ? "Output tail" : `Output tail of ${tail.command}`}
+            bind:this={tailEls[position]}>{tail.outputTail || "Waiting for output…"}</pre>
+        {/each}
       {:else}
         <p class="section-empty">No check run on this machine right now.</p>
       {/if}
@@ -197,6 +255,8 @@
   .command-row :global(.spin) { animation: checks-spin 1s linear infinite; }
   @keyframes checks-spin { to { transform: rotate(360deg); } }
   .tail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; color: var(--muted); font-size: var(--text-meta); }
+  .tail-head > span:first-child { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+  .tail-clock { margin-left: auto; font-variant-numeric: tabular-nums; }
   .output-tail { max-height: 320px; margin: 6px 0 0; overflow: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink-soft); font-family: var(--font-mono); font-size: var(--text-meta); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   .queue-list { margin: 0; padding: 0; list-style: none; }
   .queue-row { padding: 5px 0; border-bottom: 1px solid var(--line); }

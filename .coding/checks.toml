@@ -6,33 +6,50 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # A worker's run skips a command when no changed file matches its globs
 # (repo-relative, '/' separators, ** allowed). A command without an entry always
 # runs; a changed file no entry lists (that is not Markdown) runs everything, as
-# does a change to this file. The lead's own run and the merge train run every
-# command. The npm workspace mnemo2 reads mnemo2/ and the root package files,
-# and its vitest config imports scripts/test-tmp.mjs. The Rust crates embed
-# files from mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills and
-# tests/, and the app's frontendDist (target/mnemo2-dist) is built from mnemo2/.
+# does a change to this file. The lead's own run runs every command in its
+# scope; a merge train skips by the union of its members' changes. The npm
+# workspace mnemo2 reads mnemo2/ and the root package files, and its vitest
+# config imports scripts/test-tmp.mjs. The Rust crates embed files from
+# mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills and tests/, and the
+# app's frontendDist (target/mnemo2-dist) is built from mnemo2/. The commands
+# the [scope] table below marks lead or on_request have no entry: they are
+# never path-filtered.
 "npm test --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "npm run check --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "cargo test --workspace --no-fail-fast" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
 "cargo clippy --workspace --all-targets" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
-# The gated end-to-end suites spawn real node/mcp processes against a hub, so
-# they run only for a change that can reach remote dispatch, the hub, the
-# worker node, the mnemo2-mcp CLI or the MCP protocol.
-"cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e" = ["src/remote/**", "src/mcp/**", "src-tauri/src/mnemo2/team.rs", "src-tauri/src/mnemo2/team/**", "src-tauri/src/mnemo2/remote_hub.rs", "src-tauri/src/mnemo2/mcp_server.rs", "src-tauri/mnemo2-app/**", "Cargo.toml", "Cargo.lock"]
-# The gated targets are `required-features`, so the workspace clippy run above
-# skips them; this scoped run lints them (verified 2026-11-27: mnemo2-app's
-# cargo JSON without the feature names only node_e2e, with it all four e2e
-# targets).
-"cargo clippy -p mnemo2-app --features slow-e2e --all-targets" = ["src/remote/**", "src/mcp/**", "src-tauri/src/mnemo2/team.rs", "src-tauri/src/mnemo2/team/**", "src-tauri/src/mnemo2/remote_hub.rs", "src-tauri/src/mnemo2/mcp_server.rs", "src-tauri/mnemo2-app/**", "Cargo.toml", "Cargo.lock"]
-
+[scope]
+# command -> "lead" (lead check only) or "on_request" (lead check, only when
+# the human asks: team_run_checks with on_request true). Unlisted commands are
+# worker scope: they run everywhere (worker runs, merge trains, the merge gate,
+# the lead check). A worker's own checks.toml cannot change this table.
+#
+# The gated end-to-end suites spawn real node/mcp processes against a hub. The
+# gated targets are `required-features`, so the workspace clippy run above
+# skips them; the scoped clippy run lints them (verified 2026-11-27:
+# mnemo2-app's cargo JSON without the feature names only node_e2e, with it all
+# four e2e targets).
+"cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e" = "lead"
+"cargo clippy -p mnemo2-app --features slow-e2e --all-targets" = "lead"
 # The real-git tier (tests marked `#[ignore = "real-git tier: ..."]`) drives
-# real git through the team runtime, so it runs only for a change to a module
-# that can break git behaviour: worktrees, git ops and the git seam, the remote
-# node, phase3, the git fake, and the team's merge, integrate, control, proof,
-# remote, placement, deletion and spawn code, plus the two test files that hold
-# gated tests, so editing one runs it. `--lib` reuses the default run's build;
+# real git through the team runtime. `--lib` reuses the default run's build;
 # `mnemo2::` leaves out the `mnemo` lib's own ignored tests.
-"cargo test --workspace --lib -- --ignored mnemo2::" = ["src/app/worktrees.rs", "src/project/git_ops.rs", "src/project/git_seam.rs", "src/remote/**", "src-tauri/src/mnemo2/phase3.rs", "src-tauri/src/mnemo2/git_fake/**", "src-tauri/src/mnemo2/team/merge.rs", "src-tauri/src/mnemo2/team/integrate.rs", "src-tauri/src/mnemo2/team/control.rs", "src-tauri/src/mnemo2/team/proof.rs", "src-tauri/src/mnemo2/team/proving.rs", "src-tauri/src/mnemo2/team/remote.rs", "src-tauri/src/mnemo2/team/remote_testkit.rs", "src-tauri/src/mnemo2/team/placement.rs", "src-tauri/src/mnemo2/team/deletion.rs", "src-tauri/src/mnemo2/team/spawn.rs", "src-tauri/src/mnemo2/team.rs", "src-tauri/src/mnemo2/team/tests.rs", "src-tauri/src/mnemo2/runtime/tests.rs", "Cargo.toml", "Cargo.lock"]
+"cargo test --workspace --lib -- --ignored mnemo2::" = "on_request"
+
+[lanes]
+# command -> lane name (1-32 of a-z, 0-9, -). Commands in different lanes run at
+# the same time in a local check run; within a lane they run in the order of
+# `commands`. Unlisted commands run in lane "main" with the checkout's normal
+# target folder. Every other lane builds in its own CARGO_TARGET_DIR,
+# <checkout>/target/lane-<name>, so cargo's target lock never makes one lane
+# wait for another. That costs disk: the clippy lane keeps its own full set of
+# build artifacts in each checkout (the pool trim counts it with target/). The
+# npm commands build nothing with cargo; their lane only lets them run beside
+# cargo test. A remote worker's run on its node ignores this table.
+"cargo clippy --workspace --all-targets" = "clippy"
+"cargo clippy -p mnemo2-app --features slow-e2e --all-targets" = "clippy"
+"npm test --workspace mnemo2" = "node"
+"npm run check --workspace mnemo2" = "node"
 
 [regression]
 # Runs one test by name; {name} is the plan's regression_test.

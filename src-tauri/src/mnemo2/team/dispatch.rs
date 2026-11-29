@@ -388,6 +388,19 @@ pub(super) fn dispatch_routing_line(
             confidence.unwrap_or(0.0),
         ));
     }
+    // Auto's fallback because Laya could not decide (offline after the
+    // startup grace, or unsure): name the tier it fell back to.
+    if routing.routed_by == "fallback" {
+        let tier = ran_tier
+            .or(routing.lead_tier.as_deref())
+            .unwrap_or("fallback");
+        return Some(match confidence {
+            Some(confidence) => {
+                format!("Laya: unsure ({confidence:.2}); ran on the {tier} tier (fallback).")
+            }
+            None => format!("Laya: offline; ran on the {tier} tier (fallback)."),
+        });
+    }
     if routing.routed_by == "laya" {
         return Some(format!(
             "Laya: routed to {} ({:.2}).",

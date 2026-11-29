@@ -91,6 +91,7 @@ function makeTransport(record: TeamWorkerRecord): { transport: TeamTransport; em
     revertMerge: vi.fn(async () => record),
     stopAll: vi.fn(async () => {}),
     setSlots: vi.fn(async () => ({ workers: [record], slots: 3, active: 1, usage: emptyProjectUsageView() })),
+    setFinishedKept: vi.fn(),
     deletePreview: vi.fn(async () => []),
     deleteWorkers: vi.fn(async () => ({
       results: [],

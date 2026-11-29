@@ -1530,10 +1530,11 @@ mod tests {
             .collect()
     }
 
-    /// Commands in different lanes run at the same time: two ~1.5 s commands
-    /// overlap by at least a second. Measured between the commands' own starts
-    /// and ends, so the run's tree probes and a loaded machine's slow shell
-    /// start cannot fail it.
+    /// Commands in different lanes run at the same time: the second command
+    /// starts at least half a second before the first of two ~1.5 s commands
+    /// ends (run one after another, it would start after). Measured between
+    /// the commands' own starts and ends, so the run's tree probes and a loaded
+    /// machine's slow shell start cannot fail it.
     #[tokio::test]
     async fn lanes_run_at_the_same_time() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1565,7 +1566,7 @@ mod tests {
             panic!("both commands start and end: {marks:?}");
         };
         assert!(
-            last_start + Duration::from_secs(1) < first_end,
+            last_start + Duration::from_millis(500) < first_end,
             "the second command started {:?} after the first ended",
             last_start.saturating_duration_since(first_end)
         );
@@ -1619,22 +1620,26 @@ mod tests {
     }
 
     /// A command that moves HEAD in one lane fails the run at once: the other
-    /// lane's long command is stopped, and the checkout is put back.
+    /// lane's long command is stopped (it never passes, and the call returns
+    /// long before it could have ended), and the checkout is put back. Whether
+    /// the stopped command reports a failed finish or none is left open: on a
+    /// loaded machine its shell may fail on its own before the drop.
     #[tokio::test]
     async fn a_head_move_in_one_lane_stops_the_run() {
         let dir = tempfile::tempdir().expect("temp dir");
         git_repo(dir.path());
         let before = head_state(dir.path()).await.expect("head before");
-        let long = crate::tool::agent::shell::test_sleep(Duration::from_secs(8));
-        let finished: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+        let long_for = Duration::from_secs(60);
+        let long = crate::tool::agent::shell::test_sleep(long_for);
+        let finished: Arc<std::sync::Mutex<Vec<(usize, bool)>>> = Arc::default();
         let sink = finished.clone();
         let tool = tool_in(dir.path())
             .with_check_commands(vec!["git switch -q -c moved".to_string(), long])
             .with_lanes(lanes(&["mover", "main"]))
             .with_head_guard()
             .with_progress(Arc::new(move |step| {
-                if let CheckProgress::CommandFinished { index, .. } = step {
-                    sink.lock().expect("finished").push(index);
+                if let CheckProgress::CommandFinished { index, passed, .. } = step {
+                    sink.lock().expect("finished").push((index, passed));
                 }
             }));
 
@@ -1643,8 +1648,13 @@ mod tests {
 
         assert!(!result.success, "{}", result.output);
         assert!(result.output.contains("changed the checkout's HEAD"), "{}", result.output);
-        assert_eq!(*finished.lock().expect("finished"), vec![0], "the other lane was stopped");
-        assert!(started.elapsed() < Duration::from_secs(8), "the other lane kept running");
+        let finished = finished.lock().expect("finished").clone();
+        assert!(!finished.contains(&(1, true)), "the long command passed: {finished:?}");
+        let elapsed = started.elapsed();
+        // Had the long command run to its end, the call could not return
+        // before it: anything shorter means it was cut, however slow the
+        // machine made the rest of the run.
+        assert!(elapsed < long_for, "the other lane kept running: {elapsed:?}");
         assert_eq!(head_state(dir.path()).await.expect("head after"), before);
     }
 

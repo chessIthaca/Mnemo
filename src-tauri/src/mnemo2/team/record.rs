@@ -810,6 +810,16 @@ pub(super) fn audit_finished(record: &WorkerRecord) -> bool {
 }
 
 impl WorkerRecord {
+    /// Record activity at `activity_ms`: the last activity never goes back,
+    /// and the elapsed time runs from creation to it. The Mnemo-session pump
+    /// and the Claude agent watcher both keep the two fields by this one rule.
+    pub(crate) fn touch(&mut self, activity_ms: u128) {
+        self.last_activity_ms = self.last_activity_ms.max(activity_ms);
+        if self.created_at_ms > 0 {
+            self.elapsed_ms = self.last_activity_ms.saturating_sub(self.created_at_ms);
+        }
+    }
+
     /// Everything the worker spent: its Mnemo sessions' cost plus its Claude
     /// Code agent's; `None` when neither is known.
     pub fn total_cost_micros(&self) -> Option<u64> {

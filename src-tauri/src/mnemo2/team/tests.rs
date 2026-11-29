@@ -21797,6 +21797,37 @@ async fn agent_watch_prices_an_opus_agent_in_team_status() {
 }
 
 #[tokio::test]
+async fn an_agent_workers_elapsed_follows_its_transcript() {
+    crate::mnemo2::test_budget::within_budget("an_agent_workers_elapsed_follows_its_transcript", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentElapsed01").await;
+        let team = &fixture.team;
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        assert!(start_agent(team, "agentElapsed01", serde_json::json!({})).await.success);
+        // Created 30 minutes ago, nothing seen since; the agent last wrote
+        // its transcript 12 minutes after the worker was created.
+        let created_at_ms = crate::mnemo2::phase3::now_ms() - 30 * 60_000;
+        if let Some(record) = team.records.lock().await.iter_mut().find(|r| r.id == "agentElapsed01") {
+            record.created_at_ms = created_at_ms;
+            record.last_activity_ms = created_at_ms;
+            record.elapsed_ms = 0;
+        }
+        age_transcript(&transcript, 18 * 60);
+        team.agent_watch_tick().await;
+        let record = team.worker("agentElapsed01").await.expect("the worker");
+        assert!(record.last_activity_ms > created_at_ms, "{}", record.last_activity_ms);
+        assert_eq!(record.elapsed_ms, record.last_activity_ms - created_at_ms);
+        let twelve_minutes: u128 = 12 * 60_000;
+        assert!(
+            record.elapsed_ms.abs_diff(twelve_minutes) < 5_000,
+            "elapsed {} ms, expected about 12 minutes",
+            record.elapsed_ms
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_silent_agent_is_flagged_stalled() {
     crate::mnemo2::test_budget::within_budget("a_silent_agent_is_flagged_stalled", async move {
         let (fixture, _projects, transcript) = agent_watch_fixture("agentWatch03").await;

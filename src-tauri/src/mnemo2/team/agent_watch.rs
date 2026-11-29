@@ -1231,7 +1231,7 @@ async fn refresh(
                     record.claude_agent_transcript = Some(path);
                 }
                 if let Some(last) = last {
-                    record.last_activity_ms = record.last_activity_ms.max(last);
+                    record.touch(last);
                 }
                 // The agent's whole cost as priced now, replacing the last
                 // look's: kept apart from the sessions' `cost_micros`, so a
@@ -2161,7 +2161,7 @@ impl TeamRuntime {
             record.claude_agent_run_floor = None;
             // The launch is activity: an agent whose transcript never shows
             // up stalls ten minutes from now, also across a restart.
-            record.last_activity_ms = record.last_activity_ms.max(phase3::now_ms());
+            record.touch(phase3::now_ms());
         }
         // A new registration reads its transcript from the start.
         self.agent_watch.forget(worker_id);
@@ -2249,7 +2249,7 @@ impl TeamRuntime {
                 replaced = true;
             }
             record.claude_session = Some(session.to_string());
-            record.last_activity_ms = record.last_activity_ms.max(phase3::now_ms());
+            record.touch(phase3::now_ms());
             record
                 .remote
                 .as_ref()

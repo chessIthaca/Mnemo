@@ -1258,11 +1258,7 @@ pub(super) async fn pump_worker(
                 worker.id == worker_id
                     && (worker.generation == 0 || worker.generation == generation)
             }) {
-                let activity_ms = phase3::now_ms();
-                worker.last_activity_ms = activity_ms;
-                if worker.created_at_ms > 0 {
-                    worker.elapsed_ms = activity_ms.saturating_sub(worker.created_at_ms);
-                }
+                worker.touch(phase3::now_ms());
                 if let Some((tool, success, output)) = &tool_outcome {
                     let had_errors = !worker.tool_errors.is_empty();
                     note_tool_outcome(worker, tool, *success, output);

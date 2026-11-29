@@ -920,6 +920,23 @@ impl TeamRuntime {
             .await;
     }
 
+    /// Set a worker's creation, elapsed and last-activity times. Tests only.
+    #[cfg(test)]
+    pub(crate) async fn set_activity_for_test(
+        &self,
+        worker_id: &str,
+        created_at_ms: u128,
+        elapsed_ms: u128,
+        last_activity_ms: u128,
+    ) {
+        self.update_worker(worker_id, |worker| {
+            worker.created_at_ms = created_at_ms;
+            worker.elapsed_ms = elapsed_ms;
+            worker.last_activity_ms = last_activity_ms;
+        })
+        .await;
+    }
+
     #[cfg(test)]
     pub(crate) fn notify_lead_for_test(&self, key: &str, text: &str) {
         self.notify_lead(key.to_string(), text.to_string());

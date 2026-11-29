@@ -133,7 +133,10 @@ fn run_delegated_hook(target: &Path, args: &[String], input: &str) -> Option<Str
         .env(NO_DELEGATE_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        // A unit test's child (the test harness run with a bad flag) would
+        // print its rejection into cargo test's output, where it reads as a
+        // harness error (plan e2c09c46); the hook's real stderr goes through.
+        .stderr(if cfg!(test) { Stdio::null() } else { Stdio::inherit() })
         .spawn()
         .ok()?;
     if let Some(mut stdin) = child.stdin.take() {

@@ -746,7 +746,17 @@ pub(super) struct BranchChecks {
     pub(super) note: Option<String>,
 }
 
-/// Who a command list is for: [`scoped`] keeps the commands of its scopes.
+/// The worker-scope commands of the lead's `.coding/checks.toml`: what a
+/// worker session's own `run_checks` tool may run and record.
+pub(super) fn worker_scope_commands(workspace_root: &Path) -> Arc<Vec<String>> {
+    Arc::new(scoped(
+        &load_check_commands(workspace_root),
+        &load_check_scopes(workspace_root),
+        CheckAudience::Worker,
+    ))
+}
+
+/// Who a command list is for:[`scoped`] keeps the commands of its scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CheckAudience {
     /// A worker run, merge train, missing-check run or merge gate.

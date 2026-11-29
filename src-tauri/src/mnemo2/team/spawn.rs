@@ -544,7 +544,7 @@ impl TeamRuntime {
         })
         .await;
         self.persist().await?;
-        let check_commands = load_check_commands(&self.workspace_root);
+        let check_commands = super::check_run::worker_scope_commands(&self.workspace_root);
         let session = match self
             .spawn_worker_session(WorkerSessionSpec {
                 model: record.model.clone(),

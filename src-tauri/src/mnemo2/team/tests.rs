@@ -18894,6 +18894,21 @@ async fn worker_checks_leave_out_lead_and_on_request_commands() {
     .await;
 }
 
+/// The list every worker session (spawn, resume and takeover) gets for its own
+/// `run_checks` tool leaves out the lead and on_request commands.
+#[tokio::test]
+async fn worker_sessions_get_only_worker_scope_commands() {
+    crate::mnemo2::test_budget::within_budget("worker_sessions_get_only_worker_scope_commands", async move {
+        let (root, _state, _config, team, _worker_id, _git) =
+            check_run_fixture("scopeS01", &[LEAD_A, LEAD_B, BRANCH_C]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B, BRANCH_C], SCOPE_TABLE);
+        let commands = super::check_run::worker_scope_commands(&team.workspace_root);
+        assert_eq!(commands.as_slice(), [LEAD_A.to_string()]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// A command only the branch's checks.toml adds is a worker check; one the
 /// lead scopes to lead or on_request stays out even when the branch lists it.
 #[tokio::test]

@@ -17,11 +17,16 @@ The system SHALL support the routing modes off, shadow, suggest and auto, stored
 - **THEN** the mode is saved to `mnemo2.toml` at once
 
 ### Requirement: One classification per dispatch
-The system SHALL classify each implementation dispatch at most once, from the step text plus the brief, before the merge lock is taken and within a 3 second budget; a missing answer or a timeout counts as offline. Audits SHALL never be classified.
+The system SHALL settle at most one classification per implementation dispatch, from the step text plus the brief, before the merge lock is taken. Each attempt SHALL have a 3 second budget; a missing answer or a timeout counts as offline. While Laya is offline the system SHALL retry with backoff for up to 30 seconds in total before treating the dispatch as offline. Audits SHALL never be classified.
 
 #### Scenario: Laya times out
-- **WHEN** Laya does not answer within 3 seconds
+- **WHEN** Laya gives no answer for 30 seconds of retries
 - **THEN** the dispatch proceeds as if Laya were offline
+
+#### Scenario: Laya answers after its model server starts
+- **WHEN** Laya has no answer on the first attempt
+- **WHEN** it answers within 30 seconds
+- **THEN** the dispatch uses that answer
 
 #### Scenario: Audit dispatch
 - **WHEN** the lead dispatches a read-only audit
@@ -263,3 +268,13 @@ A continue answer (team_message or team_route_fix to a remote Claude Code agent 
 #### Scenario: Finished worker on an away host
 - **WHEN** a worker's host went away and the worker then merged or finished
 - **THEN** team_status shows no host_offline_s for that worker
+
+### Requirement: Offline fallback follows the review risk
+When Laya is offline in auto mode and the lead named no tier or model, the system SHALL run a review_risk high dispatch on the high tier and any other dispatch on the configured fallback tier, and the dispatch answer SHALL name the tier it fell back to.
+
+#### Scenario: High-risk dispatch with Laya offline
+- **WHEN** routing mode is auto
+- **WHEN** Laya is offline
+- **WHEN** the lead dispatches with review_risk high and no tier
+- **THEN** the worker runs on the high tier
+- **AND** the answer says Laya was offline and names the high tier as the fallback

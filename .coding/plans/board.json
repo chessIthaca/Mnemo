@@ -5495,10 +5495,10 @@
     },
     {
       "id": "d4da0d53",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1795950425336,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1795954865278,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-d4da0d53-20261129-122105.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5514,6 +5514,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "The flake-rerun requirement (external-lead 'Mnemo runs the full checks for the lead') already says failing tests that pass on one rerun are recorded as passed with a flaky detail; this restores that behaviour. Budget-overrun backlog grouping is an implementation detail of the backlog record."
+    },
+    {
+      "id": "8f1e3a8c",
+      "status": "open",
+      "created_at_ms": 1795954930399,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the documented finish-gate behaviour (a test that exists on disk satisfies the check); no specified requirement changes."
     }
   ]
 }

@@ -121,6 +121,11 @@ const COMMANDS: Record<CommandMethod, CommandCase> = {
   revertMerge: { args: ["w1"], command: "team_revert_merge", payload: { workerId: "w1" } },
   stopAll: { args: [], command: "team_stop_all" },
   setSlots: { args: [3], command: "team_set_slots", payload: { slots: 3 } },
+  setFinishedKept: {
+    args: [5],
+    command: "team_set_finished_kept",
+    payload: { finishedKept: 5 },
+  },
   deletePreview: {
     args: [["w1", "w2"]],
     command: "team_delete_preview",

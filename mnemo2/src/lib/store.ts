@@ -87,6 +87,7 @@ import {
   resumeWorker,
   revertMerge,
   reviewWorker,
+  setFinishedKept,
   setWorkerModel,
   setWorkerSlots,
   spawnFixer,
@@ -232,6 +233,7 @@ export const actions = {
   revertMerge,
   stopAll,
   setWorkerSlots,
+  setFinishedKept,
   dismissToast,
   resetDemo,
   /** Read the stored `[ui] theme` and paint it (see `lib/theme.ts`). */

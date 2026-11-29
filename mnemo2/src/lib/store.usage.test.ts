@@ -81,6 +81,7 @@ function makeTeam(initial: ProjectUsageView) {
       active: 0,
       usage,
     })),
+    setFinishedKept: vi.fn(),
     deletePreview: vi.fn(async () => []),
     deleteWorkers: vi.fn(async (): Promise<TeamDeleteOutcome> => ({
       results: [],

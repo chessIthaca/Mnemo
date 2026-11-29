@@ -10,6 +10,7 @@ export interface ProjectRecord {
   unfinished_workers?: number;
   review_workers?: number;
   worker_slots?: number;
+  finished_kept?: number;
   lead_model?: string | null;
   available?: boolean;
   state_error?: string | null;

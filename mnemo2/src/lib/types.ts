@@ -388,7 +388,7 @@ export interface WorkerRouting {
   cleared: boolean;
   /** The tier the lead passed or the mode fell back to, when one was used. */
   lead_tier: string | null;
-  /** Who selected the running tier: `lead`, `laya`, or `lead_override`. */
+  /** Who selected the running tier: `lead`, `laya`, `lead_override`, or `fallback` (Auto fell back because Laya could not decide). */
   routed_by: string;
   /** The tier the worker actually started on at dispatch. */
   ran_tier: string | null;

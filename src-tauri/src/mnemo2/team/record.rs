@@ -159,7 +159,8 @@ pub struct WorkerRouting {
     pub cleared: bool,
     /// The explicit or fallback tier supplied by the lead, when one was used.
     pub lead_tier: Option<String>,
-    /// Who selected the running tier: `lead`, `laya`, or `lead_override`.
+    /// Who selected the running tier: `lead`, `laya`, `lead_override`, or
+    /// `fallback` (Auto fell back because Laya was offline or unsure).
     pub routed_by: String,
     /// The tier the worker actually started on at dispatch, frozen beside the
     /// decision so a later manual reroute cannot rewrite what a re-dispatch

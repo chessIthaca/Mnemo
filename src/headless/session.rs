@@ -1615,6 +1615,66 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn close_and_wait_reports_a_full_cancel_queue_as_still_live() {
+        // Plan d4da0d53: fill the agent's command channel deterministically
+        // by swapping in a one-slot sender whose receiver is held but never
+        // polled, so the agent task can never drain it.
+        let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&scratch).expect("dev-tree scratch root");
+        let project = tempfile::Builder::new()
+            .prefix("full-cancel-project-")
+            .tempdir_in(&scratch)
+            .expect("project");
+        let config = tempfile::Builder::new()
+            .prefix("full-cancel-config-")
+            .tempdir_in(&scratch)
+            .expect("config");
+        write_test_config(config.path());
+        let engine = Engine::start(test_engine_options(project.path(), config.path()))
+            .await
+            .expect("start engine");
+        let session = engine.spawn(SpawnOptions::default()).await.expect("spawn");
+        let inner = session.inner.clone();
+        let parent = session.agent;
+        let weak_loop = session.agent_loop.clone();
+        let (full_tx, held_rx) = tokio::sync::mpsc::channel(1);
+        full_tx
+            .try_send(crate::runtime::AgentCommand::Compact)
+            .expect("fill the one-slot queue");
+        let original_tx = {
+            let mut manager = inner.host.manager.lock().await;
+            manager
+                .replace_command_sender(parent, full_tx)
+                .expect("parent handle")
+        };
+
+        let error =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.close_and_wait())
+                .await
+                .expect("a full queue fails close at once, not by timeout")
+                .expect_err("a full queue must not be mistaken for an exited agent");
+        assert!(error.to_string().contains("still live"), "{error}");
+        drop(held_rx);
+
+        original_tx
+            .send(crate::runtime::AgentCommand::Cancel)
+            .await
+            .expect("let the real agent exit");
+        for _ in 0..200 {
+            if weak_loop.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            weak_loop.upgrade().is_none(),
+            "the real agent released its loop"
+        );
+    }
+
+    #[tokio::test]
     async fn spawn_trace_identity_reaches_the_session_loop() {
         // Plan c3ba2b58 step A: the SpawnOptions trace identity survives
         // the engine's pass-through to the host spawn path and lands on the

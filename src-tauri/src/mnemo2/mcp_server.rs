@@ -949,7 +949,7 @@ impl Shared {
                     "status": worker.status,
                     "needs_you": worker.waiting_on_user(),
                     "elapsed_ms": worker.elapsed_ms,
-                    "last_activity_ms": worker.created_at_ms + worker.elapsed_ms,
+                    "last_activity_ms": worker.last_activity_ms,
                 })
             })
             .collect();
@@ -2959,6 +2959,48 @@ mod tests {
                 .contains(&json!("keep this notice")),
             "neither read-only route may drain the queue: {notices}"
         );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn workers_feed_reports_the_real_last_activity() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let worker = team
+            .dispatch_with_id(
+                "Exercise the workers feed's last activity".into(),
+                Some("test/scripted-a".into()),
+                Some("feedact001".into()),
+                None,
+            )
+            .await
+            .expect("dispatch");
+        // A last activity that created + elapsed (0) cannot give. Without a
+        // creation time no later event changes the elapsed time either.
+        team.set_activity_for_test(&worker.id, 0, 0, 1_600_000).await;
+        let before = team.worker(&worker.id).await.expect("worker record");
+        let root = fixture.root.to_string_lossy().into_owned();
+        let summary = fixture
+            .lead_post("/lead/summary", json!({ "root": root }))
+            .await;
+        let entry = summary["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .find(|entry| entry["id"] == worker.id)
+            .expect("dispatched worker");
+        let after = team.worker(&worker.id).await.expect("worker record");
+        // The record's own field, even if the worker's session touched it
+        // in between.
+        let sent = u128::from(entry["last_activity_ms"].as_u64().expect("epoch ms"));
+        assert!(before.last_activity_ms >= 1_600_000, "{}", before.last_activity_ms);
+        assert!(
+            (before.last_activity_ms..=after.last_activity_ms).contains(&sent),
+            "sent {sent}, record {} to {}",
+            before.last_activity_ms,
+            after.last_activity_ms
+        );
+        assert_eq!(after.elapsed_ms, 0);
         fixture.shutdown().await;
     }
 

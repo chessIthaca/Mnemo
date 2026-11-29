@@ -365,6 +365,9 @@ impl TeamRuntime {
         self.close_audits_of(worker_id, false).await;
         self.after_merge(&worker).await;
         self.signal_board_changed();
+        // The finished sessions beyond the kept count go (plan a5029cc9);
+        // every lock is released here, and a failure is only logged.
+        self.prune_finished_sessions().await;
         Ok(worker)
     }
 

@@ -221,6 +221,9 @@ impl TeamRuntime {
             .await?;
         if let Some(audit_id) = used_audit {
             self.close_used_audit(&audit_id).await;
+            // A closed audit may now be a finished session beyond the kept
+            // count (plan a5029cc9); no lock is held here.
+            self.prune_finished_sessions().await;
         }
         Ok(reviewed)
     }

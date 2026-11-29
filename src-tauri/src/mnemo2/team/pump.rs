@@ -2139,6 +2139,7 @@ pub(super) async fn save_workers_now_locked(
     let team = PersistedTeam {
         workers,
         slots: Some(persistence.slots.load(Ordering::SeqCst)),
+        finished_kept: Some(persistence.finished_kept.load(Ordering::SeqCst)),
         usage,
     };
     tokio::task::spawn_blocking(move || persistence.save(&team))

@@ -259,8 +259,82 @@ pub(super) fn load_check_scopes(workspace_root: &Path) -> CheckScopes {
     }
 }
 
+/// The lane every command without a `[lanes]` entry runs in: the checkout's
+/// normal target folder, one command after another.
+pub(super) const MAIN_LANE: &str = mnemo::tool::agent::run_checks::MAIN_LANE;
+
+/// The `[lanes]` table of `.coding/checks.toml`: for an exact check command,
+/// the lane it runs in. Commands in different lanes run at the same time; a
+/// command without an entry runs in [`MAIN_LANE`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckLanes {
+    entries: Vec<(String, String)>,
+    /// Why the table was ignored, when it is malformed.
+    pub(super) malformed: Option<String>,
+}
+
+impl CheckLanes {
+    /// The command's lane; unlisted commands run in [`MAIN_LANE`].
+    pub(super) fn lane_of(&self, command: &str) -> &str {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == command)
+            .map_or(MAIN_LANE, |(_, lane)| lane.as_str())
+    }
+}
+
+/// Whether `name` is a valid lane name: 1 to 32 of `[a-z0-9-]`.
+fn valid_lane_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|character| matches!(character, 'a'..='z' | '0'..='9' | '-'))
+}
+
+fn parse_check_lanes(table: &toml::Value) -> Result<Vec<(String, String)>, String> {
+    let table = table
+        .as_table()
+        .ok_or_else(|| "[lanes] is not a table".to_string())?;
+    let mut entries = Vec::new();
+    for (command, value) in table {
+        let lane = value
+            .as_str()
+            .filter(|lane| valid_lane_name(lane))
+            .ok_or_else(|| {
+                format!("[lanes] entry {command:?} must be a lane name of 1-32 characters a-z, 0-9 or -")
+            })?;
+        entries.push((command.clone(), lane.to_string()));
+    }
+    Ok(entries)
+}
+
+/// Load `[lanes]` from the lead's `.coding/checks.toml`. A missing table runs
+/// every command in [`MAIN_LANE`]; a malformed one is ignored whole (the same
+/// fail-safe: one command after another, as without lanes) and says why.
+pub(super) fn load_check_lanes(workspace_root: &Path) -> CheckLanes {
+    let Some(value) = std::fs::read_to_string(workspace_root.join(".coding/checks.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+    else {
+        return CheckLanes::default();
+    };
+    let Some(table) = value.get("lanes") else {
+        return CheckLanes::default();
+    };
+    match parse_check_lanes(table) {
+        Ok(entries) => CheckLanes {
+            entries,
+            malformed: None,
+        },
+        Err(reason) => CheckLanes {
+            entries: Vec::new(),
+            malformed: Some(reason),
+        },
+    }
+}
+
 impl TeamRuntime {
-    /// Stamp the resolved tier for a lead's explicit tier choice. An empty
+/// Stamp the resolved tier for a lead's explicit tier choice. An empty
     /// requested tier folds down exactly as it did for model selection.
     pub(super) async fn record_tier(&self, worker_id: &str, tier: &str) {
         let Ok((resolved, _)) = self.resolve_tier_choice(tier) else {
@@ -845,6 +919,44 @@ mod tests {
             let not_table = write_checks("scope = \"lead\"\ncommands = [\"a\"]\n");
             let scopes = load_check_scopes(not_table.path());
             assert_eq!(scopes.malformed.as_deref(), Some("[scope] is not a table"));
+        });
+    }
+
+    /// `[lanes]` names a command's lane; an unlisted one runs in "main".
+    #[test]
+    fn check_lanes_read_names() {
+        crate::mnemo2::test_budget::within_budget_sync("check_lanes_read_names", move || {
+            let root = write_checks(
+                "commands = [\"a\", \"b\", \"c\"]\n[lanes]\n\"a\" = \"clippy\"\n\"b\" = \"node-2\"\n",
+            );
+            let lanes = load_check_lanes(root.path());
+            assert!(lanes.malformed.is_none(), "{:?}", lanes.malformed);
+            assert_eq!(lanes.lane_of("a"), "clippy");
+            assert_eq!(lanes.lane_of("b"), "node-2");
+            assert_eq!(lanes.lane_of("c"), MAIN_LANE);
+            assert_eq!(lanes.lane_of("unlisted"), MAIN_LANE);
+            let none = write_checks("commands = [\"a\"]\n");
+            assert_eq!(load_check_lanes(none.path()).lane_of("a"), MAIN_LANE);
+        });
+    }
+
+    /// A bad lane name or a non-table ignores the whole table, with the
+    /// reason: every command then runs in "main".
+    #[test]
+    fn a_malformed_lanes_table_is_ignored_with_a_reason() {
+        crate::mnemo2::test_budget::within_budget_sync("a_malformed_lanes_table_is_ignored_with_a_reason", move || {
+            for bad in ["\"Clippy\"", "\"a/b\"", "\"\"", "1", &format!("\"{}\"", "x".repeat(33))] {
+                let root = write_checks(&format!(
+                    "commands = [\"a\", \"b\"]\n[lanes]\n\"a\" = \"clippy\"\n\"b\" = {bad}\n"
+                ));
+                let lanes = load_check_lanes(root.path());
+                let reason = lanes.malformed.as_deref().expect("a reason");
+                assert!(reason.contains("\"b\""), "{bad}: {reason}");
+                assert_eq!(lanes.lane_of("a"), MAIN_LANE, "the whole table is ignored");
+            }
+            let not_table = write_checks("lanes = \"clippy\"\ncommands = [\"a\"]\n");
+            let lanes = load_check_lanes(not_table.path());
+            assert_eq!(lanes.malformed.as_deref(), Some("[lanes] is not a table"));
         });
     }
 }

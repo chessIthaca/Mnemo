@@ -36,6 +36,18 @@
 //! operation (`git push`, ...) is REFUSED instead of run, so the tool can never
 //! become a way around the `never_auto_for` gate `shell` and `git` enforce. The
 //! remaining checks still run.
+//!
+//! # Lanes
+//!
+//! [`RunChecksTool::with_lanes`] names a lane per command (Mnemo's `[lanes]`
+//! table of `.coding/checks.toml`). Without it, or with a single lane, the
+//! commands run one after another, each in its own machine heavy slot, exactly
+//! as before. With two or more lanes, the lanes run at the same time under ONE
+//! heavy slot held for the whole lane phase; within a lane the commands run in
+//! the configured order. Every lane but [`MAIN_LANE`] builds in its own
+//! `CARGO_TARGET_DIR` (`<checkout>/target/lane-<name>`), so cargo's target lock
+//! never makes one lane wait for another. The tree probe then brackets the
+//! whole lane phase, and a head move in any lane stops every lane.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -48,11 +60,11 @@ use serde_json::{json, Value};
 use super::cap_tool_output;
 use super::sandbox::Sandbox;
 use super::shell::{
-    combine_streams, command_is_core_git_op, run_command, validated_check_command, RunLimits,
-    RunOutcome, DEFAULT_SILENCE, DEFAULT_TOTAL,
+    combine_streams, command_is_core_git_op, run_command, run_command_with_env,
+    validated_check_command, RunLimits, RunOutcome, DEFAULT_SILENCE, DEFAULT_TOTAL,
 };
 use crate::config::MachineConfig;
-use crate::host::machine_slots::{wait_note, HeavySlots};
+use crate::host::machine_slots::{wait_note, HeavySlots, SlotGuard};
 use crate::project::git_ops::{content_tree, head_state, restore_head, HeadState};
 use crate::provider::ToolSchema;
 use crate::tool::agent::read_files::invalid_args_error;
@@ -78,9 +90,10 @@ const FALLBACK_TAIL_LINES: usize = 20;
 pub enum CheckProgress<'a> {
     /// The command at `index` (in the configured order) starts.
     CommandStarted { index: usize, command: &'a str },
-    /// A chunk of output, from either stream, of the command that runs (or of
-    /// the npm install a fresh checkout gets before its first command).
-    Output(&'a str),
+    /// A chunk of output, from either stream, of the command at `index`, or
+    /// (`index` `None`) of the npm install a fresh checkout gets before its
+    /// first command and of a lane phase's wait for a build slot.
+    Output { index: Option<usize>, text: &'a str },
     /// The command at `index` ended: whether it exited 0, and how long it ran.
     CommandFinished {
         index: usize,
@@ -92,6 +105,47 @@ pub enum CheckProgress<'a> {
 
 /// The observer a [`RunChecksTool`] calls at every [`CheckProgress`] step.
 pub type CheckProgressFn = Arc<dyn Fn(CheckProgress<'_>) + Send + Sync>;
+
+/// The lane of a command without one: the checkout's normal target folder.
+pub const MAIN_LANE: &str = "main";
+
+/// The environment variable that gives a non-main lane its own target folder.
+const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
+
+/// How one command of a run is run.
+struct CommandMode<'a> {
+    /// Probe the content tree around this command alone (a sequential run); a
+    /// lane run probes once around all lanes instead.
+    probe: bool,
+    /// Wait for a machine heavy slot for this command alone (a sequential run);
+    /// a lane run holds one slot for the whole lane phase instead.
+    slotted: bool,
+    /// The lane's environment additions (its `CARGO_TARGET_DIR`).
+    env: &'a [(&'static str, PathBuf)],
+}
+
+/// What running one command left, before its block and entry are written.
+enum CommandRun {
+    /// A core git operation: refused, never run.
+    Refused,
+    /// The command ran (or could not start).
+    Ran {
+        outcome: RunOutcome,
+        elapsed: Duration,
+        /// How long it waited for its own heavy slot.
+        waited: Duration,
+        /// The content tree before and after this command alone; `None` in a
+        /// lane run, whose probe brackets the whole lane phase.
+        trees: Option<(String, String)>,
+    },
+}
+
+/// One command's finished block and entry, and whether it passed.
+struct CommandReport {
+    block: String,
+    entry: Value,
+    passed: bool,
+}
 
 /// Arguments for `run_checks`.
 #[derive(Debug, Deserialize)]
@@ -136,6 +190,10 @@ pub struct RunChecksTool {
     /// Whether a failing command's entry carries its full output's tail: see
     /// [`Self::with_full_output`].
     full_output: bool,
+    /// The lane of each entry of `check_commands`, in the same order: see
+    /// [`Self::with_lanes`]. Empty (or of another length) runs every command
+    /// in [`MAIN_LANE`].
+    lanes: Vec<String>,
 }
 
 /// The most of a failing command's output a [`RunChecksTool::with_full_output`]
@@ -181,7 +239,42 @@ impl RunChecksTool {
             progress: None,
             head_guard: false,
             full_output: false,
+            lanes: Vec::new(),
         }
+    }
+
+    /// Run the commands in lanes: one lane name per entry of the check
+    /// commands, in their order (so call it after
+    /// [`Self::with_check_commands`]). Commands in different lanes run at the
+    /// same time; every lane but [`MAIN_LANE`] builds in
+    /// `<checkout>/target/lane-<name>`. A list of another length is ignored
+    /// and every command runs in [`MAIN_LANE`], one after another.
+    pub fn with_lanes(mut self, lanes: Vec<String>) -> Self {
+        self.lanes = lanes;
+        self
+    }
+
+    /// The lane of the command at `index`.
+    fn lane_of(&self, index: usize) -> &str {
+        if self.lanes.len() == self.check_commands.len() {
+            self.lanes[index].as_str()
+        } else {
+            MAIN_LANE
+        }
+    }
+
+    /// The lanes in order of their first command, each with its commands'
+    /// indices in the configured order.
+    fn lane_groups(&self) -> Vec<(&str, Vec<usize>)> {
+        let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+        for index in 0..self.check_commands.len() {
+            let lane = self.lane_of(index);
+            match groups.iter_mut().find(|(name, _)| *name == lane) {
+                Some((_, indices)) => indices.push(index),
+                None => groups.push((lane, vec![index])),
+            }
+        }
+        groups
     }
 
     /// Give each failing command's entry its whole output (both streams, the
@@ -208,12 +301,12 @@ impl RunChecksTool {
         }
     }
 
-    /// The live-output sink a command runs with: the observer's
-    /// [`CheckProgress::Output`], or none.
-    fn output_sink(&self) -> Option<OutputSink> {
+    /// The live-output sink the command at `index` (`None`: the npm install)
+    /// runs with: the observer's [`CheckProgress::Output`], or none.
+    fn output_sink(&self, index: Option<usize>) -> Option<OutputSink> {
         let progress = self.progress.clone()?;
         Some(OutputSink::new(move |_stream, text| {
-            progress(CheckProgress::Output(text));
+            progress(CheckProgress::Output { index, text });
         }))
     }
 
@@ -253,7 +346,8 @@ impl RunChecksTool {
     /// Wire the shared `[general.machine]` handle and the machine's slot
     /// directory: EVERY check command is heavy, so each one waits for a free
     /// machine slot before it spawns (plan d3336a8a step 3). The slot is taken
-    /// per command, so two instances can interleave their check runs.
+    /// per command, so two instances can interleave their check runs; a run
+    /// with lanes ([`Self::with_lanes`]) takes one for its whole lane phase.
     pub fn with_machine(mut self, cfg: Arc<RwLock<MachineConfig>>, slots_dir: PathBuf) -> Self {
         self.machine = cfg;
         self.slots_dir = Some(slots_dir);
@@ -389,7 +483,7 @@ impl Tool for RunChecksTool {
                 NPM_INSTALL,
                 &cwd,
                 self.limits,
-                self.output_sink(),
+                self.output_sink(None),
                 None,
                 slots.as_ref(),
             )
@@ -422,133 +516,43 @@ impl Tool for RunChecksTool {
                 return ToolResult::error(error);
             }
         }
-        for (index, command) in self.check_commands.iter().enumerate() {
-            self.report(CheckProgress::CommandStarted { index, command });
-            if self.is_core_git_operation(command) {
-                self.report(CheckProgress::CommandFinished {
-                    index,
-                    command,
-                    passed: false,
-                    elapsed: Duration::ZERO,
-                });
-                failed += 1;
-                blocks.push(format!("FAIL {command} (refused: core git operation)"));
-                entries.push(json!({
-                    "command": command,
-                    "exit_code": Value::Null,
-                    "tree_before": "",
-                    "tree_after": "",
-                    "cwd": cwd_text,
-                }));
-                continue;
-            }
-            // The tree probe brackets the RUN, not the whole call: `content_tree`
-            // copies the index and writes nothing into the checkout, so the two
-            // hashes describe exactly what the command changed.
-            let tree_before = content_tree(&cwd).await.unwrap_or_default();
-            // Every check command is heavy (plan d3336a8a step 3): it waits for
-            // one of the machine's slots, held for exactly this command.
-            let slots = self.heavy_slots();
-            let started = Instant::now();
-            let (outcome, waited) = run_command(
-                command,
-                &cwd,
-                self.limits,
-                self.output_sink(),
-                None,
-                slots.as_ref(),
-            )
-            .await;
-            let elapsed = started.elapsed();
-            self.report(CheckProgress::CommandFinished {
-                index,
-                command,
-                passed: matches!(outcome, RunOutcome::Exited { code: 0, .. }),
-                elapsed,
-            });
-            if let Some(error) = self
-                .head_guard_error(&cwd, head_before.as_ref(), command)
+        let groups = self.lane_groups();
+        let reports = if groups.len() > 1 {
+            match self
+                .run_lanes(&groups, &cwd, &cwd_text, head_before.as_ref())
                 .await
             {
-                return ToolResult::error(error);
+                Ok(reports) => reports,
+                Err(error) => return ToolResult::error(error),
             }
-            let tree_after = content_tree(&cwd).await.unwrap_or_default();
-            let (exit_code, headline, combined) = match outcome {
-                RunOutcome::Exited {
-                    code,
-                    stdout,
-                    stderr,
-                    ..
-                } => {
-                    let stdout = String::from_utf8_lossy(&stdout);
-                    let stderr = String::from_utf8_lossy(&stderr);
-                    (
-                        Some(i64::from(code)),
-                        format!("exit {code}, {}", seconds(elapsed)),
-                        combine_streams(&stdout, &stderr),
-                    )
-                }
-                RunOutcome::SilenceTimeout { stdout, stderr, .. } => {
-                    let stdout = String::from_utf8_lossy(&stdout);
-                    let stderr = String::from_utf8_lossy(&stderr);
-                    (
-                        None,
-                        format!("silence timeout, {}", seconds(elapsed)),
-                        combine_streams(&stdout, &stderr),
-                    )
-                }
-                RunOutcome::TotalTimeout { stdout, stderr, .. } => {
-                    let stdout = String::from_utf8_lossy(&stdout);
-                    let stderr = String::from_utf8_lossy(&stderr);
-                    (
-                        None,
-                        format!("hard cap, {}", seconds(elapsed)),
-                        combine_streams(&stdout, &stderr),
-                    )
-                }
-                RunOutcome::SpawnFailed(message) => {
-                    (None, format!("could not start: {message}"), String::new())
-                }
-            };
-            let mut block = if exit_code == Some(0) {
+        } else {
+            let mut reports = Vec::new();
+            for (index, command) in self.check_commands.iter().enumerate() {
+                let env = lane_env(&cwd, self.lane_of(index));
+                let mode = CommandMode {
+                    probe: true,
+                    slotted: true,
+                    env: &env,
+                };
+                let run = match self
+                    .run_one(index, command, &cwd, head_before.as_ref(), mode)
+                    .await
+                {
+                    Ok(run) => run,
+                    Err(error) => return ToolResult::error(error),
+                };
+                reports.push(self.command_report(command, &cwd_text, run, None));
+            }
+            reports
+        };
+        for report in reports {
+            if report.passed {
                 passed += 1;
-                format!("PASS {command} ({headline})")
             } else {
                 failed += 1;
-                format!("FAIL {command} ({headline})")
-            };
-            // Only a PASSING run can be recorded at all, so only a passing run
-            // needs the note that its tree keeps it out of the records.
-            if exit_code == Some(0) && !tree_before.is_empty() && !tree_before.eq(&tree_after) {
-                block.push_str(" - changed files; not recorded");
             }
-            if exit_code != Some(0) {
-                if let Some(diagnostics) = diagnostics_block(&combined) {
-                    block.push('\n');
-                    block.push_str(&diagnostics);
-                }
-            }
-            // Plan d3336a8a step 3: a check that queued behind another
-            // instance's build says how long it waited.
-            if let Some(note) = wait_note(waited) {
-                block.push('\n');
-                block.push_str(&note);
-            }
-            blocks.push(block);
-            let mut entry = json!({
-                "command": command,
-                "exit_code": exit_code,
-                "tree_before": tree_before,
-                "tree_after": tree_after,
-                "cwd": cwd_text,
-                "tests": tests_summary(&combined),
-            });
-            if self.full_output && exit_code != Some(0) {
-                let (tail, truncated) = output_tail(&combined);
-                entry["output_tail"] = json!(tail);
-                entry["output_truncated"] = json!(truncated);
-            }
-            entries.push(entry);
+            blocks.push(report.block);
+            entries.push(report.entry);
         }
         let mut text = blocks.join("\n\n");
         text.push_str(&format!("\n\n{passed} passed, {failed} failed"));
@@ -558,6 +562,291 @@ impl Tool for RunChecksTool {
             data: Some(json!({ "checks": entries })),
         }
     }
+}
+
+impl RunChecksTool {
+    /// Run the command at `index`: refuse a core git operation, otherwise run
+    /// it as `mode` says, tell the observer about its start and end, and guard
+    /// HEAD after it. `Err` is the head guard's error, which fails the run.
+    async fn run_one(
+        &self,
+        index: usize,
+        command: &str,
+        cwd: &Path,
+        head_before: Option<&HeadState>,
+        mode: CommandMode<'_>,
+    ) -> Result<CommandRun, String> {
+        self.report(CheckProgress::CommandStarted { index, command });
+        if self.is_core_git_operation(command) {
+            self.report(CheckProgress::CommandFinished {
+                index,
+                command,
+                passed: false,
+                elapsed: Duration::ZERO,
+            });
+            return Ok(CommandRun::Refused);
+        }
+        // The tree probe brackets the RUN, not the whole call: `content_tree`
+        // copies the index and writes nothing into the checkout, so the two
+        // hashes describe exactly what the command changed.
+        let tree_before = if mode.probe {
+            Some(content_tree(cwd).await.unwrap_or_default())
+        } else {
+            None
+        };
+        // Every check command is heavy (plan d3336a8a step 3): it waits for
+        // one of the machine's slots, held for exactly this command, unless a
+        // lane phase holds one slot for all of its commands.
+        let slots = if mode.slotted {
+            self.heavy_slots()
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let (outcome, waited) = run_command_with_env(
+            command,
+            cwd,
+            self.limits,
+            self.output_sink(Some(index)),
+            None,
+            slots.as_ref(),
+            mode.env,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        self.report(CheckProgress::CommandFinished {
+            index,
+            command,
+            passed: matches!(outcome, RunOutcome::Exited { code: 0, .. }),
+            elapsed,
+        });
+        if let Some(error) = self.head_guard_error(cwd, head_before, command).await {
+            return Err(error);
+        }
+        let trees = match tree_before {
+            Some(before) => Some((before, content_tree(cwd).await.unwrap_or_default())),
+            None => None,
+        };
+        Ok(CommandRun::Ran {
+            outcome,
+            elapsed,
+            waited,
+            trees,
+        })
+    }
+
+    /// Run the lanes at the same time under one heavy slot, each lane's
+    /// commands in order, and return the reports in the configured order.
+    /// `Err` is a head guard's error: the other lanes' futures are dropped,
+    /// which kills their commands' process trees (`run_command`'s tree guard).
+    async fn run_lanes(
+        &self,
+        groups: &[(&str, Vec<usize>)],
+        cwd: &Path,
+        cwd_text: &str,
+        head_before: Option<&HeadState>,
+    ) -> Result<Vec<CommandReport>, String> {
+        // ONE slot for the whole phase: per-command slots would serialize the
+        // lanes again, and waiting for a slot inside a lane could deadlock
+        // against the slot the check run leaves to the workers.
+        let phase_slot = match self.heavy_slots() {
+            Some(slots) => {
+                let progress = self.progress.clone();
+                slots
+                    .acquire(move |in_use| {
+                        if let Some(progress) = &progress {
+                            let text = format!(
+                                "waiting for a build slot ({in_use} in use on this machine)...\n"
+                            );
+                            progress(CheckProgress::Output {
+                                index: None,
+                                text: &text,
+                            });
+                        }
+                    })
+                    .await
+            }
+            None => SlotGuard::none(),
+        };
+        // Concurrent commands cannot be told apart in the tree, so the probe
+        // brackets the whole phase: a change marks every passing command.
+        let tree_before = content_tree(cwd).await.unwrap_or_default();
+        let lanes = groups.iter().map(|(lane, indices)| {
+            let env = lane_env(cwd, lane);
+            async move {
+                let mut runs = Vec::new();
+                for &index in indices {
+                    let mode = CommandMode {
+                        probe: false,
+                        slotted: false,
+                        env: &env,
+                    };
+                    let command = &self.check_commands[index];
+                    let run = self.run_one(index, command, cwd, head_before, mode).await?;
+                    runs.push((index, run));
+                }
+                Ok::<_, String>(runs)
+            }
+        });
+        let finished = futures::future::try_join_all(lanes).await?;
+        let tree_after = content_tree(cwd).await.unwrap_or_default();
+        let mut ordered: Vec<Option<CommandRun>> =
+            (0..self.check_commands.len()).map(|_| None).collect();
+        for (index, run) in finished.into_iter().flatten() {
+            ordered[index] = Some(run);
+        }
+        let mut reports = Vec::new();
+        for (index, run) in ordered.into_iter().enumerate() {
+            let Some(run) = run else { continue };
+            reports.push(self.command_report(
+                &self.check_commands[index],
+                cwd_text,
+                run,
+                Some((&tree_before, &tree_after)),
+            ));
+        }
+        // The phase's slot wait is said once, on the first command's block.
+        if let (Some(note), Some(first)) = (wait_note(phase_slot.waited()), reports.first_mut()) {
+            first.block.push('\n');
+            first.block.push_str(&note);
+        }
+        Ok(reports)
+    }
+
+    /// The block and entry of one command's run. `lane_trees` is the lane
+    /// phase's probe, for a run that measured none of its own.
+    fn command_report(
+        &self,
+        command: &str,
+        cwd_text: &str,
+        run: CommandRun,
+        lane_trees: Option<(&str, &str)>,
+    ) -> CommandReport {
+        let (outcome, elapsed, waited, trees) = match run {
+            CommandRun::Refused => {
+                return CommandReport {
+                    block: format!("FAIL {command} (refused: core git operation)"),
+                    entry: json!({
+                        "command": command,
+                        "exit_code": Value::Null,
+                        "tree_before": "",
+                        "tree_after": "",
+                        "cwd": cwd_text,
+                    }),
+                    passed: false,
+                }
+            }
+            CommandRun::Ran {
+                outcome,
+                elapsed,
+                waited,
+                trees,
+            } => (outcome, elapsed, waited, trees),
+        };
+        let (tree_before, tree_after) = match (trees, lane_trees) {
+            (Some(trees), _) => trees,
+            (None, Some((before, after))) => (before.to_string(), after.to_string()),
+            (None, None) => (String::new(), String::new()),
+        };
+        let (exit_code, headline, combined) = match outcome {
+            RunOutcome::Exited {
+                code,
+                stdout,
+                stderr,
+                ..
+            } => {
+                let stdout = String::from_utf8_lossy(&stdout);
+                let stderr = String::from_utf8_lossy(&stderr);
+                (
+                    Some(i64::from(code)),
+                    format!("exit {code}, {}", seconds(elapsed)),
+                    combine_streams(&stdout, &stderr),
+                )
+            }
+            RunOutcome::SilenceTimeout { stdout, stderr, .. } => {
+                let stdout = String::from_utf8_lossy(&stdout);
+                let stderr = String::from_utf8_lossy(&stderr);
+                (
+                    None,
+                    format!("silence timeout, {}", seconds(elapsed)),
+                    combine_streams(&stdout, &stderr),
+                )
+            }
+            RunOutcome::TotalTimeout { stdout, stderr, .. } => {
+                let stdout = String::from_utf8_lossy(&stdout);
+                let stderr = String::from_utf8_lossy(&stderr);
+                (
+                    None,
+                    format!("hard cap, {}", seconds(elapsed)),
+                    combine_streams(&stdout, &stderr),
+                )
+            }
+            RunOutcome::SpawnFailed(message) => {
+                (None, format!("could not start: {message}"), String::new())
+            }
+        };
+        let passed = exit_code == Some(0);
+        let mut block = if passed {
+            format!("PASS {command} ({headline})")
+        } else {
+            format!("FAIL {command} ({headline})")
+        };
+        // Only a PASSING run can be recorded at all, so only a passing run
+        // needs the note that its tree keeps it out of the records.
+        if passed && !tree_before.is_empty() && !tree_before.eq(&tree_after) {
+            block.push_str(" - changed files; not recorded");
+        }
+        if !passed {
+            if let Some(diagnostics) = diagnostics_block(&combined) {
+                block.push('\n');
+                block.push_str(&diagnostics);
+            }
+        }
+        // Plan d3336a8a step 3: a check that queued behind another
+        // instance's build says how long it waited.
+        if let Some(note) = wait_note(waited) {
+            block.push('\n');
+            block.push_str(&note);
+        }
+        let mut entry = json!({
+            "command": command,
+            "exit_code": exit_code,
+            "tree_before": tree_before,
+            "tree_after": tree_after,
+            "cwd": cwd_text,
+            "tests": tests_summary(&combined),
+        });
+        if self.full_output && !passed {
+            let (tail, truncated) = output_tail(&combined);
+            entry["output_tail"] = json!(tail);
+            entry["output_truncated"] = json!(truncated);
+        }
+        CommandReport {
+            block,
+            entry,
+            passed,
+        }
+    }
+}
+
+/// The environment a command of `lane` adds: nothing for [`MAIN_LANE`],
+/// otherwise its own `CARGO_TARGET_DIR`, `<checkout>/target/lane-<name>`.
+fn lane_env(cwd: &Path, lane: &str) -> Vec<(&'static str, PathBuf)> {
+    if lane == MAIN_LANE {
+        return Vec::new();
+    }
+    vec![(CARGO_TARGET_DIR, lane_target_dir(cwd, lane))]
+}
+
+/// `<checkout>/target/lane-<name>`, without Windows' verbatim `\\?\` prefix
+/// (the sandbox root is canonical), which some build tools cannot take.
+fn lane_target_dir(cwd: &Path, lane: &str) -> PathBuf {
+    let text = cwd.to_string_lossy();
+    let root = match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => cwd.to_path_buf(),
+    };
+    root.join("target").join(format!("lane-{lane}"))
 }
 
 /// The install a checkout without its npm dependencies gets before its npm
@@ -916,7 +1205,7 @@ mod tests {
             .with_progress(Arc::new(move |step| {
                 let line = match step {
                     CheckProgress::CommandStarted { index, command } => format!("start {index} {command}"),
-                    CheckProgress::Output(text) => format!("output {text}"),
+                    CheckProgress::Output { text, .. } => format!("output {text}"),
                     CheckProgress::CommandFinished { index, passed, .. } => format!("end {index} {passed}"),
                 };
                 sink.lock().expect("heard").push(line);
@@ -1209,6 +1498,232 @@ mod tests {
             refused["exit_code"].is_null(),
             "a refused check never exits: {data}"
         );
+    }
+
+    fn lanes(list: &[&str]) -> Vec<String> {
+        commands(list)
+    }
+
+    /// Every output chunk the observer heard, with its command index.
+    type Heard = Arc<std::sync::Mutex<Vec<(Option<usize>, String)>>>;
+
+    /// An observer that keeps every output chunk with its index.
+    fn output_recorder() -> (Heard, CheckProgressFn) {
+        let heard: Heard = Arc::default();
+        let sink = heard.clone();
+        let progress: CheckProgressFn = Arc::new(move |step| {
+            if let CheckProgress::Output { index, text } = step {
+                sink.lock().expect("heard").push((index, text.to_string()));
+            }
+        });
+        (heard, progress)
+    }
+
+    /// Everything the command at `index` printed.
+    fn printed(heard: &Heard, index: Option<usize>) -> String {
+        heard
+            .lock()
+            .expect("heard")
+            .iter()
+            .filter(|(at, _)| *at == index)
+            .map(|(_, text)| text.as_str())
+            .collect()
+    }
+
+    /// Commands in different lanes run at the same time: the second command
+    /// starts at least half a second before the first of two ~1.5 s commands
+    /// ends (run one after another, it would start after). Measured between
+    /// the commands' own starts and ends, so the run's tree probes and a loaded
+    /// machine's slow shell start cannot fail it.
+    #[tokio::test]
+    async fn lanes_run_at_the_same_time() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sleep = crate::tool::agent::shell::test_sleep;
+        let marks: Arc<std::sync::Mutex<Vec<(bool, Instant)>>> = Arc::default();
+        let sink = marks.clone();
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec![
+                sleep(Duration::from_millis(1500)),
+                sleep(Duration::from_millis(1501)),
+            ])
+            .with_lanes(lanes(&["main", "other"]))
+            .with_progress(Arc::new(move |step| {
+                let start = match step {
+                    CheckProgress::CommandStarted { .. } => true,
+                    CheckProgress::CommandFinished { .. } => false,
+                    CheckProgress::Output { .. } => return,
+                };
+                sink.lock().expect("marks").push((start, Instant::now()));
+            }));
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("2 passed, 0 failed"), "{}", result.output);
+        let marks = marks.lock().expect("marks").clone();
+        let last_start = marks.iter().filter(|(start, _)| *start).map(|(_, at)| *at).max();
+        let first_end = marks.iter().filter(|(start, _)| !*start).map(|(_, at)| *at).min();
+        let (Some(last_start), Some(first_end)) = (last_start, first_end) else {
+            panic!("both commands start and end: {marks:?}");
+        };
+        assert!(
+            last_start + Duration::from_millis(500) < first_end,
+            "the second command started {:?} after the first ended",
+            last_start.saturating_duration_since(first_end)
+        );
+    }
+
+    /// A non-main lane builds in `<checkout>/target/lane-<name>`; the main
+    /// lane inherits the environment unchanged.
+    #[tokio::test]
+    async fn a_lane_command_gets_its_lane_target_dir() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let print = crate::tool::agent::shell::test_print_env("CARGO_TARGET_DIR");
+        let (heard, progress) = output_recorder();
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec![print.clone(), print])
+            .with_lanes(lanes(&["x", "main"]))
+            .with_progress(progress);
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("2 passed, 0 failed"), "{}", result.output);
+        let expected = lane_target_dir(&checkout(&dir), "x");
+        assert!(!expected.to_string_lossy().starts_with(r"\\?\"), "{expected:?}");
+        assert!(expected.ends_with(Path::new("target").join("lane-x")), "{expected:?}");
+        let lane = printed(&heard, Some(0));
+        assert!(
+            lane.contains(&format!("[{}]", expected.display())),
+            "lane x printed {lane:?}, expected {expected:?}"
+        );
+        let main = printed(&heard, Some(1));
+        assert!(main.contains('[') && !main.contains("lane-"), "main printed {main:?}");
+    }
+
+    /// Blocks and entries follow the configured order, not the finish order.
+    #[tokio::test]
+    async fn lane_reports_keep_the_configured_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let slow = crate::tool::agent::shell::test_sleep(Duration::from_millis(800));
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec![slow.clone(), "git --version".to_string()])
+            .with_lanes(lanes(&["slow", "fast"]));
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        let slow_block = result.output.find(&format!("PASS {slow}")).expect("slow block");
+        let fast_block = result.output.find("PASS git --version").expect("fast block");
+        assert!(slow_block < fast_block, "{}", result.output);
+        assert!(result.output.ends_with("2 passed, 0 failed"), "{}", result.output);
+        let data = result.data.expect("data");
+        assert_eq!(data["checks"][0]["command"], json!(slow));
+        assert_eq!(data["checks"][1]["command"], json!("git --version"));
+    }
+
+    /// A command that moves HEAD in one lane fails the run at once: the other
+    /// lane's long command is stopped (it never passes, and the call returns
+    /// long before it could have ended), and the checkout is put back. Whether
+    /// the stopped command reports a failed finish or none is left open: on a
+    /// loaded machine its shell may fail on its own before the drop.
+    #[tokio::test]
+    async fn a_head_move_in_one_lane_stops_the_run() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        git_repo(dir.path());
+        let before = head_state(dir.path()).await.expect("head before");
+        let long_for = Duration::from_secs(60);
+        let long = crate::tool::agent::shell::test_sleep(long_for);
+        let finished: Arc<std::sync::Mutex<Vec<(usize, bool)>>> = Arc::default();
+        let sink = finished.clone();
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec!["git switch -q -c moved".to_string(), long])
+            .with_lanes(lanes(&["mover", "main"]))
+            .with_head_guard()
+            .with_progress(Arc::new(move |step| {
+                if let CheckProgress::CommandFinished { index, passed, .. } = step {
+                    sink.lock().expect("finished").push((index, passed));
+                }
+            }));
+
+        let started = Instant::now();
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(!result.success, "{}", result.output);
+        assert!(result.output.contains("changed the checkout's HEAD"), "{}", result.output);
+        let finished = finished.lock().expect("finished").clone();
+        assert!(!finished.contains(&(1, true)), "the long command passed: {finished:?}");
+        let elapsed = started.elapsed();
+        // Had the long command run to its end, the call could not return
+        // before it: anything shorter means it was cut, however slow the
+        // machine made the rest of the run.
+        assert!(elapsed < long_for, "the other lane kept running: {elapsed:?}");
+        assert_eq!(head_state(dir.path()).await.expect("head after"), before);
+    }
+
+    /// The probe brackets the whole lane phase: a tree change in one lane
+    /// marks every passing command, with the same two hashes.
+    #[tokio::test]
+    async fn a_tree_change_in_a_lane_run_marks_every_passing_command() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        git_repo(dir.path());
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec![
+                "git config --file tracked.txt test.value changed".to_string(),
+                "git --version".to_string(),
+            ])
+            .with_lanes(lanes(&["writer", "main"]));
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("2 passed, 0 failed"), "{}", result.output);
+        assert_eq!(
+            result.output.matches("changed files; not recorded").count(),
+            2,
+            "{}",
+            result.output
+        );
+        let data = result.data.expect("data");
+        let checks = data["checks"].as_array().expect("checks");
+        assert_ne!(checks[0]["tree_before"], checks[0]["tree_after"], "{data}");
+        assert_eq!(checks[0]["tree_before"], checks[1]["tree_before"], "{data}");
+        assert_eq!(checks[0]["tree_after"], checks[1]["tree_after"], "{data}");
+    }
+
+    /// A single lane keeps today's per-command slots (the wait is heard on
+    /// the command); two lanes wait once for the whole phase.
+    #[tokio::test]
+    async fn one_lane_keeps_per_command_slots() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let slots_dir = dir.path().join("slots");
+        let machine = Arc::new(RwLock::new(MachineConfig { heavy_commands: 1 }));
+        for (lane_names, waits_on) in [(["x", "x"], Some(0)), (["x", "y"], None)] {
+            let held = HeavySlots::new(slots_dir.clone(), 1)
+                .try_take()
+                .guard()
+                .expect("the test holds the only slot");
+            // The slot frees as soon as the run says it waits for it.
+            let held = std::sync::Mutex::new(Some(held));
+            let (heard, record) = output_recorder();
+            let progress: CheckProgressFn = Arc::new(move |step| {
+                if let CheckProgress::Output { text, .. } = step {
+                    if text.contains("waiting for a build slot") {
+                        held.lock().expect("held").take();
+                    }
+                }
+                record(step);
+            });
+            let tool = tool_in(dir.path())
+                .with_check_commands(commands(&["git --version", "git --version --build-options"]))
+                .with_lanes(lanes(&lane_names))
+                .with_machine(machine.clone(), slots_dir.clone())
+                .with_progress(progress);
+
+            let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+            assert!(result.output.contains("2 passed, 0 failed"), "{}", result.output);
+            for index in [None, Some(0), Some(1)] {
+                let waited = printed(&heard, index).contains("waiting for a build slot");
+                assert_eq!(waited, index == waits_on, "{lane_names:?} at {index:?}");
+            }
+        }
     }
 
     /// A check that hits the silence limit is one failing block that names the

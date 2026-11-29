@@ -362,7 +362,17 @@ export interface TeamRunningCheck {
   command: string | null;
   command_started_ms: number | null;
   output_tail: string;
+  /** Every command that runs now; absent from hosts that predate lanes. */
+  running_commands?: TeamRunningCommand[];
   finished: TeamCheckCommand[];
+}
+
+/** One command that runs now, as the host serializes it. */
+export interface TeamRunningCommand {
+  index: number;
+  command: string;
+  started_ms: number;
+  output_tail: string;
 }
 
 /** One run waiting in the machine's line, as the host serializes it. */
@@ -438,6 +448,12 @@ export function checkActivityFrom(raw: TeamCheckActivity | null | undefined): Ch
           commandStartedMs:
             typeof running.command_started_ms === "number" ? running.command_started_ms : null,
           outputTail: running.output_tail ?? "",
+          runningCommands: (running.running_commands ?? []).map((command) => ({
+            index: command.index,
+            command: command.command,
+            startedMs: command.started_ms,
+            outputTail: command.output_tail ?? "",
+          })),
           finished: (running.finished ?? []).map(checkCommandFrom),
         }
       : null,

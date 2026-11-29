@@ -47,8 +47,8 @@ use super::record::{RemoteCheckout, WorkerCheck, WorkerRecord, WorkerStatus};
 use super::remote::{checks_hash, environmental_failure, RemoteWorkers};
 use super::review::CheckRecorder;
 use super::spawn::{
-    glob_matches, load_check_commands, load_check_paths, load_check_scopes, parse_check_commands,
-    CheckPaths, CheckScope, CheckScopes,
+    glob_matches, load_check_commands, load_check_lanes, load_check_paths, load_check_scopes,
+    parse_check_commands, CheckLanes, CheckPaths, CheckScope, CheckScopes, MAIN_LANE,
 };
 use super::{now_key, BoardSignal, LiveWorker, TeamRuntime};
 
@@ -857,6 +857,35 @@ pub(super) fn path_notes(paths: &CheckPaths) -> Vec<String> {
         .collect()
 }
 
+/// The notes a local run's notice carries about its `[lanes]` table.
+pub(super) fn lane_notes(lanes: &CheckLanes) -> Vec<String> {
+    lanes
+        .malformed
+        .iter()
+        .map(|reason| {
+            format!("The [lanes] table of .coding/checks.toml is malformed ({reason}); it was ignored and the commands ran one after another.")
+        })
+        .collect()
+}
+
+/// The lane of each of `commands`, from the lead's `[lanes]` table. A command
+/// the lead's own list does not have (one only the branch adds) runs in the
+/// main lane, and so does every command when the table is malformed.
+pub(super) fn command_lanes(workspace_root: &Path, commands: &[String]) -> Vec<String> {
+    let lanes = load_check_lanes(workspace_root);
+    let lead = load_check_commands(workspace_root);
+    commands
+        .iter()
+        .map(|command| {
+            if lead.contains(command) {
+                lanes.lane_of(command).to_string()
+            } else {
+                MAIN_LANE.to_string()
+            }
+        })
+        .collect()
+}
+
 const ON_REQUEST_WITH_WORKER: &str = "on_request applies only to the lead check; omit worker_id.";
 
 /// The notes a lead check's notice carries about scope: a malformed `[scope]`
@@ -1315,9 +1344,14 @@ fn environmental_reason(result: &ToolResult, report: &RunReport) -> Option<Strin
 ///
 /// The rerun of a failed test set ([`rerun_flakes`]) builds its tool here too,
 /// so it waits for the same machine slot the run that failed held.
+///
+/// `lanes` names each command's lane ([`command_lanes`]); empty runs them all
+/// one after another. Only local runs have lanes: a remote worker's run on its
+/// node stays sequential.
 fn check_tool(
     checkout: &Path,
     commands: &[String],
+    lanes: &[String],
     config_dir: &Path,
 ) -> Result<RunChecksTool, String> {
     let sandbox = Sandbox::new(checkout.to_path_buf())
@@ -1327,6 +1361,7 @@ fn check_tool(
     // remaining commands test another tree.
     let mut tool = RunChecksTool::new(sandbox)
         .with_check_commands(commands.to_vec())
+        .with_lanes(lanes.to_vec())
         .with_head_guard()
         .with_full_output();
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
@@ -1362,18 +1397,20 @@ pub(super) async fn run_all(
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    run_all_observed(checkout, commands, config_dir, None).await
+    run_all_observed(checkout, commands, &[], config_dir, None).await
 }
 
-/// [`run_all`], reporting each command's start, output and end to the Checks
-/// view through `run`'s observer.
+/// [`run_all`] in `lanes` (one per command, [`command_lanes`]), reporting each
+/// command's start, output and end to the Checks view through `run`'s
+/// observer.
 pub(super) async fn run_all_observed(
     checkout: &Path,
     commands: &[String],
+    lanes: &[String],
     config_dir: &Path,
     run: Option<&ActivityRun>,
 ) -> Result<RunReport, String> {
-    let mut tool = check_tool(checkout, commands, config_dir)?;
+    let mut tool = check_tool(checkout, commands, lanes, config_dir)?;
     if let Some(run) = run {
         tool = tool.with_progress(run.progress());
     }
@@ -1383,6 +1420,14 @@ pub(super) async fn run_all_observed(
         return Err(result.output);
     }
     build_report(checkout, commands, &args, &result)
+}
+
+/// The rerun of `command`'s failing `names`: the command with [`exact_filter`]
+/// appended, in the ORIGINAL command's lane, so it builds in the same target
+/// folder the failing run used.
+fn rerun_plan(workspace_root: &Path, command: &str, names: &[String]) -> (Vec<String>, Vec<String>) {
+    let lane = command_lanes(workspace_root, &[command.to_string()]);
+    (vec![format!("{command} {}", exact_filter(names))], lane)
 }
 
 /// The suffix libtest needs to run exactly `names`, and nothing else.
@@ -1432,8 +1477,8 @@ async fn rerun_flakes(
     };
     let failing = report.outcomes[index].failing.clone();
     let command = report.outcomes[index].command.clone();
-    let rerun_commands = vec![format!("{command} {}", exact_filter(&names))];
-    let Ok(tool) = check_tool(checkout, &rerun_commands, config_dir) else {
+    let (rerun_commands, rerun_lanes) = rerun_plan(workspace_root, &command, &names);
+    let Ok(tool) = check_tool(checkout, &rerun_commands, &rerun_lanes, config_dir) else {
         return;
     };
     let args = json!({"purpose": "Mnemo rerunning the failing tests once"});
@@ -1816,6 +1861,7 @@ impl CheckCtx {
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
         notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
+        notes.extend(lane_notes(&load_check_lanes(&self.workspace_root)));
         notes.extend(
             branch_checks(&*self.git, &self.workspace_root, worktree, tip)
                 .await
@@ -1846,7 +1892,8 @@ impl CheckCtx {
                 },
                 &to_run,
             ));
-            run_all_observed(worktree, &to_run, &self.config_dir, Some(run))
+            let lanes = command_lanes(&self.workspace_root, &to_run);
+            run_all_observed(worktree, &to_run, &lanes, &self.config_dir, Some(run))
                 .await
                 .map(|report| with_skipped(commands, &reasons, report, notes))
         };
@@ -1872,6 +1919,8 @@ impl CheckCtx {
     /// at the node's tip, and the hub shadow is refreshed onto that tip so the
     /// review, diff and merge read it locally. It takes no place in this
     /// machine's line of check runs: the commands cost the node's CPU.
+    /// The `[lanes]` table does not apply: a node runs the commands one after
+    /// another.
     async fn run_worker_remote(
         &self,
         worker_id: &str,
@@ -2115,7 +2164,14 @@ impl CheckCtx {
                 )
             }
             Ok(snapshot) => match run.finished(
-                run_all_observed(&snapshot, &commands, &self.config_dir, Some(&run)).await,
+                run_all_observed(
+                    &snapshot,
+                    &commands,
+                    &command_lanes(&self.workspace_root, &commands),
+                    &self.config_dir,
+                    Some(&run),
+                )
+                .await,
             ) {
                 Err(error) => format!(
                     "Mnemo could not run the checks on {branch} at {}: {error}",
@@ -2248,7 +2304,8 @@ impl TeamRuntime {
                     CheckAudience::Lead
                 };
                 let commands = scoped(&all, &scopes, audience);
-                let notes = lead_scope_notes(&all, &commands, &scopes);
+                let mut notes = lead_scope_notes(&all, &commands, &scopes);
+                notes.extend(lane_notes(&load_check_lanes(&self.workspace_root)));
                 if commands.is_empty() {
                     return Err(NO_CHECKS.to_string());
                 }
@@ -2496,6 +2553,45 @@ mod tests {
             // Worker and train runs carry the same malformed note, nothing else.
             assert_eq!(scope_notes(&bad), notes);
             assert!(scope_notes(&scopes).is_empty());
+        });
+    }
+
+    /// A flaky test reruns in its command's own lane, so it builds in the
+    /// target folder the failing run used; a main-lane or branch-only command
+    /// reruns in the main lane.
+    #[test]
+    fn a_flake_rerun_uses_the_commands_lane() {
+        crate::mnemo2::test_budget::within_budget_sync("a_flake_rerun_uses_the_commands_lane", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                "commands = [\"cargo test --no-fail-fast\", \"cargo test -p side --no-fail-fast\"]\n\
+                 [lanes]\n\"cargo test -p side --no-fail-fast\" = \"side\"\n\"cargo test -p other\" = \"other\"\n",
+            )
+            .expect("checks.toml");
+            let failing = names(&["a::one", "b::two"]);
+
+            let (commands, lanes) = rerun_plan(root.path(), "cargo test -p side --no-fail-fast", &failing);
+            assert_eq!(commands, names(&["cargo test -p side --no-fail-fast -- --exact a::one b::two"]));
+            assert_eq!(lanes, names(&["side"]));
+            let (_, lanes) = rerun_plan(root.path(), "cargo test --no-fail-fast", &failing);
+            assert_eq!(lanes, names(&[MAIN_LANE]));
+            // Only the branch adds it: the lead's lane entry does not apply.
+            let (_, lanes) = rerun_plan(root.path(), "cargo test -p other", &failing);
+            assert_eq!(lanes, names(&[MAIN_LANE]));
+
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                "commands = [\"cargo test -p side --no-fail-fast\"]\n[lanes]\n\"cargo test -p side --no-fail-fast\" = \"Side\"\n",
+            )
+            .expect("checks.toml");
+            let (_, lanes) = rerun_plan(root.path(), "cargo test -p side --no-fail-fast", &failing);
+            assert_eq!(lanes, names(&[MAIN_LANE]), "a malformed table runs everything in main");
+            let notes = lane_notes(&load_check_lanes(root.path()));
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with("The [lanes] table of .coding/checks.toml is malformed ("), "{notes:?}");
+            assert!(notes[0].ends_with("it was ignored and the commands ran one after another."), "{notes:?}");
         });
     }
 

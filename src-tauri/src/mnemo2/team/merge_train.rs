@@ -39,14 +39,14 @@ use crate::mnemo2::phase3;
 
 use super::check_run::activity::{CheckRunKind, RunSubject};
 use super::check_run::{
-    cancelled_reason, commands_to_run, path_notes, run_all_observed, short, skip_reasons,
+    cancelled_reason, commands_to_run, path_notes, run_all_observed, scope_notes, short, skip_reasons,
     skipped_report, with_skipped, worker_changes, CheckCtx, CheckRunGuard, MachineTicket, RunReport,
 };
 use super::now_key;
 use super::pump::save_workers;
 use super::record::{WorkerCheck, WorkerStatus};
 use super::review::CheckRecorder;
-use super::spawn::load_check_paths;
+use super::spawn::{load_check_paths, load_check_scopes};
 
 /// The train checkout's folder under `.worktrees`. Never a `pool-<n>` name, so
 /// the pool bookkeeping never counts, reuses or trims it.
@@ -71,6 +71,16 @@ pub(super) async fn train_changes(
 ) -> Option<Vec<phase3::ChangedPath>> {
     let base = git.merge_base(checkout, lead_tip, train_tip).await.ok()??;
     phase3::changed_paths(git, checkout, &base, train_tip).await.ok()
+}
+
+/// The detail a member's check carries: the train's, led by the skip reason for
+/// a command the train did not run.
+pub(super) fn member_check_detail(skipped: bool, headline: &str, train_detail: &str) -> String {
+    if skipped {
+        format!("{headline}; {train_detail}")
+    } else {
+        train_detail.to_string()
+    }
 }
 
 /// The one reused train checkout: `<workspace>/.worktrees/check-train`.
@@ -606,7 +616,8 @@ impl CheckCtx {
         let paths = load_check_paths(&self.workspace_root);
         let changes = train_changes(&*self.git, &checkout, &train.lead_tip, &train.train_tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
-        let notes = path_notes(&paths);
+        let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
         let to_run = commands_to_run(&commands, &reasons);
         // The wait belongs to no single notice of a train.
         if let Some(ticket) = ticket.as_mut() {
@@ -856,11 +867,11 @@ impl CheckCtx {
                 let check = WorkerCheck {
                     name: outcome.command.clone(),
                     status: "passed".to_string(),
-                    detail: Some(if outcome.skipped {
-                        format!("{}; {}", outcome.headline, train.detail(&worker_id))
-                    } else {
-                        train.detail(&worker_id)
-                    }),
+                    detail: Some(member_check_detail(
+                        outcome.skipped,
+                        &outcome.headline,
+                        &train.detail(&worker_id),
+                    )),
                     tip: tip.clone(),
                 };
                 if let Err(error) = recorder.record_at_tip(&worker_id, check).await {

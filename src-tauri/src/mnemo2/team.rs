@@ -1618,7 +1618,7 @@ impl TeamRuntime {
             self.remote.replace_orphans(orphans_now);
             self.drop_stale_remote_refs().await;
         }
-        let commands = spawn::load_check_commands(&self.workspace_root);
+        let commands = check_run::worker_scope_commands(&self.workspace_root);
         let hash = remote::checks_hash(&commands);
         for node_record in nodes
             .iter()

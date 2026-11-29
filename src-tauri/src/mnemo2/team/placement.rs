@@ -24,7 +24,6 @@ use mnemo::remote::pairing::NodeRecord;
 
 use super::remote::{checks_hash, requires_windows};
 use super::remote::Qualification;
-use super::spawn;
 use super::TeamRuntime;
 
 /// The git version a node needs for the bundles and worktrees of the worker
@@ -83,7 +82,7 @@ impl TeamRuntime {
         if request.pinned == Some("local") {
             return Ok(Placement::Local);
         }
-        let commands = spawn::load_check_commands(&self.workspace_root);
+        let commands = super::check_run::worker_scope_commands(&self.workspace_root);
         let wants_windows = requires_windows(commands.as_slice());
         let checks_hash = checks_hash(commands.as_slice());
         let Some(server) = self.remote.server() else {
@@ -542,7 +541,7 @@ mod tests {
                 )
                 .await,
             );
-            let commands = crate::mnemo2::team::spawn::load_check_commands(self.root.path());
+            let commands = crate::mnemo2::team::check_run::worker_scope_commands(self.root.path());
             team.remote.note_check(
                 &self.node_id,
                 &crate::mnemo2::team::remote::checks_hash(commands.as_slice()),

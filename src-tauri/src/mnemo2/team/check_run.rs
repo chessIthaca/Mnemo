@@ -861,13 +861,18 @@ const ON_REQUEST_WITH_WORKER: &str = "on_request applies only to the lead check;
 
 /// The notes a lead check's notice carries about scope: a malformed `[scope]`
 /// table, and the on_request commands left out (one line).
+pub(super) fn scope_notes(scopes: &CheckScopes) -> Vec<String> {
+    scopes
+        .malformed
+        .iter()
+        .map(|reason| {
+            format!("The [scope] table of .coding/checks.toml is malformed ({reason}); it was ignored and every command ran as a worker check.")
+        })
+        .collect()
+}
+
 fn lead_scope_notes(all: &[String], run: &[String], scopes: &CheckScopes) -> Vec<String> {
-    let mut notes = Vec::new();
-    if let Some(reason) = &scopes.malformed {
-        notes.push(format!(
-            "The [scope] table of .coding/checks.toml is malformed ({reason}); it was ignored and every command ran as a worker check."
-        ));
-    }
+    let mut notes = scope_notes(scopes);
     let left_out: Vec<&str> = all
         .iter()
         .filter(|command| !run.contains(command) && scopes.scope_of(command) == CheckScope::OnRequest)
@@ -1810,6 +1815,7 @@ impl CheckCtx {
         let mut waited = Duration::ZERO;
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
         notes.extend(
             branch_checks(&*self.git, &self.workspace_root, worktree, tip)
                 .await
@@ -1882,6 +1888,7 @@ impl CheckCtx {
         let host = remote.node_name.clone();
         let paths = load_check_paths(&self.workspace_root);
         let mut notes = path_notes(&paths);
+        notes.extend(scope_notes(&load_check_scopes(&self.workspace_root)));
         notes.extend(self.remote_branch_note(worker_id, &tip).await);
         let changes = self.remote_changes(worker_id, &tip).await;
         let reasons = skip_reasons(&commands, &paths, changes.as_deref());
@@ -1959,10 +1966,11 @@ impl CheckCtx {
                 Ok(report) => {
                     // The run measured the host, whatever the worker's tip does
                     // next: a shell or tool the host lacks disqualifies it; a red
-                    // test does not.
+                    // test does not. The hash is the lead's worker-scope list, the one
+                    // placement and team_hosts compare against, not the branch's.
                     self.remote.note_check(
                         &remote.node_id,
-                        &checks_hash(all_commands),
+                        &checks_hash(&worker_scope_commands(&self.workspace_root)),
                         report.outcomes.iter().any(|outcome| outcome.passed),
                         environmental_reason(&answer.result, &report),
                     );
@@ -2465,6 +2473,48 @@ mod tests {
         });
     }
 
+    /// The lead notice names the on_request commands it left out in one line,
+    /// and says so when the `[scope]` table is malformed; a run that kept
+    /// everything says nothing.
+    #[test]
+    fn lead_notes_name_left_out_commands_and_a_malformed_table() {
+        crate::mnemo2::test_budget::within_budget_sync("lead_notes_name_left_out_commands_and_a_malformed_table", move || {
+            let scopes = scopes_of(SCOPED);
+            let all = names(&["a", "b", "c"]);
+            let run = scoped(&all, &scopes, CheckAudience::Lead);
+            assert_eq!(
+                lead_scope_notes(&all, &run, &scopes),
+                vec!["Not run (on request only): c".to_string()]
+            );
+            let everything = scoped(&all, &scopes, CheckAudience::LeadOnRequest);
+            assert!(lead_scope_notes(&all, &everything, &scopes).is_empty());
+            let bad = scopes_of("commands = []\n[scope]\n\"b\" = \"sometimes\"\n");
+            let notes = lead_scope_notes(&all, &all, &bad);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].starts_with("The [scope] table of .coding/checks.toml is malformed ("), "{notes:?}");
+            assert!(notes[0].ends_with("it was ignored and every command ran as a worker check."), "{notes:?}");
+            // Worker and train runs carry the same malformed note, nothing else.
+            assert_eq!(scope_notes(&bad), notes);
+            assert!(scope_notes(&scopes).is_empty());
+        });
+    }
+
+    /// A train member's detail for a skipped command leads with the reason.
+    #[test]
+    fn a_skipped_train_command_detail_leads_with_the_reason() {
+        crate::mnemo2::test_budget::within_budget_sync("a_skipped_train_command_detail_leads_with_the_reason", move || {
+            use super::super::merge_train::member_check_detail;
+            assert_eq!(
+                member_check_detail(true, "skipped: no changed file matches its paths", "passed on merge train abc with x"),
+                "skipped: no changed file matches its paths; passed on merge train abc with x"
+            );
+            assert_eq!(
+                member_check_detail(false, "exit 0, 1s", "passed on merge train abc with x"),
+                "passed on merge train abc with x"
+            );
+        });
+    }
+
     /// `on_request` keeps every command, in order.
     #[test]
     fn scoped_lead_on_request_keeps_every_command() {
@@ -2831,7 +2881,7 @@ mod tests {
         .await
         .expect("the check run posts its notice");
 
-        let commands = load_check_commands(rig.root.path());
+        let commands = worker_scope_commands(rig.root.path());
         let hash = checks_hash(&commands);
         assert_eq!(
             team.remote.qualification(&rig.node_id, &hash),

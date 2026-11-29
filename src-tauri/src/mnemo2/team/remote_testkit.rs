@@ -258,7 +258,7 @@ impl Rig {
         let team = Arc::new(
             open_test_team(self.root.path(), self.state.path(), self.config.path()).await,
         );
-        let commands = crate::mnemo2::team::spawn::load_check_commands(self.root.path());
+        let commands = crate::mnemo2::team::check_run::worker_scope_commands(self.root.path());
         team.remote.note_check(
             &self.node_id,
             &crate::mnemo2::team::remote::checks_hash(&commands),

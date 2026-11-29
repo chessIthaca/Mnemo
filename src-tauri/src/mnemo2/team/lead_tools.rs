@@ -32,7 +32,6 @@ use super::record::{
 };
 use super::remote::{checks_hash, HostDirectory, Qualification};
 use super::routing::tier_ids;
-use super::spawn;
 use super::dispatch::{
     BoxFuture, DispatchRequest, DispatchSource, PlanRef, dispatch_result, stale_base_line,
 };
@@ -471,7 +470,7 @@ impl TeamRuntime {
                     "hosts": [],
                 }));
         };
-        let commands = spawn::load_check_commands(&self.workspace_root);
+        let commands = super::check_run::worker_scope_commands(&self.workspace_root);
         let checks = checks_hash(commands.as_slice());
         let states = self.remote.host_states();
         let mut listed = Vec::new();

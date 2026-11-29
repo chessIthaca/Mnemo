@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::tool::agent::search::should_search;
+use crate::tool::agent::search::{should_search, should_search_ignoring_size};
 
 /// The source languages CodeGraph can parse — the major programming
 /// languages with maintained tree-sitter grammars, so the graph's symbol
@@ -169,6 +169,19 @@ pub fn is_code_extension(ext: &str) -> bool {
 pub fn walk_searchable(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     visit(root, root, &mut out, should_search);
+    out.sort();
+    out
+}
+
+/// [`walk_searchable`] without the 1 MB size cap: every other rule of
+/// [`should_search`] holds (under `root`, ignored dirs, `.coding` scratch
+/// dirs and data stores). Only the finish gate's containment scan
+/// ([`CodeGraph::reindex_files_containing`](crate::codegraph::CodeGraph::reindex_files_containing))
+/// uses it (plan 8f1e3a8c): a regression test can live in a code file over
+/// 1 MB, which `search` and the graph indexer still skip.
+pub fn walk_searchable_any_size(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    visit(root, root, &mut out, should_search_ignoring_size);
     out.sort();
     out
 }

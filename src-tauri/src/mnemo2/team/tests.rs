@@ -28035,6 +28035,128 @@ async fn a_mnemo_led_audit_keeps_the_tier_model() {
     .await;
 }
 
+/// A 100,000-byte target diff with its stat and changed-file list (FakeGit
+/// stubs; the `diff` stub comes last so the more specific ones win), and
+/// 25 KB of filler appended to the fixture's plan document.
+fn stub_large_audit_change(fixture: &RoutingFixture) {
+    let fake = fixture.git.as_fake();
+    fake.stub_run(&["diff", "--stat"], " src/big.rs | 2000 ++++\n 1 file changed\n");
+    fake.stub_run(
+        &["diff", "--name-status"],
+        "M\tsrc/big.rs\nA\tsrc/new_module.rs\n",
+    );
+    let mut diff = String::from("diff --git a/src/big.rs b/src/big.rs\n");
+    while diff.len() < 100_000 {
+        diff.push_str("+ one added line of the large change\n");
+    }
+    diff.truncate(100_000);
+    fake.stub_run(&["diff"], &diff);
+    let plan = fixture
+        ._root
+        .path()
+        .join(".coding/plans")
+        .join(format!("{}.md", fixture.plan_id));
+    let mut doc = std::fs::read_to_string(&plan).expect("the plan document");
+    doc.push('\n');
+    while doc.len() < 26_000 {
+        doc.push_str("PLAN-CONTEXT-FILLER a verified fact about the code under change.\n");
+    }
+    std::fs::write(&plan, doc).expect("grow the plan document");
+}
+
+#[tokio::test]
+async fn a_claude_agent_audit_prompt_fits_the_lead_tool_output() {
+    crate::mnemo2::test_budget::within_budget("a_claude_agent_audit_prompt_fits_the_lead_tool_output", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let target = audit_target_in(&fixture, "tgtbig0001").await;
+        stub_large_audit_change(&fixture);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_audit_dispatch",
+                json!({
+                    "worker_id": target.id,
+                    "reviewer_id": "bigaudit0001",
+                    "brief": "Audit the step independently.",
+                }),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(answer.success, "{}", answer.output);
+        let answer_json: Value =
+            serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
+                .expect("the audit answer JSON");
+        let prompt = answer_json["result"]["claude_agent"]["prompt"]
+            .as_str()
+            .expect("the audit prompt");
+        let chars = prompt.chars().count();
+        assert!(chars <= 30_000, "the prompt is {chars} chars");
+        assert!(prompt.contains("### Changed files (read them in your checkout)"), "{prompt}");
+        assert!(prompt.contains("A\tsrc/new_module.rs"), "{prompt}");
+        assert!(
+            prompt.contains("[truncated — 12000 of 100000 bytes shown; read the remainder in your checkout at the audited tip]"),
+            "the diff cut is visible: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("read .coding/plans/{}.md in your checkout]", fixture.plan_id)),
+            "the plan cut is visible: {prompt}"
+        );
+        // The header, the lead's instructions and the closing rules stay whole.
+        assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
+        assert!(prompt.contains("Audit the step independently."), "{prompt}");
+        assert!(prompt.contains("## Your task"), "{prompt}");
+        assert!(prompt.contains("End your turn with your findings"), "{prompt}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_mnemo_model_audit_brief_keeps_the_48k_diff() {
+    crate::mnemo2::test_budget::within_budget("a_mnemo_model_audit_brief_keeps_the_48k_diff", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        let target = audit_target_in(&fixture, "tgtbig0002").await;
+        stub_large_audit_change(&fixture);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool(
+                "team_audit_dispatch",
+                json!({ "worker_id": target.id, "reviewer_id": "bigaudit0002" }),
+            )
+            .await;
+        assert!(answer.success, "{}", answer.output);
+        let audit = fixture.team.worker("bigaudit0002").await.expect("the audit record");
+        assert!(audit.claude_agent.is_none());
+        assert!(
+            audit.brief.contains("[truncated — 48000 of 100000 bytes shown; read the remainder in your checkout at the audited tip]"),
+            "a model audit keeps the 48,000-byte diff"
+        );
+        assert!(!audit.brief.contains("### Changed files"), "no changed-files list");
+        assert!(!audit.brief.contains(".coding/plans/"), "the plan context is never cut");
+        let filler = "PLAN-CONTEXT-FILLER a verified fact about the code under change.\n";
+        assert!(audit.brief.matches(filler).count() > 300, "the whole plan context");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "real-git tier: the gated git check runs it"]
 async fn a_dirty_claude_audit_checkout_fails_the_audit() {

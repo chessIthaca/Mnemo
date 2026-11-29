@@ -663,33 +663,47 @@ impl TeamRuntime {
     /// (see `trim_pool_checkouts`), so a trim never deletes them while the
     /// caller holds the merge lock.
     ///
+    /// A free pool that STAYS keeps its warm caches, but its 15-45 GB `target/`
+    /// is size-scanned and trimmed above 20 GiB (plan f8088ffd step 19) on a
+    /// DETACHED blocking task started AFTER the checkout pool lock is released
+    /// — a dispatch or merge must never wait for that scan. The task runs no
+    /// git, and a pool a dispatch grabs first is skipped by its per-pool claim.
+    ///
     /// Takes the checkout pool lock itself, so a caller that holds the merge
     /// lock may call it (merge and trim both lock `merge_lock ->
     /// checkout_pool_lock`); NEVER call it while the checkout pool lock is
     /// already held. Reads the held checkouts after taking the lock and never
     /// fails its caller: a listing or removal problem goes to stderr.
     pub(super) async fn trim_idle_pools(&self) {
-        let _pools = self.checkout_pool_lock.lock().await;
-        let keep = self.persistence.slots.load(Ordering::SeqCst);
-        let held = self.held_checkouts().await;
-        match mnemo::app::worktrees::trim_pool_checkouts(
-            &*self.git,
-            self.workspace_root.clone(),
-            keep as u32,
-            held,
-        )
-        .await
-        {
-            Ok(removed) => {
-                for pool in removed {
-                    eprintln!(
-                        "team: removed idle pool checkout {} above the {keep} slots",
-                        pool.display()
-                    );
+        let held = {
+            let _pools = self.checkout_pool_lock.lock().await;
+            let keep = self.persistence.slots.load(Ordering::SeqCst);
+            let held = self.held_checkouts().await;
+            match mnemo::app::worktrees::trim_pool_checkouts(
+                &*self.git,
+                self.workspace_root.clone(),
+                keep as u32,
+                held.clone(),
+            )
+            .await
+            {
+                Ok(removed) => {
+                    for pool in removed {
+                        eprintln!(
+                            "team: removed idle pool checkout {} above the {keep} slots",
+                            pool.display()
+                        );
+                    }
                 }
+                Err(error) => eprintln!("team: could not trim the idle pool checkouts: {error}"),
             }
-            Err(error) => eprintln!("team: could not trim the idle pool checkouts: {error}"),
-        }
+            held
+        };
+        // The pool lock guard is dropped: the target-cache scan of every free
+        // pool must never run while it (or the merge lock a merge holds while
+        // it calls this) waits on the scan. The task claims each pool and
+        // re-checks it free right before trimming.
+        mnemo::app::worktrees::spawn_pool_target_cache_trim(self.workspace_root.clone(), held);
     }
 
     /// Every checkout held by a record other than `worker_id`.

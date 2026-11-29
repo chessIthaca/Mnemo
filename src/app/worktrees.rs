@@ -23,9 +23,13 @@
 //! hands out the lowest free pool — registered, on a detached HEAD, clean
 //! and held by no live record — and [`release_pool_checkout`] detaches a
 //! finished worker's checkout instead of deleting it: the folder and its
-//! caches survive, and the branch becomes deletable. The `agent-<id8>`
-//! functions stay for worker records dispatched before pool checkouts
-//! existed; their recorded `worktree` paths keep today's semantics.
+//! caches survive, and the branch becomes deletable. A free pool whose
+//! `target/` outgrows [`POOL_TARGET_TRIM_CAP_BYTES`] loses only the caches
+//! cargo cannot reuse for the next worker — incremental state, stale coverage
+//! output and killed tests' temp dirs ([`spawn_pool_target_cache_trim`]) — so
+//! the warm caches survive while the disk does not grow without bound. The
+//! `agent-<id8>` functions stay for worker records dispatched before pool
+//! checkouts existed; their recorded `worktree` paths keep today's semantics.
 //!
 //! Every checkout Mnemo prepares also writes the offscreen browser's
 //! screenshot folder into the repository's SHARED exclude file
@@ -718,6 +722,12 @@ async fn provision_pool_checkout_impl(
 /// sweeps the `trash-pool-*` folders an earlier delete did not finish. One
 /// failed removal is reported and skipped; only a failure to LIST the pools is
 /// an error.
+///
+/// A pool that STAYS is another worker's warm cache and is left alone here. Its
+/// `target/` is trimmed by [`spawn_pool_target_cache_trim`], which each caller
+/// starts AFTER this function returns (and after it drops the checkout pool
+/// lock / merge lock): a free pool's `target/` is 15-45 GB, and its size scan
+/// must never make a dispatch or a merge wait.
 pub async fn trim_pool_checkouts(
     git: &dyn Git,
     main_root: PathBuf,
@@ -811,17 +821,21 @@ const POOL_TRASH_PREFIX: &str = "trash-pool-";
 /// The name never parses as a pool (`pool-<n>`), so a trash folder reserves no
 /// pool index while it is still being deleted.
 fn pool_trash_path(main_root: &Path, index: u32) -> PathBuf {
-    let millis = std::time::SystemTime::now()
+    worktrees_dir(main_root).join(format!("{POOL_TRASH_PREFIX}{index}-{}", unix_millis()))
+}
+
+/// Milliseconds since the Unix epoch, for unique trash names.
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
-        .unwrap_or_default();
-    worktrees_dir(main_root).join(format!("{POOL_TRASH_PREFIX}{index}-{millis}"))
+        .unwrap_or_default()
 }
 
 /// Remove one claimed, free pool checkout without deleting its caches on the
 /// caller's thread: rename the folder to [`pool_trash_path`] (fast, and a failed
 /// rename leaves the pool untouched), prune the registration the moved folder
-/// left dangling, then hand the trash to [`delete_pool_trash_in_background`].
+/// left dangling, then hand the trash to [`delete_trash_in_background`].
 async fn remove_pool_checkout(
     git: &dyn Git,
     main_root: &Path,
@@ -837,19 +851,22 @@ async fn remove_pool_checkout(
             trash.display()
         );
     }
-    delete_pool_trash_in_background(trash);
+    delete_trash_in_background(trash);
     Ok(())
 }
 
-/// Delete a trashed pool folder on a detached thread: its caches are 10-15 GB,
-/// so the deletion must never block the caller or the team locks it holds. A
-/// deletion this process never finishes is completed by the next trim's sweep.
-fn delete_pool_trash_in_background(trash: PathBuf) {
+/// Delete a renamed-away folder on a detached thread: its caches are 10-20 GB,
+/// so the deletion must never block the caller or the team locks it holds. Used
+/// for a removed pool checkout and for a trimmed pool target cache; a deletion
+/// this process never finishes is completed by the next trim's sweep.
+/// `remove_dir_all` never follows a symlink or junction (it removes the link
+/// itself), so a link's target outside the trash survives.
+fn delete_trash_in_background(trash: PathBuf) {
     std::thread::spawn(move || {
         if let Err(error) = std::fs::remove_dir_all(&trash) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 eprintln!(
-                    "mnemo: could not delete the trashed pool checkout {}: {error}",
+                    "mnemo: could not delete the trashed folder {}: {error}",
                     trash.display()
                 );
             }
@@ -858,7 +875,7 @@ fn delete_pool_trash_in_background(trash: PathBuf) {
 }
 
 /// Hand every leftover `trash-pool-*` folder to
-/// [`delete_pool_trash_in_background`] — the trash of a trim (or an app run)
+/// [`delete_trash_in_background`] — the trash of a trim (or an app run)
 /// whose deletion did not finish. Best effort: a listing problem is reported and
 /// the trim goes on.
 fn sweep_pool_trash(main_root: &Path) {
@@ -886,8 +903,338 @@ fn sweep_pool_trash(main_root: &Path) {
         if !is_directory {
             continue;
         }
-        delete_pool_trash_in_background(entry.path());
+        delete_trash_in_background(entry.path());
     }
+}
+
+/// Above this much in a pool checkout's `target/`, a FREE pool loses the
+/// caches cargo can neither reuse for the next worker nor needs: incremental
+/// compilation state, leftover coverage output and killed tests' temp dirs.
+/// Research for plan f8088ffd (step 6, `.coding/openspec/changes/
+/// pool-build-cache/research.md`, option d): they are 54% of the pool bytes,
+/// deleting them invalidates nothing (the warm rebuild stayed at 2.75 s with
+/// zero compilation) and a 32-46 GB pool drops to ~14-15 GB. A pool below the
+/// cap is left completely alone; there is no settings knob.
+const POOL_TARGET_TRIM_CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// The `target/` entry prefix a trimmed cache directory is renamed to before
+/// its delete: `target/.trash-<ms>-<original name>`. It never starts with
+/// `.tmp`, so the trim of killed-test leftovers can never pick its own trash.
+const POOL_TARGET_TRASH_PREFIX: &str = ".trash-";
+
+/// Start the DETACHED target-cache trim of every FREE pool: the size scan of
+/// each pool's 15-45 GB `target/`, and the renames a trim above
+/// [`POOL_TARGET_TRIM_CAP_BYTES`] does. Pools in `held` (the checkouts of live
+/// worker records) are skipped.
+///
+/// Call this only AFTER dropping the checkout pool lock (and after a merge
+/// drops the merge lock): the scan must never make a dispatch or a merge wait.
+/// The task does filesystem work only — it never runs git — and claims each
+/// pool and re-checks that its HEAD is detached right before the trim, so a
+/// pool a dispatch grabs first is skipped. A failure is logged, never raised.
+pub fn spawn_pool_target_cache_trim(main_root: PathBuf, held: Vec<PathBuf>) {
+    spawn_detached_blocking(move || {
+        trim_free_pool_targets(&main_root, &held, POOL_TARGET_TRIM_CAP_BYTES)
+    });
+}
+
+/// Run `work` detached on tokio's blocking pool, or on a plain thread when no
+/// tokio runtime is current, so a caller never waits for it and never panics
+/// for want of a runtime.
+fn spawn_detached_blocking(work: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        // Dropping the handle detaches the task.
+        Ok(runtime) => drop(runtime.spawn_blocking(work)),
+        Err(_) => drop(std::thread::spawn(work)),
+    }
+}
+
+/// [`spawn_pool_target_cache_trim`] with an explicit cap, and the task's
+/// handle: tests pass a tiny cap (a 20 GiB fixture cannot be written) and await
+/// the handle instead of polling.
+#[cfg(test)]
+fn spawn_pool_target_cache_trim_with_cap(
+    main_root: PathBuf,
+    held: Vec<PathBuf>,
+    cap_bytes: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || trim_free_pool_targets(&main_root, &held, cap_bytes))
+}
+
+/// Run [`trim_free_pool_target`] for one just-released pool on a DETACHED
+/// blocking task: the caller never waits for the 15-45 GB scan.
+fn spawn_released_pool_target_trim(main_root: PathBuf, checkout: PathBuf) {
+    spawn_detached_blocking(move || {
+        trim_free_pool_target(&main_root, &checkout, POOL_TARGET_TRIM_CAP_BYTES)
+    });
+}
+
+/// The detached task body: trim every free pool's target cache above
+/// `cap_bytes`. Re-lists the pools, so one removed in the meantime is gone, and
+/// skips every pool the caller saw as held.
+fn trim_free_pool_targets(main_root: &Path, held: &[PathBuf], cap_bytes: u64) {
+    let pools = match existing_pool_entries(main_root) {
+        Ok(pools) => pools,
+        Err(error) => {
+            eprintln!(
+                "mnemo: could not list the pool checkouts to trim their target caches: {error}"
+            );
+            return;
+        }
+    };
+    for (_, pool, is_dir) in &pools {
+        if !is_dir
+            || held
+                .iter()
+                .any(|held_path| same_checkout_path(held_path, pool))
+        {
+            continue;
+        }
+        trim_free_pool_target(main_root, pool, cap_bytes);
+    }
+}
+
+/// Trim one FREE pool's non-reusable target caches above `cap_bytes`: the
+/// sweep of a killed delete's trash, and above the cap `debug/incremental`,
+/// `llvm-cov-target` and `.tmp*` (see [`remove_pool_target_caches`]).
+///
+/// Filesystem only, no git: the pool must pass [`ensure_pool_checkout`] and
+/// sit on a detached HEAD ([`pool_head_is_detached`]) — a worker's pool is
+/// always on its branch, and a dispatch re-points a pool only while it holds
+/// the pool's claim. Above the cap the pool is claimed and re-checked detached
+/// under the claim, so a worker's pool is never touched. The size scan runs
+/// BEFORE the claim, so a dispatch never skips a free pool (and creates a new
+/// one) just because a trim is measuring it, and a below-cap pool — the normal
+/// state — is never claimed.
+fn trim_free_pool_target(main_root: &Path, pool: &Path, cap_bytes: u64) {
+    if ensure_pool_checkout(main_root, pool).is_err() || !pool_head_is_detached(pool) {
+        return;
+    }
+    let target = pool.join("target");
+    // Sweep even when the target is below the cap: a killed delete's trash must
+    // not wait for the next above-cap trim.
+    sweep_pool_target_trash(&target);
+    if !target_above_cap(&target, cap_bytes) {
+        return;
+    }
+    let _claim = match acquire_pool_claim(pool) {
+        Ok(Some(claim)) => claim,
+        Ok(None) | Err(_) => return,
+    };
+    // A dispatch may have taken the pool before our claim.
+    if !pool_head_is_detached(pool) {
+        return;
+    }
+    for entry in remove_pool_target_caches(&target) {
+        eprintln!(
+            "mnemo: trimmed {} from the free pool checkout {}",
+            entry.display(),
+            pool.display()
+        );
+    }
+}
+
+/// Whether the linked worktree `pool` has a DETACHED HEAD, read from its git
+/// metadata files without running git: `pool/.git` must be a `gitdir:` file
+/// and the HEAD file it points at must hold a commit id, not a `ref:`. Anything
+/// unreadable or unexpected is `false`, so the trim leaves that pool alone.
+fn pool_head_is_detached(pool: &Path) -> bool {
+    let dot_git = pool.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return false,
+    }
+    let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(gitdir) = pointer.trim().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let gitdir = Path::new(gitdir.trim());
+    let gitdir = if gitdir.is_absolute() {
+        gitdir.to_path_buf()
+    } else {
+        pool.join(gitdir)
+    };
+    let Ok(head) = std::fs::read_to_string(gitdir.join("HEAD")) else {
+        return false;
+    };
+    let head = head.trim();
+    !head.is_empty() && head.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// Whether the regular files under `target` total more than `cap_bytes` — the
+/// one cap check every trim path goes through.
+fn target_above_cap(target: &Path, cap_bytes: u64) -> bool {
+    total_bytes_under(target) > cap_bytes
+}
+
+/// Sweep, measure and, above `cap_bytes`, trim one checkout's `target/` —
+/// [`trim_free_pool_target`] without the free-pool guards and the claim.
+#[cfg(test)]
+fn trim_pool_target_cache_above(checkout: &Path, cap_bytes: u64) -> Vec<PathBuf> {
+    let target = checkout.join("target");
+    sweep_pool_target_trash(&target);
+    if !target_above_cap(&target, cap_bytes) {
+        return Vec::new();
+    }
+    remove_pool_target_caches(&target)
+}
+
+/// Remove the NON-REUSABLE part of a free pool's `target/`:
+/// `debug/incremental`, a stale `llvm-cov-target` and leftover `.tmp*`
+/// directories (a killed test's `TMP`/`TEMP`, which `.cargo/config.toml`
+/// points at `target/`). Everything cargo needs to stay warm — `debug/deps`,
+/// `debug/build`, `debug/examples`, `release`, `target/tmp` — is kept, and
+/// `target/` is the only tree touched.
+///
+/// Each entry is RENAMED to [`POOL_TARGET_TRASH_PREFIX`] inside the same
+/// `target/` (a metadata operation) and deleted on a detached thread, so no
+/// caller waits on a 20 GB delete; a failed rename is logged and skips that
+/// entry, and no failure is ever raised. Returns the trimmed entries.
+fn remove_pool_target_caches(target: &Path) -> Vec<PathBuf> {
+    let mut trimmed = Vec::new();
+    for entry in pool_target_trim_candidates(target) {
+        match move_target_entry_to_trash(target, &entry) {
+            Ok(Some(trash)) => {
+                delete_trash_in_background(trash);
+                trimmed.push(entry);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("mnemo: could not trim {}: {error}; kept", entry.display()),
+        }
+    }
+    trimmed
+}
+
+/// The `target/` entries [`remove_pool_target_caches`] removes, in deletion
+/// order: the incremental state, the coverage build output, then every leftover
+/// `.tmp*` directory.
+fn pool_target_trim_candidates(target: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        target.join("debug").join("incremental"),
+        target.join("llvm-cov-target"),
+    ];
+    let entries = match std::fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return candidates,
+        Err(error) => {
+            eprintln!(
+                "mnemo: could not list {} to trim its temp dirs: {error}",
+                target.display()
+            );
+            return candidates;
+        }
+    };
+    let mut temp_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            // `.tmp*` files are not killed-test temp dirs, and `is_dir` does
+            // not follow a link, so a link is never a candidate.
+            entry.file_name().to_string_lossy().starts_with(".tmp")
+                && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    temp_dirs.sort();
+    candidates.extend(temp_dirs);
+    candidates
+}
+
+/// Rename one `target/` entry to a trash name inside the same `target/`, so the
+/// slow delete never runs inline. Returns the trash path, or `None` when the
+/// entry is absent or not a real directory. A link or junction is refused:
+/// `target/` is the only tree a trim may touch, and a link's target is not in
+/// it.
+fn move_target_entry_to_trash(target: &Path, entry: &Path) -> Result<Option<PathBuf>, String> {
+    let metadata = match std::fs::symlink_metadata(entry) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect it: {error}")),
+    };
+    if is_link_or_junction(&metadata) {
+        return Err("it is a symlink or junction".to_string());
+    }
+    if !metadata.is_dir() {
+        return Ok(None);
+    }
+    let name = entry
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "it has no readable name".to_string())?;
+    let trash = target.join(format!("{POOL_TARGET_TRASH_PREFIX}{}-{name}", unix_millis()));
+    std::fs::rename(entry, &trash)
+        .map_err(|error| format!("could not move it to {}: {error}", trash.display()))?;
+    Ok(Some(trash))
+}
+
+/// Hand every leftover `target/.trash-*` directory to
+/// [`delete_trash_in_background`] — the trash of a trim whose delete did not
+/// finish. Best effort: a listing problem is logged and the trim goes on.
+fn sweep_pool_target_trash(target: &Path) {
+    let entries = match std::fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!(
+                "mnemo: could not list {} to sweep the trimmed pool caches: {error}",
+                target.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(POOL_TARGET_TRASH_PREFIX)
+        {
+            continue;
+        }
+        let is_directory = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if !is_directory {
+            continue;
+        }
+        delete_trash_in_background(entry.path());
+    }
+}
+
+/// Total size in bytes of the regular files under `directory`, without
+/// following symlinks or junctions (a link's target is outside the tree the
+/// caller measures and trims). Unreadable entries are skipped: the trim is best
+/// effort, so an I/O problem must never fail a release.
+fn total_bytes_under(directory: &Path) -> u64 {
+    #[cfg(test)]
+    trim_scan_gate::enter(directory);
+    let mut total = 0u64;
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                // A junction reads as a directory on Windows: skip it too.
+                if entry
+                    .metadata()
+                    .map(|metadata| is_link_or_junction(&metadata))
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                pending.push(entry.path());
+            } else if let Ok(metadata) = entry.metadata() {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
 }
 
 /// Reuse one free pool for a new worker: re-point its detached HEAD at
@@ -1101,13 +1448,23 @@ pub async fn commits_missing(
 /// whose HEAD is already detached is already released and returns `Ok(())`
 /// unchanged, so retrying after a lost ledger save is safe. Detached but dirty
 /// still refuses. Every refusal leaves the checkout and branch as they were.
+///
+/// After a release the pool's target-cache scan and trim
+/// ([`POOL_TARGET_TRIM_CAP_BYTES`]) run on a DETACHED blocking task with no
+/// git inside, so the caller never waits for it and may hold the checkout pool
+/// lock (an audit release) or the merge lock (a merge); a trim failure is
+/// logged and never fails the release.
 pub async fn release_pool_checkout(
     git: &dyn Git,
     main_root: PathBuf,
     checkout: PathBuf,
     branch: String,
 ) -> Result<(), String> {
-    release_pool_checkout_impl(git, &main_root, &checkout, &branch).await
+    release_pool_checkout_impl(git, &main_root, &checkout, &branch).await?;
+    // The pool is free now. The trim claims the pool and re-checks its HEAD is
+    // detached, so a dispatch that grabs the pool first wins and it is skipped.
+    spawn_released_pool_target_trim(main_root, checkout);
+    Ok(())
 }
 
 /// The core of [`release_pool_checkout`].
@@ -1171,7 +1528,10 @@ pub async fn discard_and_release_pool_checkout(
         },
     )
     .await?;
-    release_pool_checkout_impl(git, &main_root, &checkout, &branch).await
+    release_pool_checkout_impl(git, &main_root, &checkout, &branch).await?;
+    // As in `release_pool_checkout`: a detached trim that never fails this.
+    spawn_released_pool_target_trim(main_root, checkout);
+    Ok(())
 }
 
 /// Roll back only a newly provisioned, untouched Mnemo2 worker's POOL
@@ -1213,6 +1573,88 @@ pub async fn rollback_agent_checkout(
     git.delete_ref(&main_root, &reference, Some(&base_tip))
         .await?;
     Ok(())
+}
+
+/// A test seam for the rule that a pool's target-cache scan never runs on the
+/// caller's thread: holding a gate for one `target/` path makes the next size
+/// scan of EXACTLY that path report that it started and wait until the test
+/// releases it (or a 30 s safety timeout passes, so a broken caller cannot hang
+/// the suite). Only test builds contain this module.
+#[cfg(test)]
+mod trim_scan_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    struct Gate {
+        target: PathBuf,
+        started: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    fn slot() -> &'static Mutex<Option<Gate>> {
+        static SLOT: OnceLock<Mutex<Option<Gate>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Hold the next size scan of `target` until the returned handle is
+    /// dropped.
+    pub(super) fn hold(target: &Path) -> HoldHandle {
+        let (started, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *slot().lock().unwrap_or_else(|error| error.into_inner()) = Some(Gate {
+            target: target.to_path_buf(),
+            started,
+            release: release_rx,
+        });
+        HoldHandle {
+            started: started_rx,
+            release: Some(release),
+        }
+    }
+
+    /// Called by the size scan before it measures `directory`.
+    pub(super) fn enter(directory: &Path) {
+        let mut slot = slot().lock().unwrap_or_else(|error| error.into_inner());
+        if !slot.as_ref().is_some_and(|gate| gate.target == directory) {
+            return;
+        }
+        let gate = slot.take().expect("the gate was just checked");
+        drop(slot);
+        let _ = gate.started.send(());
+        // Bounded so a regression can never hang the suite: a caller that runs
+        // the scan itself blocks here until its test has already failed.
+        let _ = gate.release.recv_timeout(Duration::from_secs(30));
+    }
+
+    /// The test side of a held scan.
+    pub(super) struct HoldHandle {
+        started: Receiver<()>,
+        release: Option<Sender<()>>,
+    }
+
+    impl HoldHandle {
+        /// Whether the held scan has started, WITHOUT waiting for it: proves a
+        /// call returned without ever entering the scan, with no wall-clock
+        /// bound a loaded machine could break.
+        pub(super) fn was_entered(&self) -> bool {
+            self.started.try_recv().is_ok()
+        }
+
+        /// Wait, bounded, until the held scan has started.
+        pub(super) fn wait_until_scanning(&self) -> bool {
+            self.started.recv_timeout(Duration::from_secs(10)).is_ok()
+        }
+    }
+
+    impl Drop for HoldHandle {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2607,5 +3049,306 @@ mod tests {
         );
         assert!(pool_1.is_dir(), "pool-1 stays");
         drop(handle);
+    }
+
+    /// The `target/.trash-*` entries of a pool checkout present right now.
+    fn target_trash_folders(checkout: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(checkout.join("target")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with(POOL_TARGET_TRASH_PREFIX))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Wait, bounded (~10 s), until the DETACHED delete of a pool's trimmed
+    /// target caches has finished — a trim only renames them away.
+    async fn wait_for_target_trash_removal(checkout: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !target_trash_folders(checkout).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a trimmed target cache of {} is still being deleted after 10 s",
+                checkout.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Provision a pool for `agent_id` and release it WITHOUT the release
+    /// path's detached trim, so the only trim a test sees is the one it starts.
+    async fn released_pool_without_trim(main: &Path, agent_id: &str) -> PathBuf {
+        let (pool, branch) = provision_agent_checkout(
+            &CliGit,
+            main.to_path_buf(),
+            agent_id.to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("provision");
+        release_pool_checkout_impl(&CliGit, main, &pool, &branch)
+            .await
+            .expect("release");
+        pool
+    }
+
+    #[tokio::test]
+    async fn trim_removes_incremental_above_the_cap_and_keeps_deps() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        let pool = released_pool_without_trim(&main, "aaaaaaaa1111").await;
+        let target = pool.join("target");
+        write_all(&[
+            (target.join("debug/incremental/session/state"), "state"),
+            (target.join("debug/deps/libmnemo.rlib"), "rlib"),
+            (target.join("debug/build/crate/output"), "build"),
+            (target.join("debug/examples/demo.exe"), "exe"),
+            (target.join("llvm-cov-target/profraw/run.profraw"), "cov"),
+            (target.join(".tmp1234/leftover"), "temp"),
+            (target.join("tmp/cargo-tmpdir"), "cargo"),
+            // A trim whose detached delete did not finish leaves trash behind.
+            (target.join(".trash-incremental-1/previous"), "stale"),
+        ]);
+        // A cap of one byte: the fixture is above it, so the trim must run.
+        let trimmed = trim_pool_target_cache_above(&pool, 1);
+        assert_eq!(
+            trimmed,
+            vec![
+                target.join("debug").join("incremental"),
+                target.join("llvm-cov-target"),
+                target.join(".tmp1234"),
+            ],
+            "incremental state, coverage output and killed-test temp dirs are trimmed"
+        );
+        for gone in ["debug/incremental", "llvm-cov-target", ".tmp1234"] {
+            assert!(!target.join(gone).exists(), "{gone} is gone");
+        }
+        for kept in [
+            "debug/deps/libmnemo.rlib",
+            "debug/build/crate/output",
+            "debug/examples/demo.exe",
+            "tmp/cargo-tmpdir",
+        ] {
+            assert!(
+                target.join(kept).exists(),
+                "{kept} is a reusable cache and stays"
+            );
+        }
+        wait_for_target_trash_removal(&pool).await;
+        assert!(
+            target_trash_folders(&pool).is_empty(),
+            "the leftover trash and the trimmed caches are deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn trim_leaves_a_small_target_alone() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        let pool = released_pool_without_trim(&main, "aaaaaaaa1111").await;
+        let target = pool.join("target");
+        write_all(&[
+            (target.join("debug/incremental/session/state"), "state"),
+            (target.join("debug/deps/libmnemo.rlib"), "rlib"),
+            (target.join("llvm-cov-target/profraw/run.profraw"), "cov"),
+            (target.join(".tmp1234/leftover"), "temp"),
+        ]);
+        // The production cap is 20 GiB: this target is far below it, so the
+        // detached trim of the free pool keeps every cache it has.
+        spawn_pool_target_cache_trim_with_cap(main.clone(), vec![], POOL_TARGET_TRIM_CAP_BYTES)
+            .await
+            .expect("the trim task finishes");
+        for kept in [
+            "debug/incremental/session/state",
+            "debug/deps/libmnemo.rlib",
+            "llvm-cov-target/profraw/run.profraw",
+            ".tmp1234/leftover",
+        ] {
+            assert!(target.join(kept).exists(), "a small target keeps {kept}");
+        }
+        assert!(
+            target_trash_folders(&pool).is_empty(),
+            "a small target is not trimmed at all"
+        );
+    }
+
+    /// Regression (trim-scan-under-pool-lock): the awaited idle-pool trim must
+    /// never run a free pool's target size scan, because the team calls it
+    /// while holding the checkout pool lock (dispatch) or the merge lock
+    /// (merge), and the scan of a 15-45 GB target takes seconds. The scan runs
+    /// on the detached task the team starts only after dropping the lock.
+    #[tokio::test]
+    async fn trim_pool_checkouts_returns_before_the_target_scan_finishes() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        let pool = released_pool_without_trim(&main, "aaaaaaaa1111").await;
+        let target = pool.join("target");
+        write_all(&[(target.join("debug/incremental/session/state"), "state")]);
+        // Hold the scan of THIS pool. A scan the awaited call ran itself would
+        // enter the gate and block there.
+        let gate = trim_scan_gate::hold(&target);
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
+            .await
+            .expect("trim");
+        assert!(removed.is_empty(), "nothing is removed: {removed:?}");
+        assert!(
+            !gate.was_entered(),
+            "trim_pool_checkouts ran the target scan on the caller's thread"
+        );
+        // The detached task — started the way trim_idle_pools starts it, after
+        // the call returned — is now in the held scan, and nothing is trimmed.
+        let trim = spawn_pool_target_cache_trim_with_cap(main.clone(), vec![], 1);
+        assert!(
+            gate.wait_until_scanning(),
+            "the detached trim task never started the scan"
+        );
+        assert!(
+            target.join("debug/incremental/session/state").exists(),
+            "the trim finished before its scan was released"
+        );
+        drop(gate);
+        trim.await.expect("the detached trim task finishes");
+        assert!(
+            !target.join("debug/incremental").exists(),
+            "the detached task trims after the caller returned"
+        );
+        wait_for_target_trash_removal(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn trim_never_touches_a_busy_pool() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        let mut pools = Vec::new();
+        for id in ["aaaaaaaa1111", "bbbbbbbb2222", "cccccccc3333"] {
+            pools.push(
+                provision_agent_checkout(
+                    &CliGit,
+                    main.clone(),
+                    id.to_string(),
+                    "main".to_string(),
+                    vec![],
+                )
+                .await
+                .expect("provision"),
+            );
+        }
+        // pool-1 belongs to a worker that is still building in it. pool-2 was
+        // released, but another instance holds its claim; pool-3 was released,
+        // but a live worker record still holds it.
+        for (pool, branch) in &pools[1..] {
+            release_pool_checkout_impl(&CliGit, &main, pool, branch)
+                .await
+                .expect("release");
+        }
+        let [busy, claimed, held] = [0, 1, 2].map(|index| pools[index].0.clone());
+        assert_eq!(pool_index(&held), Some(3));
+        for pool in [&busy, &claimed, &held] {
+            write_all(&[
+                (pool.join("target/debug/incremental/session/state"), "state"),
+                (pool.join("target/debug/deps/libmnemo.rlib"), "rlib"),
+            ]);
+        }
+        let claim = claimed.with_file_name("pool-2.claim");
+        std::fs::write(&claim, format!("{}\n", std::process::id())).expect("claim file");
+        // A cap of one byte: every target is above it, so anything that stays
+        // is guarded by the pool being in use.
+        spawn_pool_target_cache_trim_with_cap(main.clone(), vec![held.clone()], 1)
+            .await
+            .expect("the trim task finishes");
+        for pool in [&busy, &claimed, &held] {
+            assert!(
+                pool.join("target/debug/incremental/session/state").exists(),
+                "a busy pool keeps its caches: {}",
+                pool.display()
+            );
+        }
+        assert!(claim.exists(), "another instance's claim is left alone");
+        // The claim is gone: pool-2 is FREE now and is trimmed, while the
+        // worker's pool-1 and the held pool-3 stay untouched.
+        std::fs::remove_file(&claim).expect("drop the claim");
+        spawn_pool_target_cache_trim_with_cap(main.clone(), vec![held.clone()], 1)
+            .await
+            .expect("the trim task finishes");
+        assert!(
+            !claimed.join("target/debug/incremental").exists(),
+            "the free pool's incremental state is trimmed"
+        );
+        assert!(
+            claimed.join("target/debug/deps/libmnemo.rlib").exists(),
+            "its warm deps stay"
+        );
+        for pool in [&busy, &held] {
+            assert!(
+                pool.join("target/debug/incremental/session/state").exists(),
+                "{} is still untouched",
+                pool.display()
+            );
+        }
+        assert!(!claim.exists(), "the trim releases its own claim");
+        wait_for_target_trash_removal(&claimed).await;
+    }
+
+    #[tokio::test]
+    async fn release_sweeps_the_pool_target_trash() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        let (pool, branch) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "aaaaaaaa1111".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("provision");
+        // A trim whose detached delete did not finish leaves its trash in
+        // target/; releasing the pool starts the detached trim that sweeps it.
+        let leftover = pool
+            .join("target")
+            .join(format!("{POOL_TARGET_TRASH_PREFIX}1-incremental"));
+        write_all(&[(leftover.join("state"), "state")]);
+        release_pool_checkout(&CliGit, main, pool.clone(), branch)
+            .await
+            .expect("release");
+        wait_for_target_trash_removal(&pool).await;
+        assert!(
+            !leftover.exists(),
+            "the release sweeps the leftover target cache trash"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_free_check_reads_head_without_git() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        let (pool, branch) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "aaaaaaaa1111".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("provision");
+        assert!(
+            !pool_head_is_detached(&pool),
+            "a worker's pool is on its branch"
+        );
+        release_pool_checkout_impl(&CliGit, &main, &pool, &branch)
+            .await
+            .expect("release");
+        assert!(pool_head_is_detached(&pool), "a released pool is detached");
+        assert!(
+            !pool_head_is_detached(&main),
+            "the main checkout (a .git directory) is never a free pool"
+        );
     }
 }

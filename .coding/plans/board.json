@@ -5506,10 +5506,10 @@
     },
     {
       "id": "e2c09c46",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1795954107706,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1795957541746,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-e2c09c46-20261129-130541.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},

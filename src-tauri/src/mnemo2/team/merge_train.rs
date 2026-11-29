@@ -123,6 +123,9 @@ pub(super) struct TrainSeats {
     seats: Arc<StdMutex<Vec<Waiting>>>,
     /// The next seat token.
     next: Arc<AtomicU64>,
+    /// Tests only: the next train's lone runs wait for this to fire or drop.
+    #[cfg(test)]
+    lone_gate: Arc<StdMutex<Option<oneshot::Receiver<()>>>>,
 }
 
 impl fmt::Debug for TrainSeats {
@@ -191,6 +194,21 @@ impl TrainSeats {
         self.lock().is_empty()
     }
 
+    /// Hold the lone runs of the next train's turn until the returned sender
+    /// fires or drops. Tests only.
+    #[cfg(test)]
+    pub(super) fn gate_lone_runs_for_test(&self) -> oneshot::Sender<()> {
+        let (open, gate) = oneshot::channel();
+        *self.lone_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+        open
+    }
+
+    /// The gate [`TrainSeats::gate_lone_runs_for_test`] set, once. Tests only.
+    #[cfg(test)]
+    fn take_lone_gate(&self) -> Option<oneshot::Receiver<()>> {
+        self.lone_gate.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// The seated worker ids, in line order. Tests only.
     #[cfg(test)]
     pub(super) fn waiting_for_test(&self) -> Vec<String> {
@@ -254,7 +272,7 @@ pub(super) async fn prepare_checkout(
         Ok(()) => Ok(checkout),
         Err(error) => {
             eprintln!("team: repairing the {dir} checkout: {error}");
-            repair_checkout(git, workspace_root, dir, &checkout, tip)
+            repair_checkout(git, workspace_root, &checkout, tip)
                 .await
                 .map_err(|repair| format!("{error}; the repair failed too: {repair}"))?;
             Ok(checkout)
@@ -279,32 +297,73 @@ async fn reuse_checkout(
     }
 }
 
-/// `git worktree add --detach <checkout> <tip>` from the workspace.
+/// `git worktree add --detach <checkout> <tip>` from the workspace. The fresh
+/// checkout has no `target/`, so a cache parked by an earlier repair that
+/// failed half-way moves in as its `target/`.
 async fn add_checkout(
     git: &dyn Git,
     workspace_root: &Path,
     checkout: &Path,
     tip: &str,
 ) -> Result<(), String> {
-    Ok(git.worktree_add(workspace_root, checkout, None, tip).await?)
+    git.worktree_add(workspace_root, checkout, None, tip).await?;
+    adopt_parked_target(checkout);
+    Ok(())
 }
 
-/// Where the `dir` checkout's `target/` waits while the checkout is re-created.
-fn parked_target(workspace_root: &Path, dir: &str) -> PathBuf {
-    workspace_root.join(".worktrees").join(format!("{dir}-target"))
+/// Where the checkout's `target/` waits while the checkout is re-created:
+/// `<workspace>/.worktrees/<dir>-target`, beside `<workspace>/.worktrees/<dir>`.
+fn parked_target(checkout: &Path) -> PathBuf {
+    let name = checkout
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    checkout.with_file_name(format!("{name}-target"))
 }
 
-/// Re-create the `dir` checkout once, keeping its `target/`.
+/// Move a parked cache into the fresh `checkout` as its `target/`. The parked
+/// folder is deleted only when `target/` already exists (the checkout's own
+/// cache wins); a move that fails otherwise leaves it parked for the next
+/// fresh checkout.
+fn adopt_parked_target(checkout: &Path) {
+    let parked = parked_target(checkout);
+    if !parked.is_dir() {
+        return;
+    }
+    let target = checkout.join("target");
+    if !target.exists() {
+        match std::fs::rename(&parked, &target) {
+            Ok(()) => return,
+            Err(error) if !target.exists() => {
+                eprintln!(
+                    "team: {} stays parked; it could not move to {}: {error}",
+                    parked.display(),
+                    target.display()
+                );
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    if let Err(error) = std::fs::remove_dir_all(&parked) {
+        eprintln!("team: cannot clear {}: {error}", parked.display());
+    }
+}
+
+/// Re-create the checkout once, keeping its `target/`. A failure after
+/// the cache was parked moves it back into the old checkout when that folder
+/// is still there; otherwise it stays parked and the next fresh checkout
+/// adopts it ([`add_checkout`]).
 async fn repair_checkout(
     git: &dyn Git,
     workspace_root: &Path,
-    dir: &str,
     checkout: &Path,
     tip: &str,
 ) -> Result<(), String> {
-    let parked = parked_target(workspace_root, dir);
+    let parked = parked_target(checkout);
     let target = checkout.join("target");
     if target.is_dir() {
+        // Two caches: the checkout's own is the newer one.
         if parked.exists() {
             std::fs::remove_dir_all(&parked)
                 .map_err(|error| format!("cannot clear {}: {error}", parked.display()))?;
@@ -312,18 +371,33 @@ async fn repair_checkout(
         std::fs::rename(&target, &parked)
             .map_err(|error| format!("cannot move {} aside: {error}", target.display()))?;
     }
+    let result = recreate_checkout(git, workspace_root, checkout, tip).await;
+    if result.is_err() && parked.is_dir() && checkout.is_dir() && !target.exists() {
+        if let Err(error) = std::fs::rename(&parked, &target) {
+            eprintln!(
+                "team: {} stays parked; it could not move back to {}: {error}",
+                parked.display(),
+                target.display()
+            );
+        }
+    }
+    result
+}
+
+/// Remove the checkout's folder, prune its stale registration and add it again.
+async fn recreate_checkout(
+    git: &dyn Git,
+    workspace_root: &Path,
+    checkout: &Path,
+    tip: &str,
+) -> Result<(), String> {
     if checkout.exists() {
         std::fs::remove_dir_all(checkout)
             .map_err(|error| format!("cannot remove {}: {error}", checkout.display()))?;
     }
     // With the folder gone, its registration is stale and the prune drops it.
     git.worktree_prune(workspace_root).await?;
-    add_checkout(git, workspace_root, checkout, tip).await?;
-    if parked.is_dir() && !target.exists() {
-        std::fs::rename(&parked, &target)
-            .map_err(|error| format!("cannot move {} back: {error}", target.display()))?;
-    }
-    Ok(())
+    add_checkout(git, workspace_root, checkout, tip).await
 }
 
 /// Merge `tip` into the train checkout. A merge that fails is aborted; the
@@ -638,6 +712,12 @@ impl CheckCtx {
         watch: &mut TrainWatch,
     ) {
         let last = seats.len();
+        #[cfg(test)]
+        if last > 0 {
+            if let Some(gate) = self.check_runs.train.take_lone_gate() {
+                let _ = gate.await;
+            }
+        }
         for (index, seat) in seats.into_iter().enumerate() {
             let worker_id = seat.worker_id.clone();
             self.run_worker_turn(seat, &mut ticket, index + 1 == last).await;

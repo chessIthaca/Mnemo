@@ -20216,24 +20216,35 @@ mod merge_train {
             check_run_fixture_on(TestGit::Real, "train06", &[command.as_str()]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train07").await;
+        // The single runs wait at a gate until the train's notices are checked.
+        let open = team.check_runs.train.gate_lone_runs_for_test();
         let lock = hold_check_run_lock(config.path());
         let mut notices = team.subscribe_board();
         for worker in [&first, &second] {
             review_clean(&team, &worker.id).await;
         }
         drop(lock);
-        let single = |worker: &WorkerRecord| format!("Mnemo ran the checks for {} at", worker.id);
-        let (first_single, second_single) = (single(&first), single(&second));
-        let texts = gather_notices(
+        let mut texts = gather_notices(
             &mut notices,
-            &[
-                (&first.id, "Merge train "),
-                (&second.id, "Merge train "),
-                (&first.id, &first_single),
-                (&second.id, &second_single),
-            ],
+            &[(&first.id, "Merge train "), (&second.id, "Merge train ")],
         )
         .await;
+        // A wrongly recorded train check would be overwritten by the single
+        // run's same-name record, so look before the single runs start.
+        for worker in [&first, &second] {
+            let current = team.worker(&worker.id).await.expect("worker");
+            assert!(current.checks.is_empty(), "{:?}", current.checks);
+        }
+        open.send(()).expect("the single runs wait at the gate");
+        let single = |worker: &WorkerRecord| format!("Mnemo ran the checks for {} at", worker.id);
+        let (first_single, second_single) = (single(&first), single(&second));
+        texts.extend(
+            gather_notices(
+                &mut notices,
+                &[(&first.id, &first_single), (&second.id, &second_single)],
+            )
+            .await,
+        );
         for (worker, own) in [(&first, &first_single), (&second, &second_single)] {
             let failed = find_notice_in(&texts, &worker.id, "Merge train ").expect("failed");
             let notice = &texts[failed];
@@ -20491,39 +20502,23 @@ mod merge_train {
         team.shutdown().await;
     }
 
-    /// A check command that sleeps `seconds` and writes nothing. A check
-    /// command may not chain, so the sleep lives in a script in `dir`.
-    fn sleepy_check(dir: &std::path::Path, seconds: u32) -> String {
-        if cfg!(windows) {
-            let script = dir.join("sleep.ps1");
-            std::fs::write(&script, format!("Start-Sleep -Seconds {seconds}\n"))
-                .expect("sleep.ps1");
-            format!(
-                "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-                script.display()
-            )
-        } else {
-            let script = dir.join("sleep.sh");
-            std::fs::write(&script, format!("sleep {seconds}\n")).expect("sleep.sh");
-            format!("sh \"{}\"", script.display())
-        }
-    }
-
     /// A train member whose notice went out is free again: re-reviewed at a new
     /// tip while the train's turn still runs a worker alone, its new run keeps
     /// its seat (the head's old handle never takes it), runs and notifies.
+    ///
+    /// The third worker's lone run waits on a test gate, so the re-seat always
+    /// happens while the train's turn (and the head's old handle) is alive.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_worker_reseated_during_a_train_still_runs_and_notifies() {
-        let marks = tempfile::tempdir().expect("marks dir");
-        let command = sleepy_check(marks.path(), 2);
         let (_root, _state, config, team, first, _git) =
-            check_run_fixture_on(TestGit::Real, "train13", &[command.as_str()]).await;
+            check_run_fixture_on(TestGit::Real, "train13", &["git --version"]).await;
         let first = team.worker(&first).await.expect("worker");
         let second = add_checked_worker(&team, "train14").await;
         let third = add_checked_worker(&team, "train15").await;
         commit_in(&second, "conflict.txt", "second\n").await;
         commit_in(&third, "conflict.txt", "third\n").await;
+        let open = team.check_runs.train.gate_lone_runs_for_test();
         let lock = hold_check_run_lock(config.path());
         let mut notices = team.subscribe_board();
         for worker in [&first, &second, &third] {
@@ -20531,11 +20526,14 @@ mod merge_train {
         }
         drop(lock);
         gather_notices(&mut notices, &[(&first.id, "on merge train")]).await;
-        // The head's train notice freed it; the third worker now runs alone
-        // under the same turn while the head is reviewed again.
+        // The head's train notice freed it; the third worker's lone run waits
+        // at the gate under the same turn while the head is reviewed again.
         let new_tip = commit_in(&first, "again.txt", "again\n").await;
         let answer = review_clean(&team, &first.id).await;
         assert!(answer.contains("Mnemo is running the missing checks"), "{answer}");
+        assert!(answer.contains(", queued behind 1 check run(s)"), "{answer}");
+        assert_eq!(team.check_runs.train.waiting_for_test(), vec![first.id.clone()]);
+        open.send(()).expect("the third worker's lone run waits at the gate");
         let again = format!("Mnemo ran the checks for {} at {}", first.id, &new_tip[..8]);
         let alone = format!("Mnemo ran the checks for {} at", third.id);
         let texts = gather_notices(&mut notices, &[(&third.id, &alone), (&first.id, &again)]).await;
@@ -20551,6 +20549,68 @@ mod merge_train {
             current.checks
         );
         team.shutdown().await;
+    }
+
+    /// The `worktree add` failure the fake injects once.
+    fn injected_add_failure() -> mnemo::project::git_seam::GitError {
+        mnemo::project::git_seam::GitError::Failed {
+            args: vec!["worktree".into(), "add".into()],
+            code: Some(128),
+            stderr: "fatal: injected add failure".into(),
+            stdout: String::new(),
+        }
+    }
+
+    /// A repair whose re-created checkout cannot be added leaves the train's
+    /// parked target/ in place, and the next fresh checkout adopts it.
+    #[tokio::test]
+    async fn a_failed_repair_keeps_the_parked_target_for_the_next_train() {
+        crate::mnemo2::test_budget::within_budget("a_failed_repair_keeps_the_parked_target_for_the_next_train", async move {
+            use crate::mnemo2::team::merge_train::{prepare_checkout, train_checkout};
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("root");
+            init_git(&git, root.path());
+            let tip = git.tip(root.path());
+            let checkout = train_checkout(root.path());
+            let parked = root.path().join(".worktrees/check-train-target");
+            prepare_checkout(git.as_git(), root.path(), "check-train", &tip)
+                .await
+                .expect("the first train checkout");
+            std::fs::create_dir_all(checkout.join("target")).expect("target dir");
+            std::fs::write(checkout.join("target/warm.txt"), "warm\n").expect("warm cache");
+            // The fake cannot reuse a checkout (its `run` is unstubbed), so
+            // the next prepare repairs it, and the repair's add fails once.
+            git.as_fake().fail_next("worktree_add", root.path(), injected_add_failure());
+            let error = prepare_checkout(git.as_git(), root.path(), "check-train", &tip)
+                .await
+                .expect_err("the repair's add fails");
+            assert!(error.contains("injected add failure"), "{error}");
+            assert!(!checkout.exists(), "the broken checkout was removed");
+            assert_eq!(
+                std::fs::read_to_string(parked.join("warm.txt")).expect("the cache stays parked"),
+                "warm\n"
+            );
+            // The next train's plain add takes the parked cache in.
+            prepare_checkout(git.as_git(), root.path(), "check-train", &tip)
+                .await
+                .expect("the next train checkout");
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("target/warm.txt"))
+                    .expect("the cache moved in"),
+                "warm\n"
+            );
+            assert!(!parked.exists(), "nothing stays parked");
+            // A stale parked folder beside a checkout with its own target/
+            // is the one deleted: the checkout's cache is the newer one.
+            std::fs::create_dir_all(parked.join("stale")).expect("a stale parked cache");
+            prepare_checkout(git.as_git(), root.path(), "check-train", &tip)
+                .await
+                .expect("the repaired checkout");
+            assert!(checkout.join("target/warm.txt").is_file(), "the own cache stays");
+            assert!(!checkout.join("target/stale").exists(), "the stale one is gone");
+            assert!(!parked.exists(), "nothing stays parked");
+        })
+        .await;
     }
 
     /// A train checkout whose registration broke is re-created once, keeping

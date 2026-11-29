@@ -18868,6 +18868,161 @@ async fn merge_requires_the_branchs_added_check() {
     .await;
 }
 
+/// A scope table for the fixtures: B is lead scope, C on_request.
+const SCOPE_TABLE: &str = "[scope]\n\"mnemo-lead-b --version\" = \"lead\"\n\"mnemo-branch-c --version\" = \"on_request\"\n";
+
+/// Rewrite the fixture's live `.coding/checks.toml`.
+fn set_checks(root: &std::path::Path, commands: &[&str], extra: &str) {
+    std::fs::write(root.join(".coding/checks.toml"), checks_toml(commands, extra))
+        .expect("the lead's checks.toml");
+}
+
+/// A worker's check list (the run, the review's missing checks and the merge
+/// all read it) leaves out the commands the lead's `[scope]` marks lead or
+/// on_request.
+#[tokio::test]
+async fn worker_checks_leave_out_lead_and_on_request_commands() {
+    crate::mnemo2::test_budget::within_budget("worker_checks_leave_out_lead_and_on_request_commands", async move {
+        let (root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("scopeW01", &[LEAD_A, LEAD_B, BRANCH_C]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B, BRANCH_C], SCOPE_TABLE);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let tip = team.worker_tip(&worker).await.expect("tip");
+        assert_eq!(team.check_list_at(&worker.worktree, &tip).await, vec![LEAD_A.to_string()]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A command only the branch's checks.toml adds is a worker check; one the
+/// lead scopes to lead or on_request stays out even when the branch lists it.
+#[tokio::test]
+async fn branch_added_commands_stay_worker_scope() {
+    crate::mnemo2::test_budget::within_budget("branch_added_commands_stay_worker_scope", async move {
+        let (root, _state, _config, team, worker_id, git) =
+            check_run_fixture("scopeB01", &[LEAD_A, LEAD_B]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B], SCOPE_TABLE);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let branch_only = "mnemo-branch-d --version";
+        let tip = commit_branch_checks(
+            &git,
+            &worker.worktree,
+            &checks_toml(&[LEAD_A, LEAD_B, BRANCH_C, branch_only], ""),
+            &[],
+        );
+        assert_eq!(
+            team.check_list_at(&worker.worktree, &tip).await,
+            vec![LEAD_A.to_string(), BRANCH_C.to_string(), branch_only.to_string()],
+            "C and D are only the branch's here (the lead's list lacks them); B stays the lead's"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The merge gate asks for the scoped list only: a tip with every worker
+/// command passed is mergeable though no lead-scope command ever passed on it.
+#[tokio::test]
+async fn the_merge_gate_ignores_lead_scope_commands() {
+    crate::mnemo2::test_budget::within_budget("the_merge_gate_ignores_lead_scope_commands", async move {
+        let (root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("scopeG01", &[LEAD_A, LEAD_B, BRANCH_C]).await;
+        set_checks(root.path(), &[LEAD_A, LEAD_B, BRANCH_C], SCOPE_TABLE);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let tip = team.worker_tip(&worker).await.expect("tip");
+        let commands = team.check_list_at(&worker.worktree, &tip).await;
+        let passed = vec![WorkerCheck {
+            name: LEAD_A.to_string(),
+            status: "passed".into(),
+            detail: None,
+            tip: tip.clone(),
+        }];
+        assert_eq!(super::check_run::first_unpassed(&commands, &passed, &tip), None);
+        assert_eq!(
+            super::check_run::first_unpassed(&commands, &[], &tip),
+            Some(&LEAD_A.to_string())
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// `on_request` belongs to the lead check: with a worker it is refused before
+/// anything starts.
+#[tokio::test]
+async fn on_request_with_a_worker_is_refused() {
+    crate::mnemo2::test_budget::within_budget("on_request_with_a_worker_is_refused", async move {
+        let (_root, _state, _config, team, worker_id, _git) =
+            check_run_fixture("scopeR01", &[LEAD_A]).await;
+        let message = "on_request applies only to the lead check; omit worker_id.";
+        assert_eq!(
+            team.start_checks(Some(&worker_id), false, true).await.err().as_deref(),
+            Some(message)
+        );
+        assert_eq!(
+            team.run_checks_with(Some(&worker_id), true).await.err().as_deref(),
+            Some(message)
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A merge train skips a command whose `[paths]` match none of the files its
+/// members' merges changed (the train tip against the lead tip).
+#[tokio::test]
+async fn a_train_skips_commands_no_member_change_touches() {
+    crate::mnemo2::test_budget::within_budget("a_train_skips_commands_no_member_change_touches", async move {
+        let (root, _state, _config, team, worker_id, git) =
+            check_run_fixture("trainS01", &[LEAD_A, LEAD_B]).await;
+        set_checks(
+            root.path(),
+            &[LEAD_A, LEAD_B],
+            &format!("[paths]\n{LEAD_A:?} = [\"mnemo2/**\"]\n{LEAD_B:?} = [\"src/**\"]\n"),
+        );
+        let worker = team.worker(&worker_id).await.expect("worker");
+        // The fixture worker already holds a change.txt commit: the base is its tip.
+        let lead_tip = phase3::tip(&*team.git, &worker.worktree).await.expect("base tip");
+        let train_tip = git.commit_files(&worker.worktree, "frontend", &[("mnemo2/src/a.svelte", "a\n")]);
+        let changes = super::merge_train::train_changes(&*team.git, &worker.worktree, &lead_tip, &train_tip).await;
+        assert!(changes.is_some(), "the train's changes are readable");
+        let paths = super::spawn::load_check_paths(&team.workspace_root);
+        let commands = vec![LEAD_A.to_string(), LEAD_B.to_string()];
+        let reasons = super::check_run::skip_reasons(&commands, &paths, changes.as_deref());
+        assert_eq!(reasons.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, true]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A train whose members changed only Markdown skips every command.
+#[tokio::test]
+async fn a_docs_only_train_skips_everything() {
+    crate::mnemo2::test_budget::within_budget("a_docs_only_train_skips_everything", async move {
+        let (root, _state, _config, team, worker_id, git) =
+            check_run_fixture("trainS02", &[LEAD_A, LEAD_B]).await;
+        set_checks(
+            root.path(),
+            &[LEAD_A, LEAD_B],
+            &format!("[paths]\n{LEAD_A:?} = [\"mnemo2/**\"]\n{LEAD_B:?} = [\"src/**\"]\n"),
+        );
+        let worker = team.worker(&worker_id).await.expect("worker");
+        // The fixture worker already holds a change.txt commit: the base is its tip.
+        let lead_tip = phase3::tip(&*team.git, &worker.worktree).await.expect("base tip");
+        let train_tip = git.commit_files(&worker.worktree, "docs", &[("NOTES.md", "notes\n")]);
+        let changes = super::merge_train::train_changes(&*team.git, &worker.worktree, &lead_tip, &train_tip).await;
+        let paths = super::spawn::load_check_paths(&team.workspace_root);
+        let commands = vec![LEAD_A.to_string(), LEAD_B.to_string()];
+        let reasons = super::check_run::skip_reasons(&commands, &paths, changes.as_deref());
+        assert!(reasons.iter().all(Option::is_some), "{reasons:?}");
+        // Unknown changes run everything.
+        let unknown = super::check_run::skip_reasons(&commands, &paths, None);
+        assert!(unknown.iter().all(Option::is_none));
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// Mnemo's check run records one check per command on the tip it started at,
 /// names the exit code and run time in the detail, and the notice reports
 /// each command and the next move.

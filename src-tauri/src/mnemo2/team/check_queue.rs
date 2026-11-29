@@ -184,7 +184,7 @@ impl TeamRuntime {
             let worker_id = run.worker_id.clone();
             let outcome = match self.restore_refusal(&run).await {
                 Some(reason) => Err(reason),
-                None => self.start_checks(Some(&worker_id), run.train).await.map(|_| ()),
+                None => self.start_checks(Some(&worker_id), run.train, false).await.map(|_| ()),
             };
             match outcome {
                 Ok(()) => {

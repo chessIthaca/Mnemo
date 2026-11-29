@@ -144,8 +144,11 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_run_checks".to_string(),
-                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or on a snapshot of the lead branch's tip when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead branch."}}}),
+                description: "Run the .coding/checks.toml commands through the machine's heavy-command slots. With worker_id it runs the worker-scope commands (every command the [scope] table does not mark lead or on_request) in that worker's checkout at its current tip and records each result as a check on that tip. Without worker_id it is the lead check: it runs the worker-scope and lead-scope commands on a snapshot of the lead branch's tip and records nothing; on_request adds the on_request commands (the real-git tier). Returns at once; a notice reports the results and names the commands left out by scope. Mnemo also starts a worker run on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead branch."},
+                    "on_request":{"type":"boolean","description":"Also run the commands .coding/checks.toml marks on_request (the real-git tier). Pass it only when the human asked for those checks; lead check only."}
+                }}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },
@@ -817,7 +820,8 @@ impl TeamRuntime {
         }
         if name == "team_run_checks" {
             let worker_id = args.get("worker_id").and_then(Value::as_str);
-            return match self.run_checks_tool(worker_id).await {
+            let on_request = args.get("on_request").and_then(Value::as_bool).unwrap_or(false);
+            return match self.run_checks_with(worker_id, on_request).await {
                 Ok(text) => ToolResult::success(text),
                 Err(error) => ToolResult::error(error),
             };

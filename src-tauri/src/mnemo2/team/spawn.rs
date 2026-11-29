@@ -186,6 +186,79 @@ pub(super) fn load_check_paths(workspace_root: &Path) -> CheckPaths {
     }
 }
 
+/// Who runs a check command: every check run (`Worker`), the lead check only
+/// (`Lead`), or the lead check only when the human asked (`OnRequest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckScope {
+    Worker,
+    Lead,
+    OnRequest,
+}
+
+/// The `[scope]` table of `.coding/checks.toml`: for an exact check command,
+/// the narrower scope it runs in. A command without an entry is a worker check.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckScopes {
+    entries: Vec<(String, CheckScope)>,
+    /// Why the table was ignored, when it is malformed.
+    pub(super) malformed: Option<String>,
+}
+
+impl CheckScopes {
+    /// The command's scope; unlisted commands are worker checks.
+    pub(super) fn scope_of(&self, command: &str) -> CheckScope {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == command)
+            .map_or(CheckScope::Worker, |(_, scope)| *scope)
+    }
+}
+
+fn parse_check_scopes(table: &toml::Value) -> Result<Vec<(String, CheckScope)>, String> {
+    let table = table
+        .as_table()
+        .ok_or_else(|| "[scope] is not a table".to_string())?;
+    let mut entries = Vec::new();
+    for (command, value) in table {
+        let scope = match value.as_str() {
+            Some("lead") => CheckScope::Lead,
+            Some("on_request") => CheckScope::OnRequest,
+            _ => {
+                return Err(format!(
+                    "[scope] entry {command:?} must be \"lead\" or \"on_request\""
+                ))
+            }
+        };
+        entries.push((command.clone(), scope));
+    }
+    Ok(entries)
+}
+
+/// Load `[scope]` from the lead's `.coding/checks.toml`. A missing table makes
+/// every command a worker check; a malformed one is ignored whole (the same
+/// fail-safe: nothing is left out) and says why.
+pub(super) fn load_check_scopes(workspace_root: &Path) -> CheckScopes {
+    let Some(value) = std::fs::read_to_string(workspace_root.join(".coding/checks.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+    else {
+        return CheckScopes::default();
+    };
+    let Some(table) = value.get("scope") else {
+        return CheckScopes::default();
+    };
+    match parse_check_scopes(table) {
+        Ok(entries) => CheckScopes {
+            entries,
+            malformed: None,
+        },
+        Err(reason) => CheckScopes {
+            entries: Vec::new(),
+            malformed: Some(reason),
+        },
+    }
+}
+
 impl TeamRuntime {
     /// Stamp the resolved tier for a lead's explicit tier choice. An empty
     /// requested tier folds down exactly as it did for model selection.
@@ -724,5 +797,54 @@ impl TeamRuntime {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_checks(text: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+        std::fs::write(root.path().join(".coding/checks.toml"), text).expect("checks.toml");
+        root
+    }
+
+    /// `[scope]` marks a command lead or on_request; an unlisted one is a
+    /// worker check.
+    #[test]
+    fn check_scopes_read_lead_and_on_request() {
+        crate::mnemo2::test_budget::within_budget_sync("check_scopes_read_lead_and_on_request", move || {
+            let root = write_checks(
+                "commands = [\"a\", \"b\", \"c\"]\n[scope]\n\"a\" = \"lead\"\n\"b\" = \"on_request\"\n",
+            );
+            let scopes = load_check_scopes(root.path());
+            assert!(scopes.malformed.is_none(), "{:?}", scopes.malformed);
+            assert_eq!(scopes.scope_of("a"), CheckScope::Lead);
+            assert_eq!(scopes.scope_of("b"), CheckScope::OnRequest);
+            assert_eq!(scopes.scope_of("c"), CheckScope::Worker);
+            assert_eq!(scopes.scope_of("unlisted"), CheckScope::Worker);
+            let none = write_checks("commands = [\"a\"]\n");
+            assert_eq!(load_check_scopes(none.path()).scope_of("a"), CheckScope::Worker);
+        });
+    }
+
+    /// A bad value or a non-table ignores the whole table, with the reason:
+    /// every command is then a worker check.
+    #[test]
+    fn a_malformed_scope_table_is_ignored_with_a_reason() {
+        crate::mnemo2::test_budget::within_budget_sync("a_malformed_scope_table_is_ignored_with_a_reason", move || {
+            let bad_value = write_checks(
+                "commands = [\"a\"]\n[scope]\n\"a\" = \"lead\"\n\"b\" = \"sometimes\"\n",
+            );
+            let scopes = load_check_scopes(bad_value.path());
+            let reason = scopes.malformed.as_deref().expect("a reason");
+            assert!(reason.contains("\"b\""), "{reason}");
+            assert_eq!(scopes.scope_of("a"), CheckScope::Worker, "the whole table is ignored");
+            let not_table = write_checks("scope = \"lead\"\ncommands = [\"a\"]\n");
+            let scopes = load_check_scopes(not_table.path());
+            assert_eq!(scopes.malformed.as_deref(), Some("[scope] is not a table"));
+        });
     }
 }

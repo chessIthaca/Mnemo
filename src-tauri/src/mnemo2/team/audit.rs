@@ -80,8 +80,37 @@ pub(super) struct AuditDispatch<'a> {
     pub(super) sender: MessageSender,
 }
 
+/// The diff cap of a Mnemo-model audit brief, which the model reads as its
+/// opening message.
+const MODEL_AUDIT_DIFF_BYTES: usize = 48_000;
+/// The diff cap of a Claude Code agent audit (plan 93ce1473): its prompt
+/// travels in the dispatch answer, which must fit the lead's tool output.
+const AGENT_AUDIT_DIFF_BYTES: usize = 12_000;
+/// The most a Claude Code agent audit's whole prompt may hold.
+const AGENT_AUDIT_PROMPT_CHARS: usize = 30_000;
+/// Room kept inside [`AGENT_AUDIT_PROMPT_CHARS`] for what
+/// [`super::record::audit_agent_prompt`] and the launch token line add
+/// around the brief (checkout path, branch, read-only rules).
+const AGENT_PROMPT_WRAPPER_BYTES: usize = 3_000;
+/// Room for the visible truncation note of a cut section.
+const TRUNCATION_NOTE_BYTES: usize = 200;
+
+/// Who reads an audit brief: a Mnemo-model audit session, or the lead's
+/// Claude Code agent, whose prompt is capped to fit the lead's tool output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditReader {
+    MnemoModel,
+    ClaudeAgent,
+}
+
 /// Cap one brief section, keeping the cut visible to the reviewer.
 fn truncate_for_brief(text: &str, limit: usize) -> String {
+    truncate_with_hint(text, limit, "read the remainder in your checkout at the audited tip")
+}
+
+/// Cap `text` at `limit` bytes on a char boundary, ending with a visible
+/// note that names the bytes shown and where to read the rest (`hint`).
+fn truncate_with_hint(text: &str, limit: usize, hint: &str) -> String {
     if text.len() <= limit {
         return text.to_string();
     }
@@ -90,7 +119,7 @@ fn truncate_for_brief(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!(
-        "{}\n[truncated — {end} of {} bytes shown; read the remainder in your checkout at the audited tip]",
+        "{}\n[truncated — {end} of {} bytes shown; {hint}]",
         &text[..end],
         text.len()
     )
@@ -110,6 +139,7 @@ async fn audit_brief_text(
     plan_doc: &str,
     lead_instructions: Option<&str>,
     reasoning_effort: Option<&str>,
+    reader: AuditReader,
 ) -> Result<String, String> {
     let merge_base = super::review::merge_base_of_head(git, root, tip)
         .await
@@ -120,12 +150,27 @@ async fn audit_brief_text(
     let stat = phase3::run_value(git, root, &["diff", "--stat", &merge_base, tip])
         .await
         .unwrap_or_default();
+    let diff_cap = match reader {
+        AuditReader::MnemoModel => MODEL_AUDIT_DIFF_BYTES,
+        AuditReader::ClaudeAgent => AGENT_AUDIT_DIFF_BYTES,
+    };
     let diff = truncate_for_brief(
         &phase3::run_value(git, root, &["diff", &merge_base, tip])
             .await
             .unwrap_or_default(),
-        48_000,
+        diff_cap,
     );
+    // A Claude Code audit agent cannot run git diff: it gets every changed
+    // file's path to open in its checkout.
+    let changed_files = match reader {
+        AuditReader::MnemoModel => String::new(),
+        AuditReader::ClaudeAgent => {
+            let names = phase3::run_value(git, root, &["diff", "--name-status", &merge_base, tip])
+                .await
+                .unwrap_or_default();
+            format!("### Changed files (read them in your checkout)\n\n```\n{names}\n```\n\n")
+        }
+    };
     let mut text = String::new();
     text.push_str("# Independent read-only audit\n\n");
     text.push_str(
@@ -148,15 +193,32 @@ async fn audit_brief_text(
         text.push_str(instructions);
         text.push_str("\n\n");
     }
-    text.push_str(&format!(
-        "## Plan context — board plan `{plan_id}`\n\n```markdown\n{plan_doc}\n```\n\n"
-    ));
-    text.push_str(&format!(
-        "## Target diff `{merge_base}..{tip}`\n\n### Commits\n\n```\n{log}\n```\n\n### Stat\n\n```\n{stat}\n```\n\n### Full diff\n\n```diff\n{diff}\n```\n\n"
-    ));
-    text.push_str(
-        "## Your task\n\nAudit the change against the plan's intent and its acceptance scenarios where present: correctness of the real execution path, error handling, integration with neighbouring contracts and persistence, concurrency and security interactions, and whether the tests genuinely exercise the change (a passing count alone is insufficient). Report every finding with file/line evidence through message_parent, then end your turn. Never merge, never modify files, never tick plan steps; the lead adjudicates your audit on the implementation worker's review.\n",
+    let plan_section = |doc: &str| {
+        format!("## Plan context — board plan `{plan_id}`\n\n```markdown\n{doc}\n```\n\n")
+    };
+    let diff_section = format!(
+        "## Target diff `{merge_base}..{tip}`\n\n### Commits\n\n```\n{log}\n```\n\n### Stat\n\n```\n{stat}\n```\n\n{changed_files}### Full diff\n\n```diff\n{diff}\n```\n\n"
     );
+    let task = "## Your task\n\nAudit the change against the plan's intent and its acceptance scenarios where present: correctness of the real execution path, error handling, integration with neighbouring contracts and persistence, concurrency and security interactions, and whether the tests genuinely exercise the change (a passing count alone is insufficient). Report every finding with file/line evidence through message_parent, then end your turn. Never merge, never modify files, never tick plan steps; the lead adjudicates your audit on the implementation worker's review.\n";
+    let plan_doc = match reader {
+        AuditReader::MnemoModel => plan_doc.to_string(),
+        AuditReader::ClaudeAgent => {
+            // Only the plan context gives way when the prompt is still too
+            // long: the header, the lead's instructions and the closing
+            // rules stay whole.
+            let fixed = text.len() + plan_section("").len() + diff_section.len() + task.len();
+            let budget = (AGENT_AUDIT_PROMPT_CHARS - AGENT_PROMPT_WRAPPER_BYTES)
+                .saturating_sub(fixed + TRUNCATION_NOTE_BYTES);
+            truncate_with_hint(
+                plan_doc,
+                budget,
+                &format!("read .coding/plans/{plan_id}.md in your checkout"),
+            )
+        }
+    };
+    text.push_str(&plan_section(&plan_doc));
+    text.push_str(&diff_section);
+    text.push_str(task);
     Ok(text)
 }
 
@@ -473,6 +535,11 @@ impl TeamRuntime {
             &plan_doc,
             brief.as_deref(),
             depth_hint.as_deref(),
+            if agent.is_some() {
+                AuditReader::ClaudeAgent
+            } else {
+                AuditReader::MnemoModel
+            },
         )
         .await?;
         // Audits follow the same placement as implementation workers; only

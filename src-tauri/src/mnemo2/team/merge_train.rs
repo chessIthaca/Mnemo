@@ -647,7 +647,7 @@ impl CheckCtx {
             tokio::select! {
                 biased;
                 () = self.check_runs.cancelled_any(&member_ids) => None,
-                outcome = run_all_observed(&checkout, &to_run, &lanes, &self.config_dir, run.as_ref()) => {
+                outcome = run_all_observed(self.git.clone(), &checkout, &to_run, &lanes, &self.config_dir, run.as_ref()) => {
                     Some(outcome.map(|report| with_skipped(&commands, &reasons, report, notes)))
                 }
             }

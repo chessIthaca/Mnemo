@@ -6203,6 +6203,10 @@ struct StubDispatchClassifier {
     gate: Option<(usize, tokio::sync::watch::Receiver<bool>)>,
     /// Every text Laya was asked about, in call order.
     texts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Calls numbered up to this (1-based) answer `None`, as a classifier
+    /// whose model server is still loading does; later calls answer
+    /// normally.
+    blank_first: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl StubDispatchClassifier {
@@ -6214,7 +6218,14 @@ impl StubDispatchClassifier {
             delay: std::time::Duration::ZERO,
             gate: None,
             texts: std::sync::Arc::default(),
+            blank_first: std::sync::Arc::default(),
         }
+    }
+
+    /// Make the first `calls` calls answer `None` (a Laya still starting).
+    fn answer_none_first(&self, calls: usize) {
+        self.blank_first
+            .store(calls, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A classifier that answers `answer` when the classified text contains
@@ -6285,6 +6296,9 @@ impl mnemo::memory::Classifier for StubDispatchClassifier {
             }
         }
         tokio::time::sleep(self.delay).await;
+        if call <= self.blank_first.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.rules
             .iter()
             .find(|(marker, _)| state.contains(marker.as_str()))
@@ -6330,6 +6344,48 @@ impl RoutingFixture {
         }
         if let Some(model) = model {
             args["model"] = json!(model);
+        }
+        self.team.handle_lead_host_tool("team_dispatch", args).await
+    }
+
+    /// Add a plan to the fixture's board with the fixture plan's step text:
+    /// `kind` and `acceptance` let a test dispatch high-stakes work.
+    fn add_plan(
+        &self,
+        kind: mnemo::memory::plan_format::PlanKind,
+        acceptance: Vec<String>,
+    ) -> String {
+        let board = self.team.board().expect("board");
+        let bug = (kind == mnemo::memory::plan_format::PlanKind::BugFixing)
+            .then(|| "A dispatch right after a rebuild runs on the routine tier".to_string());
+        board
+            .create(mnemo::app::plan_board::PlanDraft {
+                title: "High-stakes routing test".into(),
+                goal: "Exercise the risk-aware Auto fallback through the real worker lifecycle".into(),
+                context: "A persisted board step supplies the exact implementation text and worker brief. \
+                          Regression test: the routing test in src-tauri/src/mnemo2/team/tests.rs \
+                          fails without the fix."
+                    .into(),
+                kind,
+                bug,
+                steps: vec!["Implement the requested routing behavior in src-tauri/src/mnemo2/team.rs and verify it with focused regression tests".into()],
+                acceptance,
+                ..mnemo::app::plan_board::PlanDraft::default()
+            })
+            .expect("create plan")
+            .id
+    }
+
+    /// Dispatch the routing worker on `plan_id` step 1 with no tier.
+    async fn dispatch_on(&self, plan_id: &str, review_risk: Option<&str>) -> ToolResult {
+        let mut args = json!({
+            "worker_id": "routingworker",
+            "plan_id": plan_id,
+            "step": 1,
+            "brief": "Implement the step exactly and run its focused regression tests.",
+        });
+        if let Some(review_risk) = review_risk {
+            args["review_risk"] = json!(review_risk);
         }
         self.team.handle_lead_host_tool("team_dispatch", args).await
     }
@@ -9424,10 +9480,14 @@ async fn auto_mode_falls_back_when_unsure() {
         .await;
         let result = fixture.dispatch(None, None).await;
         assert!(result.success, "{}", result.output);
-        assert!(result.output.contains("Laya: unsure (0.39)."));
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the routine tier (fallback)."),
+            "{}",
+            result.output
+        );
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.tier.as_deref(), Some("routine"));
-        assert_eq!(worker.routing.expect("routing").routed_by, "lead");
+        assert_eq!(worker.routing.expect("routing").routed_by, "fallback");
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -9488,9 +9548,15 @@ async fn slow_laya_times_out_as_offline() {
         let result = fixture.dispatch(None, None).await;
         let elapsed = started.elapsed();
         assert!(result.success, "{}", result.output);
-        assert!(elapsed >= std::time::Duration::from_secs(3), "{elapsed:?}");
-        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
-        assert!(result.output.contains("Laya: offline."));
+        // Every 3-second attempt times out; the startup grace retries
+        // until 30 s have passed, then the last attempt times out too.
+        assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
+        assert!(elapsed <= std::time::Duration::from_secs(33), "{elapsed:?}");
+        assert!(
+            result.output.contains("Laya: offline; ran on the routine tier (fallback)."),
+            "{}",
+            result.output
+        );
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -9498,6 +9564,194 @@ async fn slow_laya_times_out_as_offline() {
                 ..
             }] if reason == "offline"
         ));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offline_laya_at_startup_is_waited_for_before_the_fallback() {
+    crate::mnemo2::test_budget::within_budget("an_offline_laya_at_startup_is_waited_for_before_the_fallback", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            routing_answer(mnemo::agent::route_question::LABEL_HARD, 0.91),
+            true,
+        )
+        .await;
+        // The model server is still loading: two blank answers, then a
+        // cleared hard decision.
+        fixture.classifier.answer_none_first(2);
+        let result = fixture.dispatch(None, None).await;
+        assert!(result.success, "{}", result.output);
+        assert_eq!(fixture.classifier.calls(), 3);
+        assert!(result.output.contains("Laya: routed to high (0.91)."), "{}", result.output);
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        let routing = worker.routing.expect("routing");
+        assert_eq!(routing.routed_by, "laya");
+        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert!(matches!(
+            fixture.rows().as_slice(),
+            [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
+                skip: None,
+                cleared: true,
+                ran_tier: Some(ran),
+                ..
+            }] if ran == "high"
+        ));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn team_dispatch_timeout_outlasts_the_laya_startup_grace() {
+    crate::mnemo2::test_budget::within_budget("team_dispatch_timeout_outlasts_the_laya_startup_grace", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            false,
+        )
+        .await;
+        let spec = fixture
+            .team
+            .lead_host_tools()
+            .into_iter()
+            .find(|spec| spec.name == "team_dispatch")
+            .expect("team_dispatch spec");
+        let routing = super::routing::ROUTING_STARTUP_GRACE + super::routing::ROUTING_ATTEMPT_TIMEOUT;
+        let timeout = std::time::Duration::from_millis(spec.timeout_ms.expect("timeout_ms"));
+        assert!(timeout > routing, "{timeout:?} must exceed routing's {routing:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_high_risk_dispatch_with_laya_offline_runs_on_high() {
+    crate::mnemo2::test_budget::within_budget("a_high_risk_dispatch_with_laya_offline_runs_on_high", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            true,
+        )
+        .await;
+        let plan_id = fixture.add_plan(
+            mnemo::memory::plan_format::PlanKind::Implementation,
+            vec!["A high-risk dispatch with Laya offline runs on the high tier".into()],
+        );
+        let result = fixture.dispatch_on(&plan_id, Some("high")).await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("Laya: offline; ran on the high tier (fallback)."),
+            "{}",
+            result.output
+        );
+        assert!(fixture.classifier.calls() > 1, "the grace window retried Laya");
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        assert_eq!(worker.routing.expect("routing").routed_by, "fallback");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standard_dispatch_with_laya_offline_runs_on_the_fallback_tier_and_says_so() {
+    crate::mnemo2::test_budget::within_budget("a_standard_dispatch_with_laya_offline_runs_on_the_fallback_tier_and_says_so", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            true,
+        )
+        .await;
+        let started = tokio::time::Instant::now();
+        let result = fixture.dispatch(None, None).await;
+        let elapsed = started.elapsed();
+        assert!(result.success, "{}", result.output);
+        // The whole startup grace passed before the fallback.
+        assert!(elapsed >= std::time::Duration::from_secs(30), "{elapsed:?}");
+        assert!(
+            result.output.contains("Laya: offline; ran on the routine tier (fallback)."),
+            "{}",
+            result.output
+        );
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("routine"));
+        let routing = worker.routing.expect("routing");
+        assert_eq!(routing.routed_by, "fallback");
+        assert_eq!(routing.ran_tier.as_deref(), Some("routine"));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_rows_stay_out_of_routing_training() {
+    crate::mnemo2::test_budget::within_budget("fallback_rows_stay_out_of_routing_training", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            true,
+        )
+        .await;
+        let result = fixture.dispatch(None, None).await;
+        assert!(result.success, "{}", result.output);
+        let mut rows = fixture.rows();
+        assert!(matches!(
+            rows.as_slice(),
+            [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
+                skip: Some(reason),
+                ..
+            }] if reason == "offline"
+        ));
+        // Even once the worker merges with a label, the fallback dispatch
+        // is no training case: its tier was never a decision.
+        rows.push(crate::mnemo2::dispatch_routing::DispatchRoutingRow::Outcome {
+            ts: unix_ms(),
+            worker_id: "routingworker".into(),
+            plan_id: fixture.plan_id.clone(),
+            step: 1,
+            status: "merged".into(),
+            final_tier: "routine".into(),
+            models_used: vec!["test/scripted-average".into()],
+            review_rounds: 1,
+            fix_rounds: 0,
+            findings: 0,
+            findings_high: 0,
+            audits: 0,
+            cost_micros: 0,
+            label: Some("routine".into()),
+            merge_commit: None,
+        });
+        assert!(crate::mnemo2::route_eval::outcome_cases(&rows).is_empty());
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unsure_laya_on_a_bug_fixing_plan_runs_on_high() {
+    crate::mnemo2::test_budget::within_budget("an_unsure_laya_on_a_bug_fixing_plan_runs_on_high", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            routing_answer(mnemo::agent::route_question::LABEL_ROUTINE, 0.39),
+            true,
+        )
+        .await;
+        let plan_id = fixture.add_plan(mnemo::memory::plan_format::PlanKind::BugFixing, Vec::new());
+        let result = fixture.dispatch_on(&plan_id, None).await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the high tier (fallback)."),
+            "{}",
+            result.output
+        );
+        // An unsure answer is an answer: no retry.
+        assert_eq!(fixture.classifier.calls(), 1);
+        let worker = fixture.team.worker("routingworker").await.expect("worker");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        assert_eq!(worker.routing.expect("routing").routed_by, "fallback");
         fixture.team.shutdown().await;
     })
     .await;
@@ -10881,7 +11135,7 @@ async fn team_dispatch_schema_declares_every_argument_its_handler_reads() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn suggest_auto_refuses_when_laya_returns_no_answer() {
     crate::mnemo2::test_budget::within_budget("suggest_auto_refuses_when_laya_returns_no_answer", async move {
         let fixture = routing_fixture(
@@ -10893,7 +11147,8 @@ async fn suggest_auto_refuses_when_laya_returns_no_answer() {
         let result = fixture.dispatch(Some("auto"), None).await;
         assert!(!result.success);
         assert_eq!(result.output, "Laya is not running; pass a tier");
-        assert_eq!(fixture.classifier.calls(), 1);
+        // The refusal comes only after the startup grace retried Laya.
+        assert!(fixture.classifier.calls() > 1, "{}", fixture.classifier.calls());
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -10980,8 +11235,10 @@ async fn permit_wait_counts_toward_laya_timeout() {
             review_risk: None,
             read_back: false,
         };
+        // Every attempt waits on the held permit until its 3 s budget runs
+        // out; the startup grace retries for 30 s, then falls back.
         let routed = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(40),
             fixture.team.route_implementation_dispatch(
                 &request,
                 "Implement the requested routing behavior in src-tauri/src/mnemo2/team.rs and verify it with focused regression tests",
@@ -10989,7 +11246,7 @@ async fn permit_wait_counts_toward_laya_timeout() {
             ),
         )
         .await
-        .expect("the permit wait is inside Laya's 3 s timeout")
+        .expect("the permit wait is inside each attempt's 3 s timeout")
         .expect("routing decision");
         assert_eq!(routed.tier.as_deref(), Some("routine"));
         assert_eq!(fixture.classifier.calls(), 0);
@@ -11071,11 +11328,16 @@ async fn auto_fallback_without_that_tier_folds_down() {
         let result = fixture.dispatch(None, None).await;
         assert!(result.success, "{}", result.output);
         assert!(result.output.contains("routine has no model; ran on trivial"));
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the trivial tier (fallback)."),
+            "{}",
+            result.output
+        );
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.model.as_deref(), Some("test/scripted-model"));
         assert_eq!(worker.tier.as_deref(), Some("trivial"));
         let routing = worker.routing.expect("routing");
-        assert_eq!(routing.routed_by, "lead");
+        assert_eq!(routing.routed_by, "fallback");
         assert_eq!(routing.lead_tier.as_deref(), Some("routine"));
         assert_eq!(routing.ran_tier.as_deref(), Some("trivial"));
         assert_eq!(fixture.classifier.calls(), 1);
@@ -11750,7 +12012,11 @@ async fn auto_below_gate_with_a_different_fallback_reports_unsure() {
         .await;
         let result = fixture.dispatch(None, None).await;
         assert!(result.success, "{}", result.output);
-        assert!(result.output.contains("Laya: unsure (0.39)."));
+        assert!(
+            result.output.contains("Laya: unsure (0.39); ran on the high tier (fallback)."),
+            "{}",
+            result.output
+        );
         assert!(!result.output.contains("routed to difficult"));
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.tier.as_deref(), Some("high"));

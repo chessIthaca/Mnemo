@@ -28445,6 +28445,143 @@ async fn a_dirty_claude_audit_fails_when_mnemo_finishes_it() {
     .await;
 }
 
+/// A Claude Code audit whose agent is registered and whose transcript is
+/// written; with `ended`, the agent handed back and Claude Code flagged it
+/// finished. No watcher pass has run (plan 7f1db4c0).
+async fn registered_claude_audit(
+    fixture: &RoutingFixture,
+    target_id: &str,
+    audit_id: &str,
+    ended: bool,
+) -> (WorkerRecord, tempfile::TempDir) {
+    let audit = claude_audit_in(fixture, target_id, audit_id).await;
+    let projects = tempfile::tempdir().expect("projects folder");
+    fixture
+        .team
+        .agent_watch
+        .set_projects_root_for_test(projects.path().to_path_buf());
+    let transcript = std::fs::canonicalize(projects.path())
+        .expect("canonical projects folder")
+        .join("D--proj")
+        .join("session1")
+        .join("subagents")
+        .join("agent-a1b2c3.jsonl");
+    write_agent_transcript(&transcript, FINISHED_TRANSCRIPT);
+    // Registered as the gated WorktreeCreate claim does (team_agent_started
+    // refuses an audit's agent).
+    fixture
+        .team
+        .update_worker(audit_id, |worker| {
+            worker.claude_agent_id = Some("a1b2c3".into());
+            worker.launch_token = None;
+        })
+        .await;
+    fixture.team.drain_external_notices();
+    if ended {
+        append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+        std::fs::write(
+            transcript.with_extension("meta.json"),
+            "{\"agentType\":\"mnemo:mnemo-audit\",\"finished\":true}",
+        )
+        .expect("meta");
+    }
+    let audit = fixture.team.worker(&audit.id).await.expect("the audit");
+    assert_eq!(audit.status, WorkerStatus::Working, "{audit:?}");
+    assert!(audit.claude_agent_id.is_some(), "{audit:?}");
+    (audit, projects)
+}
+
+/// Evidence linking audit `audit_id`.
+fn linking_evidence(audit_id: &str) -> ReviewEvidence {
+    ReviewEvidence {
+        independent_reviewer_id: Some(audit_id.to_string()),
+        audit_adjudication: Some("accepted: no findings".into()),
+        ..evidence()
+    }
+}
+
+fn audit_finished_notices(team: &TeamRuntime, audit_id: &str) -> Vec<String> {
+    team.drain_external_notices()
+        .into_iter()
+        .filter(|notice| notice.contains(audit_id) && notice.contains("finished its read-only audit"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_ended_audit_agent_can_be_linked_before_the_watcher_pass() {
+    crate::mnemo2::test_budget::within_budget("an_ended_audit_agent_can_be_linked_before_the_watcher_pass", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (audit, _projects) = registered_claude_audit(&fixture, "linktgt0013", "linkaudit13", true).await;
+        let target = audit.audit_target.clone().expect("the target");
+        fixture
+            .team
+            .review(&target, "reviewed with the audit".into(), Vec::new(), linking_evidence(&audit.id))
+            .await
+            .expect("the ended audit is linked without a watcher pass");
+        let reviewed = fixture.team.worker(&target).await.expect("the target");
+        let linked = reviewed.review.as_ref().and_then(|review| review.evidence.as_ref());
+        assert_eq!(
+            linked.and_then(|evidence| evidence.independent_reviewer_id.as_deref()),
+            Some(audit.id.as_str())
+        );
+        let audit = fixture.team.worker(&audit.id).await.expect("the audit");
+        assert!(audit.report_delivered, "{audit:?}");
+        assert_eq!(audit.report.as_deref(), Some("Committed abc1234; the tests pass."));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_running_audit_agent_is_still_refused() {
+    crate::mnemo2::test_budget::within_budget("a_running_audit_agent_is_still_refused", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (audit, _projects) = registered_claude_audit(&fixture, "runtgt00014", "runaudit14", false).await;
+        let target = audit.audit_target.clone().expect("the target");
+        let refused = fixture
+            .team
+            .review(&target, "reviewed with the audit".into(), Vec::new(), linking_evidence(&audit.id))
+            .await
+            .expect_err("a running audit is not linked");
+        assert_eq!(
+            refused,
+            "the audit worker 'runaudit14' is Working, not completed; let it finish before linking it"
+        );
+        let audit = fixture.team.worker(&audit.id).await.expect("the audit");
+        assert_eq!(audit.status, WorkerStatus::Working, "{audit:?}");
+        assert!(audit_finished_notices(&fixture.team, &audit.id).is_empty());
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_finished_notice_is_sent_once_when_the_watcher_pass_follows() {
+    crate::mnemo2::test_budget::within_budget("the_finished_notice_is_sent_once_when_the_watcher_pass_follows", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (audit, _projects) = registered_claude_audit(&fixture, "oncetgt0015", "onceaudit15", true).await;
+        let target = audit.audit_target.clone().expect("the target");
+        fixture
+            .team
+            .review(&target, "reviewed with the audit".into(), Vec::new(), linking_evidence(&audit.id))
+            .await
+            .expect("the ended audit is linked");
+        let mut sent = audit_finished_notices(&fixture.team, &audit.id);
+        fixture.team.agent_watch_tick().await;
+        fixture.team.agent_watch_tick().await;
+        sent.extend(audit_finished_notices(&fixture.team, &audit.id));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
 /// A team with one pool worker whose single commit writes `files`, and a
 /// `.coding/checks.toml` whose only command is a program that does not exist: a
 /// run of it fails, a skip never runs it.

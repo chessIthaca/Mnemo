@@ -5525,6 +5525,28 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Restores the documented finish-gate behaviour (a test that exists on disk satisfies the check); no specified requirement changes."
+    },
+    {
+      "id": "be229950",
+      "status": "open",
+      "created_at_ms": 1795956378708,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The head-guard behaviour (a run whose checkout moved records nothing) is unchanged; only the restore step skips a pure fast-forward of the same branch so no commit is lost. Covered by the existing check-run requirement's 'nothing is recorded' rule."
+    },
+    {
+      "id": "a5029cc9",
+      "status": "open",
+      "created_at_ms": 1795956437421,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds an automatic cleanup of finished workers and its setting; no existing specified requirement changes (deletion keeps using delete_workers, which never discards unmerged work without confirmation)."
     }
   ]
 }

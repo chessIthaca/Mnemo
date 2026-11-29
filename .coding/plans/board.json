@@ -5380,6 +5380,129 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "spawn.rs is touched only for the checks.toml parsers (CheckPaths' neighbours); dispatch routing, the tier ladder and the worker brief are unchanged. The changed check-run behaviour is covered by the external-lead delta."
+    },
+    {
+      "id": "e3b47bb3",
+      "status": "open",
+      "created_at_ms": 1795950047334,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "dispatch-routing",
+          "added": [
+            {
+              "requirement": "Offline fallback follows the review risk",
+              "text": "When Laya is offline in auto mode and the lead named no tier or model, the system SHALL run a review_risk high dispatch on the high tier and any other dispatch on the configured fallback tier, and the dispatch answer SHALL name the tier it fell back to.",
+              "scenarios": [
+                {
+                  "name": "High-risk dispatch with Laya offline",
+                  "when": [
+                    "routing mode is auto",
+                    "Laya is offline",
+                    "the lead dispatches with review_risk high and no tier"
+                  ],
+                  "then": [
+                    "the worker runs on the high tier"
+                  ],
+                  "and": [
+                    "the answer says Laya was offline and names the high tier as the fallback"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "One classification per dispatch",
+              "text": "The system SHALL settle at most one classification per implementation dispatch, from the step text plus the brief, before the merge lock is taken. Each attempt SHALL have a 3 second budget; a missing answer or a timeout counts as offline. While Laya is offline the system SHALL retry with backoff for up to 30 seconds in total before treating the dispatch as offline. Audits SHALL never be classified.",
+              "scenarios": [
+                {
+                  "name": "Laya times out",
+                  "when": [
+                    "Laya gives no answer for 30 seconds of retries"
+                  ],
+                  "then": [
+                    "the dispatch proceeds as if Laya were offline"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Laya answers after its model server starts",
+                  "when": [
+                    "Laya has no answer on the first attempt",
+                    "it answers within 30 seconds"
+                  ],
+                  "then": [
+                    "the dispatch uses that answer"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Audit dispatch",
+                  "when": [
+                    "the lead dispatches a read-only audit"
+                  ],
+                  "then": [
+                    "no routing classification runs and no route row is logged"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only dispatch routing behaviour changes, and the dispatch-routing delta (added via plan_update) covers it. external-lead, tier-ladder and worker-brief requirements are untouched: tier resolution, fold-down and the brief are unchanged."
+    },
+    {
+      "id": "93ce1473",
+      "status": "open",
+      "created_at_ms": 1795950319324,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only the size of the audit brief's diff section changes; what an audit receives (plan, intent brief, diff, never the worker's summary) is unchanged."
+    },
+    {
+      "id": "7f1db4c0",
+      "status": "open",
+      "created_at_ms": 1795950371636,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Linking rules are unchanged (only a completed audit with its report can be linked); the change only finishes an already-ended agent run on demand instead of on the next minute tick."
+    },
+    {
+      "id": "428191c9",
+      "status": "open",
+      "created_at_ms": 1795950398075,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The fold of a real Claude Code worktree (.claude/worktrees/<name>) is unchanged; only the false notices for a lead-checkout start are dropped."
+    },
+    {
+      "id": "d4da0d53",
+      "status": "open",
+      "created_at_ms": 1795950425336,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Test-only change: close_and_wait's behaviour is unchanged; its full-queue branch gets a deterministic test."
     }
   ]
 }

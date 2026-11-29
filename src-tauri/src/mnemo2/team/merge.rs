@@ -436,6 +436,14 @@ impl TeamRuntime {
         let proof = self.proof_ctx().merge_inputs(&worker, &tip).await;
         let records = self.records.lock().await.clone();
         validate_merge(&worker, &tip, &records, &lane, &proof)?;
+        // Every command this tip is checked with (the lead's, plus what the
+        // branch's own checks.toml adds) must have passed on it.
+        let required = self.check_list_at(&worker.worktree, &tip).await;
+        if let Some(command) = super::check_run::first_unpassed(&required, &worker.checks, &tip) {
+            return Err(format!(
+                "check '{command}' has not passed on the merge-time tip; run team_run_checks"
+            ));
+        }
         let previous = worker.clone();
         self.update_worker(worker_id, |worker| worker.status = WorkerStatus::Merging)
             .await;

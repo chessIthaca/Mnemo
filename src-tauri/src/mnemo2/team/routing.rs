@@ -31,10 +31,10 @@ use super::{status_name, unix_ms, TeamRuntime};
 /// How long an offline Laya is retried before a dispatch falls back: the
 /// model server needs a moment after a rebuild restarts it, and a dispatch
 /// in that window would otherwise run on the fallback tier at once.
-const ROUTING_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const ROUTING_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The budget of one classification attempt, routing permit wait included.
-const ROUTING_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(super) const ROUTING_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A dispatch handed to the lead's own Claude Code agent instead of a Mnemo
 /// worker session: the Claude model to run (`opus`, `sonnet`, `haiku`,

@@ -31,7 +31,7 @@ use super::record::{
     WorkerStatus,
 };
 use super::remote::{checks_hash, HostDirectory, Qualification};
-use super::routing::tier_ids;
+use super::routing::{tier_ids, ROUTING_ATTEMPT_TIMEOUT, ROUTING_STARTUP_GRACE};
 use super::dispatch::{
     BoxFuture, DispatchRequest, DispatchSource, PlanRef, dispatch_result, stale_base_line,
 };
@@ -118,7 +118,7 @@ impl TeamRuntime {
                 description: "Delegate one implementation task through TeamManager to a full executor worker, under a step of a plan on the plan board (plan first: plan_create, then dispatch with its plan_id and 1-based step). The worker receives the plan and its step automatically, so your brief is only the task-specific instructions. A step is checked off when one of its tasks merges and none is still open. Workers run in their own worktree and branch with file_edit, file_write, shell, git, and tests, and have no token or cost budget: give them whole, self-contained implementation tasks (code, tests, verification, commit), never read-only, content-only, or 'send me the file text' briefs. Choose a stable unique worker_id of 8-64 ASCII letters/digits and keep it with the brief/model; after a timeout or uncertain host result retry with that same identity, never a guessed replacement. Mark shared contracts, persistence, concurrency, security, or large/cross-cutting work with review_risk='high'; high-risk dispatch requires that plan to declare observable acceptance scenarios (plan_create acceptance_scenarios or plan_update add_acceptance_scenarios). The JSON response returns the authoritative worker ID and status. Never use generic agent spawning, Git, files, or team.json to infer or mutate worker lifecycle.".to_string(),
                 parameters: json!({"type":"object","properties":{"host":{"type":"string","description":"Optional. Where the worker runs: \"local\" for this computer, or the name of a paired host from team_hosts. Omit it to let Mnemo choose: a connected host with a free slot that passed the project's checks, otherwise this computer. Claude Code agent tiers run on a host only when it is linked to an SSH connection (team_hosts link); otherwise on this computer."},"worker_id":{"type":"string","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9]+$"},"plan_id":{"type":"string","description":"The board plan this task belongs to (from plan_create or plan_list). Required."},"step":{"type":"integer","minimum":1,"description":"The 1-based step of that plan this task works on. Required; an unknown, closed, or abandoned plan, a missing step, or a step that is already done is refused."},"brief":{"type":"string","description":"Task-specific instructions only. The worker automatically receives the plan (title, goal, context, decisions, interfaces, acceptance scenarios, step list) and the full text of its step; do not repeat them."},"tier":tier.clone(),"model":model.clone(),"reasoning_effort":reasoning_effort.clone(),"review_risk":{"type":"string","enum":["standard","high"],"description":"Optional; omitted means standard. Pass high for shared contracts, persistence, concurrency, security, or large/cross-cutting work: the worker then cannot merge without a fresh independent audit, and the plan must declare observable acceptance scenarios."},"read_back":{"type":"boolean","description":"Optional. When true, the worker's first turn only reads its spec and the files it names, then messages the lead with numbered questions (ambiguities, contradictions with the code, open decisions) or exactly 'No questions.', and waits for the lead's reply before changing files. Use it for large or subtle specs."}},"required":dispatch_required}),
                 safety: SafetyLevel::AutoRun,
-                timeout_ms: Some(10_000),
+                timeout_ms: Some(team_dispatch_timeout_ms()),
             },
             HostToolSpec {
                 name: "team_audit_dispatch".to_string(),
@@ -1506,6 +1506,19 @@ fn valid_host_name(name: &str) -> bool {
 /// One worker as `team_status` reports it: the compact entry the lead reads
 /// by default, or the whole record on `detail`. Transcripts are dropped from
 /// the text of both forms by [`without_transcripts`].
+/// Time team_dispatch needs besides routing: provisioning the worktree and
+/// starting the worker session.
+const DISPATCH_WORK_MARGIN: Duration = Duration::from_secs(15);
+
+/// team_dispatch's tool timeout: routing may retry an offline Laya for the
+/// whole startup grace plus one last attempt, and the rest of the dispatch
+/// still needs its margin, so a dispatch right after a rebuild never hits
+/// the tool timeout first.
+pub(super) fn team_dispatch_timeout_ms() -> u64 {
+    let total = ROUTING_STARTUP_GRACE + ROUTING_ATTEMPT_TIMEOUT + DISPATCH_WORK_MARGIN;
+    u64::try_from(total.as_millis()).unwrap_or(u64::MAX)
+}
+
 pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
     if detail {
         return serde_json::to_value(worker).unwrap_or(Value::Null);

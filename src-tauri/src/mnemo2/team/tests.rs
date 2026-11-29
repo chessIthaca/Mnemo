@@ -9604,6 +9604,29 @@ async fn an_offline_laya_at_startup_is_waited_for_before_the_fallback() {
     .await;
 }
 
+#[tokio::test]
+async fn team_dispatch_timeout_outlasts_the_laya_startup_grace() {
+    crate::mnemo2::test_budget::within_budget("team_dispatch_timeout_outlasts_the_laya_startup_grace", async move {
+        let fixture = routing_fixture(
+            crate::mnemo2::dispatch_routing::RoutingMode::Auto,
+            None,
+            false,
+        )
+        .await;
+        let spec = fixture
+            .team
+            .lead_host_tools()
+            .into_iter()
+            .find(|spec| spec.name == "team_dispatch")
+            .expect("team_dispatch spec");
+        let routing = super::routing::ROUTING_STARTUP_GRACE + super::routing::ROUTING_ATTEMPT_TIMEOUT;
+        let timeout = std::time::Duration::from_millis(spec.timeout_ms.expect("timeout_ms"));
+        assert!(timeout > routing, "{timeout:?} must exceed routing's {routing:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_high_risk_dispatch_with_laya_offline_runs_on_high() {
     crate::mnemo2::test_budget::within_budget("a_high_risk_dispatch_with_laya_offline_runs_on_high", async move {

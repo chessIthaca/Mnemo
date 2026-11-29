@@ -65,7 +65,8 @@ use super::shell::{
 };
 use crate::config::MachineConfig;
 use crate::host::machine_slots::{wait_note, HeavySlots, SlotGuard};
-use crate::project::git_ops::{content_tree, head_state, restore_head, HeadState};
+use crate::project::git_ops::{content_tree, HeadState};
+use crate::project::git_seam::{cli_git, Git};
 use crate::provider::ToolSchema;
 use crate::tool::agent::read_files::invalid_args_error;
 use crate::tool::agent::tool_contract;
@@ -194,6 +195,10 @@ pub struct RunChecksTool {
     /// [`Self::with_lanes`]. Empty (or of another length) runs every command
     /// in [`MAIN_LANE`].
     lanes: Vec<String>,
+    /// The git the head guard reads and restores HEAD through: [`cli_git`]
+    /// unless [`Self::with_git`] hands it another (Mnemo's own seam, or the
+    /// fake in tests).
+    git: Arc<dyn Git>,
 }
 
 /// The most of a failing command's output a [`RunChecksTool::with_full_output`]
@@ -211,6 +216,18 @@ fn output_tail(text: &str) -> (&str, bool) {
         start += 1;
     }
     (&text[start..], true)
+}
+
+/// The error a guarded run returns when HEAD only moved forward on its branch
+/// (a commit landed on it while the run went on): nothing is restored.
+fn moved_forward_error(branch: &str, before: &str, after: &str) -> String {
+    let short = |commit: &str| commit.get(..8).unwrap_or(commit).to_string();
+    format!(
+        "the branch {branch} moved forward from {} to {} during the run (a commit landed); \
+         the run was discarded and the branch left as it is",
+        short(before),
+        short(after)
+    )
 }
 
 /// The error a guarded run returns when a command moved the checkout's HEAD.
@@ -240,7 +257,14 @@ impl RunChecksTool {
             head_guard: false,
             full_output: false,
             lanes: Vec::new(),
+            git: cli_git(),
         }
+    }
+
+    /// Run the head guard ([`Self::with_head_guard`]) through `git`.
+    pub fn with_git(mut self, git: Arc<dyn Git>) -> Self {
+        self.git = git;
+        self
     }
 
     /// Run the commands in lanes: one lane name per entry of the check
@@ -322,8 +346,34 @@ impl RunChecksTool {
         self
     }
 
+    /// The checkout's branch-or-detached state and commit, read through the
+    /// guard's git. An error means it is not a repository with a commit.
+    async fn head_state(&self, cwd: &Path) -> Result<HeadState, String> {
+        let commit = self.git.head(cwd).await?;
+        let branch = self.git.current_branch(cwd).await?;
+        Ok(HeadState { branch, commit })
+    }
+
+    /// Put `cwd`'s HEAD back to `state`: back on its branch (and that branch
+    /// back on its commit) or detached at its commit. Never forced: a switch or
+    /// reset that would overwrite local changes fails and says so.
+    async fn restore_head(&self, cwd: &Path, state: &HeadState) -> Result<(), String> {
+        match &state.branch {
+            Some(branch) => {
+                self.git.switch_branch(cwd, branch).await?;
+                if self.git.head(cwd).await? != state.commit {
+                    self.git.reset_keep(cwd, &state.commit).await?;
+                }
+            }
+            None => self.git.switch_detach(cwd, Some(&state.commit)).await?,
+        }
+        Ok(())
+    }
+
     /// When the guard is on and `before` is known, the error for a command
-    /// that left HEAD anywhere else — after restoring it.
+    /// that left HEAD anywhere else. A forward move of the same branch (a
+    /// commit landed on it, so `before` is an ancestor of the new commit) is
+    /// left as it is; every other move is restored first (plan be229950).
     async fn head_guard_error(
         &self,
         cwd: &Path,
@@ -331,12 +381,23 @@ impl RunChecksTool {
         command: &str,
     ) -> Option<String> {
         let before = before?;
-        let after = match head_state(cwd).await {
+        let after = match self.head_state(cwd).await {
             Ok(after) if &after == before => return None,
-            Ok(after) => after.to_string(),
+            Ok(after) => {
+                if let (Some(branch), true) = (&before.branch, after.branch == before.branch) {
+                    let forward = self
+                        .git
+                        .is_ancestor(cwd, &before.commit, &after.commit)
+                        .await;
+                    if matches!(forward, Ok(true)) {
+                        return Some(moved_forward_error(branch, &before.commit, &after.commit));
+                    }
+                }
+                after.to_string()
+            }
             Err(error) => format!("an unreadable HEAD ({error})"),
         };
-        let restore = match restore_head(cwd, before).await {
+        let restore = match self.restore_head(cwd, before).await {
             Ok(()) => format!("the checkout was restored to {before}"),
             Err(error) => format!("restoring the checkout to {before} failed: {error}"),
         };
@@ -469,7 +530,7 @@ impl Tool for RunChecksTool {
         // The guard's reference point: recorded before anything runs. A folder
         // whose HEAD cannot be read (not a repository) has nothing to guard.
         let head_before = if self.head_guard {
-            head_state(&cwd).await.ok()
+            self.head_state(&cwd).await.ok()
         } else {
             None
         };
@@ -1120,6 +1181,7 @@ fn last_lines(text: &str, count: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use crate::project::git_ops::head_state;
 
     fn commands(list: &[&str]) -> Vec<String> {
         list.iter().map(|command| command.to_string()).collect()
@@ -1656,6 +1718,39 @@ mod tests {
         // machine made the rest of the run.
         assert!(elapsed < long_for, "the other lane kept running: {elapsed:?}");
         assert_eq!(head_state(dir.path()).await.expect("head after"), before);
+    }
+
+    /// A commit landing on the checked branch during a guarded run (plan
+    /// be229950, on real git): the run fails with the forward-move error and
+    /// the branch keeps the new commit.
+    #[tokio::test]
+    async fn a_forward_move_of_the_branch_is_not_rewound() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        git_repo(dir.path());
+        let before = head_state(dir.path()).await.expect("head before");
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec![
+                "git -c user.name=test -c user.email=test@example.com commit --quiet --allow-empty -m landed"
+                    .to_string(),
+            ])
+            .with_head_guard();
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        let after = head_state(dir.path()).await.expect("head after");
+        assert_eq!(after.branch, before.branch);
+        assert_ne!(after.commit, before.commit, "the commit is kept");
+        assert!(!result.success, "{}", result.output);
+        let branch = before.branch.as_deref().expect("on a branch");
+        assert!(
+            result.output.contains(&format!(
+                "the branch {branch} moved forward from {} to {} during the run",
+                &before.commit[..8],
+                &after.commit[..8]
+            )),
+            "{}",
+            result.output
+        );
     }
 
     /// The probe brackets the whole lane phase: a tree change in one lane

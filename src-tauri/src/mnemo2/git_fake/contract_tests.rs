@@ -25,7 +25,7 @@
 //! | `diff_numstat` | `contract_numstat_and_names` |
 //! | `diff_names` | `contract_numstat_and_names`, `contract_stage_unstage_commit` |
 //! | `merge_base` | `contract_ancestry` |
-//! | `is_ancestor` | `contract_ancestry` |
+//! | `is_ancestor` | `contract_ancestry`, `contract_switch_and_reset_keep` (fast-forward vs. rewrite) |
 //! | `count_commits` | `contract_ancestry`, `contract_merges` |
 //! | `subject` | `contract_commit_head_subject_resolve`, `contract_merges` |
 //! | `refs` | `contract_refs` |
@@ -42,6 +42,8 @@
 //! | `switch_detach` | `contract_branches` |
 //! | `switch_create` | `contract_branches`, `contract_ancestry`, `contract_merges` |
 //! | `checkout_reset_branch` | `contract_branches`, `contract_ancestry`, `contract_merges` |
+//! | `switch_branch` | `contract_switch_and_reset_keep` |
+//! | `reset_keep` | `contract_switch_and_reset_keep` |
 //! | `branch_delete` | `contract_branches` |
 //! | `update_ref` | `contract_refs`, `contract_branches` |
 //! | `delete_ref` | `contract_refs` |
@@ -1155,6 +1157,66 @@ fn reset_and_clean<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
 #[tokio::test]
 async fn contract_reset_and_clean() {
     contract(reset_and_clean).await;
+}
+
+/// The head guard's seam (plan be229950): `is_ancestor` tells a fast-forward
+/// of a branch from a rewrite, `switch_branch` goes back onto an existing
+/// branch at its own commit, and `reset_keep` moves the branch and its files.
+fn switch_and_reset_keep<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let mut o = Observed::default();
+        let c1 = commit_all(git, root, "base", &[("base.txt", "b
+")]).await;
+        o.sha(&c1);
+        let c2 = commit_all(git, root, "forward", &[("forward.txt", "f
+")]).await;
+        o.sha(&c2);
+        let forward = must("is_ancestor", git.is_ancestor(root, &c1, &c2).await);
+        o.fact("is_ancestor c1 c2 (fast-forward)", forward.to_string());
+        let reset = git.reset_keep(root, &c1).await;
+        o.kind("reset --keep c1", reset);
+        o.head(git, root, "head after reset --keep").await;
+        let branch = must("current_branch", git.current_branch(root).await);
+        o.fact("branch after reset --keep", format!("{branch:?}"));
+        o.disk("files after reset --keep", root);
+        let c3 = commit_all(git, root, "rewrite", &[("rewrite.txt", "r
+")]).await;
+        o.sha(&c3);
+        let rewrite = must("is_ancestor", git.is_ancestor(root, &c2, &c3).await);
+        o.fact("is_ancestor c2 c3 (rewrite)", rewrite.to_string());
+        let forward_again = git.reset_keep(root, &c2).await;
+        o.kind("reset --keep c2", forward_again);
+        o.head(git, root, "head after reset --keep c2").await;
+        o.disk("files at c2", root);
+        let created = git.switch_create(root, "other").await;
+        o.kind("switch -c other", created);
+        let back = git.reset_keep(root, &c1).await;
+        o.kind("reset --keep c1 on other", back);
+        let switched = git.switch_branch(root, "main").await;
+        o.kind("switch main", switched);
+        let branch = must("current_branch", git.current_branch(root).await);
+        o.fact("branch after switch", format!("{branch:?}"));
+        o.head(git, root, "head after switch").await;
+        o.disk("files after switch", root);
+        let again = git.switch_branch(root, "main").await;
+        o.kind("switch main again", again);
+        let missing = git.switch_branch(root, "no-such-branch").await;
+        o.kind("switch missing", missing);
+        let detached = git.switch_detach(root, Some(&c1)).await;
+        o.kind("switch --detach c1", detached);
+        let detached_reset = git.reset_keep(root, &c2).await;
+        o.kind("reset --keep c2 detached", detached_reset);
+        o.head(git, root, "detached head after reset --keep").await;
+        let branch = must("current_branch", git.current_branch(root).await);
+        o.fact("branch when detached", format!("{branch:?}"));
+        o.resolve(git, root, "main").await;
+        o.done()
+    })
+}
+
+#[tokio::test]
+async fn contract_switch_and_reset_keep() {
+    contract(switch_and_reset_keep).await;
 }
 
 #[tokio::test]

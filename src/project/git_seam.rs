@@ -207,6 +207,11 @@ pub trait Git: Send + Sync + 'static {
         branch: &str,
         rev: Option<&str>,
     ) -> GitResult<()>;
+    /// `git switch --quiet <branch>` onto an existing branch.
+    async fn switch_branch(&self, root: &Path, branch: &str) -> GitResult<()>;
+    /// `git reset --quiet --keep <rev>`: HEAD moves to `rev`, refusing to
+    /// overwrite local changes in the files it has to touch.
+    async fn reset_keep(&self, root: &Path, rev: &str) -> GitResult<()>;
     /// `git branch -d <branch>` (`force`: `-D`)
     async fn branch_delete(&self, root: &Path, branch: &str, force: bool) -> GitResult<()>;
     /// `git update-ref <name> <sha> [<old>]`
@@ -601,6 +606,14 @@ impl Git for CliGit {
         let mut args = vec!["checkout", "-B", branch];
         args.extend(rev);
         run_ok(root, &args).await
+    }
+
+    async fn switch_branch(&self, root: &Path, branch: &str) -> GitResult<()> {
+        run_ok(root, &["switch", "--quiet", branch]).await
+    }
+
+    async fn reset_keep(&self, root: &Path, rev: &str) -> GitResult<()> {
+        run_ok(root, &["reset", "--quiet", "--keep", rev]).await
     }
 
     async fn branch_delete(&self, root: &Path, branch: &str, force: bool) -> GitResult<()> {

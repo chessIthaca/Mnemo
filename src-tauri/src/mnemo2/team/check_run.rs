@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mnemo::app::worktrees::current_branch;
+use mnemo::project::git_seam::Git;
 use mnemo::machine_slots::{human_duration, HeavySlots, SlotGuard, REPORT_WAIT_AFTER};
 use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
@@ -1479,6 +1480,7 @@ fn environmental_reason(result: &ToolResult, report: &RunReport) -> Option<Strin
 /// one after another. Only local runs have lanes: a remote worker's run on its
 /// node stays sequential.
 fn check_tool(
+    git: Arc<dyn Git>,
     checkout: &Path,
     commands: &[String],
     lanes: &[String],
@@ -1493,6 +1495,7 @@ fn check_tool(
         .with_check_commands(commands.to_vec())
         .with_lanes(lanes.to_vec())
         .with_head_guard()
+        .with_git(git)
         .with_full_output();
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
@@ -1527,20 +1530,22 @@ pub(super) async fn run_all(
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    run_all_observed(checkout, commands, &[], config_dir, None).await
+    run_all_observed(mnemo::project::git_seam::cli_git(), checkout, commands, &[], config_dir, None)
+        .await
 }
 
 /// [`run_all`] in `lanes` (one per command, [`command_lanes`]), reporting each
 /// command's start, output and end to the Checks view through `run`'s
 /// observer.
 pub(super) async fn run_all_observed(
+    git: Arc<dyn Git>,
     checkout: &Path,
     commands: &[String],
     lanes: &[String],
     config_dir: &Path,
     run: Option<&ActivityRun>,
 ) -> Result<RunReport, String> {
-    let mut tool = check_tool(checkout, commands, lanes, config_dir)?;
+    let mut tool = check_tool(git, checkout, commands, lanes, config_dir)?;
     if let Some(run) = run {
         tool = tool.with_progress(run.progress());
     }
@@ -1585,6 +1590,7 @@ fn exact_filter(names: &[String]) -> String {
 /// or the rerun changed the checkout's files, the outcome is left exactly as the
 /// failing run recorded it.
 async fn rerun_flakes(
+    git: Arc<dyn Git>,
     checkout: &Path,
     workspace_root: &Path,
     worker_id: &str,
@@ -1615,7 +1621,7 @@ async fn rerun_flakes(
         .map(|full| budget_overrun_names(full, &names))
         .unwrap_or_default();
     let (rerun_commands, rerun_lanes) = rerun_plan(workspace_root, &command, &names);
-    let Ok(tool) = check_tool(checkout, &rerun_commands, &rerun_lanes, config_dir) else {
+    let Ok(tool) = check_tool(git, checkout, &rerun_commands, &rerun_lanes, config_dir) else {
         return;
     };
     let args = json!({"purpose": "Mnemo rerunning the failing tests once"});
@@ -2037,7 +2043,7 @@ impl CheckCtx {
                 &to_run,
             ));
             let lanes = command_lanes(&self.workspace_root, &to_run);
-            run_all_observed(worktree, &to_run, &lanes, &self.config_dir, Some(run))
+            run_all_observed(self.git.clone(), worktree, &to_run, &lanes, &self.config_dir, Some(run))
                 .await
                 .map(|report| with_skipped(commands, &reasons, report, notes))
         };
@@ -2045,6 +2051,7 @@ impl CheckCtx {
         // machine turn, and only for a command that actually ran.
         if let Ok(report) = outcomes.as_mut() {
             rerun_flakes(
+                self.git.clone(),
                 worktree,
                 &self.workspace_root,
                 worker_id,
@@ -2309,6 +2316,7 @@ impl CheckCtx {
             }
             Ok(snapshot) => match run.finished(
                 run_all_observed(
+                    self.git.clone(),
                     &snapshot,
                     &commands,
                     &command_lanes(&self.workspace_root, &commands),
@@ -2850,6 +2858,112 @@ mod tests {
         );
     }
 
+    /// A fake checkout on the worker-like branch `wt/agent-guard` one commit
+    /// past `main`'s base, under `target/`, and a config folder. The folders
+    /// live as long as the returned guards.
+    fn fake_guard_checkout() -> (
+        Vec<tempfile::TempDir>,
+        Arc<crate::mnemo2::git_fake::FakeGit>,
+        PathBuf,
+        PathBuf,
+    ) {
+        let parent = flake_target_dir();
+        let make = || tempfile::tempdir_in(&parent).expect("fixture folder");
+        let (checkout_dir, config_dir) = (make(), make());
+        let checkout = plain_path(&checkout_dir);
+        let config = plain_path(&config_dir);
+        let fake = crate::mnemo2::git_fake::FakeGit::new();
+        fake.seed(&checkout, "main", "base", &[("a.txt", "one
+")]);
+        fake.create_branch(&checkout, "wt/agent-guard");
+        fake.commit_files(&checkout, "worker change", &[("change.txt", "change
+")]);
+        (vec![checkout_dir, config_dir], fake, checkout, config)
+    }
+
+    /// One Mnemo check run of `commands` in `checkout` through `git`.
+    async fn run_all_on(
+        git: Arc<crate::mnemo2::git_fake::FakeGit>,
+        checkout: &Path,
+        config: &Path,
+    ) -> Result<RunReport, String> {
+        let commands = vec!["git --version".to_string()];
+        run_all_observed(git, checkout, &commands, &[], config, None).await
+    }
+
+    /// Plan be229950: an agent committing on the worker's branch while Mnemo
+    /// checks it moves HEAD forward on the same branch. The run is discarded
+    /// with the forward-move error, records nothing, and the branch keeps the
+    /// new commit: nothing is switched or reset.
+    #[tokio::test]
+    async fn a_commit_landing_during_a_check_run_is_not_rewound() {
+        crate::mnemo2::test_budget::within_budget("a_commit_landing_during_a_check_run_is_not_rewound", async move {
+            let (_folders, fake, checkout, config) = fake_guard_checkout();
+            let start = fake.tip(&checkout);
+            // The guard reads HEAD once before the run and again after the
+            // command: the commit lands in between, while the command runs.
+            fake.commit_files_before("head", 2, &checkout, "agent commit", &[("agent.txt", "agent
+")]);
+
+            let result = run_all_on(fake.clone(), &checkout, &config).await;
+
+            let Err(error) = result else {
+                panic!("a run whose branch moved forward must fail, but it returned a report");
+            };
+            let landed = fake.tip(&checkout);
+            assert_ne!(landed, start, "the agent's commit landed");
+            assert!(
+                error.contains(&format!(
+                    "the branch wt/agent-guard moved forward from {} to {} during the run (a commit \
+                     landed); the run was discarded and the branch left as it is",
+                    &start[..8],
+                    &landed[..8]
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                fake.current_branch(&checkout).await.expect("branch").as_deref(),
+                Some("wt/agent-guard")
+            );
+            assert!(fake.calls_to("reset_keep").is_empty(), "nothing was reset");
+            assert!(fake.calls_to("switch_branch").is_empty(), "nothing was switched");
+            assert!(fake.calls_to("switch_detach").is_empty(), "nothing was detached");
+        })
+        .await;
+    }
+
+    /// A command that switches the checkout to another branch is still put
+    /// back, as before plan be229950, and the run fails with the HEAD error.
+    #[tokio::test]
+    async fn a_branch_switch_during_a_check_run_is_still_restored() {
+        crate::mnemo2::test_budget::within_budget("a_branch_switch_during_a_check_run_is_still_restored", async move {
+            let (_folders, fake, checkout, config) = fake_guard_checkout();
+            let start = fake.tip(&checkout);
+            fake.checkout_branch_before("head", 2, &checkout, "main");
+
+            let result = run_all_on(fake.clone(), &checkout, &config).await;
+
+            let Err(error) = result else {
+                panic!("a run whose command switched the branch must fail, but it returned a report");
+            };
+            assert!(
+                error.contains("a check command changed the checkout's HEAD from branch wt/agent-guard at "),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("the checkout was restored to branch wt/agent-guard at {}", &start[..8])),
+                "{error}"
+            );
+            assert_eq!(
+                fake.current_branch(&checkout).await.expect("branch").as_deref(),
+                Some("wt/agent-guard")
+            );
+            assert_eq!(fake.tip(&checkout), start);
+            assert_eq!(fake.calls_to("switch_branch").len(), 1, "the guard switched back");
+        })
+        .await;
+    }
+
     /// An outcome per data entry, a cut-off block never reads as a clean run,
     /// a command with no entry is named, and neither (nor an empty list) is
     /// ever all-passed, so the notice never says to merge.
@@ -3223,7 +3337,15 @@ mod tests {
 
         /// The flake rerun on a report, as worker `w1`.
         async fn rerun(&self, report: &mut RunReport) {
-            rerun_flakes(&self.checkout, &self.root, "w1", &self.config, report).await;
+            rerun_flakes(
+                mnemo::project::git_seam::cli_git(),
+                &self.checkout,
+                &self.root,
+                "w1",
+                &self.config,
+                report,
+            )
+            .await;
         }
 
         /// The titles of the project's backlog ideas.

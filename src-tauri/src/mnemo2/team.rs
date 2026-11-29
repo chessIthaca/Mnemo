@@ -123,6 +123,13 @@ const EVENT_BUFFER: usize = 1024;
 /// The default number of concurrently live worker sessions.
 pub const DEFAULT_SLOTS: usize = 3;
 
+/// The default number of finished worker sessions a project keeps (plan
+/// a5029cc9): older merged workers and used audits are deleted automatically.
+pub const DEFAULT_FINISHED_KEPT: usize = 5;
+
+/// Upper bound for the finished worker sessions a project keeps.
+pub const MAX_FINISHED_KEPT: usize = 100;
+
 /// How often the host monitor re-reads the node links when no change woke it.
 const HOST_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -277,6 +284,8 @@ pub struct TeamSnapshot {
     pub workers: Vec<WorkerRecord>,
     /// The configured live-session cap.
     pub slots: usize,
+    /// How many finished worker sessions the project keeps (plan a5029cc9).
+    pub finished_kept: usize,
     /// The number of currently live worker sessions.
     pub active: usize,
     /// Durable per-project usage and estimated cost across the lead and
@@ -316,6 +325,7 @@ impl Serialize for TeamSnapshot {
         struct Wire<'a> {
             workers: Vec<SnapshotWorker<'a>>,
             slots: usize,
+            finished_kept: usize,
             active: usize,
             usage: &'a ProjectUsageView,
             transcript_revs: &'a HashMap<String, u64>,
@@ -335,6 +345,7 @@ impl Serialize for TeamSnapshot {
                 })
                 .collect(),
             slots: self.slots,
+            finished_kept: self.finished_kept,
             active: self.active,
             usage: &self.usage,
             transcript_revs: &self.transcript_revs,
@@ -738,6 +749,14 @@ impl TeamRuntime {
             .unwrap_or(DEFAULT_SLOTS)
             .clamp(1, MAX_WORKER_SLOTS);
         persistence.slots.store(slots, Ordering::SeqCst);
+        let finished_kept = persisted
+            .as_ref()
+            .and_then(|team| team.finished_kept)
+            .unwrap_or(DEFAULT_FINISHED_KEPT)
+            .min(MAX_FINISHED_KEPT);
+        persistence
+            .finished_kept
+            .store(finished_kept, Ordering::SeqCst);
         let usage = persisted
             .as_ref()
             .map(|team| team.usage.clone())
@@ -874,6 +893,9 @@ impl TeamRuntime {
         runtime.ensure_agent_watch().await;
         // The check runs a restart cut off are queued again, in their order.
         runtime.restore_check_queue().await;
+        // The finished sessions beyond the kept count go (plan a5029cc9),
+        // including those recovery just found merged.
+        runtime.prune_finished_sessions().await;
         Ok(runtime)
     }
 
@@ -1976,6 +1998,33 @@ impl TeamRuntime {
         Ok(self.snapshot().await)
     }
 
+    /// Persist how many finished worker sessions the project keeps (plan
+    /// a5029cc9) and delete the finished sessions beyond it at once.
+    pub async fn set_finished_kept(&self, finished_kept: usize) -> Result<TeamSnapshot, String> {
+        if finished_kept > MAX_FINISHED_KEPT {
+            return Err(format!(
+                "finished sessions kept must be between 0 and {MAX_FINISHED_KEPT}"
+            ));
+        }
+        {
+            let _operation = self.merge_lock.lock().await;
+            let previous = self
+                .persistence
+                .finished_kept
+                .swap(finished_kept, Ordering::SeqCst);
+            if let Err(error) = self.persist().await {
+                self.persistence
+                    .finished_kept
+                    .store(previous, Ordering::SeqCst);
+                let _ = self.persist().await;
+                return Err(error);
+            }
+        }
+        // The merge lock is released: the deletion takes it itself.
+        self.prune_finished_sessions().await;
+        Ok(self.snapshot().await)
+    }
+
     /// Clean inactive clean checkouts and refresh this runtime's worker records.
     pub async fn cleanup(&self) -> Result<CleanupReport, String> {
         let _operation = self.merge_lock.lock().await;
@@ -2135,6 +2184,7 @@ impl TeamRuntime {
         TeamSnapshot {
             workers,
             slots: self.persistence.slots.load(Ordering::SeqCst),
+            finished_kept: self.persistence.finished_kept.load(Ordering::SeqCst),
             active,
             usage: usage.view(&pricing),
             transcript_revs,

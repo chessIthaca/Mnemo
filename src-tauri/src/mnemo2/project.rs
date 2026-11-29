@@ -14,7 +14,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::mnemo2::phase3::git_value;
-use crate::mnemo2::team::{DEFAULT_SLOTS, MAX_WORKER_SLOTS};
+use crate::mnemo2::team::{
+    DEFAULT_FINISHED_KEPT, DEFAULT_SLOTS, MAX_FINISHED_KEPT, MAX_WORKER_SLOTS,
+};
 
 /// One real project and its actual saved/Git state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +40,9 @@ pub struct ProjectRecord {
     /// The durable live-worker cap for this project.
     #[serde(default = "default_slots")]
     pub worker_slots: usize,
+    /// How many finished worker sessions the project keeps (plan a5029cc9).
+    #[serde(default = "default_finished_kept")]
+    pub finished_kept: usize,
     /// Saved lead model spec, when a session exists.
     #[serde(default)]
     pub lead_model: Option<String>,
@@ -51,6 +56,10 @@ pub struct ProjectRecord {
 
 fn default_slots() -> usize {
     DEFAULT_SLOTS
+}
+
+fn default_finished_kept() -> usize {
+    DEFAULT_FINISHED_KEPT
 }
 
 fn default_available() -> bool {
@@ -67,6 +76,7 @@ impl ProjectRecord {
             unfinished_workers: 0,
             review_workers: 0,
             worker_slots: DEFAULT_SLOTS,
+            finished_kept: DEFAULT_FINISHED_KEPT,
             lead_model: None,
             available: true,
             state_error: None,
@@ -656,6 +666,14 @@ async fn inspect(mut record: ProjectRecord, owner: &str) -> Result<ProjectRecord
                     record.state_error = Some("saved worker slots are invalid".to_string());
                 }
             }
+            if let Some(kept) = team.get("finished_kept").and_then(|value| value.as_u64()) {
+                if kept <= MAX_FINISHED_KEPT as u64 {
+                    record.finished_kept = kept as usize;
+                } else {
+                    record.state_error =
+                        Some("saved finished sessions kept is invalid".to_string());
+                }
+            }
             if let Some(workers) = team.get("workers").and_then(|value| value.as_array()) {
                 record.review_workers = workers.iter().filter(|worker| {
                     worker.get("merge").is_none_or(|merge| merge.is_null())
@@ -1192,5 +1210,33 @@ mod tests {
         assert_eq!(records[0].worker_slots, 5);
         assert_eq!(records[0].lead_model.as_deref(), Some("local/model"));
         assert_eq!(created.path, records[0].path);
+    }
+
+    #[tokio::test]
+    async fn project_record_reads_finished_kept() {
+        let config = tempdir().expect("config");
+        let parent = tempdir().expect("parent");
+        create(Some(config.path().to_path_buf()), parent.path(), "kept".to_string())
+            .await
+            .expect("create");
+        let state = open_state_dir(parent.path().join("kept").as_path(), OWNER, true)
+            .expect("state")
+            .expect("created");
+        let records = list_with_state(Some(config.path().to_path_buf()), OWNER)
+            .await
+            .expect("metadata");
+        assert_eq!(records[0].finished_kept, DEFAULT_FINISHED_KEPT, "default when absent");
+        write_json(&state.join("team.json"), &serde_json::json!({
+            "slots": 3,
+            "finished_kept": 2,
+            "workers": []
+        })).expect("team metadata");
+        let records = list_with_state(Some(config.path().to_path_buf()), OWNER)
+            .await
+            .expect("metadata");
+        assert_eq!(records[0].finished_kept, 2);
+        assert_eq!(records[0].state_error, None);
+        let wire = serde_json::to_value(&records[0]).expect("record JSON");
+        assert_eq!(wire["finished_kept"], 2);
     }
 }

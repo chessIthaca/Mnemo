@@ -1407,6 +1407,19 @@ pub async fn team_set_slots(
     current_team(&state).await?.set_slots(slots).await
 }
 
+/// Persist how many finished worker sessions the project keeps (plan
+/// a5029cc9); the finished sessions beyond it are deleted at once.
+#[tauri::command]
+pub async fn team_set_finished_kept(
+    state: State<'_, Mnemo2State>,
+    finished_kept: usize,
+) -> Result<TeamSnapshot, String> {
+    current_team(&state)
+        .await?
+        .set_finished_kept(finished_kept)
+        .await
+}
+
 /// Read the current project's durable workbench preferences.
 #[tauri::command]
 pub async fn workbench_preferences(

@@ -618,6 +618,7 @@ fn legacy_ledger_without_usage_decodes_with_an_empty_accumulator() {
             .save(&PersistedTeam {
                 workers: Vec::new(),
                 slots: Some(4),
+                finished_kept: None,
                 usage: usage.clone(),
             })
             .expect("usage-bearing save");
@@ -638,6 +639,7 @@ fn ledger_saves_are_compact_json() {
             .save(&PersistedTeam {
                 workers: vec![worker(root.path(), "00000004000000000004")],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("compact save");
@@ -676,6 +678,7 @@ fn a_crash_leftover_temp_is_swept_on_load() {
             .save(&PersistedTeam {
                 workers: vec![worker(root.path(), "00000005000000000005")],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("compact save");
@@ -702,6 +705,7 @@ fn a_young_ledger_temp_survives_a_load() {
             .save(&PersistedTeam {
                 workers: vec![worker(root.path(), "00000006000000000006")],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("compact save");
@@ -725,6 +729,7 @@ fn a_reader_never_sees_the_ledger_missing() {
         let team = PersistedTeam {
             workers: vec![worker(root.path(), "00000007000000000007")],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -905,6 +910,7 @@ fn transcripts_are_saved_beside_the_ledger() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -940,6 +946,7 @@ fn an_unchanged_transcript_is_not_rewritten() {
         let team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -977,6 +984,7 @@ fn a_deleted_transcript_file_is_written_again() {
         let team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1010,6 +1018,7 @@ fn a_legacy_embedded_transcript_migrates_to_its_file() {
         let legacy = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         std::fs::write(
@@ -1050,6 +1059,7 @@ fn a_transcript_file_wins_over_the_embedded_one() {
             serde_json::to_vec(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("ledger JSON"),
@@ -1091,6 +1101,7 @@ fn a_removed_worker_loses_its_transcript_file() {
             .save(&PersistedTeam {
                 workers: vec![keep.clone(), drop],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1102,6 +1113,7 @@ fn a_removed_worker_loses_its_transcript_file() {
             .save(&PersistedTeam {
                 workers: vec![keep],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("second save");
@@ -1127,6 +1139,7 @@ fn a_failed_transcript_removal_is_retried() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1139,6 +1152,7 @@ fn a_failed_transcript_removal_is_retried() {
             .save(&PersistedTeam {
                 workers: Vec::new(),
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("a failed removal does not fail the save");
@@ -1149,6 +1163,7 @@ fn a_failed_transcript_removal_is_retried() {
             .save(&PersistedTeam {
                 workers: Vec::new(),
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("the retried removal succeeds");
@@ -1170,6 +1185,7 @@ fn a_transcript_this_instance_never_knew_survives_a_save() {
         let team = PersistedTeam {
             workers: vec![mine],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1208,6 +1224,7 @@ fn a_corrupt_transcript_file_keeps_the_embedded_one() {
             serde_json::to_vec(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("ledger JSON"),
@@ -1255,6 +1272,7 @@ fn a_worker_whose_transcript_is_damaged_is_quarantined_not_deleted() {
             .save(&PersistedTeam {
                 workers: vec![damaged, healthy],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1322,6 +1340,7 @@ fn a_corrupt_transcript_is_kept_aside() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1374,6 +1393,7 @@ fn a_lost_conversation_keeps_the_earlier_error_too() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1413,6 +1433,7 @@ fn a_transcript_that_became_empty_rewrites_its_file() {
         let mut team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1455,6 +1476,7 @@ fn a_missing_conversation_is_flagged_not_recreated() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1512,6 +1534,7 @@ fn a_new_worker_is_not_flagged_and_gets_no_file() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -1551,6 +1574,7 @@ fn a_worker_interrupted_in_its_first_turn_is_not_flagged() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -1584,6 +1608,7 @@ fn a_damaged_transcript_that_cannot_be_moved_refuses_to_load() {
         let ledger = PersistedTeam {
             workers: vec![worker(root.path(), "stuck00001")],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         std::fs::write(
@@ -1629,6 +1654,7 @@ fn a_transcript_read_failure_refuses_to_load() {
             .save(&PersistedTeam {
                 workers: vec![record],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("first save");
@@ -1661,6 +1687,7 @@ fn a_non_alphanumeric_worker_id_stays_embedded() {
             .save(&PersistedTeam {
                 workers: vec![odd, plain],
                 slots: Some(4),
+                finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the ledger");
@@ -1693,6 +1720,7 @@ fn a_failed_transcript_write_leaves_the_ledger_untouched() {
         let mut team = PersistedTeam {
             workers: vec![record],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         };
         persistence.save(&team).expect("first save");
@@ -1816,6 +1844,7 @@ async fn cleanup_keeps_branches_and_dirty_work_but_removes_clean_checkouts() {
         .save(&PersistedTeam {
             workers: vec![clean.clone(), dirty.clone()],
             slots: Some(4),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("ledger");
@@ -2065,9 +2094,21 @@ models = [\"scripted-a\", \"scripted-b\"]
         .save(&PersistedTeam {
             workers,
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
+    open_saved_test_team(git, root, state, config).await
+}
+
+/// Open a test team on the ledger already saved in `state`, without
+/// rewriting it: a reopen after a shutdown reads what the first run saved.
+async fn open_saved_test_team(
+    git: &TestGit,
+    root: &std::path::Path,
+    state: &std::path::Path,
+    config: &std::path::Path,
+) -> TeamRuntime {
     let engine = mnemo::headless::Engine::start(mnemo::headless::EngineOptions {
         workspace: mnemo::workspace::Workspace::new(root),
         config_dir: Some(config.to_path_buf()),
@@ -4060,6 +4101,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
         .save(&PersistedTeam {
             workers: vec![agent, forged],
             slots: None,
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("ledger");
@@ -6665,6 +6707,7 @@ async fn report_streak_team_on(
         .save(&PersistedTeam {
             workers: Vec::new(),
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
@@ -7196,6 +7239,7 @@ async fn nudge_fixture_on(
         .save(&PersistedTeam {
             workers: Vec::new(),
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
@@ -14577,6 +14621,7 @@ async fn workspace_cleanup_after_a_lost_detach_save_persists_and_reuses_the_pool
         .save(&PersistedTeam {
             workers: vec![stale.clone()],
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save stale cleanup record");
@@ -15763,6 +15808,7 @@ async fn scripted_proof_fixture(
         .save(&PersistedTeam {
             workers: Vec::new(),
             slots: Some(2),
+            finished_kept: None,
             usage: ProjectUsage::default(),
         })
         .expect("save the team ledger");
@@ -29288,4 +29334,202 @@ fn dirty_paths_text_escapes_control_characters_and_caps_length() {
         assert!(text.contains(&format!("{}…", "x".repeat(200))), "{text}");
         assert!(!text.contains(&"x".repeat(201)), "{text}");
     });
+}
+
+/// A merged implementation worker with no checkout or branch left, last
+/// active at `activity_ms` (plan a5029cc9).
+fn finished_merged_worker(root: &Path, id: &str, activity_ms: u128) -> WorkerRecord {
+    let mut record = worker(root, id);
+    record.status = WorkerStatus::Merged;
+    record.created_at_ms = 1;
+    record.last_activity_ms = activity_ms;
+    record
+}
+
+async fn ledger_ids(team: &TeamRuntime) -> Vec<String> {
+    let mut ids: Vec<String> = team
+        .records
+        .lock()
+        .await
+        .iter()
+        .map(|record| record.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn only_the_newest_finished_sessions_are_kept() {
+    crate::mnemo2::test_budget::within_budget("only_the_newest_finished_sessions_are_kept", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        // Seven merged workers, the oldest first; pushed out of order so the
+        // ledger order cannot decide.
+        let ids: Vec<String> = (1..=7).map(|index| format!("merged{index:04}aaaa")).collect();
+        for index in [3usize, 0, 6, 1, 5, 2, 4] {
+            team.records.lock().await.push(finished_merged_worker(
+                root.path(),
+                &ids[index],
+                1_000 * (index as u128 + 1),
+            ));
+        }
+
+        let snapshot = team.set_finished_kept(5).await.expect("keep five");
+
+        assert_eq!(snapshot.finished_kept, 5);
+        let mut newest: Vec<String> = ids[2..].to_vec();
+        newest.sort();
+        assert_eq!(ledger_ids(&team).await, newest, "the two oldest are deleted");
+        assert_eq!(snapshot.workers.len(), 5);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unfinished_workers_are_never_pruned() {
+    crate::mnemo2::test_budget::within_budget("unfinished_workers_are_never_pruned", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        let statuses = [
+            WorkerStatus::Stopped,
+            WorkerStatus::Failed,
+            WorkerStatus::Cancelled,
+            WorkerStatus::Completed,
+            WorkerStatus::InReview,
+        ];
+        let mut kept = Vec::new();
+        for (index, status) in statuses.into_iter().enumerate() {
+            let mut record = worker(root.path(), &format!("unfinished{index:04}"));
+            record.status = status;
+            record.last_activity_ms = 1;
+            kept.push(record.id.clone());
+            team.records.lock().await.push(record);
+        }
+        // One merged worker proves the pruning ran.
+        team.records
+            .lock()
+            .await
+            .push(finished_merged_worker(root.path(), "mergedgone0001", 99));
+
+        team.set_finished_kept(0).await.expect("keep none");
+
+        kept.sort();
+        assert_eq!(ledger_ids(&team).await, kept);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_audit_is_pruned_only_after_its_worker_merged() {
+    crate::mnemo2::test_budget::within_budget("an_audit_is_pruned_only_after_its_worker_merged", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+        let mut target = worker(root.path(), "audittarget01");
+        target.status = WorkerStatus::InReview;
+        target.last_activity_ms = 10;
+        let audit = reported_audit(&target.id, "tip");
+        assert!(audit_finished(&audit));
+        // A finished audit whose worker is gone is a finished session too.
+        let mut orphan = reported_audit("vanished0001", "tip");
+        orphan.id = "orphanaudit01".into();
+        orphan.branch = agent_branch(&orphan.id);
+        team.records
+            .lock()
+            .await
+            .extend([target.clone(), audit.clone(), orphan.clone()]);
+
+        team.set_finished_kept(0).await.expect("keep none");
+        let mut waiting = vec![target.id.clone(), audit.id.clone()];
+        waiting.sort();
+        assert_eq!(
+            ledger_ids(&team).await,
+            waiting,
+            "the audit of an unmerged worker stays; the orphaned one goes"
+        );
+
+        team.update_worker(&target.id, |worker| worker.status = WorkerStatus::Merged)
+            .await;
+        team.set_finished_kept(0).await.expect("keep none again");
+        assert!(ledger_ids(&team).await.is_empty(), "the merged worker and its audit go");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_merge_prunes_beyond_the_setting() {
+    crate::mnemo2::test_budget::within_budget("a_merge_prunes_beyond_the_setting", async move {
+        let (root, _state, team, target, _git) = mergeable_with_audits(|_, _| Vec::new()).await;
+        team.update_worker(&target.id, |worker| worker.last_activity_ms = 1_000)
+            .await;
+        for index in 1..=5u128 {
+            team.records.lock().await.push(finished_merged_worker(
+                root.path(),
+                &format!("earlier{index:04}aaa"),
+                index,
+            ));
+        }
+        // A worker with unmerged work is never touched.
+        let mut open_work = worker(root.path(), "openwork0001");
+        open_work.status = WorkerStatus::Stopped;
+        team.records.lock().await.push(open_work.clone());
+
+        let merged = team.merge(&target.id).await.expect("merge the sixth worker");
+
+        assert_eq!(merged.status, WorkerStatus::Merged);
+        let ids = ledger_ids(&team).await;
+        assert!(!ids.contains(&"earlier0001aaa".to_string()), "the oldest goes: {ids:?}");
+        assert!(ids.contains(&target.id), "{ids:?}");
+        assert!(ids.contains(&open_work.id), "{ids:?}");
+        assert_eq!(ids.len(), 6, "five finished sessions and the open one: {ids:?}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finished_kept_persists_and_validates() {
+    crate::mnemo2::test_budget::within_budget("finished_kept_persists_and_validates", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        let config = tempfile::tempdir().expect("config");
+        init_git(&git, root.path());
+        let team =
+            open_test_team_with_config(&git, root.path(), state.path(), Vec::new(), config.path())
+                .await;
+        assert_eq!(team.snapshot().await.finished_kept, 5, "the default when absent");
+        for kept in [0, 100, 7] {
+            let snapshot = team.set_finished_kept(kept).await.expect("a valid count");
+            assert_eq!(snapshot.finished_kept, kept);
+        }
+        let refused = team.set_finished_kept(101).await.expect_err("101 is refused");
+        assert!(refused.contains("between 0 and 100"), "{refused}");
+        let snapshot = team.snapshot().await;
+        assert_eq!(snapshot.finished_kept, 7);
+        let wire = serde_json::to_value(&snapshot).expect("snapshot JSON");
+        assert_eq!(wire["finished_kept"], 7);
+        team.shutdown().await;
+        let saved = TeamPersistence::new(state.path())
+            .load()
+            .expect("load")
+            .expect("a ledger");
+        assert_eq!(saved.finished_kept, Some(7));
+
+        let reopened = open_saved_test_team(&git, root.path(), state.path(), config.path()).await;
+        assert_eq!(reopened.snapshot().await.finished_kept, 7, "survives a restart");
+        reopened.shutdown().await;
+    })
+    .await;
 }

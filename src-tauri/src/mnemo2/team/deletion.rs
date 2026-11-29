@@ -9,6 +9,7 @@
 use mnemo::project::git_seam::{Git, Untracked};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use mnemo::app::worktrees::{
@@ -25,7 +26,7 @@ use crate::mnemo2::workbench::{keep_worker_screenshots, screenshot_archive_dir};
 use super::merge::{landing_worker_name, owns_its_branch};
 use super::nudge::nudge_ignored_row;
 use super::persistence::TeamPersistence;
-use super::record::{WorkerRecord, WorkerStatus};
+use super::record::{audit_finished, WorkerRecord, WorkerStatus};
 use super::routing::{logs_label, logs_routing, outcome_row};
 use super::{TeamRuntime, TeamSnapshot};
 
@@ -846,6 +847,56 @@ pub async fn cleanup_workspace(
     Ok(report)
 }
 
+/// Whether a worker is a finished session the automatic pruning may delete
+/// (plan a5029cc9): a merged implementation worker (unless an audit of it
+/// is still running), or a finished audit whose implementation worker is
+/// merged or no longer in the ledger.
+fn is_finished_session(records: &[WorkerRecord], worker: &WorkerRecord) -> bool {
+    if worker.kind != "audit" {
+        // An audit still running against it keeps the worker: deleting it
+        // would close that audit before it reports.
+        return worker.status == WorkerStatus::Merged
+            && !records.iter().any(|audit| {
+                audit.kind == "audit"
+                    && audit.audit_target.as_deref() == Some(worker.id.as_str())
+                    && !audit_finished(audit)
+                    && !matches!(
+                        audit.status,
+                        WorkerStatus::Stopped | WorkerStatus::Cancelled | WorkerStatus::Failed
+                    )
+            });
+    }
+    audit_finished(worker)
+        && worker.audit_target.as_deref().is_none_or(|target| {
+            records
+                .iter()
+                .find(|record| record.id == target)
+                .is_none_or(|record| record.status == WorkerStatus::Merged)
+        })
+}
+
+/// The ids of the finished sessions beyond the newest `kept`, by last
+/// activity (creation time when no activity was recorded), newest first.
+pub(super) fn finished_beyond(records: &[WorkerRecord], kept: usize) -> Vec<String> {
+    let mut finished: Vec<&WorkerRecord> = records
+        .iter()
+        .filter(|worker| is_finished_session(records, worker))
+        .collect();
+    let newest = |worker: &WorkerRecord| {
+        if worker.last_activity_ms > 0 {
+            worker.last_activity_ms
+        } else {
+            worker.created_at_ms
+        }
+    };
+    finished.sort_by_key(|worker| std::cmp::Reverse(newest(worker)));
+    finished
+        .into_iter()
+        .skip(kept)
+        .map(|worker| worker.id.clone())
+        .collect()
+}
+
 impl TeamRuntime {
     /// Describe what deleting these workers would remove, changing nothing.
     ///
@@ -994,6 +1045,45 @@ impl TeamRuntime {
             results: outcomes,
             snapshot: self.snapshot().await,
         })
+    }
+
+    /// Delete the finished worker sessions beyond the newest
+    /// `finished_kept` (plan a5029cc9). Finished means a merged
+    /// implementation worker, or a finished audit whose implementation worker
+    /// is merged or gone; every other worker is left alone. "Newest" is by
+    /// last activity, falling back to creation time.
+    ///
+    /// The deletion never discards work (`discard_work` is false), so a
+    /// worker it refuses simply stays. Takes the merge lock through
+    /// [`TeamRuntime::delete_workers`]: NEVER call it while holding the merge
+    /// lock. Never fails its caller: a problem goes to stderr.
+    pub(super) async fn prune_finished_sessions(&self) {
+        let kept = self.persistence.finished_kept.load(Ordering::SeqCst);
+        let doomed = {
+            let records = self.records.lock().await;
+            finished_beyond(&records, kept)
+        };
+        if doomed.is_empty() {
+            return;
+        }
+        match self.delete_workers(&doomed, false).await {
+            Ok(outcome) => {
+                for result in outcome.results {
+                    match result.error {
+                        None => eprintln!(
+                            "team: deleted the finished session {} beyond the {kept} kept",
+                            result.name
+                        ),
+                        Some(error) => eprintln!(
+                            "team: kept the finished session {}: {error}",
+                            result.name
+                        ),
+                    }
+                }
+                self.signal_board_changed();
+            }
+            Err(error) => eprintln!("team: could not prune the finished sessions: {error}"),
+        }
     }
 
     /// The decision for one worker's preview: `Ok` deletes it, an `Err`

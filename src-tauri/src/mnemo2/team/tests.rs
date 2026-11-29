@@ -21366,6 +21366,92 @@ async fn a_non_fast_forward_fallback_is_reported_not_forced() {
     team.shutdown().await;
 }
 
+/// Bug 428191c9: an agent worker whose agent the lead launched without
+/// isolation from its own checkout (the fixture's root) and told to work in
+/// the pool. Its transcript's first `cwd` is the lead checkout, never a
+/// `.claude/worktrees` folder. Returns the fixture, its projects folder, the
+/// pool and the lead checkout.
+async fn lead_started_agent(
+    worker_id: &str,
+) -> (RoutingFixture, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (fixture, projects, transcript) = agent_watch_fixture(worker_id).await;
+    let pool = fixture.team.worker(worker_id).await.expect("worker").worktree;
+    let lead = fixture._root.path().to_path_buf();
+    let first = serde_json::json!({
+        "type": "user",
+        "cwd": lead.to_string_lossy(),
+        "message": {"role": "user", "content": "do the step"},
+    });
+    write_agent_transcript(&transcript, &format!("{first}\n{AGENT_TRANSCRIPT}"));
+    (fixture, projects, pool, lead)
+}
+
+#[tokio::test]
+async fn an_agent_started_in_the_lead_checkout_gets_no_stray_note() {
+    crate::mnemo2::test_budget::within_budget("an_agent_started_in_the_lead_checkout_gets_no_stray_note", async move {
+        let (fixture, _projects, _pool, _lead) = lead_started_agent("agentStray01").await;
+        let team = &fixture.team;
+        let started = start_agent(team, "agentStray01", serde_json::json!({})).await;
+        assert!(started.success, "{}", started.output);
+        assert!(started.output.contains("follows its transcript"), "{}", started.output);
+        assert!(!started.output.contains("runs in"), "{}", started.output);
+        assert!(!started.output.contains("not in agentStray01's pool"), "{}", started.output);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_agent_with_pool_commits_gets_no_bring_commits_notice() {
+    crate::mnemo2::test_budget::within_budget("a_finished_agent_with_pool_commits_gets_no_bring_commits_notice", async move {
+        let (fixture, _projects, pool, lead) = lead_started_agent("agentStray02").await;
+        let team = &fixture.team;
+        assert!(start_agent(team, "agentStray02", serde_json::json!({})).await.success);
+        // The agent committed in its pool; the lead checkout is dirty with
+        // the lead's own edits, which say nothing about the agent.
+        fixture.git.commit_files(&pool, "the step", &[("stray-pool.txt", "agent work\n")]);
+        std::fs::write(lead.join("lead-edit.txt"), "lead\n").expect("dirty the lead checkout");
+        let mut notices = team.subscribe_board();
+        let done = team
+            .agent_done("agentStray02", "done".to_string(), false)
+            .await
+            .expect("finish the agent worker");
+        assert_eq!(done.status, WorkerStatus::Completed);
+        assert!(count_notices(&mut notices, "worker_id=agentStray02\n").iter().all(|text| {
+            !text.contains("by hand") && !text.contains("made no commits") && !text.contains("not in its pool")
+        }));
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_agent_with_no_commits_and_a_dirty_lead_checkout_is_reported() {
+    crate::mnemo2::test_budget::within_budget("an_agent_with_no_commits_and_a_dirty_lead_checkout_is_reported", async move {
+        let (fixture, _projects, _pool, lead) = lead_started_agent("agentStray03").await;
+        let team = &fixture.team;
+        let branch = team.worker("agentStray03").await.expect("worker").branch;
+        assert!(start_agent(team, "agentStray03", serde_json::json!({})).await.success);
+        // No commit on the worker's branch, but the lead checkout has changes.
+        std::fs::write(lead.join("agent-edit.txt"), "wrong folder\n").expect("dirty the lead checkout");
+        let mut notices = team.subscribe_board();
+        team.agent_done("agentStray03", "done".to_string(), false)
+            .await
+            .expect("finish the agent worker");
+        let found = count_notices(&mut notices, "made no commits");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("worker_id=agentStray03\n"), "{}", found[0]);
+        let wanted = format!(
+            "made no commits on {branch}; the lead checkout {} has uncommitted changes it may have made.",
+            lead.display()
+        );
+        assert!(found[0].contains(&wanted), "missing {wanted:?} in {}", found[0]);
+        assert!(!found[0].contains("by hand"), "{}", found[0]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn team_status_shows_agent_activity_from_the_transcript() {
     crate::mnemo2::test_budget::within_budget("team_status_shows_agent_activity_from_the_transcript", async move {

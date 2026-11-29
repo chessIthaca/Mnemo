@@ -2233,6 +2233,47 @@ export enum Color { Red, Green }
     }
 
     #[test]
+    fn codegraph_extract_use_leaf_names_handles_braced_and_aliased_uses() {
+        // Review B10: the use walk must reach the leaf through a braced
+        // list, through a bare `use {…}` list, and past an alias — the
+        // import edge names what enters scope, not the alias or the path
+        // prefix.
+        let src = "\
+use std::collections::{HashMap, BTreeMap};
+use {alpha_mod, beta_mod};
+use crate::other::helper as alias;
+use lone_module;
+";
+        let f = extract_file("w.rs", src, Lang::Rust);
+        let imports: Vec<&str> = f
+            .refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Import)
+            .map(|r| r.name.as_str())
+            .collect();
+        for name in [
+            "HashMap",
+            "BTreeMap",
+            "alpha_mod",
+            "beta_mod",
+            "helper",
+            "lone_module",
+        ] {
+            assert!(
+                imports.contains(&name),
+                "missing import leaf {name}: {imports:?}"
+            );
+        }
+        // The alias and the module prefixes are not imports of their own.
+        for absent in ["alias", "std", "collections", "crate", "other"] {
+            assert!(
+                !imports.contains(&absent),
+                "not an import leaf: {absent}: {imports:?}"
+            );
+        }
+    }
+
+    #[test]
     fn extracts_ts_symbols_and_calls() {
         let f = extract_file("m.ts", TS_SRC, Lang::Ts);
         assert_eq!(sym(&f, "main").kind, SymbolKind::Function);
@@ -2478,6 +2519,64 @@ function main() {
             .any(|r| r.kind == RefKind::Import && r.name == "helper"));
     }
 
+    /// Review B12: a PHP file that declares a namespace and every kind of
+    /// `use` (plain, braced group, aliased, function, const) still yields its
+    /// members under their own names, and each use leaves an Import edge for
+    /// the leaf it brings in.
+    #[test]
+    fn codegraph_extract_php_recognises_namespaces_and_uses() {
+        let src = r#"
+<?php
+namespace App\Util;
+
+use App\Models\Greeter;
+use App\Models\{User, Repo};
+use App\Models\Greeter as G;
+use function App\Util\helper;
+use const App\Util\VERSION;
+
+interface Speaker {
+    public function speak(): string;
+}
+
+trait Loggable {
+    public function log(string $m): void {}
+}
+
+enum Mode: string {
+    case On = 'on';
+}
+
+class Main implements Speaker {
+    use Loggable;
+    public function speak(): string {
+        return helper((string) VERSION);
+    }
+}
+"#;
+        let f = extract_file("ns.php", src, Lang::Php);
+        // The namespace declaration is transparent: its members are symbols
+        // under their own names, whatever their declaration form.
+        assert_eq!(sym(&f, "Speaker").kind, SymbolKind::Interface);
+        assert_eq!(sym(&f, "Loggable").kind, SymbolKind::Trait);
+        assert_eq!(sym(&f, "Mode").kind, SymbolKind::Enum);
+        assert_eq!(sym(&f, "Main").kind, SymbolKind::Class);
+        assert_eq!(sym(&f, "speak").kind, SymbolKind::Method);
+        assert_eq!(sym(&f, "log").kind, SymbolKind::Method);
+        let imports: Vec<&str> = f
+            .refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Import)
+            .map(|r| r.name.as_str())
+            .collect();
+        for name in ["Greeter", "User", "Repo", "helper", "VERSION"] {
+            assert!(
+                imports.contains(&name),
+                "missing import {name}: {imports:?}"
+            );
+        }
+    }
+
     const GO_SRC: &str = r#"
 package main
 
@@ -2624,6 +2723,104 @@ int main(void) {
             .any(|r| r.kind == RefKind::Call && r.name == "helper" && r.from == main_id));
     }
 
+    #[test]
+    fn codegraph_extract_cpp_alias_and_forward_declarations() {
+        // Review B12: visit_c is shared with C++ — a forward declaration names
+        // no class symbol, and an alias declaration does name its type.
+        let src = "class Fwd;\nusing Alias = int;\n";
+        let f = extract_file("fwd.cpp", src, Lang::Cpp);
+        assert!(
+            !f.symbols.iter().any(|s| s.name == "Fwd"),
+            "a forward declaration is not a definition: {:?}",
+            f.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        assert_eq!(sym(&f, "Alias").kind, SymbolKind::TypeAlias);
+    }
+
+    /// Review B12: more than the one-struct-one-function happy path — a
+    /// union, a usage-only struct, a typedef'd enum, a prototype and a call
+    /// chain through two functions.
+    #[test]
+    fn codegraph_extract_c_records_functions_and_calls() {
+        let src = r#"
+union Value { int i; float f; };
+
+struct Point { int x; int y; };
+
+typedef enum Mode { ON, OFF } Mode;
+
+int helper(int n);
+
+int twice(int n) {
+    return helper(n) + helper(n);
+}
+
+int main(void) {
+    struct Point p = { 1, 2 };
+    union Value v;
+    v.i = twice(p.x);
+    return v.i;
+}
+"#;
+        let f = extract_file("m.c", src, Lang::C);
+        assert_eq!(sym(&f, "Value").kind, SymbolKind::Struct);
+        assert_eq!(sym(&f, "Point").kind, SymbolKind::Struct);
+        // `typedef enum Mode {...} Mode` names both the enum and the alias.
+        let modes: Vec<&Symbol> = f.symbols.iter().filter(|s| s.name == "Mode").collect();
+        assert!(
+            modes.iter().any(|s| s.kind == SymbolKind::Enum),
+            "{modes:?}"
+        );
+        assert!(
+            modes.iter().any(|s| s.kind == SymbolKind::TypeAlias),
+            "{modes:?}"
+        );
+        // The prototype names no definition; `helper` is only a call target.
+        assert!(
+            !f.symbols.iter().any(|s| s.name == "helper"),
+            "a prototype is not a definition: {:?}",
+            f.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        for name in ["twice", "main"] {
+            assert_eq!(sym(&f, name).kind, SymbolKind::Function, "{name}");
+        }
+        // The usage-only specifiers inside main add no second symbol.
+        assert_eq!(f.symbols.iter().filter(|s| s.name == "Point").count(), 1);
+        assert_eq!(f.symbols.iter().filter(|s| s.name == "Value").count(), 1);
+        // Calls anchor to the function that makes them: two to helper from
+        // twice, one to twice from main.
+        let twice_id = sym(&f, "twice").id.clone();
+        assert_eq!(
+            f.refs
+                .iter()
+                .filter(|r| r.kind == RefKind::Call && r.name == "helper" && r.from == twice_id)
+                .count(),
+            2
+        );
+        let main_id = sym(&f, "main").id.clone();
+        assert!(f
+            .refs
+            .iter()
+            .any(|r| r.kind == RefKind::Call && r.name == "twice" && r.from == main_id));
+        // A declarator the walk cannot name (redundant parentheses) yields no
+        // empty-named ghost symbol, and its calls still anchor to the file.
+        let paren = extract_file(
+            "paren.c",
+            "int (f)(void) {\n    return helper(1);\n}\n",
+            Lang::C,
+        );
+        assert!(
+            !paren.symbols.iter().any(|s| s.name.is_empty()),
+            "no empty-named symbol: {:?}",
+            paren.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        let module_id = paren.symbols[0].id.clone();
+        assert!(paren
+            .refs
+            .iter()
+            .any(|r| r.kind == RefKind::Call && r.name == "helper" && r.from == module_id));
+    }
+
     const CPP_SRC: &str = r#"
 #include <memory>
 using std::string;
@@ -2666,6 +2863,21 @@ int main() {
             .refs
             .iter()
             .any(|r| r.kind == RefKind::Import && r.name == "string"));
+    }
+
+    #[test]
+    fn codegraph_extract_cpp_method_defined_in_class_is_a_method() {
+        // Review B12: the out-of-line definition is a Function (covered
+        // above); a definition inside the class body is a Method, and its
+        // calls anchor to it.
+        let src = "class Greeter {\npublic:\n    int greet() { return helper(); }\n};\n";
+        let f = extract_file("g.cpp", src, Lang::Cpp);
+        assert_eq!(sym(&f, "greet").kind, SymbolKind::Method);
+        let greet_id = sym(&f, "greet").id.clone();
+        assert!(f
+            .refs
+            .iter()
+            .any(|r| r.kind == RefKind::Call && r.name == "helper" && r.from == greet_id));
     }
 
     const CS_SRC: &str = r#"

@@ -261,7 +261,7 @@ fn git_at_least(text: &str, wanted: (u64, u64)) -> bool {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use mnemo::remote::catalog::ModelCatalog;
     use mnemo::remote::hub::{HubOptions, HubServer, HubServices};
@@ -334,6 +334,56 @@ mod tests {
         }
     }
 
+    /// The rig's hub, withheld from the team's host monitor only.
+    ///
+    /// The monitor's reconcile pass also starts a qualification on every
+    /// unmeasured node, so a test that must see placement start one keeps the
+    /// monitor without a hub: the first task other than the test's own that
+    /// asks for the server is the monitor (attaching the hosts spawns it before
+    /// anything else runs) and gets `None` from then on; the test itself and
+    /// every later task, such as the qualification run, see the hub.
+    struct MonitorlessHosts {
+        inner: TestHosts,
+        test_task: Option<tokio::task::Id>,
+        monitor: std::sync::Mutex<Option<tokio::task::Id>>,
+        monitor_seen: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl HostDirectory for MonitorlessHosts {
+        fn server(&self) -> Option<Arc<HubServer>> {
+            let caller = tokio::task::try_id();
+            if caller != self.test_task {
+                let mut monitor = self
+                    .monitor
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                match *monitor {
+                    None => {
+                        *monitor = caller;
+                        self.monitor_seen.notify_one();
+                        return None;
+                    }
+                    Some(id) if Some(id) == caller => return None,
+                    Some(_) => {}
+                }
+            }
+            self.inner.server()
+        }
+
+        fn address(&self) -> Option<String> {
+            self.inner.address()
+        }
+
+        async fn pair(&self, name: Option<&str>) -> Result<PairOffer, String> {
+            self.inner.pair(name).await
+        }
+
+        async fn revoke(&self, host: &str) -> Result<NodeRecord, String> {
+            self.inner.revoke(host).await
+        }
+    }
+
     fn run_git(root: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")
             .arg("-C")
@@ -398,6 +448,7 @@ mod tests {
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the test team")
@@ -505,6 +556,30 @@ mod tests {
         /// A team runtime attached to the rig's hub with the host NOT measured:
         /// the first placement starts a qualification.
         async fn team_unmeasured(&self) -> Arc<TeamRuntime> {
+            self.team_unmeasured_with(self.hosts()).await
+        }
+
+        /// [`Rig::team_unmeasured`] whose host monitor never gets the hub, so
+        /// only a placement can start the qualification. Returns once the
+        /// monitor has asked for the hub and been refused.
+        async fn team_unmeasured_without_monitor(&self) -> Arc<TeamRuntime> {
+            let hosts = Arc::new(MonitorlessHosts {
+                inner: TestHosts {
+                    server: self.hub.clone(),
+                    address: self.address.clone(),
+                },
+                test_task: tokio::task::try_id(),
+                monitor: std::sync::Mutex::new(None),
+                monitor_seen: tokio::sync::Notify::new(),
+            });
+            let team = self.team_unmeasured_with(hosts.clone()).await;
+            tokio::time::timeout(Duration::from_secs(120), hosts.monitor_seen.notified())
+                .await
+                .expect("the host monitor asks for the hub");
+            team
+        }
+
+        async fn team_unmeasured_with(&self, hosts: Arc<dyn HostDirectory>) -> Arc<TeamRuntime> {
             // A project with no check commands has nothing to measure.
             std::fs::create_dir_all(self.root.path().join(".coding")).expect("coding dir");
             std::fs::write(
@@ -520,7 +595,7 @@ mod tests {
                 )
                 .await,
             );
-            team.attach_hosts(self.hosts());
+            team.attach_hosts(hosts);
             team
         }
     }
@@ -534,6 +609,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_without_hosts_is_local() {
         let root = tempfile::tempdir().expect("root");
         init_repo(root.path());
@@ -564,6 +640,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_pinned_local_stays_local() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -581,6 +658,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_pinned_claude_agent_needs_ssh_link() {
         let rig = Rig::start().await;
         let team = rig.team_unmeasured().await;
@@ -619,6 +697,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_agent_tier_without_link_stays_local() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -651,6 +730,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_agent_tier_prefers_linked_qualified_node() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -677,6 +757,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_prefers_a_qualified_idle_node() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -698,9 +779,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_skips_pending_and_starts_qualification() {
         let rig = Rig::start().await;
-        let team = rig.team_unmeasured().await;
+        let team = rig.team_unmeasured_without_monitor().await;
+        assert!(
+            team.remote.qualifying_checkout(&rig.node_id).is_none()
+                && team.remote.host_states().is_empty(),
+            "nothing but the placement below may start the qualification"
+        );
         assert!(
             matches!(
                 team.place_worker(PlacementRequest {
@@ -713,19 +800,20 @@ mod tests {
             ),
             "an unmeasured node takes no worker"
         );
-        // The qualification clones and checks on the node; the whole suite
-        // runs in parallel with it, so the wait is generous.
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while team.remote.host_states().is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "placement started a qualification on the unmeasured node"
-            );
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+        // `qualify` marks the node as qualifying before `place_worker` returns
+        // and clears the mark only once the background run (a clone and the
+        // checks on the node) has ended; a successful run records its answer
+        // before that. So right here the run is still marked or its answer is
+        // already recorded, however long the run itself takes under load.
+        assert!(
+            team.remote.qualifying_checkout(&rig.node_id).is_some()
+                || team.remote.host_states().contains_key(&rig.node_id),
+            "placement started a qualification on the unmeasured node"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn placement_pinned_node_takes_the_worker() {
         let rig = Rig::start().await;
         let team = rig.team_unmeasured().await;
@@ -746,6 +834,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn team_hosts_pairs_lists_and_revokes() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -833,6 +922,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn team_hosts_links_and_unlinks_ssh() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -888,6 +978,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_reserved_checkout_is_visible_until_released() {
         let rig = Rig::start().await;
         let team = rig.team_measured().await;
@@ -900,6 +991,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn placement_windows_checks_skip_mac() {
         assert!(super::requires_windows(&[
             "powershell -File scripts/check.ps1".to_string()
@@ -912,6 +1004,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn placement_git_version_floor() {
         assert!(git_at_least("git version 2.43.0.windows.1", (2, 30)));
         assert!(git_at_least("git version 2.30.0", (2, 30)));

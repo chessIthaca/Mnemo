@@ -133,8 +133,7 @@ async fn prepare(state: &Mnemo2State) -> Result<(Arc<Engine>, MemoryApi), String
 /// The caller keeps the guard for the lifetime of the spawned task (and moves
 /// it in), so the flag is released when the run ends, panic included.
 fn claim(app: &AppHandle, op: MaintenanceOp) -> Result<mnemo::maintenance::BusyGuard, String> {
-    mnemo::maintenance::claim_busy().map_err(|busy| busy.to_string())?;
-    let guard = mnemo::maintenance::BusyGuard;
+    let guard = mnemo::maintenance::claim_busy().map_err(|busy| busy.to_string())?;
     emit(app, &MaintenanceEvent::Started { op });
     Ok(guard)
 }
@@ -387,7 +386,7 @@ mod tests {
     /// variant + field names. If this changes, `memoryMaintenance.ts` and its
     /// tests must change with it.
     #[test]
-    fn maintenance_event_wire_shape() {
+    fn maintenance_events_carry_the_frontend_wire_shape() {
         let started = serde_json::to_value(MaintenanceEvent::Started {
             op: MaintenanceOp::Cleanup,
         })
@@ -443,24 +442,21 @@ mod tests {
         );
     }
 
-    /// Every engine phase maps to a non-empty label (a missing arm would be a
-    /// compile error, but an empty label would render an empty caption).
+    /// The four engine phases and the label the progress line shows for each,
+    /// pinned: `memoryMaintenance.ts` renders the label verbatim, so a missing
+    /// or renamed arm would show a blank caption or the wrong stage.
     #[test]
-    fn every_phase_has_a_label() {
-        for phase in [
-            MaintenancePhase::Consolidating,
-            MaintenancePhase::Embedding,
-            MaintenancePhase::Reindexing,
-            MaintenancePhase::Vacuuming,
-        ] {
-            assert!(!phase_label(phase).is_empty());
-        }
+    fn phase_label_names_every_phase() {
+        assert_eq!(phase_label(MaintenancePhase::Consolidating), "consolidating");
+        assert_eq!(phase_label(MaintenancePhase::Embedding), "embedding");
+        assert_eq!(phase_label(MaintenancePhase::Reindexing), "reindexing");
+        assert_eq!(phase_label(MaintenancePhase::Vacuuming), "vacuuming");
     }
 
     /// A panicked upkeep task must map to a terminal `Failed` event, so the
     /// tab can never get stuck on a running line with its buttons disabled.
     #[tokio::test]
-    async fn panicked_engine_task_yields_failed_event() {
+    async fn a_panicked_upkeep_task_still_emits_failed() {
         let handle = tokio::task::spawn(async {
             panic!("boom");
         });
@@ -478,5 +474,42 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    /// The one-run-at-a-time rule: a second start while a run holds the flag is
+    /// refused with the busy message, and the message the UI shows is the
+    /// engine's own text (the commands' `claim` forwards it untouched).
+    ///
+    /// The rule runs on a test-local flag, never the process-global one: other
+    /// code in this test binary (memory-watcher loops and brain tasks started by
+    /// other tests) claims the global flag concurrently, which used to make this
+    /// test flaky. A guard releases only the flag it claimed, so this test
+    /// neither disturbs nor depends on the shared claim.
+    ///
+    /// The commands themselves take an `AppHandle`, which a headless test
+    /// cannot build (this crate has no Tauri mock), so this pins the seam they
+    /// call first: `claim` returns that message unchanged and the guard frees
+    /// the flag when the run ends — a wedged flag would disable upkeep forever.
+    /// "Spawns nothing" on the refusal path is the command body's ordering and
+    /// needs a Tauri app; recorded as residual risk in the step report.
+    #[test]
+    fn a_second_upkeep_start_is_refused_with_the_busy_message() {
+        let flag: &'static mnemo::maintenance::BusyFlag =
+            Box::leak(Box::new(mnemo::maintenance::BusyFlag::new()));
+
+        let first = flag.claim().expect("the first start wins");
+
+        let busy = flag.claim().expect_err("the second start is refused");
+        assert_eq!(
+            busy.to_string(),
+            "a memory maintenance operation is already running",
+            "the refusal the caller surfaces as its IPC error"
+        );
+
+        // Dropping the run's guard (what a finished or panicked task does)
+        // frees the flag for the next start.
+        drop(first);
+        let second = flag.claim().expect("the flag frees when the run ends");
+        drop(second);
     }
 }

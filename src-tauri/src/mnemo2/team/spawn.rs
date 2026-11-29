@@ -70,24 +70,120 @@ struct CheckCommandsConfig {
 pub(super) fn load_check_commands(workspace_root: &Path) -> Arc<Vec<String>> {
     let commands = std::fs::read_to_string(workspace_root.join(".coding/checks.toml"))
         .ok()
-        .and_then(|text| toml::from_str::<CheckCommandsConfig>(&text).ok())
-        .map(|config| {
-            config
-                .commands
-                .into_iter()
-                .filter_map(|command| match validated_check_command(&command) {
-                    Some(command) => Some(command.to_string()),
-                    None => {
-                        eprintln!(
-                            "Mnemo2: ignoring invalid automatic check command {command:?}"
-                        );
-                        None
-                    }
-                })
-                .collect()
-        })
+        .and_then(|text| parse_check_commands(&text).ok())
         .unwrap_or_default();
     Arc::new(commands)
+}
+
+/// The valid commands of a `.coding/checks.toml` text, in its order; an
+/// invalid command is left out (and logged). `Err` says why a text that does
+/// not parse was rejected.
+pub(super) fn parse_check_commands(text: &str) -> Result<Vec<String>, String> {
+    let config = toml::from_str::<CheckCommandsConfig>(text).map_err(|error| error.message().to_string())?;
+    Ok(config
+        .commands
+        .into_iter()
+        .filter_map(|command| match validated_check_command(&command) {
+            Some(command) => Some(command.to_string()),
+            None => {
+                eprintln!("Mnemo2: ignoring invalid automatic check command {command:?}");
+                None
+            }
+        })
+        .collect())
+}
+
+/// The `[paths]` table of `.coding/checks.toml`: for an exact check command,
+/// the repo-relative globs of the files that can affect it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CheckPaths {
+    entries: Vec<(String, Vec<glob::Pattern>)>,
+    /// Why the table was ignored, when it is malformed.
+    pub(super) malformed: Option<String>,
+}
+
+impl CheckPaths {
+    /// Whether no command has an entry (nothing can be skipped by path).
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The command's globs; `None` for a command without an entry, which
+    /// always runs.
+    pub(super) fn globs_for(&self, command: &str) -> Option<&[glob::Pattern]> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == command)
+            .map(|(_, globs)| globs.as_slice())
+    }
+
+    /// Whether any command's glob matches `path`.
+    pub(super) fn any_matches(&self, path: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, globs)| globs.iter().any(|glob| glob_matches(glob, path)))
+    }
+}
+
+/// Whether `glob` matches the `/`-separated repo-relative `path`; `*` never
+/// crosses a `/`, `**` does.
+pub(super) fn glob_matches(glob: &glob::Pattern, path: &str) -> bool {
+    glob.matches_with(
+        path,
+        glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        },
+    )
+}
+
+fn parse_check_paths(table: &toml::Value) -> Result<Vec<(String, Vec<glob::Pattern>)>, String> {
+    let table = table
+        .as_table()
+        .ok_or_else(|| "[paths] is not a table".to_string())?;
+    let mut entries = Vec::new();
+    for (command, value) in table {
+        let list = value
+            .as_array()
+            .ok_or_else(|| format!("[paths] entry {command:?} is not a list of globs"))?;
+        let mut globs = Vec::new();
+        for item in list {
+            let text = item
+                .as_str()
+                .ok_or_else(|| format!("[paths] entry {command:?} has a non-string glob"))?;
+            globs.push(
+                glob::Pattern::new(text)
+                    .map_err(|error| format!("[paths] glob {text:?} is invalid: {error}"))?,
+            );
+        }
+        entries.push((command.clone(), globs));
+    }
+    Ok(entries)
+}
+
+/// Load `[paths]` from the lead's `.coding/checks.toml`. A missing table means
+/// every command always runs; a malformed one is ignored whole and says why.
+pub(super) fn load_check_paths(workspace_root: &Path) -> CheckPaths {
+    let Some(value) = std::fs::read_to_string(workspace_root.join(".coding/checks.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+    else {
+        return CheckPaths::default();
+    };
+    let Some(table) = value.get("paths") else {
+        return CheckPaths::default();
+    };
+    match parse_check_paths(table) {
+        Ok(entries) => CheckPaths {
+            entries,
+            malformed: None,
+        },
+        Err(reason) => CheckPaths {
+            entries: Vec::new(),
+            malformed: Some(reason),
+        },
+    }
 }
 
 impl TeamRuntime {
@@ -172,7 +268,7 @@ impl TeamRuntime {
         tier: Option<String>,
         plan: Option<PlanRef>,
     ) -> Result<WorkerRecord, String> {
-        let base_ref = current_branch(&self.workspace_root).map_err(|err| {
+        let base_ref = current_branch(&*self.git, &self.workspace_root).await.map_err(|err| {
             format!(
                 "cannot dispatch a tracked worker: the selected project is not a usable Git checkout. Open the repository root (the folder containing .git), then retry. Git reported: {err}"
             )
@@ -194,13 +290,14 @@ impl TeamRuntime {
         self.release_idle_checkouts().await;
         let held = self.held_checkouts().await;
         let (worktree, branch) = provision_agent_checkout(
+            &*self.git,
             self.workspace_root.clone(),
             id.clone(),
             base_ref,
             held,
         )
         .await?;
-        let base_tip = phase3::tip(&worktree).await?;
+        let base_tip = phase3::tip(&*self.git, &worktree).await?;
         let record = WorkerRecord {
             id: id.clone(),
             inbox: Vec::new(),
@@ -229,6 +326,7 @@ impl TeamRuntime {
             cached_tokens: 0,
             requests: 0,
             cost_micros: None,
+            agent_cost_micros: None,
             cost_notified_micros: 0,
             created_at_ms: millis,
             elapsed_ms: 0,
@@ -258,9 +356,11 @@ impl TeamRuntime {
             plan_step: plan.map(|plan| plan.step),
             tier,
             claude_agent: None,
+            finish_dirty: Vec::new(),
             claude_agent_effort: None,
             claude_agent_id: None,
             claude_agent_transcript: None,
+            claude_agent_run_floor: None,
             handed_back: None,
             launch_token: None,
             claude_session: None,
@@ -269,11 +369,13 @@ impl TeamRuntime {
             base_commit: Some(base_tip.clone()),
             routing: None,
             reroutes: Vec::new(),
+            audit_violation: None,
         };
         self.records.lock().await.push(record.clone());
         if let Err(err) = self.persist().await {
             self.records.lock().await.retain(|worker| worker.id != id);
             let rollback = rollback_agent_checkout(
+                &*self.git,
                 self.workspace_root.clone(),
                 id.clone(),
                 record.worktree.clone(),

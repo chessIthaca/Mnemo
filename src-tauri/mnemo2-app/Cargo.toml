@@ -34,6 +34,14 @@ custom-protocol = ["mnemo-app/custom-protocol"]
 # Installed Mnemo2 builds update themselves (mnemo-app's `auto-update`);
 # build.yml passes it on every release build, a source build leaves it off.
 auto-update = ["mnemo-app/auto-update"]
+# The end-to-end suites that spawn real `mnemo2-node`/`mnemo2-mcp` processes
+# and drive a hub over loopback cost 20-300 s each (one mcp test holds its full
+# 60 s wait guard). Their `[[test]]` targets below are
+# `required-features = ["slow-e2e"]`, so a plain
+# `cargo test --workspace` / `cargo test -p mnemo2-app` skips them; the
+# `slow-e2e` check command in .coding/checks.toml (run only when a change can
+# reach them) and CI pass `--features slow-e2e` to run them.
+slow-e2e = []
 
 [[bin]]
 name = "mnemo2"
@@ -68,6 +76,30 @@ path = "examples/mnemo2_route_eval.rs"
 [[example]]
 name = "mnemo2_memory_eval"
 path = "examples/mnemo2_memory_eval.rs"
+
+# The process-level end-to-end suites, timed 2026-11-27 on a quiet machine with
+# a warm build by `cargo test -p mnemo2-app [--features slow-e2e] --test <name>`:
+# remote_agent_e2e 65 s, remote_team_e2e 23 s, mcp_cli_e2e 60 s, node_e2e 2 s.
+# The three gated ones alone cost every `cargo test --workspace` about 2.5
+# minutes of test time, and considerably more while other checks hold the
+# machine, although few changes touch them. Gated behind `slow-e2e`, they run
+# for a worker only when its change matches the command's `[paths]` entry in
+# .coding/checks.toml, and always for the lead, the merge train and CI.
+# `node_e2e` stays in the normal suite.
+[[test]]
+name = "mcp_cli_e2e"
+path = "tests/mcp_cli_e2e.rs"
+required-features = ["slow-e2e"]
+
+[[test]]
+name = "remote_team_e2e"
+path = "tests/remote_team_e2e.rs"
+required-features = ["slow-e2e"]
+
+[[test]]
+name = "remote_agent_e2e"
+path = "tests/remote_agent_e2e.rs"
+required-features = ["slow-e2e"]
 
 [dev-dependencies]
 tempfile = "3"

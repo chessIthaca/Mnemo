@@ -138,14 +138,32 @@ mod tests {
     /// fabricated number.
     #[test]
     fn missing_volume_reports_none() {
+        // Probe the volume ROOT first: a machine may legitimately have the
+        // drive letter (a real or mapped `Q:`), and `GetDiskFreeSpaceEx`
+        // answers for the volume, not for the sub-path below it. Only skip
+        // when that root really exists — the old shape skipped the assertion
+        // whenever `free_space(missing)` happened to answer, i.e. it could
+        // never fail.
         #[cfg(windows)]
-        let missing = Path::new("Q:\\no-such-volume\\here");
+        let (missing, volume) = (Path::new("Q:\\no-such-volume\\here"), Path::new("Q:\\"));
         #[cfg(unix)]
-        let missing = Path::new("/nonexistent-mnemo-volume/mnemo");
-        if free_space(missing).is_some() {
-            // A machine may legitimately have a Q: drive; only assert the
-            // failure mode when the volume really is absent.
-            assert!(free_space(Path::new(".")).is_some());
+        let (missing, volume) = (
+            Path::new("/nonexistent-mnemo-volume/mnemo"),
+            Path::new("/nonexistent-mnemo-volume"),
+        );
+        if volume.exists() {
+            // A real/mapped volume: nothing to assert about absence.
+            return;
         }
+        assert!(
+            free_space(missing).is_none(),
+            "an absent volume must report None, not a fabricated number"
+        );
+        // ...and the probe itself must stay able to answer for a real volume,
+        // so a `free_space` that returns None unconditionally cannot pass.
+        assert!(
+            free_space(Path::new(".")).is_some(),
+            "the checkout's own volume must stay readable"
+        );
     }
 }

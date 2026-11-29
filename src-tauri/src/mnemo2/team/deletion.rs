@@ -6,8 +6,10 @@
 //! remove, the per-worker Git checks, the deletion itself, and the trash that
 //! holds a checkout Git would not let go yet.
 
+use mnemo::project::git_seam::{Git, Untracked};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mnemo::app::worktrees::{
     agent_branch, agent_short_id, current_branch, discard_and_release_pool_checkout,
@@ -58,11 +60,11 @@ pub(super) fn worker_checkout(root: &Path, worker: &WorkerRecord) -> Option<Chec
     }
 }
 
-pub(super) async fn branch_exists(root: &Path, branch: &str) -> bool {
-    let revision = format!("refs/heads/{branch}^{{commit}}");
-    phase3::git_value(root, &["rev-parse", "--verify", "--quiet", &revision])
-        .await
-        .is_ok()
+pub(super) async fn branch_exists(git: &dyn Git, root: &Path, branch: &str) -> bool {
+    matches!(
+        git.resolve(root, &format!("refs/heads/{branch}")).await,
+        Ok(Some(_))
+    )
 }
 
 /// How many workers a deletion preview checks concurrently. Each checked
@@ -124,9 +126,10 @@ struct DeletionGitFacts {
 
 impl DeletionGitFacts {
     /// Gather the batch's facts with two Git runs.
-    async fn gather(root: &Path) -> Result<Self, String> {
-        let registered_checkouts = registered_checkouts(root).await?;
-        let ahead_counts = match phase3::git_value(
+    async fn gather(git: &dyn Git, root: &Path) -> Result<Self, String> {
+        let registered_checkouts = registered_checkouts(git, root).await?;
+        let ahead_counts = match phase3::run_value(
+            git,
             root,
             &[
                 "for-each-ref",
@@ -170,10 +173,12 @@ fn parse_ahead_counts(list: &str) -> Option<HashMap<String, u32>> {
 }
 
 /// Every checkout path Git's worktree registry lists, in one
-/// `git worktree list` run instead of one per worker.
-async fn registered_checkouts(root: &Path) -> Result<Vec<PathBuf>, String> {
+/// `git worktree list` run instead of one per worker. The seam's passthrough,
+/// not [`Git::worktrees`]: the raw bytes keep [`worktree_list_paths`]'s
+/// handling of paths that are not UTF-8.
+async fn registered_checkouts(git: &dyn Git, root: &Path) -> Result<Vec<PathBuf>, String> {
     let arguments = ["worktree", "list", "--porcelain", "-z"];
-    let output = phase3::git(root, &arguments).await?;
+    let output = git.run(root, &arguments).await?;
     if !output.status.success() {
         return Err(phase3::git_error(&arguments, &output));
     }
@@ -185,11 +190,12 @@ async fn registered_checkouts(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// preview only needs to know that *something* is uncommitted, not
 /// enumerate a `node_modules` tree.
 async fn inspect_checkout(
+    git: Arc<dyn Git>,
     checkout: PathBuf,
     branch: String,
     pool: bool,
 ) -> Result<CheckoutCheck, String> {
-    let current = checkout_branch(&checkout).await?;
+    let current = checkout_branch(&*git, &checkout).await?;
     match current {
         Some(current) if current != branch => {
             return Ok(CheckoutCheck {
@@ -202,34 +208,29 @@ async fn inspect_checkout(
         None => return Err("the checkout is on a detached HEAD".to_string()),
         Some(_) => {}
     }
-    let status = phase3::git_value(
-        &checkout,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    )
-    .await?;
+    let status = git.status(&checkout, Untracked::Normal).await?;
     Ok(CheckoutCheck {
         uncommitted: !status.is_empty(),
         blocked: None,
     })
 }
 
-/// A checkout's current branch, without blocking the async executor (the
-/// shared [`current_branch`] helper runs Git synchronously).
-async fn checkout_branch(checkout: &Path) -> Result<Option<String>, String> {
-    let branch = phase3::git_value(checkout, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
-    let branch = branch.trim().to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        return Ok(None);
-    }
-    Ok(Some(branch))
+/// A checkout's current branch; `None` on a detached HEAD.
+async fn checkout_branch(git: &dyn Git, checkout: &Path) -> Result<Option<String>, String> {
+    let branch = git.current_branch(checkout).await?;
+    Ok(branch.filter(|branch| !branch.is_empty()))
 }
 
 /// Whether Git's main-checkout worktree registry still lists this exact path.
 /// Never probe an unregistered folder with Git: without its own `.git`, Git
 /// walks up and answers for the main checkout instead.
-pub(super) async fn checkout_is_registered(root: &Path, checkout: &Path) -> Result<bool, String> {
+pub(super) async fn checkout_is_registered(
+    git: &dyn Git,
+    root: &Path,
+    checkout: &Path,
+) -> Result<bool, String> {
     let expected = normalized_checkout_path(checkout);
-    Ok(registered_checkouts(root)
+    Ok(registered_checkouts(git, root)
         .await?
         .iter()
         .any(|listed| same_checkout_path(listed, &expected)))
@@ -635,12 +636,13 @@ pub struct CleanupReport {
 /// and this check are serialized; the start-screen cleanup passes an empty
 /// list — no runtime is open, so no proof can be running in this instance.
 pub async fn cleanup_workspace(
+    git: &dyn Git,
     root: &Path,
     state_dir: &Path,
     routing_log_path: &Path,
     proving: &[String],
 ) -> Result<CleanupReport, String> {
-    current_branch(root)?;
+    current_branch(git, root).await?;
     let persistence = TeamPersistence::new(state_dir);
     let Some(mut ledger) = persistence.load()? else {
         return Ok(CleanupReport::default());
@@ -731,8 +733,12 @@ pub async fn cleanup_workspace(
             }
             checkout
         };
-        let revision = format!("refs/heads/{branch}^{{commit}}");
-        if let Err(error) = phase3::git_value(root, &["rev-parse", "--verify", &revision]).await {
+        let verified = match git.resolve(root, &format!("refs/heads/{branch}")).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err("the branch does not exist".to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = verified {
             report.skipped.push(format!(
                 "{branch}: retained checkout because the branch cannot be verified: {error}"
             ));
@@ -741,13 +747,13 @@ pub async fn cleanup_workspace(
         // Keep the screenshots before the checkout is released or removed, and
         // before the cleanliness check below: an untracked screenshot would
         // otherwise retain the checkout and block its release.
-        keep_worker_screenshots(&id, &checkout, state_dir).await;
+        keep_worker_screenshots(git, &id, &checkout, state_dir).await;
         if std::fs::symlink_metadata(&checkout).is_ok() {
-            let registered = checkout_is_registered(root, &checkout).await?;
+            let registered = checkout_is_registered(git, root, &checkout).await?;
             let mut removal_error = None;
             if registered {
-                match phase3::git_value(&checkout, &["status", "--porcelain", "-uall"]).await {
-                    Ok(status) if status.trim().is_empty() => {}
+                match git.status(&checkout, Untracked::All).await {
+                    Ok(status) if status.is_empty() => {}
                     Ok(_) => {
                         report
                             .skipped
@@ -763,13 +769,14 @@ pub async fn cleanup_workspace(
                 }
                 let result = if pool {
                     release_pool_checkout(
+                        git,
                         root.to_path_buf(),
                         checkout.clone(),
                         branch.clone(),
                     )
                     .await
                 } else {
-                    remove_agent_worktree(root.to_path_buf(), id.clone()).await
+                    remove_agent_worktree(git, root.to_path_buf(), id.clone()).await
                 };
                 if let Err(error) = result {
                     removal_error = Some(error);
@@ -789,7 +796,7 @@ pub async fn cleanup_workspace(
                     continue;
                 }
             } else if std::fs::symlink_metadata(&checkout).is_ok() {
-                if checkout_is_registered(root, &checkout).await? {
+                if checkout_is_registered(git, root, &checkout).await? {
                     report.skipped.push(format!(
                         "{branch}: cleanup failed: {}",
                         removal_error.unwrap_or_else(|| {
@@ -1016,7 +1023,7 @@ impl TeamRuntime {
         batch: &[String],
         on_preview: impl Fn(WorkerDeletion),
     ) -> Result<Vec<WorkerDeletion>, String> {
-        let facts = DeletionGitFacts::gather(&self.workspace_root).await?;
+        let facts = DeletionGitFacts::gather(&*self.git, &self.workspace_root).await?;
         let mut cores = Vec::with_capacity(batch.len());
         for worker_id in batch {
             cores.push(self.inspect_core(worker_id, batch, &facts).await?);
@@ -1037,7 +1044,12 @@ impl TeamRuntime {
             for (index, checkout, branch, pool) in chunk {
                 handles.push((
                     *index,
-                    tokio::spawn(inspect_checkout(checkout.clone(), branch.clone(), *pool)),
+                    tokio::spawn(inspect_checkout(
+                        self.git.clone(),
+                        checkout.clone(),
+                        branch.clone(),
+                        *pool,
+                    )),
                 ));
             }
             for (index, handle) in handles {
@@ -1155,12 +1167,13 @@ impl TeamRuntime {
                 .copied()
                 .unwrap_or(0),
             None => {
-                if branch_exists(&self.workspace_root, &core.branch).await {
-                    let range = format!("HEAD..refs/heads/{}", core.branch);
-                    phase3::git_value(&self.workspace_root, &["rev-list", "--count", &range])
-                        .await?
-                        .parse()
-                        .unwrap_or(0)
+                if branch_exists(&*self.git, &self.workspace_root, &core.branch).await {
+                    let branch = format!("refs/heads/{}", core.branch);
+                    let count = self
+                        .git
+                        .count_commits(&self.workspace_root, "HEAD", &branch)
+                        .await?;
+                    u32::try_from(count).unwrap_or(0)
                 } else {
                     0
                 }
@@ -1197,8 +1210,9 @@ impl TeamRuntime {
         }
         if !deletion.shared_branch && owns_its_branch(&record) {
             self.remove_checkout(&record).await?;
-            if branch_exists(&self.workspace_root, &record.branch).await {
-                phase3::git_value(&self.workspace_root, &["branch", "-D", &record.branch])
+            if branch_exists(&*self.git, &self.workspace_root, &record.branch).await {
+                self.git
+                    .branch_delete(&self.workspace_root, &record.branch, true)
                     .await
                     .map_err(|error| {
                         format!("could not delete {}'s branch: {error}", record.name)
@@ -1237,12 +1251,13 @@ impl TeamRuntime {
         let other_worktrees = self.other_held_checkouts(&worker.id).await;
         let canonical = match validated_checkout(&self.workspace_root, worker, &other_worktrees)? {
             Some(CheckoutKind::Pool(canonical)) => {
-                if !checkout_is_registered(&self.workspace_root, &canonical).await? {
+                if !checkout_is_registered(&*self.git, &self.workspace_root, &canonical).await? {
                     // An unregistered folder is not this record's worktree.
                     // Leave it untouched and never let Git walk up to the lead.
                     return Ok(());
                 }
                 return discard_and_release_pool_checkout(
+                    &*self.git,
                     self.workspace_root.clone(),
                     canonical,
                     worker.branch.clone(),
@@ -1259,11 +1274,7 @@ impl TeamRuntime {
                 // the stale worktree registration, so the branch delete
                 // below cannot fail on it.
                 schedule_trash_sweep(&self.workspace_root);
-                let arguments = ["worktree", "prune"];
-                let prune = phase3::git(&self.workspace_root, &arguments).await?;
-                if !prune.status.success() {
-                    return Err(phase3::git_error(&arguments, &prune));
-                }
+                self.git.worktree_prune(&self.workspace_root).await?;
             }
             Err(_held) => {
                 // The move was refused — the folder is held. Fall back to
@@ -1290,11 +1301,11 @@ impl TeamRuntime {
             if std::fs::symlink_metadata(checkout).is_err() {
                 break;
             }
-            if !checkout_is_registered(&self.workspace_root, checkout).await? {
+            if !checkout_is_registered(&*self.git, &self.workspace_root, checkout).await? {
                 remove_leftover_checkout(&self.workspace_root, worker).await?;
                 break;
             }
-            match remove_agent_worktree(self.workspace_root.clone(), worker.id.clone()).await {
+            match remove_agent_worktree(&*self.git, self.workspace_root.clone(), worker.id.clone()).await {
                 Ok(()) if !checkout.exists() => break,
                 Ok(()) => {
                     last_error =

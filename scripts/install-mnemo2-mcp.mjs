@@ -118,7 +118,7 @@ function refreshInstalledPlugin() {
     for (const entry of Array.isArray(entries) ? entries : [entries]) {
       const target = entry?.installPath;
       if (!target || !existsSync(target) || resolve(target) === resolve(source)) continue;
-      for (const name of ["hooks", "skills", ".claude-plugin", ".mcp.json", "README.md"]) {
+      for (const name of ["hooks", "skills", "agents", ".claude-plugin", ".mcp.json", "README.md"]) {
         const from = join(source, name);
         if (!existsSync(from)) continue;
         try {

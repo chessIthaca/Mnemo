@@ -32,6 +32,42 @@ pub const EXTERNAL_LEAD_MEMORY_REMINDER: &str = "Record durable SPEC:/DECISION:/
 /// The most notices an unread external queue keeps; the oldest are dropped.
 const EXTERNAL_QUEUE_CAP: usize = 256;
 
+/// The notice body for a Claude Code audit whose agent ended: the
+/// adjudication request a Mnemo audit's finish sends, with the agent's
+/// report, or on failure that it cannot be linked and how to replace it.
+fn audit_agent_done_detail(worker: &WorkerRecord, failed: bool) -> String {
+    let target = worker.audit_target.as_deref().unwrap_or("(unknown)");
+    let tip = worker.audit_tip.as_deref().unwrap_or("(unknown)");
+    let report = worker.report.as_deref().unwrap_or(NO_FINAL_MESSAGE);
+    if failed {
+        return format!(
+            "{} ({}) failed its read-only audit of worker {target} at tip {tip}; it cannot be linked as independent_reviewer_id.\n\nIts report: {}\nDispatch a fresh audit with team_audit_dispatch and a new reviewer_id; team_stop {} clears this one.",
+            worker.name,
+            worker.id,
+            agent_watch::clip_report(report),
+            worker.id
+        );
+    }
+    format!(
+        "{} ({}) finished its read-only audit of worker {target} at tip {tip}. Adjudicate the audit: record team_review on {target} with independent_reviewer_id='{}' and a written audit_adjudication. Never merge the audit worker itself.\nIts Claude Code agent ended; its last message is the report:\n{}",
+        worker.name,
+        worker.id,
+        worker.id,
+        agent_watch::clip_report(report)
+    )
+}
+
+/// The report of a Claude Code audit failed for changing its checkout: the
+/// reason first, then what the agent said.
+fn failed_audit_report(violation: &str, report: &str) -> String {
+    let violation = format!("Audit failed: {violation}.");
+    if report.trim().is_empty() {
+        violation
+    } else {
+        format!("{violation}\n\nThe agent's report (not used):\n{report}")
+    }
+}
+
 /// The state of an external lead (Claude Code leading over MCP) on one team.
 #[derive(Debug, Default)]
 pub(super) struct ExternalLead {
@@ -45,8 +81,9 @@ pub(super) struct ExternalLead {
     /// in-app lead would have been sent.
     queue: VecDeque<String>,
     /// Notices an external lead never read and the in-app lead could not take
-    /// (no session to receive them). They wait here, oldest first, for the
-    /// in-app lead's next notice or the next external lead.
+    /// (no session to receive them), and every notice for a lead released for
+    /// silence. They wait here, oldest first, for the next external lead (or,
+    /// unless a lead is idle, the in-app lead's next notice).
     undelivered: VecDeque<String>,
     /// Helper process ids that made a tool call while the lead was attached.
     /// A named close releases the lead only after the last id has left.
@@ -69,6 +106,107 @@ pub(super) struct ExternalLead {
     /// no lead at app start); cleared when one attaches. The agent hand-back
     /// waits for the grace period from here (plan ee73bd2f decision 1).
     lead_away_since_ms: Option<u64>,
+    /// Current notices dropped over [`EXTERNAL_QUEUE_CAP`] that the lead has
+    /// not been told about yet ([`take_dropped_notice`]).
+    dropped: usize,
+    /// What the notices pushed for this lead announced, oldest first, each
+    /// with a rising sequence number ([`announce_key`]). The waiter's
+    /// five-minute check compares worker changes against it, so a change a
+    /// real notice already carried is not announced a second time.
+    announced: VecDeque<(u64, String)>,
+    /// The sequence number of the newest `announced` entry.
+    announce_seq: u64,
+}
+
+/// The most announcements kept.
+const ANNOUNCED_CAP: usize = 512;
+
+/// What a notice announces, as `worker|kind|detail`: `finished`, `failed` or
+/// `blocked` with the turn (`generation.turns`), `checks` with the 8-character
+/// tip, `proof` with `*`. `None` for notices that announce no such change.
+fn announce_key(text: &str) -> Option<String> {
+    if let Some(tag) = TurnTag::parse(text) {
+        return Some(format!(
+            "{}|{}|{}.{}",
+            tag.worker_id,
+            tag.state.as_str(),
+            tag.generation,
+            tag.turns
+        ));
+    }
+    let word_after = |marker: &str| -> Option<String> {
+        let rest = text.split_once(marker)?.1;
+        let word: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        (!word.is_empty()).then_some(word)
+    };
+    if let Some(worker) = word_after("regression proof for ") {
+        return Some(format!("{worker}|proof|*"));
+    }
+    let worker = word_after("ran the checks for ")?;
+    let tip = word_after(&format!("checks for {worker} at "))?;
+    Some(format!("{worker}|checks|{tip}"))
+}
+
+impl ExternalLead {
+    fn record_announced(&mut self, key: Option<String>) {
+        let Some(key) = key else { return };
+        self.announce_seq += 1;
+        self.announced.push_back((self.announce_seq, key));
+        while self.announced.len() > ANNOUNCED_CAP {
+            self.announced.pop_front();
+        }
+    }
+}
+
+/// Keep the queue (`queue` true: the undelivered list, else the attached
+/// queue) within [`EXTERNAL_QUEUE_CAP`]: stale tagged notices go first (with
+/// `records` at hand), then the oldest, which are counted and logged so the
+/// lead is told ([`take_dropped_notice`]).
+fn trim_to_cap(state: &mut ExternalLead, undelivered: bool, records: Option<&[WorkerRecord]>) {
+    let list = if undelivered {
+        &mut state.undelivered
+    } else {
+        &mut state.queue
+    };
+    if list.len() <= EXTERNAL_QUEUE_CAP {
+        return;
+    }
+    if let Some(records) = records {
+        list.retain(|notice| notice_is_current(notice, records));
+    }
+    let mut dropped = 0usize;
+    while list.len() > EXTERNAL_QUEUE_CAP {
+        list.pop_front();
+        dropped += 1;
+    }
+    if dropped > 0 {
+        eprintln!(
+            "team: the external lead's notice list is full; dropped {dropped} older notice(s)"
+        );
+        state.dropped = state.dropped.saturating_add(dropped);
+    }
+}
+
+/// Whether a notice still describes its worker: untagged notices always do.
+fn notice_is_current(notice: &str, records: &[WorkerRecord]) -> bool {
+    match TurnTag::parse(notice) {
+        Some(tag) => records
+            .iter()
+            .any(|worker| worker.id == tag.worker_id && tag.still_current(worker)),
+        None => true,
+    }
+}
+
+/// The one notice that tells the lead how many older notices were dropped,
+/// resetting the count.
+fn take_dropped_notice(state: &mut ExternalLead) -> Option<String> {
+    let dropped = std::mem::take(&mut state.dropped);
+    (dropped > 0).then(|| {
+        format!("{TEAM_NOTICE_PREFIX}\n{dropped} older Mnemo notices were dropped; call team_status.")
+    })
 }
 
 impl ExternalLead {
@@ -182,8 +320,23 @@ impl TeamRuntime {
     /// claim clears the name instead, so no session can reach through a hook
     /// for a lead it never staked.
     pub fn attach_external_lead_as(&self, session: Option<&str>) -> bool {
+        self.attach_external_lead_locked(session, false)
+    }
+
+    /// The attach. With `only_idle_staked` it happens only when the lead is
+    /// idle-released and `session` staked it, checked under the same lock as
+    /// the attach, so a release or another claim cannot land in between.
+    fn attach_external_lead_locked(&self, session: Option<&str>, only_idle_staked: bool) -> bool {
         let named = session.map(str::trim).filter(|session| !session.is_empty());
         let mut state = self.external_state();
+        if only_idle_staked
+            && !(named.is_some()
+                && state.since_ms.is_none()
+                && state.idle_since_ms.is_some()
+                && state.session_id.as_deref() == named)
+        {
+            return false;
+        }
         state.last_activity_ms = unix_ms();
         if let Some(named) = named {
             state.session_id = Some(named.to_string());
@@ -199,6 +352,9 @@ impl TeamRuntime {
         // A lead is here again: the hand-back clock stops.
         state.lead_away_since_ms = None;
         state.queue = std::mem::take(&mut state.undelivered);
+        if let Some(dropped) = take_dropped_notice(&mut state) {
+            state.queue.push_front(dropped);
+        }
         state.memory_search_since_plan_create = false;
         state.bug_search_since_plan_create = false;
         drop(state);
@@ -219,17 +375,24 @@ impl TeamRuntime {
     /// again — which also clears the idle mark and keeps the claim staked,
     /// so it can come back the same way the next time it idles out.
     pub fn reattach_idle_external_lead(&self, session: Option<&str>) -> bool {
+        self.attach_external_lead_locked(session, true)
+    }
+
+    /// Count a subagent's tool call of the staking session as the lead's
+    /// presence: the lead sits in a foreground Agent call and is not idle.
+    /// Only while the lead is attached and `session` names the session that
+    /// staked it; it drains, attaches and re-attaches nothing. Returns
+    /// whether it counted.
+    pub fn note_external_presence(&self, session: Option<&str>) -> bool {
         let Some(session) = session.map(str::trim).filter(|session| !session.is_empty()) else {
             return false;
         };
-        let staked = {
-            let state = self.external_state();
-            state.idle_since_ms.is_some() && state.session_id.as_deref() == Some(session)
-        };
-        if !staked {
+        let mut state = self.external_state();
+        if state.since_ms.is_none() || state.session_id.as_deref() != Some(session) {
             return false;
         }
-        self.attach_external_lead_as(Some(session))
+        state.last_activity_ms = unix_ms();
+        true
     }
 
     /// Remember a helper process that made a tool call while this external
@@ -262,21 +425,30 @@ impl TeamRuntime {
     /// ([`TeamRuntime::reattach_idle_external_lead`]); a fresh claim or a
     /// forgotten idle lead clears it.
     pub fn detach_external_lead(&self) -> bool {
+        self.detach_external_lead_at(None)
+    }
+
+    /// [`TeamRuntime::detach_external_lead`], or with `idle_at` the idle
+    /// release: the lead is marked released for silence at that time under
+    /// the same lock, so no notice can slip to the in-app lead between the
+    /// detach and the mark.
+    fn detach_external_lead_at(&self, idle_at: Option<u64>) -> bool {
         let was_attached = {
             let mut state = self.external_state();
             let was_attached = state.since_ms.take().is_some();
-            if was_attached {
-                // The hand-back clock starts (plan ee73bd2f decision 1).
+            // A real leave starts the hand-back clock (plan ee73bd2f decision
+            // 1). An idle-released lead still counts as present until its
+            // hold ends ([`TeamRuntime::end_idle_hold`]).
+            if was_attached && idle_at.is_none() {
                 state.lead_away_since_ms = Some(unix_ms());
             }
-            state.idle_since_ms = None;
+            state.idle_since_ms = idle_at.filter(|_| was_attached);
             state.bridges.clear();
             // They are newer than anything already held back.
             let unread = std::mem::take(&mut state.queue);
             state.undelivered.extend(unread);
-            while state.undelivered.len() > EXTERNAL_QUEUE_CAP {
-                state.undelivered.pop_front();
-            }
+            let records = self.records.try_lock().ok();
+            trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
             state.memory_search_since_plan_create = false;
             state.bug_search_since_plan_create = false;
             was_attached
@@ -297,14 +469,71 @@ impl TeamRuntime {
     /// check runs right away, so a grace of 0 hands back at once. Returns
     /// `true` when an external lead was attached.
     pub async fn leave_external_lead(&self) -> bool {
-        let was_attached = self.detach_external_lead();
-        if was_attached {
-            self.ensure_agent_watch().await;
-            if let Err(error) = self.hand_back_agent_workers().await {
-                eprintln!("team: could not hand back agent workers after the lead left: {error}");
-            }
+        self.leave_external_lead_at(None).await
+    }
+
+    /// Release an external lead that has been silent too long (the idle
+    /// sweep), marking it idle at `at_ms`. It has not left: the notices it
+    /// has not read, and every notice produced until it attaches again, are
+    /// held for it ([`TeamRuntime::push_external_notice`]) instead of going
+    /// to the in-app lead, and its next attach (its waiter, a tool call, or
+    /// its own hook) hands them over in order. Until the hold ends it counts
+    /// as present: no hand-back clock starts and no agent worker goes back
+    /// ([`TeamRuntime::end_idle_hold`] ends it). Returns `true` when an
+    /// external lead was attached.
+    pub async fn idle_release_external_lead(&self, at_ms: u64) -> bool {
+        self.leave_external_lead_at(Some(at_ms)).await
+    }
+
+    async fn leave_external_lead_at(&self, idle_at: Option<u64>) -> bool {
+        let was_attached = self.detach_external_lead_at(idle_at);
+        if was_attached && idle_at.is_none() {
+            self.run_hand_back_after_leave().await;
         }
         was_attached
+    }
+
+    async fn run_hand_back_after_leave(&self) {
+        self.ensure_agent_watch().await;
+        if let Err(error) = self.hand_back_agent_workers().await {
+            eprintln!("team: could not hand back agent workers after the lead left: {error}");
+        }
+    }
+
+    /// Whether an idle hold has lasted the hand-back grace
+    /// (`[routing] agent_hand_back_minutes`) as of `now_ms`: the lead has
+    /// not come back, so the sweep turns the hold into a real release.
+    pub fn idle_hold_expired(&self, now_ms: u64) -> bool {
+        let idle_since = self.external_state().idle_since_ms;
+        idle_since.is_some_and(|since| now_ms.saturating_sub(since) >= self.hand_back_grace_ms())
+    }
+
+    /// End an idle hold: the idle lead has really left (its hold expired, or
+    /// its session closed). Its claim is forgotten, the hand-back clock
+    /// counts from its idle release, and the hand-back check runs. The held
+    /// notices stay on the undelivered list; the caller gives them to the
+    /// in-app lead (`LeadRuntime::hand_held_notices_to_in_app_lead`).
+    /// Returns `true` when a lead was idle.
+    pub async fn end_idle_hold(&self) -> bool {
+        let was_idle = {
+            let mut state = self.external_state();
+            let idle_since = state.idle_since_ms.take();
+            // Only an idle lead's claim goes: a lead that re-attached since
+            // the expiry check keeps its fresh stake.
+            if idle_since.is_some() {
+                state.session_id = None;
+            }
+            // The lead has been away since its idle release: at the hold's
+            // ceiling the hand-back grace has already passed.
+            if let Some(since) = idle_since.filter(|_| state.since_ms.is_none()) {
+                state.lead_away_since_ms = Some(since);
+            }
+            idle_since.is_some()
+        };
+        if was_idle {
+            self.run_hand_back_after_leave().await;
+        }
+        was_idle
     }
 
     /// The hand-back grace period in milliseconds, from `[routing]
@@ -461,6 +690,12 @@ impl TeamRuntime {
     /// and register it as `team_agent_started` would. Returns whether one
     /// was registered. The caller holds the merge lock.
     async fn register_launched_agent(&self, worker: &WorkerRecord) -> bool {
+        // An audit's agent registers only through the gated WorktreeCreate
+        // claim (plan c0387e12): a transcript that names its branch proves
+        // nothing about which agent type ran.
+        if worker.kind == "audit" {
+            return false;
+        }
         // Newer than the dispatch, or than the last reroute onto the agent
         // tier when the worker moved there later.
         let since_ms = agent_watch::agent_since_ms(worker);
@@ -555,8 +790,10 @@ impl TeamRuntime {
     }
 
     /// Remember that the external lead was released for silence at `at_ms`
-    /// rather than leaving. No-op while it is attached.
-    pub fn mark_external_lead_idle(&self, at_ms: u64) {
+    /// rather than leaving. No-op while it is attached. Tests only: the idle
+    /// sweep marks it through [`TeamRuntime::idle_release_external_lead`].
+    #[cfg(test)]
+    pub(crate) fn mark_external_lead_idle(&self, at_ms: u64) {
         let mut state = self.external_state();
         if state.since_ms.is_none() {
             state.idle_since_ms = Some(at_ms);
@@ -588,16 +825,6 @@ impl TeamRuntime {
         }
     }
 
-    /// Forget an idle external lead, together with the Claude Code session
-    /// that staked it (after a real detach even that session's hooks must not
-    /// bring it back). Returns `true` when one was idle.
-    pub fn clear_external_lead_idle(&self) -> bool {
-        let mut state = self.external_state();
-        let was_idle = state.idle_since_ms.take().is_some();
-        state.session_id = None;
-        was_idle
-    }
-
     /// Record a call from the external lead (keeps it from idling out).
     pub fn touch_external_lead(&self) {
         self.external_state().last_activity_ms = unix_ms();
@@ -625,24 +852,83 @@ impl TeamRuntime {
     /// attached nothing is queued and this returns `false`, so the caller
     /// gives the notice to the in-app lead instead (a detach can never
     /// strand a notice in a queue nobody reads).
+    ///
+    /// A lead released for silence has not left: its notices are held for
+    /// it, after the ones it never read, and this returns `true`. Its next
+    /// attach hands them over in order; a real detach forgets the idle lead
+    /// and gives them to the in-app lead (`LeadRuntime::release_external_lead`).
     pub fn push_external_notice(&self, text: String) -> bool {
+        self.push_external_notice_inner(text, true)
+    }
+
+    fn push_external_notice_inner(&self, text: String, hold_for_idle: bool) -> bool {
         {
             let mut state = self.external_state();
+            let announces = announce_key(&text);
             if state.since_ms.is_none() {
-                return false;
+                if !hold_for_idle || state.idle_since_ms.is_none() {
+                    return false;
+                }
+                state.record_announced(announces);
+                state.undelivered.push_back(text);
+                let records = self.records.try_lock().ok();
+                trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
+                return true;
             }
-            if state.queue.len() >= EXTERNAL_QUEUE_CAP {
-                state.queue.pop_front();
-            }
+            state.record_announced(announces);
             state.queue.push_back(text);
+            let records = self.records.try_lock().ok();
+            trim_to_cap(&mut state, false, records.as_deref().map(Vec::as_slice));
         }
         self.external_wake.notify_waiters();
         true
     }
 
     /// Take every queued notice, oldest first.
+    /// [`TeamRuntime::push_external_notice`] for a request that needs a lead
+    /// now: an idle-released lead counts as absent, so this returns `false`
+    /// and the caller gives it to the in-app lead (the user's "Plan this").
+    pub fn push_attached_external_notice(&self, text: String) -> bool {
+        self.push_external_notice_inner(text, false)
+    }
+
+    /// A notice saying how many older ones were dropped over the cap leads.
     pub fn drain_external_notices(&self) -> Vec<String> {
-        self.external_state().queue.drain(..).collect()
+        let mut state = self.external_state();
+        let mut taken: Vec<String> = take_dropped_notice(&mut state).into_iter().collect();
+        taken.extend(state.queue.drain(..));
+        taken
+    }
+
+    /// Drop the queued notices whose worker has moved on (a stale tagged
+    /// notice), so they neither count against a hook's budget nor as held.
+    pub(crate) async fn prune_stale_external_notices(&self) {
+        let records = self.records.lock().await;
+        self.external_state()
+            .queue
+            .retain(|notice| notice_is_current(notice, &records));
+    }
+
+    /// Take queued notices, oldest first, while their text (with a `- `
+    /// bullet and a line break each) fits in `max_chars`; stop at the first
+    /// one that does not, so the order holds. Returns the taken notices and
+    /// how many stay queued. A hook's context is shown cut off past a size,
+    /// so a notice too long for it waits for a waiter or a tool result.
+    pub fn drain_external_notices_within(&self, max_chars: usize) -> (Vec<String>, usize) {
+        let mut state = self.external_state();
+        let mut used = 0usize;
+        let mut taken: Vec<String> = take_dropped_notice(&mut state).into_iter().collect();
+        while let Some(front) = state.queue.front() {
+            let cost = front.chars().count() + 3;
+            if used + cost > max_chars {
+                break;
+            }
+            used += cost;
+            if let Some(notice) = state.queue.pop_front() {
+                taken.push(notice);
+            }
+        }
+        (taken, state.queue.len())
     }
 
     /// Keep the notices that still describe their worker: a tagged notice
@@ -652,14 +938,7 @@ impl TeamRuntime {
         let records = self.records.lock().await;
         notices
             .into_iter()
-            .filter(
-                |notice| match crate::mnemo2::notice_tag::TurnTag::parse(notice) {
-                    Some(tag) => records
-                        .iter()
-                        .any(|worker| worker.id == tag.worker_id && tag.still_current(worker)),
-                    None => true,
-                },
-            )
+            .filter(|notice| notice_is_current(notice, &records))
             .collect()
     }
 
@@ -682,17 +961,27 @@ impl TeamRuntime {
             for notice in notices.into_iter().rev() {
                 target.push_front(notice);
             }
-            while target.len() > EXTERNAL_QUEUE_CAP {
-                target.pop_front();
-            }
+            let records = self.records.try_lock().ok();
+            trim_to_cap(&mut state, !attached, records.as_deref().map(Vec::as_slice));
         }
         self.external_wake.notify_waiters();
     }
 
+    /// The notices held for a lead that is not attached, left in place.
+    /// Tests only.
+    #[cfg(test)]
+    pub(crate) fn held_notices_for_test(&self) -> Vec<String> {
+        self.external_state().undelivered.iter().cloned().collect()
+    }
+
     /// Take the notices an external lead never read and the in-app lead has
     /// not yet received, oldest first.
+    /// A notice saying how many older ones were dropped over the cap leads.
     pub fn take_undelivered_notices(&self) -> Vec<String> {
-        self.external_state().undelivered.drain(..).collect()
+        let mut state = self.external_state();
+        let mut taken: Vec<String> = take_dropped_notice(&mut state).into_iter().collect();
+        taken.extend(state.undelivered.drain(..));
+        taken
     }
 
     /// Put notices the in-app lead could not take back on the undelivered
@@ -702,9 +991,8 @@ impl TeamRuntime {
         for notice in notices.into_iter().rev() {
             state.undelivered.push_front(notice);
         }
-        while state.undelivered.len() > EXTERNAL_QUEUE_CAP {
-            state.undelivered.pop_front();
-        }
+        let records = self.records.try_lock().ok();
+        trim_to_cap(&mut state, true, records.as_deref().map(Vec::as_slice));
     }
 
     /// Finish a Claude Code agent worker (`team_agent_done`): record its
@@ -748,11 +1036,11 @@ impl TeamRuntime {
         }
         if self.agent_watch.auto_finished(&record) {
             let worker = self
-                .close_agent_run_locked(&record, report, failed, true, snapshot_override)
+                .close_agent_run_locked(&record, report, failed, true, None, snapshot_override)
                 .await?;
             if failed {
                 self.agent_watch.clear_auto_finished(worker_id);
-                self.push_agent_done_notice(&worker, true, false);
+                self.push_agent_done_notice(&worker, true, false, &[]);
             }
             return Ok(worker);
         }
@@ -770,10 +1058,19 @@ impl TeamRuntime {
                 "{worker_id} is {status}: team_agent_done needs a Working, Fixing or Interrupted agent worker"
             ));
         }
+        // A read-only audit agent that changed its checkout fails instead of
+        // finishing (plan c0387e12).
+        let violation = self.audit_checkout_violation(&record).await;
+        let (report, failed) = match violation.as_deref() {
+            Some(violation) => (failed_audit_report(violation, &report), true),
+            None => (report, failed),
+        };
+        self.fold_stray_agent_worktree(&record).await;
         let worker = self
-            .close_agent_run_locked(&record, report, failed, false, snapshot_override)
+            .close_agent_run_locked(&record, report, failed, false, violation, snapshot_override)
             .await?;
-        self.push_agent_done_notice(&worker, failed, false);
+        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&*self.git, &worker).await };
+        self.push_agent_done_notice(&worker, failed, false, &dirty);
         Ok(worker)
     }
 
@@ -808,8 +1105,16 @@ impl TeamRuntime {
         if !same_run {
             return Ok(false);
         }
+        // A read-only audit agent that changed its checkout fails instead of
+        // finishing (plan c0387e12).
+        let violation = self.audit_checkout_violation(&record).await;
+        let (report, failed) = match violation.as_deref() {
+            Some(violation) => (failed_audit_report(violation, &report), true),
+            None => (report, false),
+        };
+        self.fold_stray_agent_worktree(&record).await;
         let worker = self
-            .close_agent_run_locked(&record, report, false, false, None)
+            .close_agent_run_locked(&record, report, failed, false, violation, None)
             .await?;
         // Marked before the merge lock is released, so a team_agent_done
         // waiting on it finds the run finished.
@@ -824,8 +1129,33 @@ impl TeamRuntime {
                 );
             }
         }
-        self.push_agent_done_notice(&worker, false, true);
+        let dirty = if failed { Vec::new() } else { super::pump::finished_dirty_paths(&*self.git, &worker).await };
+        self.push_agent_done_notice(&worker, failed, true, &dirty);
         Ok(true)
+    }
+
+    /// When the finishing agent ran in a worktree of Claude Code's own instead
+    /// of its worker's pool (bug 471525a2), fold its commits onto the
+    /// worker's branch as a clean fast-forward and remove that worktree, or
+    /// leave everything as it is; either way the lead gets a notice saying
+    /// which. The caller holds the merge lock. An audit never commits, so it
+    /// is skipped.
+    async fn fold_stray_agent_worktree(&self, record: &WorkerRecord) {
+        if record.kind == "audit" {
+            return;
+        }
+        let Some(folded) = super::fallback_worktree::fold_stray_worktree(&*self.git, record).await else {
+            return;
+        };
+        let _ = self.signals.send(super::BoardSignal::Notice {
+            key: format!(
+                "fallback-worktree:{}:{}:{}",
+                record.id,
+                record.claude_agent_id.as_deref().unwrap_or_default(),
+                record.turns
+            ),
+            text: format!("worker_id={}\n{}", record.id, folded.text()),
+        });
     }
 
     /// Close one agent run on `previous` (the record the caller checked
@@ -834,15 +1164,21 @@ impl TeamRuntime {
     /// `after_auto` the run was already closed by Mnemo: only a non-empty
     /// `report` replaces the stored one and `failed` marks it Failed. A
     /// failed save restores what this changed and returns the error.
+    ///
+    /// An audit's run records `violation` (a failed unchanged-checkout check)
+    /// for good; an audit that completes has delivered its report. After a
+    /// recorded violation a later report never replaces the failure's.
     async fn close_agent_run_locked(
         &self,
         previous: &WorkerRecord,
         report: String,
         failed: bool,
         after_auto: bool,
+        violation: Option<String>,
         snapshot_override: Option<WorkerRecord>,
     ) -> Result<WorkerRecord, String> {
         let worker_id = previous.id.as_str();
+        self.disarm_audit_launch(worker_id);
         // Serialize the whole mutation/write/rollback section. Other savers
         // take this guard before cloning records, so none can observe or
         // persist the transient Completed state.
@@ -851,8 +1187,9 @@ impl TeamRuntime {
             if after_auto {
                 if failed {
                     worker.status = WorkerStatus::Failed;
+                    worker.report_delivered = false;
                 }
-                if !report.trim().is_empty() {
+                if !report.trim().is_empty() && worker.audit_violation.is_none() {
                     worker.report = Some(report);
                 }
                 return;
@@ -862,6 +1199,12 @@ impl TeamRuntime {
             } else {
                 WorkerStatus::Completed
             };
+            if worker.kind == "audit" {
+                worker.report_delivered = !failed;
+                if violation.is_some() {
+                    worker.audit_violation = violation;
+                }
+            }
             worker.turns = worker.turns.saturating_add(1);
             worker.pending = None;
             worker.compacting = false;
@@ -891,6 +1234,8 @@ impl TeamRuntime {
                 worker.compacting = previous.compacting;
                 worker.report = previous.report.clone();
                 worker.fixer_finding_id = previous.fixer_finding_id.clone();
+                worker.report_delivered = previous.report_delivered;
+                worker.audit_violation = previous.audit_violation.clone();
             }
             return Err(error);
         }
@@ -909,12 +1254,21 @@ impl TeamRuntime {
     /// `with_report` quotes the stored report after the finished line: the
     /// lead did not write it (Mnemo finished the run from the agent's
     /// transcript).
-    fn push_agent_done_notice(&self, worker: &WorkerRecord, failed: bool, with_report: bool) {
+    fn push_agent_done_notice(
+        &self,
+        worker: &WorkerRecord,
+        failed: bool,
+        with_report: bool,
+        dirty: &[String],
+    ) {
         let step = match (&worker.plan_id, worker.plan_step) {
             (Some(plan), Some(step)) => format!(" on plan {plan} step {}", step + 1),
             _ => String::new(),
         };
-        let detail = if failed {
+        let audit = worker.kind == "audit";
+        let detail = if audit {
+            audit_agent_done_detail(worker, failed)
+        } else if failed {
             // A failed agent worker is never reviewed: name the failure,
             // quote the agent's report, and offer the ways forward.
             let report = worker
@@ -930,11 +1284,11 @@ impl TeamRuntime {
             let report = worker.report.as_deref().unwrap_or(NO_FINAL_MESSAGE);
             format!(
                 "{}\nIts Claude Code agent ended; its last message is the report:\n{}",
-                finished_notice(worker),
+                finished_notice(worker, dirty),
                 agent_watch::clip_report(report)
             )
         } else {
-            finished_notice(worker)
+            finished_notice(worker, dirty)
         };
         let tag = TurnTag::of(
             worker,
@@ -951,14 +1305,63 @@ impl TeamRuntime {
             let mut text = String::new();
             let _ = writeln!(text, "{TEAM_NOTICE_PREFIX} worker_id={}{}", worker.id, tag);
             let _ = writeln!(text, "{detail}");
-            let _ = write!(
-                text,
+            let advice = if audit {
+                "Use team_status with this exact worker_id. Never infer lifecycle from Git, files, timestamps, or team.json."
+            } else {
                 "Use team_status with this exact worker_id. Fix findings through your own agent (SendMessage to it); team_stop clears the worker. Never infer lifecycle from Git, files, timestamps, or team.json."
-            );
+            };
+            let _ = write!(text, "{advice}");
             text
         };
         if !self.push_external_notice(text.clone()) {
             self.restore_undelivered_notices(vec![text]);
+        }
+    }
+
+    /// What the waiter's five-minute check reads (read-only): every worker's
+    /// state (id, status, turn, review tip, merge commit, each check's name,
+    /// result and tip) and what the notices pushed so far announced.
+    pub async fn reconcile_view(&self) -> serde_json::Value {
+        let workers: Vec<serde_json::Value> = self
+            .records
+            .lock()
+            .await
+            .iter()
+            .map(|worker| {
+                serde_json::json!({
+                    "id": worker.id,
+                    "status": worker.status,
+                    "turn": format!("{}.{}", worker.generation, worker.turns),
+                    "review_tip": worker.review.as_ref().map(|review| review.tip.clone()),
+                    "merge": worker.merge.as_ref().map(|merge| merge.commit.clone()),
+                    "checks": worker
+                        .checks
+                        .iter()
+                        .map(|check| serde_json::json!({
+                            "name": check.name,
+                            "status": check.status,
+                            "tip": check.tip,
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let state = self.external_state();
+        let announced: Vec<serde_json::Value> = state
+            .announced
+            .iter()
+            .map(|(seq, key)| serde_json::json!({ "seq": seq, "key": key }))
+            .collect();
+        serde_json::json!({ "workers": workers, "announced": announced, "seq": state.announce_seq })
+    }
+
+    /// Record `keys` as announced: the waiter's five-minute check calls this
+    /// when it shows the lead a change a notice never carried, so no waiter
+    /// shows it twice.
+    pub fn acknowledge_announced(&self, keys: Vec<String>) {
+        let mut state = self.external_state();
+        for key in keys {
+            state.record_announced(Some(key));
         }
     }
 

@@ -6,6 +6,7 @@
 //! resume, model changes and compaction - everything that drives a live
 //! worker session from the outside.
 
+use mnemo::project::git_seam::{Git, Untracked};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +33,8 @@ use super::{
     unix_ms,
 };
 use super::nudge::{
-    NUDGE_STRIKE_LIMIT, claim_nudge, deliver_nudge, message_can_show_drift, nudge_ignored_row,
+    NUDGE_STRIKE_LIMIT, claim_nudge, deliver_nudge, drift_text, message_can_show_drift,
+    nudge_ignored_row,
 };
 use super::pump::{pump_worker, snapshot_model};
 use super::spawn::load_check_commands;
@@ -44,7 +46,7 @@ use super::record::{
 };
 use super::routing::{
     NUDGE_LADDER, final_tier, logs_label, logs_routing, next_tier_above, outcome_row,
-    reroute_destination,
+    reroute_destination, tier_is_above,
 };
 
 /// The refusal of a resume while Mnemo2 shuts the team down.
@@ -146,13 +148,18 @@ impl TeamRuntime {
             | WorkerStatus::Conflict => true,
             _ => return Err(agent_worker_refusal(record).unwrap_or_default()),
         };
+        let mut run_floor = None;
         if idle {
             // A new run, recorded before the worker is back at work: no
             // watcher pass may see it working without the new run's floor
-            // and take the previous run's finish for this one.
-            self.agent_watch.note_run_start(record, now_key());
+            // and take the previous run's finish for this one. The floor is
+            // kept on the record, so it also survives a Mnemo restart.
+            run_floor = self.agent_watch.note_run_start(record, now_key());
         }
         self.update_worker(&record.id, |worker| {
+            if idle {
+                worker.claude_agent_run_floor = run_floor;
+            }
             append_inbox(
                 worker,
                 InboxEntry {
@@ -208,7 +215,7 @@ impl TeamRuntime {
             );
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         if record.compacting {
             return Err(
@@ -324,10 +331,13 @@ impl TeamRuntime {
     }
 
     /// The drift nudge (design §4.6): a delivered lead or user message that
-    /// [`message_can_show_drift`] lets through and that Laya reads a tier above
-    /// the worker's own nudges the lead — in the
-    /// background, so it never blocks or fails the message. Off in routing
-    /// mode `off` (no classifier calls) and when nudges are disabled.
+    /// [`message_can_show_drift`] lets through and that Laya reads, together
+    /// with the worker's step, a tier above both the worker's own and the tier
+    /// Laya gave that step at dispatch nudges the lead — in the background, so
+    /// it never blocks or fails the message. Comparing the step too is what
+    /// keeps a message that only narrows the step from reading as new work.
+    /// Off in routing mode `off` (no classifier calls) and when nudges are
+    /// disabled.
     async fn spawn_drift_check(&self, worker_id: &str, text: &str) {
         let settings = self
             .routing
@@ -351,7 +361,7 @@ impl TeamRuntime {
         // record, already nudged, or on the top enabled tier never spends
         // a classifier call on drift. The enabled set is built from this
         // worker's own model, so a nudge never suggests the model it runs.
-        let (enabled, worth_asking) = {
+        let (enabled, worth_asking, plan_id, plan_step, laya_tier) = {
             let records = self.records.lock().await;
             let Some(worker) = records.iter().find(|worker| worker.id == worker_id) else {
                 return;
@@ -364,9 +374,27 @@ impl TeamRuntime {
                 enabled,
                 routing.nudged.is_none()
                     && next_tier_above(enabled, &final_tier(worker)).is_some(),
+                worker.plan_id.clone(),
+                worker.plan_step,
+                routing.laya_tier.clone(),
             )
         };
         if !worth_asking {
+            return;
+        }
+        // The step text is classified with the message: a message that only
+        // narrows the step must not read as new work. A record whose plan step
+        // is gone falls back to the message alone; the dispatch tier still
+        // gates it, and without either there is nothing to compare.
+        let step_text = plan_id.as_deref().zip(plan_step).and_then(|(plan_id, step)| {
+            self.board().and_then(|board| {
+                board
+                    .get(plan_id)
+                    .ok()
+                    .and_then(|plan| plan.steps.get(step).map(|board_step| board_step.text.clone()))
+            })
+        });
+        if step_text.is_none() && laya_tier.is_none() {
             return;
         }
         let records = self.records.clone();
@@ -375,26 +403,44 @@ impl TeamRuntime {
         let permit = self.routing_permit.clone();
         let route_knn = self.route_knn.clone();
         let worker_id = worker_id.to_string();
-        let text: String = text.chars().take(TEXT_MAX_CHARS).collect();
+        let message: String = text.chars().take(TEXT_MAX_CHARS).collect();
+        let text = step_text
+            .as_deref()
+            .map_or_else(|| message.clone(), |step| drift_text(step, &message));
         let mode = settings.mode;
         tokio::spawn(async move {
             // The same 3 s timeout and one-at-a-time permit as dispatch,
             // without holding the merge lock: a message never waits on
-            // Laya.
+            // Laya. A record without a dispatch label classifies the step
+            // alone first, once, under the same budget.
             let classified = async {
                 let _permit = permit.acquire().await;
-                classify_dispatch(
+                let step_tier = match laya_tier {
+                    Some(tier) => tier,
+                    None => classify_dispatch(
+                        classifier.as_ref(),
+                        route_knn.as_deref(),
+                        step_text.as_deref()?,
+                        enabled,
+                        &settings,
+                    )
+                    .await?
+                    .tier?
+                    .to_string(),
+                };
+                let decision = classify_dispatch(
                     classifier.as_ref(),
                     route_knn.as_deref(),
                     &text,
                     enabled,
                     &settings,
                 )
-                .await
+                .await?;
+                Some((step_tier, decision))
             };
-            let decision =
+            let (step_tier, decision) =
                 match tokio::time::timeout(std::time::Duration::from_secs(3), classified).await {
-                    Ok(Some(decision)) => decision,
+                    Ok(Some(classified)) => classified,
                     _ => return,
                 };
             if !decision.cleared {
@@ -403,14 +449,20 @@ impl TeamRuntime {
             let Some(to_tier) = decision.tier else {
                 return;
             };
+            // Above the worker's tier AND above the tier the step was given at
+            // dispatch: reading no harder than the step a message narrows adds
+            // no work. The worker's own tier is re-checked by `claim_nudge`.
+            if !tier_is_above(&step_tier, to_tier) {
+                return;
+            }
             let Some(claim) =
                 claim_nudge(&records, &worker_id, enabled, mode, Some(to_tier)).await
             else {
                 return;
             };
             let detail = format!(
-                "this got harder (Laya reads the message as {}, {:.2})",
-                decision.label, decision.confidence
+                "this got harder (step plus message reads as {}, {:.2}, above the step's {})",
+                decision.label, decision.confidence, step_tier
             );
             deliver_nudge(
                 &signals,
@@ -477,10 +529,29 @@ impl TeamRuntime {
     /// A reported audit of the stopped worker is closed with it (plan
     /// aa4903ac), and the board is told to refresh.
     pub async fn stop(&self, worker_id: &str) -> Result<WorkerRecord, String> {
+        self.stop_dropping_checks(worker_id)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    /// [`TeamRuntime::stop`], also saying what happened to the worker's check
+    /// run (plan f8088ffd step 25): a stopped worker can no longer merge, so
+    /// its queued run leaves the machine's line and its running one is
+    /// cancelled (commands killed, nothing recorded, the next run starts). A
+    /// remote worker's run is left alone: its commands run on the node.
+    pub(super) async fn stop_dropping_checks(
+        &self,
+        worker_id: &str,
+    ) -> Result<(WorkerRecord, Option<super::check_run::CheckRunDrop>), String> {
         let record = self.stop_locked(worker_id).await?;
+        let dropped = if record.remote.is_none() {
+            self.check_runs.cancel(worker_id)
+        } else {
+            None
+        };
         self.close_audits_of(worker_id, false).await;
         self.signal_board_changed();
-        Ok(record)
+        Ok((record, dropped))
     }
 
     async fn stop_locked(&self, worker_id: &str) -> Result<WorkerRecord, String> {
@@ -506,6 +577,8 @@ impl TeamRuntime {
     }
 
     pub(super) async fn stop_inner(&self, worker_id: &str) -> Result<WorkerRecord, String> {
+        // A stopped audit no longer waits for its agent.
+        self.disarm_audit_launch(worker_id);
         let record = self.worker(worker_id).await?;
         if record.status == WorkerStatus::Cancelled {
             return Err("a cleaned worker has no checkout to stop".to_string());
@@ -834,6 +907,28 @@ impl TeamRuntime {
         Some((rung.claude_agent.clone()?, rung.claude_agent_effort.clone()))
     }
 
+    /// The read-only Claude Code agent `tier` hands an audit to on the lead's
+    /// `team_resume` (plan c0387e12): `Some` only while Claude Code is the
+    /// attached external lead, for a Mnemo audit on this computer that has
+    /// not reported, on a tier that carries `claude_agent`.
+    fn audit_handoff_target(
+        &self,
+        record: &WorkerRecord,
+        tier: &str,
+    ) -> Option<(String, Option<String>)> {
+        if record.kind != "audit"
+            || record.claude_agent.is_some()
+            || record.remote.is_some()
+            || audit_finished(record)
+            || !self.external_lead_attached()
+        {
+            return None;
+        }
+        let ladder = self.tier_ladder();
+        let rung = ladder.get(tier)?;
+        Some((rung.claude_agent.clone()?, rung.claude_agent_effort.clone()))
+    }
+
     /// Hand a Mnemo worker's step to the external lead's Claude Code agent
     /// as it moves onto `tier` (plan e52e0be1 decision 5): stop its session
     /// through the stop path, keep its record, branch, worktree, commits,
@@ -857,7 +952,16 @@ impl TeamRuntime {
             return Err(CLOSING_RESUME_ERROR.to_string());
         }
         let record = self.worker(worker_id).await?;
-        let Some((agent, effort)) = self.agent_handoff_target(&record, tier) else {
+        let target = if record.kind == "audit" {
+            // Only the lead's own resume moves an audit onto an agent tier;
+            // escalation leaves audits alone, as before.
+            (source == ChangeSource::Lead)
+                .then(|| self.audit_handoff_target(&record, tier))
+                .flatten()
+        } else {
+            self.agent_handoff_target(&record, tier)
+        };
+        let Some((agent, effort)) = target else {
             return Ok(None);
         };
         let ssh = self.handoff_ssh(&record)?;
@@ -907,7 +1011,12 @@ impl TeamRuntime {
         })
         .await;
         self.persist().await?;
-        self.append_reroute_row(&row, source, None);
+        // A fresh launch prompt: no earlier approval carries over.
+        self.disarm_audit_launch(worker_id);
+        // Audit switches are not training labels.
+        if record.kind != "audit" {
+            self.append_reroute_row(&row, source, None);
+        }
         let worker = self.worker(worker_id).await?;
         if remote {
             let mut block = claude_session_block(&worker)
@@ -924,10 +1033,14 @@ impl TeamRuntime {
         }
         let mut block = claude_agent_block(&worker)
             .ok_or_else(|| format!("worker '{worker_id}' has no Claude Code agent"))?;
-        block["prompt"] = json!(with_launch_token(
-            agent_continue_prompt(&worker, &previous),
-            worker.launch_token.as_deref(),
-        ));
+        // An audit starts its read-only audit afresh: the block's own audit
+        // prompt, with nothing to continue.
+        if worker.kind != "audit" {
+            block["prompt"] = json!(with_launch_token(
+                agent_continue_prompt(&worker, &previous),
+                worker.launch_token.as_deref(),
+            ));
+        }
         Ok(Some(TierResume {
             worker,
             claude_agent: Some(block),
@@ -1149,7 +1262,7 @@ impl TeamRuntime {
             return Err("a merged worker cannot be resumed".to_string());
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         if !record.worktree.is_dir() {
             return Err(format!(
@@ -1321,7 +1434,7 @@ impl TeamRuntime {
             return Err("a merged worker cannot change its model".to_string());
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         self.validate_model(&model, &reasoning_effort)?;
         // A remote session can only switch to a model its node's catalog knows
@@ -1478,7 +1591,7 @@ impl TeamRuntime {
             return Err(format!("worker '{worker_id}' is already compacting"));
         }
         if audit_finished(&record) {
-            return Err(audit_finished_error(worker_id));
+            return Err(audit_finished_error(&record));
         }
         if record.status == WorkerStatus::NeedsYou && self.live.lock().await.contains_key(worker_id)
         {
@@ -1554,6 +1667,7 @@ impl TeamRuntime {
     }
 }
 pub(super) async fn recover_worker(
+    git: &dyn Git,
     root: &std::path::Path,
     worker: &mut WorkerRecord,
     other_worktrees: &[PathBuf],
@@ -1589,25 +1703,20 @@ pub(super) async fn recover_worker(
             Some(CheckoutKind::Pool(_)) => match validated_checkout(root, worker, other_worktrees) {
                 Ok(Some(CheckoutKind::Pool(canonical))) => {
                     ensure_pool_checkout_registered(
+                        git,
                         root.to_path_buf(),
                         canonical.clone(),
                     )
                     .await
                     .is_ok()
-                        && phase3::git_value(
-                        &canonical,
-                        &["rev-parse", "--abbrev-ref", "HEAD"],
-                    )
-                    .await
-                    .ok()
-                    .is_some_and(|head| head.trim() == "HEAD")
-                        && phase3::git_value(
-                            &canonical,
-                            &["status", "--porcelain", "-uall"],
-                        )
-                        .await
-                        .ok()
-                        .is_some_and(|status| status.trim().is_empty())
+                        && git
+                            .current_branch(&canonical)
+                            .await
+                            .is_ok_and(|branch| branch.is_none())
+                        && git
+                            .status(&canonical, Untracked::All)
+                            .await
+                            .is_ok_and(|status| status.is_empty())
                 }
                 _ => false,
             },
@@ -1618,35 +1727,34 @@ pub(super) async fn recover_worker(
         }
     }
     if worker.status == WorkerStatus::Merging {
-        let merge_head = phase3::git(root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await?;
-        let lead_tip = phase3::tip(root).await?;
-        let second_parent = phase3::git_value(root, &["rev-parse", &format!("{lead_tip}^2")])
+        let merge_head = git.merge_in_progress(root).await?;
+        let lead_tip = phase3::tip(git, root).await?;
+        let second_parent = git
+            .resolve(root, &format!("{lead_tip}^2"))
             .await
-            .ok();
+            .ok()
+            .flatten();
         let reviewed_tip = worker.review.as_ref().map(|review| review.tip.clone());
         let completed = reviewed_tip.is_some() && second_parent == reviewed_tip;
         if completed {
-            let target = current_branch(root)?;
+            let target = current_branch(git, root).await?;
             if target == "main" {
                 return Err(
                     "an interrupted worker merge appears on main; inspect it before continuing"
                         .to_string(),
                 );
             }
-            phase3::require_clean_lead(root, "lead after completed merge").await?;
-            if merge_head.status.success() {
-                let reset = phase3::git(root, &["reset", "--merge"]).await?;
-                if !reset.status.success() {
-                    return Err(phase3::git_error(&["reset", "--merge"], &reset));
-                }
-                phase3::require_clean_lead(root, "lead after stale merge cleanup").await?;
+            phase3::require_clean_lead(git, root, "lead after completed merge").await?;
+            if merge_head {
+                git.reset_merge(root).await?;
+                phase3::require_clean_lead(git, root, "lead after stale merge cleanup").await?;
             }
-            let record = merge_record_from_git(root, worker, lead_tip, target).await?;
+            let record = merge_record_from_git(git, root, worker, lead_tip, target).await?;
             worker.status = WorkerStatus::Merged;
             worker.merge = Some(record);
             worker.error = None;
             let pool = matches!(worker_checkout(root, worker), Some(CheckoutKind::Pool(_)));
-            match cleanup_agent_worktree(root, worker, other_worktrees, state_dir).await {
+            match cleanup_agent_worktree(git, root, worker, other_worktrees, state_dir).await {
                 Ok(()) if pool => worker.worktree = PathBuf::new(),
                 Ok(()) => {}
                 Err(err) => {
@@ -1656,8 +1764,8 @@ pub(super) async fn recover_worker(
             return Ok(());
         }
 
-        if merge_head.status.success() {
-            if !merge_conflicts_only(root).await? {
+        if merge_head {
+            if !merge_conflicts_only(git, root).await? {
                 worker.status = WorkerStatus::Conflict;
                 worker.error = Some(
                     "the interrupted merge is retained because the lead has unrelated changes or no verifiable conflict-only state; inspect it before recovery"
@@ -1665,18 +1773,15 @@ pub(super) async fn recover_worker(
                 );
                 return Ok(());
             }
-            let abort = phase3::git(root, &["merge", "--abort"]).await?;
-            if !abort.status.success() {
-                return Err(phase3::git_error(&["merge", "--abort"], &abort));
-            }
-            phase3::require_clean_lead(root, "lead after merge abort").await?;
+            git.merge_abort(root).await?;
+            phase3::require_clean_lead(git, root, "lead after merge abort").await?;
             worker.status = WorkerStatus::Conflict;
             worker.error = Some(
                 "the interrupted merge was aborted; resolve the conflict and review the worker tip again"
                     .to_string(),
             );
         } else {
-            phase3::require_clean_lead(root, "lead after interrupted merge").await?;
+            phase3::require_clean_lead(git, root, "lead after interrupted merge").await?;
             worker.status = WorkerStatus::Conflict;
             worker.error = Some(
                 "the interrupted merge left no verifiable merge commit; inspect the lead and worker before retrying"

@@ -88,6 +88,34 @@ describe("WorkerDeleteSheet", () => {
     expect(screen.getByRole("button", { name: "Delete and discard work" })).toBeTruthy();
   });
 
+  it("offers to keep the workers with unmerged work", async () => {
+    const confirm = vi.spyOn(actions, "confirmDeleteWorkers").mockResolvedValue(undefined);
+    open([
+      preview({ worker_id: "w1", unmerged_commits: 2 }),
+      preview({ worker_id: "w2", name: "Worker w2" }),
+    ]);
+    render(WorkerDeleteSheet);
+    expect(screen.getByRole("alert").textContent).toContain(
+      "1 worker has work that is not on the lead branch. Keep them, or merge it first if you need it.",
+    );
+    expect(screen.getByRole("button", { name: "Delete and discard work" })).toBeTruthy();
+
+    // One of the two rows loses no work: delete that one, keep the other.
+    await fireEvent.click(screen.getByRole("button", { name: "Delete 1, keep 1 unmerged" }));
+    expect(confirm).toHaveBeenCalledWith({ keepUnmerged: true });
+  });
+
+  it("hides the keep button when every worker would lose work", () => {
+    open([
+      preview({ worker_id: "w1", unmerged_commits: 1 }),
+      preview({ worker_id: "w2", name: "Worker w2", uncommitted: true }),
+    ]);
+    render(WorkerDeleteSheet);
+    expect(screen.getByRole("alert").textContent).toContain("2 workers have work that is not on the lead branch");
+    expect(screen.getByRole("button", { name: "Delete and discard work" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /keep 2 unmerged/ })).toBeNull();
+  });
+
   it("shows each worker as checking until its preview arrives", () => {
     app.update((state) => ({
       ...state,

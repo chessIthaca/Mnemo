@@ -6,8 +6,11 @@ import SafetyPage from "./SafetyPage.svelte";
 /**
  * SafetyPage — the approval mode, the project's auto-approve rules, and the
  * machine-global git commands that always ask, each on its own Save button.
- * These tests cover the git list: what it shows, what a save sends, the
- * inline refusal of a malformed entry, and Discard.
+ * These tests cover all three sections: the git list (what it shows, what a
+ * save sends, the inline refusal of a malformed entry, Discard), the mode
+ * (the risky no-prompt warning, the Current badge after a save, Discard) and
+ * the rules (Add, the blank-field refusal, the saved list, a failed save that
+ * keeps the edited rules for a retry).
  */
 
 /** The stored snapshot the page opens on: asking mode, no rules, the default git list. */
@@ -39,7 +42,7 @@ function makeTransport(overrides: Partial<SafetySettings> = {}) {
     return structuredClone(stored);
   });
   const transport = { get, saveMode, saveRules, saveGitApproval } as SafetyTransport;
-  return { transport, get, saveGitApproval, stored: () => stored };
+  return { transport, get, saveMode, saveRules, saveGitApproval, stored: () => stored };
 }
 
 /** Render the page and wait for the snapshot to land. */
@@ -58,6 +61,16 @@ function gitField(): HTMLInputElement {
 /** The git section, so its Discard is not confused with the mode's or the rules'. */
 function gitSection(): HTMLElement {
   return screen.getByRole("region", { name: "Git commands that always ask" });
+}
+
+/** The approval-mode section, so its Save and Discard are not confused with the others'. */
+function modeSection(): HTMLElement {
+  return screen.getByRole("region", { name: "Approval mode" });
+}
+
+/** The rules section, so its Save and Discard are not confused with the others'. */
+function rulesSection(): HTMLElement {
+  return screen.getByRole("region", { name: "Safety rules" });
 }
 
 describe("SafetyPage git approval list", () => {
@@ -86,6 +99,16 @@ describe("SafetyPage git approval list", () => {
     expect(made.saveGitApproval, "the invalid list never reaches the transport").not.toHaveBeenCalled();
   });
 
+  it("shows Saved and clears dirty after saving the git list", async () => {
+    await page();
+    await fireEvent.input(gitField(), { target: { value: "merge, push, rebase" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save git commands" }));
+
+    expect(await within(gitSection()).findByText(/Saved/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Save git commands" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(gitSection()).getByRole("button", { name: "Discard" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("discard restores the saved list", async () => {
     await page();
     await fireEvent.input(gitField(), { target: { value: "merge, push, rebase" } });
@@ -93,5 +116,132 @@ describe("SafetyPage git approval list", () => {
 
     await fireEvent.click(within(gitSection()).getByRole("button", { name: "Discard" }));
     expect(gitField().value).toBe("merge, push");
+  });
+});
+describe("SafetyPage approval mode", () => {
+  it("marks the no-prompt mode risky and moves the Current badge on save", async () => {
+    const made = await page();
+    const section = modeSection();
+    const autonomous = within(section).getByRole("radio", { name: /Run without asking/ }) as HTMLInputElement;
+    expect(autonomous.checked).toBe(false);
+    expect(within(section).queryByRole("note")).toBeNull();
+
+    await fireEvent.click(autonomous);
+
+    expect(autonomous.checked).toBe(true);
+    expect(within(section).getByRole("note").textContent).toContain("removes every approval prompt");
+    await fireEvent.click(within(section).getByRole("button", { name: "Save mode" }));
+
+    await waitFor(() => expect(made.saveMode).toHaveBeenCalledWith("autonomous"));
+    await waitFor(() => expect(within(section).getByText("Current")).toBeTruthy());
+    expect(
+      await within(section).findByText("Saved. The lead's next action follows it — no restart."),
+    ).toBeTruthy();
+  });
+
+  it("discard returns to the saved mode and withdraws the risky warning", async () => {
+    await page();
+    const section = modeSection();
+    const autonomous = within(section).getByRole("radio", { name: /Run without asking/ }) as HTMLInputElement;
+    await fireEvent.click(autonomous);
+    expect(within(section).getByRole("note")).toBeTruthy();
+
+    await fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+
+    expect(autonomous.checked).toBe(false);
+    expect(within(section).queryByRole("note")).toBeNull();
+  });
+});
+
+describe("SafetyPage auto-approve rules", () => {
+  it("refuses a blank tool inline and saves the checked rule list", async () => {
+    const made = await page();
+    const section = rulesSection();
+    expect(within(section).getByText("No rules yet — every action the mode gates still asks.")).toBeTruthy();
+
+    await fireEvent.click(within(section).getByRole("button", { name: "Add rule" }));
+    await fireEvent.click(within(section).getByRole("button", { name: "Save rules" }));
+
+    expect((await within(section).findByRole("alert")).textContent).toContain(
+      "Enter the tool the rule applies to.",
+    );
+    expect(made.saveRules, "the invalid row never reaches the transport").not.toHaveBeenCalled();
+
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 tool" }), {
+      target: { value: "shell" },
+    });
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 pattern" }), {
+      target: { value: "cargo test" },
+    });
+    await fireEvent.change(within(section).getByRole("combobox", { name: "Rule 1 kind" }), {
+      target: { value: "command_class" },
+    });
+    await fireEvent.click(within(section).getByRole("button", { name: "Save rules" }));
+
+    await waitFor(() =>
+      expect(made.saveRules).toHaveBeenCalledWith([
+        { tool: "shell", pattern: "cargo test", kind: "command_class" },
+      ]),
+    );
+    expect(made.stored().rules).toEqual([{ tool: "shell", pattern: "cargo test", kind: "command_class" }]);
+  });
+
+  it("shows Saved and clears dirty after saving rules", async () => {
+    await page();
+    const section = rulesSection();
+    await fireEvent.click(within(section).getByRole("button", { name: "Add rule" }));
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 tool" }), {
+      target: { value: "shell" },
+    });
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 pattern" }), {
+      target: { value: "cargo test" },
+    });
+    await fireEvent.click(within(section).getByRole("button", { name: "Save rules" }));
+
+    expect(await within(section).findByText(/Saved/)).toBeTruthy();
+    expect((within(section).getByRole("button", { name: "Save rules" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(section).getByRole("button", { name: "Discard" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("a reload keeps an unsaved rule edit", async () => {
+    const first = makeTransport({ rules: [{ tool: "shell", pattern: "cargo test", kind: "command_class" }] });
+    const { rerender } = render(SafetyPage, { props: { transport: first.transport } });
+    await screen.findByRole("region", { name: "Git commands that always ask" });
+    const section = rulesSection();
+    await fireEvent.input(within(section).getByRole("textbox", { name: "Rule 1 pattern" }), {
+      target: { value: "my unsaved pattern" },
+    });
+
+    const second = makeTransport({ rules: [{ tool: "shell", pattern: "changed elsewhere", kind: "command_class" }] });
+    await rerender({ transport: second.transport });
+    await waitFor(() => expect(second.get).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect((within(rulesSection()).getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe(
+      "my unsaved pattern",
+    );
+    expect((within(rulesSection()).getByRole("button", { name: "Save rules" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("a failed save keeps the edited rules so they can be retried", async () => {
+    const made = await page({ rules: [{ tool: "shell", pattern: "cargo test", kind: "command_class" }] });
+    const section = rulesSection();
+    const pattern = within(section).getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement;
+    await fireEvent.input(pattern, { target: { value: "cargo test *" } });
+    made.saveRules.mockRejectedValueOnce("safety.toml is read-only");
+
+    await fireEvent.click(within(section).getByRole("button", { name: "Save rules" }));
+
+    expect((await within(section).findByRole("alert")).textContent).toContain("safety.toml is read-only");
+    expect(
+      (within(section).getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value,
+      "the refused edit is still there to retry",
+    ).toBe("cargo test *");
+    expect((within(section).getByRole("button", { name: "Save rules" }) as HTMLButtonElement).disabled).toBe(false);
+
+    await fireEvent.click(within(section).getByRole("button", { name: "Save rules" }));
+
+    await waitFor(() => expect(made.saveRules).toHaveBeenCalledTimes(2));
+    expect(made.stored().rules).toEqual([{ tool: "shell", pattern: "cargo test *", kind: "command_class" }]);
   });
 });

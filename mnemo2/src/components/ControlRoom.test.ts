@@ -29,6 +29,27 @@ describe("Mission Control", () => {
     expect(screen.queryByText(/No open plan/)).toBeNull();
   });
 
+  it("switches between the worker board and the Checks view", async () => {
+    app.update((state) => ({
+      ...state,
+      checkActivity: {
+        running: null,
+        queue: [{ workerId: "agentQ", kind: "worker", queuedMs: Date.now() }],
+        recent: [],
+      },
+    }));
+    render(ControlRoom);
+    const checks = screen.getByRole("button", { name: /^Checks/ });
+    expect(checks.textContent).toContain("1");
+    await fireEvent.click(checks);
+    expect(get(app).missionView).toBe("checks");
+    expect(screen.getByRole("region", { name: "Queue" }).textContent).toContain("agentQ");
+    expect(screen.queryByRole("button", { name: "Resize worker list" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: /^Workers/ }));
+    expect(screen.getByRole("button", { name: "Resize worker list" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Checks" })).toBeNull();
+  });
+
   describe("list/output split", () => {
     const originalInnerWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
 

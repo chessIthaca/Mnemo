@@ -436,17 +436,26 @@ fn type_word(expected: &str) -> String {
 /// Map the ACTUAL-value word from serde's `invalid type:` description to a
 /// user-facing noun phrase. The actual is serde's `Unexpected` display,
 /// e.g. `string "5"` — take the leading word.
+///
+/// serde's own wording leads each kind, except for the two compound forms:
+/// `Unexpected::Float` displays as `floating point `1.5`` and
+/// `Unexpected::Char` as `character `x``, so the live first word is
+/// "floating" / "character". The `float` / `char` arms stay for direct
+/// callers (and for custom visitors that spell the short form).
+/// serde's variant words (`unit variant`, `newtype struct`, `Option
+/// value`, …) are not reachable from a `serde_json` tool-argument error —
+/// they pass their leading word through rather than guessing a noun.
 fn actual_word(actual: &str) -> String {
     let word = actual.split_whitespace().next().unwrap_or(actual);
     match word {
         "string" => "a string".into(),
         "integer" => "an integer".into(),
-        "float" => "a number".into(),
+        "float" | "floating" => "a number".into(),
         "boolean" => "a boolean".into(),
         "null" => "null".into(),
         "sequence" | "seq" => "an array".into(),
         "map" => "an object".into(),
-        "char" => "a character".into(),
+        "char" | "character" => "a character".into(),
         "unit" => "null".into(),
         "byte" | "byte_buf" => "a byte string".into(),
         other => other.to_string(),
@@ -576,6 +585,31 @@ mod tests {
         assert!(
             msg.contains("must be an integer, not a boolean"),
             "boolean actual must map to 'a boolean': {msg}"
+        );
+    }
+
+    /// A REAL serde error whose actual value is a float: serde renders
+    /// `Unexpected::Float` as `floating point `1.5``, so the leading word the
+    /// matcher sees is "floating", not "float". The model must still read
+    /// "not a number" (regression, plan 045bfba0: the live text said
+    /// "not floating" because `actual_word` only knew the "float" word).
+    #[test]
+    fn a_float_actual_from_serde_reads_as_a_number() {
+        // The same path the tool argument errors take: a `from_value` into a
+        // per-tool args struct with an integer field fed a float.
+        let err = serde_json::from_value::<Probe>(json!({"path": "a", "count": 1.5}))
+            .expect_err("a float count must fail to deserialize into u64");
+        let msg = sanitize_arguments_error("file_edit", &err);
+        // The type clause is the first sentence: "...must be an integer,
+        // not a number." — it must END with the mapped word.
+        let clause = msg.split(". ").next().unwrap_or(msg.as_str());
+        assert!(
+            clause.ends_with("not a number"),
+            "a float actual must read as 'not a number'; serde said {err:?}; got: {msg}"
+        );
+        assert!(
+            msg.contains("must be an integer, not a number."),
+            "the expected type stays 'an integer': {msg}"
         );
     }
 
@@ -799,5 +833,164 @@ mod tests {
         let msg = sanitize_arguments_error_with("file_edit", &err, &received);
         assert!(msg.contains("bytes of arguments"), "{msg}");
         assert!(!msg.contains("dropped in emission"), "{msg}");
+    }
+
+    /// `received_keys` names what the executor actually received — the only way
+    /// the model can see that its keys landed (serde silently drops unknown
+    /// ones), so every top-level key must be listed and a non-object payload
+    /// must say what arrived instead.
+    ///
+    /// The review proposed `error_message_received_keys_caps_the_list`; the
+    /// function has no cap (it joins every key), so this pins the behaviour it
+    /// does have — and a long key list is exactly what must not be truncated,
+    /// or the model cannot find the key it needs to fix.
+    #[test]
+    fn received_keys_names_every_top_level_key() {
+        // serde_json's Map is an ordered BTreeMap, so the listing is stable.
+        assert_eq!(
+            received_keys(&json!({"path": "a", "count": 5, "extra": true})),
+            "count, extra, path"
+        );
+        assert_eq!(received_keys(&json!({})), "none — an empty object");
+        for (value, kind) in [
+            (json!(null), "null"),
+            (json!(true), "a boolean"),
+            (json!(7), "a number"),
+            (json!("x"), "a string"),
+            (json!([1]), "an array"),
+        ] {
+            assert_eq!(
+                received_keys(&value),
+                format!("none — the arguments are {kind}, not an object"),
+                "{value}"
+            );
+        }
+    }
+
+    /// The `expected` side of serde's `invalid type:` Display → the word the
+    /// model reads. Pinned against serde's real vocabulary (`u64`, `String`,
+    /// `bool`, `f64`, `unit`, `a sequence`, `a map`) plus the aliases custom
+    /// visitors use (`seq`, `sequence`, `Vec`, `Map`, `()`).
+    #[test]
+    fn type_word_maps_every_serde_type_vocabulary() {
+        for expected in [
+            "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "usize",
+            "isize",
+        ] {
+            assert_eq!(type_word(expected), "an integer", "{expected}");
+        }
+        for expected in ["f32", "f64"] {
+            assert_eq!(type_word(expected), "a number", "{expected}");
+        }
+        for expected in ["String", "str", "a string"] {
+            assert_eq!(type_word(expected), "a string", "{expected}");
+        }
+        for expected in ["bool", "a boolean"] {
+            assert_eq!(type_word(expected), "a boolean", "{expected}");
+        }
+        for expected in ["Vec", "seq", "sequence"] {
+            assert_eq!(type_word(expected), "an array", "{expected}");
+        }
+        for expected in ["map", "Map"] {
+            assert_eq!(type_word(expected), "an object", "{expected}");
+        }
+        assert_eq!(
+            type_word("char"),
+            "a single character",
+            "char"
+        );
+        for expected in ["unit", "()"] {
+            assert_eq!(type_word(expected), "null", "{expected}");
+        }
+        // serde's own Display phrasings fall through unchanged — and still read
+        // correctly (serde really says "a sequence" / "a map").
+        for expected in ["a string", "a boolean", "a sequence", "a map", "a character"] {
+            assert_eq!(type_word(expected), expected, "{expected}");
+        }
+        // A type the map does not know passes through rather than becoming a
+        // blank word.
+        assert_eq!(type_word("struct Inner"), "struct Inner");
+    }
+
+    /// The `actual` side of serde's `invalid type:` Display → the noun the
+    /// model reads. serde's `Unexpected` display leads with the kind word
+    /// (`string "5"`, `integer `5``, `sequence`, `map`, `char`, `unit`,
+    /// `byte array`), and two kinds are compound (`floating point `1.5``,
+    /// `character `x``), so every kind must map and an unknown one must pass
+    /// through.
+    #[test]
+    fn actual_word_maps_every_serde_actual_kind() {
+        for (actual, word) in [
+            ("string \u{22}5\u{22}", "a string"),
+            ("integer `5`", "an integer"),
+            // serde's live compound wordings (`Unexpected::Float` / `Char`).
+            ("floating point `1.5`", "a number"),
+            ("character `x`", "a character"),
+            ("float `1.5`", "a number"),
+            ("boolean `true`", "a boolean"),
+            ("null", "null"),
+            ("sequence", "an array"),
+            ("seq", "an array"),
+            ("map", "an object"),
+            ("char 'x'", "a character"),
+            ("unit", "null"),
+            ("byte array", "a byte string"),
+            ("byte_buf", "a byte string"),
+            // An unknown kind passes its leading word through, never blank.
+            ("custom", "custom"),
+        ] {
+            assert_eq!(actual_word(actual), word, "{actual}");
+        }
+    }
+
+    /// The vocabulary link: errors REAL serde generates must feed the words
+    /// above. integer/string/boolean are proven by the tests above; this covers
+    /// the remaining actual and expected kinds end to end.
+    ///
+    /// The float actual is pinned end to end by
+    /// `a_float_actual_from_serde_reads_as_a_number` (serde renders it
+    /// "floating point `1.5`", plan 045bfba0); the direct table above pins each
+    /// arm's own contract.
+    #[test]
+    fn real_serde_errors_feed_the_type_and_actual_vocabulary() {
+        // One probe type, every wrong JSON kind: the ACTUAL side.
+        for (value, phrase) in [
+            (json!(null), "must be an integer, not null"),
+            (json!([1]), "must be an integer, not an array"),
+            (json!({}), "must be an integer, not an object"),
+        ] {
+            let err =
+                serde_json::from_value::<u64>(value.clone()).expect_err("a non-integer must fail");
+            let msg = sanitize_arguments_error("probe", &err);
+            assert!(msg.contains(phrase), "{phrase}: {msg}");
+        }
+        // One wrong value, every expected type: the EXPECTED side.
+        let cases = [
+            (
+                serde_json::from_value::<f64>(json!("x")).expect_err("must fail"),
+                "must be a number, not a string",
+            ),
+            (
+                serde_json::from_value::<Vec<u64>>(json!(5)).expect_err("must fail"),
+                "must be a sequence, not an integer",
+            ),
+            (
+                serde_json::from_value::<std::collections::HashMap<String, u64>>(json!(5))
+                    .expect_err("must fail"),
+                "must be a map, not an integer",
+            ),
+            (
+                serde_json::from_value::<char>(json!(5)).expect_err("must fail"),
+                "must be a character, not an integer",
+            ),
+            (
+                serde_json::from_value::<()>(json!(5)).expect_err("must fail"),
+                "must be null, not an integer",
+            ),
+        ];
+        for (err, phrase) in cases {
+            let msg = sanitize_arguments_error("probe", &err);
+            assert!(msg.contains(phrase), "{phrase}: {msg}");
+        }
     }
 }

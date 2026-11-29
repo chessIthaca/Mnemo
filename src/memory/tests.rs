@@ -697,8 +697,26 @@ async fn batch_access_bumps_all_in_one_query() {
 #[tokio::test]
 async fn batch_access_empty_is_noop() {
     let store = make_store();
-    // Must not error on an empty slice.
+    let id = store
+        .write(Memory::new(
+            MemoryTier::Semantic,
+            "untouched",
+            "content about routes",
+            1000,
+        ))
+        .await
+        .unwrap();
+    let before = store.list_by_tier(MemoryTier::Semantic).await.unwrap();
+    let before = before.iter().find(|m| m.id == id).unwrap().clone();
+
+    // Must not error on an empty slice, and must change nothing.
     store.batch_access(&[]).await.unwrap();
+
+    let after = store.list_by_tier(MemoryTier::Semantic).await.unwrap();
+    let after = after.iter().find(|m| m.id == id).unwrap();
+    assert_eq!(after.access_count, before.access_count);
+    assert_eq!(after.access_count, 0);
+    assert_eq!(after.last_accessed_at, before.last_accessed_at);
 }
 
 #[tokio::test]
@@ -2386,25 +2404,35 @@ async fn recall_fts_special_characters_do_not_error() {
         ))
         .await
         .unwrap();
-    // These must not panic / error.
-    let _ = store
+    // The special characters are quoted away, so the literal token still
+    // finds the seeded memory.
+    let hits = store
         .recall("colon: asterisk*", &MemoryFilter::new())
         .await
         .unwrap();
-    let _ = store
-        .recall("(parenthesized) query", &MemoryFilter::new())
+    assert!(
+        hits.iter().any(|sm| sm.memory.title == "special"),
+        "the literal token must still match the seeded memory"
+    );
+    let hits = store
+        .recall("(parenthesized) colon", &MemoryFilter::new())
         .await
         .unwrap();
-    let _ = store
-        .recall("\"quoted\"", &MemoryFilter::new())
+    assert!(
+        hits.iter().any(|sm| sm.memory.title == "special"),
+        "parentheses must not break the match on the remaining token"
+    );
+    // A query made only of specials is an Ok result, not a syntax error.
+    store
+        .recall("\"quoted\" (:*)", &MemoryFilter::new())
         .await
-        .unwrap();
+        .expect("a specials-only query must not error");
 }
 
 #[test]
-fn contains_ascii_ci_is_case_insensitive_and_allocation_free() {
-    // P2: the allocation-free ASCII case-insensitive contains used in the
-    // recall scoring loop (replaces per-memory to_lowercase()).
+fn contains_ascii_ci_is_case_insensitive() {
+    // P2: the ASCII case-insensitive contains used in the recall scoring
+    // loop (replaces per-memory to_lowercase()).
     assert!(MemoryStore::contains_ascii_ci("Hello World", "world"));
     assert!(MemoryStore::contains_ascii_ci("Hello World", "HELLO"));
     assert!(MemoryStore::contains_ascii_ci("Hello World", "o w"));
@@ -2817,6 +2845,20 @@ async fn list_filtered_filters_by_tier_type_and_supersession() {
         .unwrap();
     assert_eq!(bugs.len(), 3);
     assert!(bugs.iter().any(|m| m.id == stale));
+
+    // title_prefix matches at position 0 only; limit bounds the result.
+    let prefixed = store
+        .list_filtered(&MemoryFilter::new().title_prefix("BUG: cr"))
+        .await
+        .unwrap();
+    let titles: Vec<&str> = prefixed.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(titles, vec!["BUG: crash"]);
+    let limited = store
+        .list_filtered(&MemoryFilter::new().limit(2))
+        .await
+        .unwrap();
+    let titles: Vec<&str> = limited.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(titles, vec!["BUG: fresh", "HOW: release"]);
 
     // An explicit tier wins (and includes that tier regardless of the
     // working-exclusion default).
@@ -4697,8 +4739,29 @@ fn cosine_pool_ranks_5000_rows_under_200ms_in_debug() {
     let mut query = vec![0.0_f32; DIM];
     query[0] = 1.0;
 
+    // Machine-relative budget: a plain dot-product loop over the same rows,
+    // timed in the same test on the same build profile, is the baseline. The
+    // ranked pass (dot product + filter + top-k selection) must stay within a
+    // small multiple of it, so a quadratic or per-row-allocating regression
+    // fails on any machine while a slow or loaded one does not. The absolute
+    // bound is only a hang guard.
+    let mut baseline_fastest = std::time::Duration::MAX;
     let mut fastest = std::time::Duration::MAX;
     for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let mut sink = 0.0_f32;
+        for entry in &entries {
+            let dot: f32 = entry
+                .embedding
+                .iter()
+                .zip(&query)
+                .map(|(a, b)| a * b)
+                .sum();
+            sink += dot;
+        }
+        std::hint::black_box(sink);
+        baseline_fastest = baseline_fastest.min(started.elapsed());
+
         let started = std::time::Instant::now();
         let top = MemoryStore::top_cosine_rowids(&entries, &query, &MemoryFilter::new(), 50);
         fastest = fastest.min(started.elapsed());
@@ -4706,8 +4769,12 @@ fn cosine_pool_ranks_5000_rows_under_200ms_in_debug() {
     }
 
     assert!(
-        fastest < std::time::Duration::from_millis(200),
-        "the 5,000-row cosine pass took {fastest:?} (best of 5) (debug budget 200 ms; release target 20 ms)"
+        fastest < baseline_fastest * 20,
+        "the 5,000-row cosine pass took {fastest:?} (best of 5) against a plain dot-product baseline of {baseline_fastest:?} (budget: 20x)"
+    );
+    assert!(
+        fastest < std::time::Duration::from_secs(10),
+        "the 5,000-row cosine pass took {fastest:?}: hang guard of 10 s"
     );
 }
 

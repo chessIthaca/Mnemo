@@ -3573,6 +3573,9 @@ mod tests {
     /// (pending) so an interrupt sent mid-stream is observed by select!.
     struct HangingMockProvider {
         caps: Capabilities,
+        /// Signalled once the stream has delivered its delta and is parked, so a
+        /// test sends its command only after the summary is truly in flight.
+        parked: std::sync::Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
@@ -3594,12 +3597,16 @@ mod tests {
         ) -> Result<BoxStream<'_, LlmEvent>> {
             // First emit a delta, then hang forever (the interrupt must fire).
             use futures::StreamExt;
+            let parked = self.parked.clone();
             let stream = futures::stream::once(async {
                 LlmEvent::TextDelta {
                     text: "partial".into(),
                 }
             })
-            .chain(futures::stream::pending::<LlmEvent>());
+            .chain(futures::stream::once(async move {
+                parked.notify_one();
+                futures::future::pending::<LlmEvent>().await
+            }));
             Ok(Box::pin(stream))
         }
     }
@@ -3651,8 +3658,10 @@ mod tests {
     async fn summarize_with_interrupt_aborts_on_interrupt() {
         // An Interrupt arriving mid-summarization must abandon the summary and
         // return the original messages unchanged (no data loss).
+        let parked = std::sync::Arc::new(tokio::sync::Notify::new());
         let provider = HangingMockProvider {
             caps: Capabilities::openai(),
+            parked: parked.clone(),
         };
         let messages = make_messages(10);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
@@ -3666,8 +3675,7 @@ mod tests {
                 .await
         });
 
-        // Give the stream a moment to start, then interrupt.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked.notified().await;
         cmd_tx.send(AgentCommand::Interrupt).await.unwrap();
 
         let (result, buffered, stop, _) = handle.await.unwrap().unwrap();
@@ -3683,8 +3691,10 @@ mod tests {
     #[tokio::test]
     async fn summarize_with_interrupt_aborts_on_cancel() {
         // A Cancel must also abort summarization and return original messages.
+        let parked = std::sync::Arc::new(tokio::sync::Notify::new());
         let provider = HangingMockProvider {
             caps: Capabilities::openai(),
+            parked: parked.clone(),
         };
         let messages = make_messages(8);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
@@ -3697,7 +3707,7 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked.notified().await;
         cmd_tx.send(AgentCommand::Cancel).await.unwrap();
 
         let (result, buffered, stop, _) = handle.await.unwrap().unwrap();
@@ -3710,8 +3720,10 @@ mod tests {
     async fn summarize_with_interrupt_buffers_suggestions() {
         // A Suggestion arriving mid-summarization is buffered (not treated as
         // an interrupt) and returned to the caller for re-injection.
+        let parked = std::sync::Arc::new(tokio::sync::Notify::new());
         let provider = HangingMockProvider {
             caps: Capabilities::openai(),
+            parked: parked.clone(),
         };
         let messages = make_messages(10);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
@@ -3724,13 +3736,13 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked.notified().await;
         cmd_tx
             .send(AgentCommand::Suggestion("use rust 2021".into()))
             .await
             .unwrap();
-        // Now interrupt to end the hang.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Now interrupt to end the hang; commands are queued in order, so the
+        // suggestion is read before the interrupt.
         cmd_tx.send(AgentCommand::Interrupt).await.unwrap();
 
         let (result, buffered, stop, _) = handle.await.unwrap().unwrap();

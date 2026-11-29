@@ -109,7 +109,7 @@ A project that keeps a `.coding/laya/` folder SHALL carry its own routing decisi
 - **THEN** no decision rows are written into that project
 
 ### Requirement: Drift nudges read only new guidance
-The system SHALL run the drift check only on a lead or user message that can carry new work. It SHALL NOT classify text Mnemo2 generated itself (a route-fix brief or a plan-changed notice) or the first lead or user message a read-back worker receives, so those messages never produce a drift nudge and never spend the worker's one nudge. Any other lead or user message of at least `min_words` words SHALL still be classified in the background, and SHALL nudge the lead when the answer clears on a tier above the worker's.
+The system SHALL run the drift check only on a lead or user message that can carry new work. It SHALL NOT classify text Mnemo2 generated itself (a route-fix brief or a plan-changed notice) or the first lead or user message a read-back worker receives, so those messages never produce a drift nudge and never spend the worker's one nudge. Any other lead or user message of at least `min_words` words SHALL still be classified in the background together with the worker's step text, and SHALL nudge the lead only when that classification clears on a tier above both the worker's tier and the tier its step was given at dispatch.
 
 #### Scenario: Read-back answer
 - **WHEN** a worker dispatched with read_back receives its first lead message of at least min_words words
@@ -129,9 +129,15 @@ The system SHALL run the drift check only on a lead or user message that can car
 
 #### Scenario: A later message adds scope
 - **WHEN** a worker receives a lead message of at least min_words words that is not its read-back answer
-- **WHEN** Laya clears the message on a tier above the worker's
+- **WHEN** Laya clears the step plus the message on a tier above the worker's and above its step's dispatch tier
 - **THEN** the lead gets a "this got harder" notice
 - **AND** a nudge row with reason drift is logged
+
+#### Scenario: A message that narrows the task
+- **WHEN** a worker receives a lead message that removes or defers part of its step
+- **WHEN** Laya rates the step plus the message no higher than the step's dispatch tier
+- **THEN** no drift nudge is sent
+- **AND** the worker's one nudge stays available
 
 ### Requirement: Stale-read redirects are not strikes
 The system SHALL NOT count a failed tool result that is a stale-read gate redirect (EDIT INTERCEPTED) or an unknown read receipt error toward a worker's strike streak, and SHALL NOT let it reset the streak either. An exact repeat of the previous call SHALL still count as a strike.

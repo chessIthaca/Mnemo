@@ -35,6 +35,8 @@ export function createInitialState(): AppState {
     teamSlots: 0,
     teamActive: 0,
     projectUsage: emptyProjectUsage(),
+    missionView: "workers",
+    checkActivity: null,
     workbenchOpen: false,
     workbenchTab: "browser",
     workbenchWidth: 480,

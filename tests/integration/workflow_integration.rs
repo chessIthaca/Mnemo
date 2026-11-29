@@ -123,7 +123,13 @@ async fn planning_gate_hides_write_tools_until_a_plan_exists() {
 #[tokio::test]
 async fn full_workflow_create_plan_execute_complete() {
     let dir = tempdir().unwrap();
-    let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
+    // `<root>/.coding/plans`, so the project root `create_plan` runs git in is
+    // this temp folder, never its parent: `<dir>/plans` made the root the
+    // checkout's own `target/`, and git there switched a detached merge-train
+    // checkout to `main` and `wt/target` mid-run (plan 0855d667).
+    let workflow = Arc::new(Mutex::new(Workflow::new(
+        dir.path().join(".coding").join("plans"),
+    )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
     let provider = Arc::new(MockProvider::sequence(vec![
@@ -221,7 +227,9 @@ async fn full_workflow_create_plan_execute_complete() {
 #[tokio::test]
 async fn resume_on_restart() {
     let dir = tempdir().unwrap();
-    let plans_dir = dir.path().join("plans");
+    // `<root>/.coding/plans`: the project root must be this temp folder, not
+    // the checkout's `target/` (plan 0855d667, see the test above).
+    let plans_dir = dir.path().join(".coding").join("plans");
 
     // Session 1: create a plan + complete step 0.
     {

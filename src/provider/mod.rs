@@ -1365,18 +1365,6 @@ mod tests {
 
 
     #[test]
-    fn message_user_text_sets_defaults() {
-        let m = Message::user_text("hello");
-        assert_eq!(m.role, Role::User);
-        assert!(matches!(&m.content, MessageContent::Text(t) if t == "hello"));
-        assert!(m.tool_calls.is_empty());
-        assert!(m.tool_call_id.is_none());
-        assert!(m.name.is_none());
-        assert!(m.reasoning_content.is_none());
-        assert!(m.provider_meta.is_none());
-    }
-
-    #[test]
     fn message_system_sets_defaults() {
         let m = Message::system("be helpful");
         assert_eq!(m.role, Role::System);
@@ -1417,15 +1405,6 @@ mod tests {
     }
 
     #[test]
-    fn toolcall_new_sets_defaults() {
-        let tc = ToolCall::new("id_1", "search", r#"{"q":"rust"}"#);
-        assert_eq!(tc.id, "id_1");
-        assert_eq!(tc.name, "search");
-        assert_eq!(tc.arguments, r#"{"q":"rust"}"#);
-        assert!(tc.provider_meta.is_none());
-    }
-
-    #[test]
     fn view_derives_from_openai_raw() {
         let m = Message {
             raw: Some(serde_json::json!({
@@ -1445,6 +1424,24 @@ mod tests {
         assert_eq!(v.tool_calls.len(), 1);
         assert_eq!(v.tool_calls[0].id, "c1");
         assert_eq!(v.tool_calls[0].name, "read");
+
+        // The removed constructor pins only echoed their arguments back; the
+        // one constructor default with behaviour behind it is
+        // `provider_meta: None` — no captured provider metadata means no origin
+        // to attribute, so a constructor-built turn's view reports exactly the
+        // structured fields.
+        let plain = Message::user_text("hello");
+        assert!(
+            plain.provider_meta.is_none(),
+            "constructors capture no provider metadata"
+        );
+        let plain_view = plain.view();
+        assert_eq!(plain_view.text, "hello");
+        assert!(plain_view.tool_calls.is_empty(), "user text has no tool calls");
+        assert!(
+            plain_view.reasoning.is_none(),
+            "no reasoning without a raw turn"
+        );
     }
 
     #[test]

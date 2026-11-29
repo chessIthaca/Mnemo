@@ -330,6 +330,13 @@ pub struct WorkerRecord {
     /// Estimated cost in millionths of a dollar when pricing is configured.
     #[serde(default)]
     pub cost_micros: Option<u64>,
+    /// What the worker's Claude Code agent transcript cost, in millionths of a
+    /// dollar, as the agent watch last priced it (replaced on each look, so it
+    /// never counts twice); `None` before a look or when a model has no
+    /// price. Kept apart from `cost_micros`, the Mnemo sessions' spend, so a
+    /// worker that ran both keeps both: [`WorkerRecord::total_cost_micros`].
+    #[serde(default)]
+    pub agent_cost_micros: Option<u64>,
     /// The last cost-alert threshold the lead was told about, in millionths
     /// of a dollar: the notice fires once at `cost_notice_usd`, then at each
     /// doubling. 0 when no notice has gone out yet.
@@ -369,6 +376,11 @@ pub struct WorkerRecord {
     /// An audit worker delivered its read-only report; its job is over.
     #[serde(default)]
     pub report_delivered: bool,
+    /// Why a Claude Code audit failed its unchanged-checkout check when its
+    /// agent ended (plan c0387e12). Kept for good: such an audit is never
+    /// linked as an independent review, whatever its status becomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_violation: Option<String>,
     /// The final report of a Claude Code agent worker, recorded by
     /// `team_agent_done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +442,11 @@ pub struct WorkerRecord {
     /// session; `team_agent_done` closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent: Option<String>,
+    /// The uncommitted paths the pump read when this worker's last turn ended
+    /// and reached the lead (plan f8088ffd step 16), so the finished notice
+    /// does not run `git status` again. In memory only.
+    #[serde(default, skip_serializing)]
+    pub finish_dirty: Vec<String>,
     /// The Claude Code effort such a worker's agent runs at (`low`,
     /// `medium`, `high`, `xhigh`, or `max`); `None` when its tier sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,6 +458,13 @@ pub struct WorkerRecord {
     /// The agent's transcript file (`agent-<id>.jsonl`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_transcript: Option<String>,
+    /// The transcript's length in bytes when the worker's current agent run
+    /// started (a continuation or a fix round): a `SubagentHandback` at or
+    /// before this offset belongs to an earlier run and does not finish this
+    /// one. Persisted, so a Mnemo restart keeps the run's floor instead of
+    /// counting the whole transcript (plan 3a8c46ab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent_run_floor: Option<u64>,
     /// What Mnemo took away when it handed this agent worker back to its own
     /// models (plan ee73bd2f decision 3): set by the hand-back, cleared once
     /// a Mnemo session starts on the worker or it runs as an agent again.
@@ -563,6 +587,35 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
     )
 }
 
+/// The Claude Code agent an audit runs as (plan c0387e12): the mnemo plugin's
+/// read-only `mnemo-audit` agent, whose definition gives it Read, Grep and
+/// Glob only. The plugin namespaces its agents, so the Agent tool names it
+/// `mnemo:mnemo-audit`.
+pub(crate) const AUDIT_SUBAGENT_TYPE: &str = "mnemo:mnemo-audit";
+
+/// Whether an Agent call's `subagent_type` names [`AUDIT_SUBAGENT_TYPE`]. Only
+/// the namespaced name counts: a bare `mnemo-audit` could be a project or
+/// user agent with full tools that shadows the plugin's.
+pub(crate) fn is_audit_subagent_type(subagent_type: &str) -> bool {
+    subagent_type.trim() == AUDIT_SUBAGENT_TYPE
+}
+
+/// The full task text for an audit that runs as a Claude Code agent: the
+/// same audit brief a Mnemo audit worker gets (plan, intent brief, target
+/// diff; never the implementation worker's summary), with its report sent as
+/// the agent's final message, plus the rules of a read-only agent.
+pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
+    let brief = record.brief.replace(
+        "through message_parent, then end your turn",
+        "in your final message, which ends your turn",
+    );
+    format!(
+        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        branch = record.branch,
+        checkout = record.worktree.display(),
+    )
+}
+
 /// A fresh one-time launch token for an agent worker's next launch prompt:
 /// random, so only a prompt Mnemo handed out can carry it.
 pub(super) fn fresh_launch_token() -> String {
@@ -642,6 +695,10 @@ pub(super) fn session_name(worker_id: &str) -> String {
 /// Mnemo cannot message, resume, compact or route-fix it. `None` for an
 /// ordinary worker.
 pub(super) fn agent_worker_refusal(worker: &WorkerRecord) -> Option<String> {
+    // A Claude Code audit that has ended says how it ended (plan 5e5ca83b).
+    if worker.claude_agent.is_some() && audit_finished(worker) {
+        return Some(audit_finished_error(worker));
+    }
     worker.claude_agent.as_ref().map(|_| {
         let id = &worker.id;
         match worker.status {
@@ -666,6 +723,10 @@ pub(super) fn agent_worker_refusal(worker: &WorkerRecord) -> Option<String> {
 /// drive, so the lead continues it through `team_message`. `None` for an
 /// ordinary worker.
 pub(super) fn agent_resume_refusal(worker: &WorkerRecord) -> Option<String> {
+    // A Claude Code audit that has ended says how it ended (plan 5e5ca83b).
+    if worker.claude_agent.is_some() && audit_finished(worker) {
+        return Some(audit_finished_error(worker));
+    }
     worker.claude_agent.as_ref().map(|_| {
         let id = &worker.id;
         match worker.status {
@@ -737,11 +798,26 @@ fn default_worker_kind() -> String {
 /// `Completed`. A finished audit is never resumed, compacted, messaged or
 /// model-changed — dispatch a fresh audit instead.
 pub(super) fn audit_finished(record: &WorkerRecord) -> bool {
+    // A Claude Code audit that failed, or broke its read-only checkout, has
+    // ended for good too (plan c0387e12): its agent cannot be continued and
+    // its findings are never used.
     record.kind == "audit"
-        && (record.report_delivered || record.status == WorkerStatus::Completed)
+        && (record.report_delivered
+            || record.status == WorkerStatus::Completed
+            || record.audit_violation.is_some()
+            || (record.claude_agent.is_some() && record.status == WorkerStatus::Failed))
 }
 
 impl WorkerRecord {
+    /// Everything the worker spent: its Mnemo sessions' cost plus its Claude
+    /// Code agent's; `None` when neither is known.
+    pub fn total_cost_micros(&self) -> Option<u64> {
+        match (self.cost_micros, self.agent_cost_micros) {
+            (None, None) => None,
+            (session, agent) => Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0))),
+        }
+    }
+
     /// Whether this worker is blocked on the person's review or intervention.
     ///
     /// The status decides, with one audit exception: an audit worker's job is
@@ -768,8 +844,29 @@ impl WorkerRecord {
     }
 }
 
-/// The refusal every finished-audit gate carries.
-pub(super) fn audit_finished_error(worker_id: &str) -> String {
+/// Whether an audit ended for good without a report the lead can use: it
+/// broke its read-only checkout, or its Claude Code agent failed before
+/// delivering one (that agent cannot be continued). Such an audit is never
+/// reused by its reviewer_id. A delivered audit is (an idempotent retry), and
+/// so is a failed Mnemo-model audit, whose start the retry runs again.
+pub(super) fn audit_ended_unusable(record: &WorkerRecord) -> bool {
+    record.kind == "audit"
+        && (record.audit_violation.is_some()
+            || (record.claude_agent.is_some()
+                && record.status == WorkerStatus::Failed
+                && !record.report_delivered))
+}
+
+/// The refusal every finished-audit gate carries: an audit that delivered
+/// its report says so; one that failed, or broke its read-only checkout,
+/// ended without a report the lead can use, so it says that instead.
+pub(super) fn audit_finished_error(record: &WorkerRecord) -> String {
+    let worker_id = &record.id;
+    if audit_ended_unusable(record) {
+        return format!(
+            "Audit {worker_id} ended without a usable report; dispatch a fresh audit with a new reviewer_id."
+        );
+    }
     format!(
         "audit worker '{worker_id}' already delivered its report; dispatch a new audit with team_audit_dispatch"
     )

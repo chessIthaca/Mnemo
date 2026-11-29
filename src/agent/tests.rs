@@ -2817,7 +2817,7 @@ async fn create_plan_never_needs_approval() {
     // without an approval prompt (otherwise the agent is stuck unable to act).
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
@@ -8194,7 +8194,7 @@ async fn dispatch_allows_parallel_work_tools_while_descendants_running() {
     // wedged review while children run.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
@@ -8570,7 +8570,7 @@ async fn dispatch_allows_state_transition_when_no_descendants_running() {
     // state-transition gate does not fire and create_plan proceeds normally.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let registry = make_registry((*sandbox).clone(), workflow.clone());
@@ -8628,7 +8628,7 @@ async fn dispatch_no_tracker_allows_state_transition() {
     // path for tests that build a loop directly.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
-        dir.path().join("plans"),
+        dir.path().join(".coding").join("plans"),
     )));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
     let (agent, fanin_tx, mut cmd_rx) = make_dispatch_fixture(workflow.clone(), sandbox);
@@ -21304,26 +21304,16 @@ async fn lane_memo_is_fresh_for_a_new_plan_that_repeats_the_title() {
         "a new plan must classify again, never reuse the previous plan's memo"
     );
 }
-/// G6 tier 3 (row 32's unit half, §D): the [`ExternalPolicy`] layer's
-/// per-kind on_timeout mapping, driven agent-level (the
-/// savings_and_spend pattern — a real loop, a fan-in channel, direct
-/// hook consults). The answered legs verify the round trip (a fresh
-/// monotonic `hook_{n}` id, the kind, the per-kind payload on the way
-/// out; the verdict on the way back). The unanswered legs verify the
-/// mapping table: a gate resolves by `on_timeout` (Allow proceeds /
-/// Deny vetoes — a wrong-form answer is a protocol error and maps the
-/// same way), while a turn end ALWAYS parks — even under
-/// `on_timeout: Allow` (an auto-continue is an explicit act, never a
-/// timeout default). Unselected kinds delegate to the base policy and
-/// never emit.
-#[tokio::test]
-async fn external_policy_on_timeout_mapping() {
-    use crate::agent::policy::{
-        AgentPolicy, Continuation, ExternalPolicy, ExternalPolicySpec, GateVerdict, PromptHook,
-        TimeoutAction, TurnSummary,
-    };
-    use crate::runtime::channels::{HookKind, PolicyAnswer};
-
+/// The shared fixture of the `external_policy_*` tests: a real loop, its
+/// fan-in channel (the emission needs the agent id + the fan-in, the ask
+/// site's two loop facts) and the base policy the layer wraps. The tempdir is
+/// returned so it outlives the test.
+async fn external_policy_fixture() -> (
+    tempfile::TempDir,
+    Arc<AgentLoop>,
+    Arc<dyn crate::agent::policy::AgentPolicy>,
+    mpsc::Receiver<(u64, AgentEvent)>,
+) {
     let dir = tempdir().unwrap();
     let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
         dir.path().join("plans"),
@@ -21342,14 +21332,24 @@ async fn external_policy_on_timeout_mapping() {
     // The emission needs the id + the fan-in (the ask site's two loop
     // facts): mirror the production stamps.
     *agent.agent_id.lock().expect("agent_id lock poisoned") = Some(7);
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
+    let (fanin_tx, fanin_rx) = mpsc::channel(64);
     agent.set_event_fanin(fanin_tx);
     let base = agent.policy();
-    // The shared gate payload — hoisted so the join! futures borrow a
-    // binding that outlives them (an inline json! temporary is freed at
-    // the statement's end).
-    let gate_args = serde_json::json!({"city": "Oslo"});
+    (dir, agent, base, fanin_rx)
+}
 
+/// G6 tier 3 (row 32's unit half): an answered gate carries a fresh
+/// monotonic `hook_{n}` id, the kind and the tool gate's payload out, and the
+/// host's verdict back.
+#[tokio::test]
+async fn external_policy_gate_answered_verdict_rides_back() {
+    use crate::agent::policy::{
+        ExternalPolicy, ExternalPolicySpec, GateVerdict, TimeoutAction, AgentPolicy,
+    };
+    use crate::runtime::channels::{HookKind, PolicyAnswer};
+
+    let (_dir, agent, base, mut fanin_rx) = external_policy_fixture().await;
+    let gate_args = serde_json::json!({"city": "Oslo"});
     // Layer A — on_timeout: Allow, both the gate and the turn end
     // selected.
     let a = Arc::new(ExternalPolicy::new(
@@ -21362,8 +21362,6 @@ async fn external_policy_on_timeout_mapping() {
     ));
     a.set_loop(Arc::downgrade(&agent));
 
-    // (1) An answered gate: the hook carries a fresh id, the kind, and
-    // the tool gate's payload; the verdict rides back.
     let (verdict, ()) = tokio::join!(
         a.gate_call("get_weather", &gate_args),
         async {
@@ -21398,6 +21396,31 @@ async fn external_policy_on_timeout_mapping() {
         other => panic!("the host's Deny rides back: {other:?}"),
     }
 
+}
+
+/// G6 tier 3: a wrong-form answer is a protocol error and maps like the
+/// `on_timeout` default (Allow here).
+#[tokio::test]
+async fn external_policy_gate_wrong_form_answer_maps_like_a_timeout() {
+    use crate::agent::policy::{
+        ExternalPolicy, ExternalPolicySpec, GateVerdict, PromptHook, TimeoutAction, AgentPolicy,
+    };
+    use crate::runtime::channels::{HookKind, PolicyAnswer};
+
+    let (_dir, agent, base, mut fanin_rx) = external_policy_fixture().await;
+    let gate_args = serde_json::json!({"city": "Oslo"});
+    // Layer A — on_timeout: Allow, both the gate and the turn end
+    // selected.
+    let a = Arc::new(ExternalPolicy::new(
+        base.clone(),
+        ExternalPolicySpec {
+            hooks: vec![HookKind::ToolGate, HookKind::TurnEnd],
+            timeout_ms: 80,
+            on_timeout: TimeoutAction::Allow,
+        },
+    ));
+    a.set_loop(Arc::downgrade(&agent));
+
     // (2) A wrong-form answer is a protocol error: the gate falls to
     // on_timeout (Allow).
     let (verdict, ()) = tokio::join!(
@@ -21410,7 +21433,7 @@ async fn external_policy_on_timeout_mapping() {
             else {
                 panic!("the emission is a PolicyHook: {event:?}");
             };
-            assert_eq!(hook_id, "hook_2");
+            assert_eq!(hook_id, "hook_1");
             responder
                 .send(PolicyAnswer::Prompt {
                     hook: PromptHook::default(),
@@ -21423,31 +21446,30 @@ async fn external_policy_on_timeout_mapping() {
         "a wrong-form answer resolves like a timeout (Allow): {verdict:?}"
     );
 
-    // (3) An unanswered gate: the 80 ms timeout elapses, then Allow.
-    let started = std::time::Instant::now();
-    let verdict = a
-        .gate_call("get_weather", &serde_json::json!({"city": "Oslo"}))
-        .await;
-    assert!(
-        matches!(verdict, GateVerdict::Allow),
-        "on_timeout: Allow proceeds: {verdict:?}"
-    );
-    assert!(
-        started.elapsed() >= std::time::Duration::from_millis(80),
-        "the gate actually waited the timeout"
-    );
-    let (_, event) = fanin_rx.recv().await.expect("the timed-out gate's event");
-    let AgentEvent::PolicyHook {
-        hook_id, hook_kind, ..
-    } = event
-    else {
-        panic!("the emission is a PolicyHook: {event:?}");
-    };
-    assert_eq!(hook_id, "hook_3");
-    assert_eq!(hook_kind, HookKind::ToolGate);
+}
 
-    // (4) An answered turn end: the host's Continue { note } rides
-    // back verbatim.
+/// G6 tier 3: an answered turn end returns the host's `Continue { note }`
+/// verbatim, with the turn-end payload and kind on the way out.
+#[tokio::test]
+async fn external_policy_turn_end_answered_continue_rides_back() {
+    use crate::agent::policy::{
+        AgentPolicy, Continuation, ExternalPolicy, ExternalPolicySpec, TimeoutAction, TurnSummary,
+    };
+    use crate::runtime::channels::{HookKind, PolicyAnswer};
+
+    let (_dir, agent, base, mut fanin_rx) = external_policy_fixture().await;
+    // Layer A — on_timeout: Allow, both the gate and the turn end
+    // selected.
+    let a = Arc::new(ExternalPolicy::new(
+        base.clone(),
+        ExternalPolicySpec {
+            hooks: vec![HookKind::ToolGate, HookKind::TurnEnd],
+            timeout_ms: 80,
+            on_timeout: TimeoutAction::Allow,
+        },
+    ));
+    a.set_loop(Arc::downgrade(&agent));
+
     let summary = TurnSummary {
         success: true,
         stop_reason: None,
@@ -21469,7 +21491,7 @@ async fn external_policy_on_timeout_mapping() {
             else {
                 panic!("the emission is a PolicyHook: {event:?}");
             };
-            assert_eq!(hook_id, "hook_4");
+            assert_eq!(hook_id, "hook_1");
             assert_eq!(hook_kind, HookKind::TurnEnd);
             assert_eq!(
                 payload,
@@ -21495,6 +21517,63 @@ async fn external_policy_on_timeout_mapping() {
         other => panic!("the host's Continue rides back: {other:?}"),
     }
 
+}
+
+/// G6 tier 3 (row 32's unit half, §D): the unanswered legs of the
+/// [`ExternalPolicy`] mapping table. A gate resolves by `on_timeout` (Allow
+/// proceeds after the real timeout / Deny vetoes with the spec's message),
+/// while a turn end ALWAYS parks, even under `on_timeout: Allow` (an
+/// auto-continue is an explicit act, never a timeout default). The answered
+/// legs and the unselected-kind delegation are the sibling
+/// `external_policy_gate_*` / `external_policy_turn_end_*` tests.
+#[tokio::test]
+async fn external_policy_on_timeout_mapping() {
+    use crate::agent::policy::{
+        AgentPolicy, Continuation, ExternalPolicy, ExternalPolicySpec, GateVerdict, TimeoutAction, TurnSummary,
+    };
+    use crate::runtime::channels::{HookKind};
+
+    let (_dir, agent, base, mut fanin_rx) = external_policy_fixture().await;
+    // Layer A — on_timeout: Allow, both the gate and the turn end
+    // selected.
+    let a = Arc::new(ExternalPolicy::new(
+        base.clone(),
+        ExternalPolicySpec {
+            hooks: vec![HookKind::ToolGate, HookKind::TurnEnd],
+            timeout_ms: 80,
+            on_timeout: TimeoutAction::Allow,
+        },
+    ));
+    a.set_loop(Arc::downgrade(&agent));
+
+    // (3) An unanswered gate: the 80 ms timeout elapses, then Allow.
+    let started = std::time::Instant::now();
+    let verdict = a
+        .gate_call("get_weather", &serde_json::json!({"city": "Oslo"}))
+        .await;
+    assert!(
+        matches!(verdict, GateVerdict::Allow),
+        "on_timeout: Allow proceeds: {verdict:?}"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(80),
+        "the gate actually waited the timeout"
+    );
+    let (_, event) = fanin_rx.recv().await.expect("the timed-out gate's event");
+    let AgentEvent::PolicyHook {
+        hook_id, hook_kind, ..
+    } = event
+    else {
+        panic!("the emission is a PolicyHook: {event:?}");
+    };
+    assert_eq!(hook_id, "hook_1");
+    assert_eq!(hook_kind, HookKind::ToolGate);
+
+    let summary = TurnSummary {
+        success: true,
+        stop_reason: None,
+        unattended: false,
+    };
     // (5) An unanswered turn end parks even under on_timeout: Allow —
     // the documented deviation (an auto-continue is never a timeout
     // default).
@@ -21513,7 +21592,7 @@ async fn external_policy_on_timeout_mapping() {
     else {
         panic!("the emission is a PolicyHook: {event:?}");
     };
-    assert_eq!(hook_id, "hook_5");
+    assert_eq!(hook_id, "hook_2");
     assert_eq!(hook_kind, HookKind::TurnEnd);
 
     // Layer B — on_timeout: Deny, ToolGate only: the gate vetoes on
@@ -21548,8 +21627,31 @@ async fn external_policy_on_timeout_mapping() {
     assert_eq!(hook_id, "hook_1", "layer B's own counter starts fresh");
     assert_eq!(hook_kind, HookKind::ToolGate);
 
-    // (6) An answered Allow (the happy path) + the unselected kind's
-    // delegation: the turn end delegates to the base and never emits.
+}
+
+/// G6 tier 3: an answered Allow rides back, and a kind the spec did not
+/// select delegates to the base policy and never emits.
+#[tokio::test]
+async fn external_policy_gate_answered_allow_and_unselected_turn_end_delegates() {
+    use crate::agent::policy::{
+        AgentPolicy, Continuation, ExternalPolicy, ExternalPolicySpec, GateVerdict, TimeoutAction, TurnSummary,
+    };
+    use crate::runtime::channels::{HookKind, PolicyAnswer};
+
+    let (_dir, agent, base, mut fanin_rx) = external_policy_fixture().await;
+    let gate_args = serde_json::json!({"city": "Oslo"});
+    // Layer B — on_timeout: Deny, ToolGate only: the gate vetoes on
+    // timeout with the spec's message; the unselected turn end
+    // delegates to the base (NoPolicy parks) and never emits.
+    let b = Arc::new(ExternalPolicy::new(
+        base.clone(),
+        ExternalPolicySpec {
+            hooks: vec![HookKind::ToolGate],
+            timeout_ms: 80,
+            on_timeout: TimeoutAction::Deny,
+        },
+    ));
+    b.set_loop(Arc::downgrade(&agent));
     let (verdict, ()) = tokio::join!(
         b.gate_call("get_weather", &gate_args),
         async {
@@ -21560,7 +21662,7 @@ async fn external_policy_on_timeout_mapping() {
             else {
                 panic!("the emission is a PolicyHook: {event:?}");
             };
-            assert_eq!(hook_id, "hook_2");
+            assert_eq!(hook_id, "hook_1");
             responder
                 .send(PolicyAnswer::Gate {
                     verdict: GateVerdict::Allow,
@@ -21572,6 +21674,11 @@ async fn external_policy_on_timeout_mapping() {
         matches!(verdict, GateVerdict::Allow),
         "the answered Allow rides back: {verdict:?}"
     );
+    let summary = TurnSummary {
+        success: true,
+        stop_reason: None,
+        unattended: false,
+    };
     let continuation = b.on_turn_end(&summary).await;
     assert!(
         matches!(continuation, Continuation::Stop),
@@ -21581,7 +21688,10 @@ async fn external_policy_on_timeout_mapping() {
         fanin_rx.try_recv().is_err(),
         "an unselected kind never emits"
     );
-}/// G6 tier 2 (D4, row 32's declarative half): the [`Guardrails`]
+
+}
+
+/// G6 tier 2 (D4, row 32's declarative half): the [`Guardrails`]
 /// default is exactly today's free session (`is_default`), the
 /// non-default flips, and `DeclarativePolicy` enforces the spec — the
 /// gate rules (exact tool match, the arg-pattern regex over the

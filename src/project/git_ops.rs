@@ -54,6 +54,86 @@ pub(crate) fn git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Where a checkout's HEAD points: the branch it is on (`None` when detached)
+/// and the commit. A check run compares it before and after every command, so
+/// a command that switches, detaches or moves the checkout is caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadState {
+    pub branch: Option<String>,
+    pub commit: String,
+}
+
+impl std::fmt::Display for HeadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short = self.commit.get(..8).unwrap_or(&self.commit);
+        match &self.branch {
+            Some(branch) => write!(f, "branch {branch} at {short}"),
+            None => write!(f, "a detached HEAD at {short}"),
+        }
+    }
+}
+
+/// Read `checkout`'s [`HeadState`]. An error means it is not a repository with
+/// a commit (an unborn HEAD included).
+pub async fn head_state(checkout: &Path) -> Result<HeadState, String> {
+    let checkout = checkout.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let commit = git_raw(&checkout, &["rev-parse", "--verify", "HEAD"])?
+            .trim()
+            .to_string();
+        // `symbolic-ref` fails on a detached HEAD: that is the detached state,
+        // not an error.
+        let branch = git_raw(&checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|branch| branch.trim().to_string())
+            .filter(|branch| !branch.is_empty());
+        Ok(HeadState { branch, commit })
+    })
+    .await
+    .map_err(|err| format!("head state task failed: {err}"))?
+}
+
+/// Put `checkout`'s HEAD back to `state`: back on its branch (and that branch
+/// back on its commit) or detached at its commit. Never forced: a checkout or
+/// reset that would overwrite local changes fails and says so.
+pub async fn restore_head(checkout: &Path, state: &HeadState) -> Result<(), String> {
+    let checkout = checkout.to_path_buf();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        match &state.branch {
+            Some(branch) => {
+                git_raw(&checkout, &["checkout", "--quiet", branch])?;
+                let now = git_raw(&checkout, &["rev-parse", "--verify", "HEAD"])?;
+                if now.trim() != state.commit {
+                    git_raw(&checkout, &["reset", "--quiet", "--keep", &state.commit])?;
+                }
+            }
+            None => {
+                git_raw(&checkout, &["checkout", "--quiet", "--detach", &state.commit])?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("head restore task failed: {err}"))?
+}
+
+/// An async `git <args>` command in `root` for the git seam
+/// ([`crate::project::git_seam::CliGit`]): the working directory and, on
+/// Windows, `CREATE_NO_WINDOW` so no console pops up — nothing else. It lives
+/// here, not in `git_seam.rs`, because this file is already on the policy's
+/// `WINDOWS_CFG_FILES` list.
+pub(crate) fn tokio_git_command(root: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command.args(args).current_dir(root);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Hash a checkout's full content tree without touching its real index.
 ///
 /// Git receives a temporary copy of the checkout's own index for `add -A` and
@@ -961,6 +1041,13 @@ pub(crate) mod mock_git {
         /// Make `diff --name-status` fail with this message, so error
         /// propagation through `changed_paths_since` is testable.
         diff_error: Option<String>,
+        /// Make every `checkout` fail with this message (a real git stderr
+        /// line), so the caller's stderr propagation is testable.
+        checkout_error: Option<String>,
+        /// Runs while a `checkout` is simulated — the exact point where a real
+        /// git has switched the worktree and the carry restore is about to run.
+        /// The hook must not call back into the mock (its state lock is held).
+        on_checkout: Option<Box<dyn Fn() + Send>>,
     }
 
     impl MockGit {
@@ -978,6 +1065,8 @@ pub(crate) mod mock_git {
                     not_a_repo: false,
                     diff_name_status: String::new(),
                     diff_error: None,
+                    checkout_error: None,
+                    on_checkout: None,
                 }),
             }
         }
@@ -1026,6 +1115,20 @@ pub(crate) mod mock_git {
         pub(crate) fn set_diff_error(&self, msg: &str) {
             let mut s = self.state.lock().unwrap();
             s.diff_error = Some(msg.to_string());
+        }
+
+        /// Make every `checkout` fail with `msg` (a real git stderr line).
+        pub(crate) fn set_checkout_error(&self, msg: &str) {
+            let mut s = self.state.lock().unwrap();
+            s.checkout_error = Some(msg.to_string());
+        }
+
+        /// Run `hook` while a `checkout` is simulated: the worktree is in the
+        /// state a real switch would leave, and the caller's carry restore is
+        /// about to run. The hook must not call back into the mock.
+        pub(crate) fn on_checkout(&self, hook: impl Fn() + Send + 'static) {
+            let mut s = self.state.lock().unwrap();
+            s.on_checkout = Some(Box::new(hook));
         }
 
         /// The current HEAD sha.
@@ -1143,6 +1246,16 @@ pub(crate) mod mock_git {
                 // No-op: the carry mechanism handles file I/O; the mock just
                 // acknowledges the restore succeeded.
                 return Ok(String::new());
+            }
+
+            // checkout <branch> / checkout -b <branch>
+            if args.len() >= 2 && args[0] == "checkout" {
+                if let Some(hook) = s.on_checkout.as_ref() {
+                    hook();
+                }
+                if let Some(err) = s.checkout_error.clone() {
+                    return Err(err);
+                }
             }
 
             // checkout <branch>
@@ -1287,6 +1400,40 @@ mod tests {
         );
         repo.write(".coding/plans/stack.json", "{\"stack\":[\"plan-prev\"]}\n");
         repo
+    }
+
+    /// A scratch directory inside the dev tree's `target/` — never %TEMP%:
+    /// fixtures a test leaves behind must stay in the checkout.
+    fn dev_tree_scratch(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create the scratch dir");
+        dir
+    }
+
+    /// Run a real `git` command for a fixture repository. The rest of this
+    /// module mocks git; `content_tree` spawns real git itself, so its test
+    /// needs a real repository on disk.
+    fn real_git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
     #[test]
@@ -1726,7 +1873,115 @@ mod tests {
         );
     }
 
-    /// Direct pin for the untrimmed-output contract (review finding 4): the
+    /// `content_tree` is the harness's worktree fingerprint (it decides whether
+    /// a pooled checkout is clean enough to reuse), so it must follow the
+    /// CONTENT of a tracked file and skip what git does not track (gitignored
+    /// build output). A plain untracked file IS part of the tree, because
+    /// `git add -A` stages it — the contract is git's, not a guess.
+    #[tokio::test]
+    async fn content_tree_follows_tracked_content_and_skips_ignored_files() {
+        let dir = dev_tree_scratch("content-tree");
+        real_git(&dir, &["init", "-q", "-b", "main"]);
+        real_git(&dir, &["config", "user.name", "mnemo test"]);
+        real_git(&dir, &["config", "user.email", "test@example.invalid"]);
+        fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.join("tracked.txt"), "one\n").unwrap();
+        real_git(&dir, &["add", "-A"]);
+        real_git(&dir, &["commit", "-q", "-m", "init"]);
+
+        let committed = content_tree(&dir).await.expect("hash the clean tree");
+
+        fs::write(dir.join("tracked.txt"), "two\n").unwrap();
+        let edited = content_tree(&dir).await.expect("hash the edited tree");
+        assert_ne!(edited, committed, "a tracked file's content changes the tree");
+
+        fs::write(dir.join("ignored.txt"), "scratch\n").unwrap();
+        let with_ignored = content_tree(&dir).await.expect("hash with ignored output");
+        assert_eq!(
+            with_ignored, edited,
+            "gitignored output must not change the content tree"
+        );
+
+        fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        let with_untracked = content_tree(&dir).await.expect("hash with an untracked file");
+        assert_ne!(
+            with_untracked, with_ignored,
+            "`git add -A` stages a plain untracked file, so it is part of the tree"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed `git checkout <base>` must carry git's own stderr — that is the
+    /// part a user can act on — and must still restore the carried bytes.
+    #[test]
+    fn prepare_branch_checkout_failure_is_reported_with_the_git_stderr() {
+        let repo = mock_diverged();
+        let stderr = "error: Your local changes to the following files would be \
+                      overwritten by checkout:\n\tfile.txt";
+        repo.git.set_checkout_error(stderr);
+
+        let err = prepare_branch_impl(&repo.git, repo.root(), "fix/new", "main").unwrap_err();
+
+        assert!(
+            err.contains("git checkout main failed:"),
+            "names the base that failed: {err}"
+        );
+        assert!(err.contains(stderr), "carries git's own stderr: {err}");
+        assert_eq!(
+            repo.read(".coding/backlog.jsonl"),
+            "{\"items\":[{\"status\":\"in_flight\"}]}\n",
+            "the carried bytes are restored after the failure"
+        );
+        assert_eq!(
+            repo.git.current_branch(),
+            "feat/prev",
+            "HEAD never left the original branch"
+        );
+    }
+
+    /// A PARTIAL carry must be reported, not swallowed: the branch switch
+    /// succeeds, one carried file comes back and one cannot be re-written, so
+    /// the caller gets an error naming the lost path (and only that path).
+    #[test]
+    fn prepare_branch_reports_a_restore_failure_after_a_partial_carry() {
+        let repo = mock_diverged();
+        repo.write(".coding/plans/stack.json", "{\"stack\":[\"plan-dirty\"]}\n");
+        repo.git
+            .set_porcelain(" M .coding/backlog.jsonl\n M .coding/plans/stack.json\n");
+        // At the simulated switch, a directory stands where the backlog file
+        // belongs — a real git has already returned and the restore is next.
+        let root = repo.root().to_path_buf();
+        repo.git.on_checkout(move || {
+            let path = root.join(".coding/backlog.jsonl");
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+            let _ = fs::create_dir_all(&path);
+        });
+
+        let err = prepare_branch_impl(&repo.git, repo.root(), "fix/new", "main").unwrap_err();
+
+        assert!(
+            err.contains("branch 'fix/new' is checked out but re-writing carried .coding"),
+            "the partial carry is reported: {err}"
+        );
+        assert!(
+            err.contains(".coding/backlog.jsonl"),
+            "names the path that could not be restored: {err}"
+        );
+        assert!(
+            !err.contains(".coding/plans/stack.json"),
+            "the carry that did come back must not be blamed: {err}"
+        );
+        assert_eq!(
+            repo.read(".coding/plans/stack.json"),
+            "{\"stack\":[\"plan-dirty\"]}\n",
+            "the restorable carry was re-written on the new branch"
+        );
+    }
+
     /// first porcelain line's leading status-flag space is DATA. The old
     /// trimmed `git()` ate it, so ` M .coding/x` parsed as path
     /// `coding/x` — outside `.coding/` — and every carry was refused.
@@ -1746,6 +2001,48 @@ mod tests {
         // Too short to be a porcelain entry.
         assert!(parse_porcelain_line("").is_none());
         assert!(parse_porcelain_line(" M").is_none());
+    }
+
+    // ── the temp folder never reaches the enclosing checkout ───────────────
+
+    /// `git rev-parse --show-toplevel` in `dir`, ceiling and all from this
+    /// process's environment: `Ok(toplevel)` when git found a repository.
+    fn toplevel_seen_from(dir: &Path) -> Result<String, String> {
+        git_raw(dir, &["rev-parse", "--show-toplevel"]).map(|out| out.trim().to_string())
+    }
+
+    /// Plan 0855d667: `.cargo/config.toml` points TMP at `<checkout>/target`,
+    /// and a test whose plans dir is `<tempdir>/plans` gets `<checkout>/target`
+    /// as its project root, so `create_plan` ran git in `temp_dir()` itself.
+    /// A `GIT_CEILING_DIRECTORIES` of `target` did not stop that (git ignores a
+    /// ceiling equal to the folder it starts in), so git found the checkout
+    /// and switched a detached merge-train checkout to `main` and `wt/target`
+    /// mid-run. The ceiling is the checkout itself now: git started in the temp
+    /// folder, or in a folder inside it, finds no repository, while a
+    /// repository created inside the temp folder still works. Read-only probes
+    /// only, so even a regression cannot move this checkout.
+    #[test]
+    fn a_git_command_in_the_temp_dir_cannot_touch_the_enclosing_checkout() {
+        let temp = std::env::temp_dir();
+        assert!(
+            toplevel_seen_from(&temp).is_err(),
+            "git in the temp folder {temp:?} found the repository {:?}",
+            toplevel_seen_from(&temp)
+        );
+        let inner = tempfile::tempdir().expect("temp folder");
+        assert!(
+            toplevel_seen_from(inner.path()).is_err(),
+            "git in {:?} found the repository {:?}",
+            inner.path(),
+            toplevel_seen_from(inner.path())
+        );
+        let repo = tempfile::tempdir().expect("temp repository");
+        git_raw(repo.path(), &["init", "--quiet"]).expect("git init");
+        let toplevel = toplevel_seen_from(repo.path()).expect("the temp repository is found");
+        assert_eq!(
+            fs::canonicalize(&toplevel).expect("toplevel path"),
+            fs::canonicalize(repo.path()).expect("repository path"),
+        );
     }
 
     // ── work_branch_name: stable per-directory slug ────────────────────────

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -250,6 +250,7 @@ impl Sandbox {
             health_timeout: Duration::from_secs(3),
             wait_reach_timeout: Duration::from_millis(300),
             wait_poll: Duration::from_millis(20),
+            reconcile_every: crate::instance::RECONCILE_EVERY,
         }
     }
 
@@ -293,12 +294,29 @@ pub fn write_run_file(
     path
 }
 
-/// A port nothing listens on.
-pub fn closed_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
+/// A port nothing listens on and nothing in the suite can be handed.
+///
+/// Binding port 0 and dropping the listener reserves nothing: another test's
+/// `FakeServer` can receive the same ephemeral port before the connect. This
+/// walks a process-wide counter over 20000-29999, a range outside every OS
+/// ephemeral range (Windows/macOS 49152-65535, Linux 32768-60999), so no
+/// `bind(.., 0)` can return one of these ports. Each is checked with
+/// [`connect_fails`] first, so a listener from outside the suite skips that
+/// port instead of making a test flaky.
+pub fn reserved_closed_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(20000);
+    loop {
+        let port = NEXT.update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+            if p >= 29999 {
+                20000
+            } else {
+                p + 1
+            }
+        });
+        if connect_fails(port) {
+            return port;
+        }
+    }
 }
 
 /// True when a probe connect to `port` fails, so no listener can accept the

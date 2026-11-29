@@ -4595,14 +4595,643 @@
     },
     {
       "id": "35e36a51",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1795705872535,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1795735029421,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-35e36a51-20261126-231709.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Release housekeeping: version bump and CHANGELOG; no specified behaviour changes."
+    },
+    {
+      "id": "518f76dc",
+      "status": "closed",
+      "created_at_ms": 1795732728802,
+      "closed_at_ms": 1795743129807,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-518f76dc-20261127-013209.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "35da667e",
+      "status": "closed",
+      "created_at_ms": 1795742020204,
+      "closed_at_ms": 1795916182976,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-35da667e-20261129-013622.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Tests and test helpers only; no product behaviour or requirement changes in any capability."
+    },
+    {
+      "id": "6e1453af",
+      "status": "closed",
+      "created_at_ms": 1795752839989,
+      "closed_at_ms": 1795757001586,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-6e1453af-20261127-052321.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The fix restores already-specified behaviour (only live records pin a node checkout, and a live remote worker keeps its branch); no requirement changes."
+    },
+    {
+      "id": "d54b5430",
+      "status": "closed",
+      "created_at_ms": 1795756883941,
+      "closed_at_ms": 1795763718111,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-d54b5430-20261127-071518.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the intended behaviour of existing settings pages (show the saved config, show Saved after a save, keep a refused edit visible); no requirement changes."
+    },
+    {
+      "id": "045bfba0",
+      "status": "closed",
+      "created_at_ms": 1795757687899,
+      "closed_at_ms": 1795768493290,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-045bfba0-20261127-083453.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Corrects one word in an existing tool error message to what the code already intends (\"a number\"); no requirement changes."
+    },
+    {
+      "id": "2385a47b",
+      "status": "closed",
+      "created_at_ms": 1795769851787,
+      "closed_at_ms": 1795774831248,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-2385a47b-20261127-102031.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Makes the existing validate action work on Windows as intended; no requirement changes."
+    },
+    {
+      "id": "f8088ffd",
+      "status": "closed",
+      "created_at_ms": 1795770606655,
+      "closed_at_ms": 1795916176331,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-f8088ffd-20261129-013616.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "tier-ladder",
+          "added": [],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-brief",
+          "added": [],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The lead finishes a Claude Code agent worker",
+              "text": "A worker handed to a Claude Code agent SHALL be finished by Mnemo when its registered agent hands back its report in the current run (a SubagentHandback call in its transcript), with that hand-back's message as its report, marking the worker completed and delivering the finished notice to the external lead. An agent whose transcript says it finished without a hand-back in the current run SHALL NOT be finished at once, because it may be waiting on its own background work; it SHALL be finished with its last message as the report only after it stays without a hand-back and without new transcript lines for the stall window. The lead MAY still call team_agent_done to report a failed run or to replace the report; after Mnemo finished the same run it SHALL NOT deliver a second notice. While such a worker is working, the agent gate SHALL allow the lead's Agent calls without asking.",
+              "scenarios": [
+                {
+                  "name": "Agent worker reaches review",
+                  "when": [
+                    "the lead's agent committed in the worker's worktree",
+                    "the agent hands back its report"
+                  ],
+                  "then": [
+                    "the worker is completed with the hand-back message as its report"
+                  ],
+                  "and": [
+                    "one finished notice reaches the lead",
+                    "team_check, team_review and team_merge work as for any worker"
+                  ]
+                },
+                {
+                  "name": "Agent waits on its own background work",
+                  "when": [
+                    "the agent's transcript says it finished",
+                    "it has not handed back a report in the current run"
+                  ],
+                  "then": [
+                    "the worker is not finished yet"
+                  ],
+                  "and": [
+                    "no finished notice is sent until it hands back or stays idle for the stall window"
+                  ]
+                },
+                {
+                  "name": "Lead reports after Mnemo finished the run",
+                  "when": [
+                    "Mnemo finished an agent worker's run",
+                    "the lead calls team_agent_done with a report for that run"
+                  ],
+                  "then": [
+                    "the worker keeps its completed state with the lead's report"
+                  ],
+                  "and": [
+                    "no second finished notice is sent"
+                  ]
+                },
+                {
+                  "name": "Gate lets the agent run",
+                  "when": [
+                    "an agent-tier worker is working",
+                    "the gate-agent hook asks about subagent_type general-purpose"
+                  ],
+                  "then": [
+                    "the decision is allow"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Mnemo runs the full checks for the lead",
+              "text": "The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. Mnemo SHALL start this run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs. For a worker whose change against its merge base touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check.",
+              "scenarios": [
+                {
+                  "name": "Clean review triggers the checks",
+                  "when": [
+                    "the lead records a review with no open findings",
+                    "the tip has no passing checks"
+                  ],
+                  "then": [
+                    "Mnemo runs the checks and sends a notice"
+                  ],
+                  "and": [
+                    "team_merge succeeds once they passed"
+                  ]
+                },
+                {
+                  "name": "Merge waits",
+                  "when": [
+                    "Mnemo is running a worker's checks",
+                    "the lead calls team_merge"
+                  ],
+                  "then": [
+                    "the merge is refused until the notice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Documentation-only change",
+                  "when": [
+                    "a worker's change touches only Markdown files"
+                  ],
+                  "then": [
+                    "every check is recorded as passed with a skipped detail"
+                  ],
+                  "and": [
+                    "no check command runs",
+                    "the notice says the checks were skipped as a documentation-only change"
+                  ]
+                },
+                {
+                  "name": "A test passes on rerun",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "those tests pass on one rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as passed with a detail naming the flaky tests"
+                  ],
+                  "and": [
+                    "a backlog item records each flaky test"
+                  ]
+                },
+                {
+                  "name": "A test fails again",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "one of them fails again on the rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as failed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "dispatch-routing",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Drift nudges read only new guidance",
+              "text": "The system SHALL run the drift check only on a lead or user message that can carry new work. It SHALL NOT classify text Mnemo2 generated itself (a route-fix brief or a plan-changed notice) or the first lead or user message a read-back worker receives, so those messages never produce a drift nudge and never spend the worker's one nudge. Any other lead or user message of at least `min_words` words SHALL still be classified in the background together with the worker's step text, and SHALL nudge the lead only when that classification clears on a tier above both the worker's tier and the tier its step was given at dispatch.",
+              "scenarios": [
+                {
+                  "name": "Read-back answer",
+                  "when": [
+                    "a worker dispatched with read_back receives its first lead message of at least min_words words"
+                  ],
+                  "then": [
+                    "Laya is not asked about that message"
+                  ],
+                  "and": [
+                    "no drift nudge is sent",
+                    "the worker's one nudge stays available"
+                  ]
+                },
+                {
+                  "name": "Plan notices before the read-back answer",
+                  "when": [
+                    "a read-back worker has received only Mnemo2 plan-changed notices",
+                    "the lead then sends its answer"
+                  ],
+                  "then": [
+                    "Laya is not asked about the answer"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Route-fix prompt",
+                  "when": [
+                    "team_route_fix delivers a fix brief to a worker"
+                  ],
+                  "then": [
+                    "Laya is not asked about the brief as drift"
+                  ],
+                  "and": [
+                    "no drift nudge is sent"
+                  ]
+                },
+                {
+                  "name": "A later message adds scope",
+                  "when": [
+                    "a worker receives a lead message of at least min_words words that is not its read-back answer",
+                    "Laya clears the step plus the message on a tier above the worker's and above its step's dispatch tier"
+                  ],
+                  "then": [
+                    "the lead gets a \"this got harder\" notice"
+                  ],
+                  "and": [
+                    "a nudge row with reason drift is logged"
+                  ]
+                },
+                {
+                  "name": "A message that narrows the task",
+                  "when": [
+                    "a worker receives a lead message that removes or defers part of its step",
+                    "Laya rates the step plus the message no higher than the step's dispatch tier"
+                  ],
+                  "then": [
+                    "no drift nudge is sent"
+                  ],
+                  "and": [
+                    "the worker's one nudge stays available"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Mnemo runs the full checks for the lead",
+              "text": "The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. Mnemo SHALL start this run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker whose change against its merge base touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.",
+              "scenarios": [
+                {
+                  "name": "Clean review triggers the checks",
+                  "when": [
+                    "the lead records a review with no open findings",
+                    "the tip has no passing checks"
+                  ],
+                  "then": [
+                    "Mnemo runs the checks and sends a notice"
+                  ],
+                  "and": [
+                    "team_merge succeeds once they passed"
+                  ]
+                },
+                {
+                  "name": "Merge waits",
+                  "when": [
+                    "Mnemo is running or queuing a worker's checks",
+                    "the lead calls team_merge"
+                  ],
+                  "then": [
+                    "the merge is refused until the notice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Documentation-only change",
+                  "when": [
+                    "a worker's change touches only Markdown files"
+                  ],
+                  "then": [
+                    "every check is recorded as passed with a skipped detail"
+                  ],
+                  "and": [
+                    "no check command runs",
+                    "the notice says the checks were skipped as a documentation-only change"
+                  ]
+                },
+                {
+                  "name": "A test passes on rerun",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "those tests pass on one rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as passed with a detail naming the flaky tests"
+                  ],
+                  "and": [
+                    "a backlog item records each flaky test"
+                  ]
+                },
+                {
+                  "name": "A test fails again",
+                  "when": [
+                    "a worker's cargo test check fails on named tests",
+                    "one of them fails again on the rerun"
+                  ],
+                  "then": [
+                    "the check is recorded as failed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "One check run at a time",
+                  "when": [
+                    "two local workers' checks start together"
+                  ],
+                  "then": [
+                    "the second runs its commands only after the first finished"
+                  ],
+                  "and": [
+                    "its start answer says it is queued behind one check run"
+                  ]
+                },
+                {
+                  "name": "Merge train passes",
+                  "when": [
+                    "two local reviewed workers wait for their checks when the run frees"
+                  ],
+                  "then": [
+                    "Mnemo checks them in one run on a train from the lead tip"
+                  ],
+                  "and": [
+                    "each worker's checks are recorded passed on its own tip naming the train",
+                    "team_merge succeeds for both"
+                  ]
+                },
+                {
+                  "name": "Merge train fails",
+                  "when": [
+                    "a merge train's checks fail"
+                  ],
+                  "then": [
+                    "nothing is recorded on its members"
+                  ],
+                  "and": [
+                    "each member runs its own checks next"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "33938b52",
+      "status": "closed",
+      "created_at_ms": 1795770942494,
+      "closed_at_ms": 1795777395630,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-33938b52-20261127-110315.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the intended behaviour that a node runs the hub's latest model catalog; no requirement changes."
+    },
+    {
+      "id": "c0387e12",
+      "status": "closed",
+      "created_at_ms": 1795772694130,
+      "closed_at_ms": 1795800069455,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-c0387e12-20261127-172109.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Audits follow the tier's existing run-as setting as implementation workers already do; the external-lead and tier-ladder requirements already say a tier runs as a Claude Code agent when Claude Code leads, and nothing exempts audits."
+    },
+    {
+      "id": "ee0a230e",
+      "status": "closed",
+      "created_at_ms": 1795777914390,
+      "closed_at_ms": 1795791341212,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-ee0a230e-20261127-145541.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "54978fa9",
+      "status": "closed",
+      "created_at_ms": 1795787414989,
+      "closed_at_ms": 1795791357438,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-54978fa9-20261127-145557.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "bdcd438c",
+      "status": "closed",
+      "created_at_ms": 1795791462617,
+      "closed_at_ms": 1795803066051,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-bdcd438c-20261127-181106.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A defect fix: the external-lead spec already requires notices to reach the lead and the idle release to apply only when the lead goes silent; a lead with a running waiter is not silent. If the diagnosis shows a spec gap, the lead adds a delta with plan_update."
+    },
+    {
+      "id": "3a8c46ab",
+      "status": "closed",
+      "created_at_ms": 1795792519808,
+      "closed_at_ms": 1795796023599,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-3a8c46ab-20261127-161343.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the external-lead requirement just added by plan f8088ffd: an agent worker is finished by a hand-back in the current run only; a restart must not change which run is current."
+    },
+    {
+      "id": "5e5ca83b",
+      "status": "closed",
+      "created_at_ms": 1795793960734,
+      "closed_at_ms": 1795822267759,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-5e5ca83b-20261127-233107.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Hardening and wording inside the audit-as-Claude-agent behaviour plan c0387e12 introduced; no requirement changes."
+    },
+    {
+      "id": "f56d7f6a",
+      "status": "closed",
+      "created_at_ms": 1795796078070,
+      "closed_at_ms": 1795799810630,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-f56d7f6a-20261127-171650.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the documented intent that the content hash is the authoritative change signal; the mtime fast path is an optimisation that must never hide a change."
+    },
+    {
+      "id": "c071c77f",
+      "status": "closed",
+      "created_at_ms": 1795800288566,
+      "closed_at_ms": 1795803600110,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-c071c77f-20261127-182000.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Build tooling only."
+    },
+    {
+      "id": "f7f5d211",
+      "status": "closed",
+      "created_at_ms": 1795806509625,
+      "closed_at_ms": 1795810514408,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-f7f5d211-20261127-201514.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Defect fix in the host monitor's reconcile timing or the test; the remote-worker spec already requires the monitor to reconcile once a hub appears."
+    },
+    {
+      "id": "44a51d0c",
+      "status": "closed",
+      "created_at_ms": 1795813363954,
+      "closed_at_ms": 1795815130641,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-44a51d0c-20261127-213210.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Completes the racy-mtime fix of plan f56d7f6a; the content hash stays the authoritative change signal."
+    },
+    {
+      "id": "dee24fb0",
+      "status": "closed",
+      "created_at_ms": 1795817945855,
+      "closed_at_ms": 1795821285872,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-dee24fb0-20261127-231445.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Refines how Mnemo tells 'waiting on its own background work' apart from 'ended without a hand-back', which the external-lead requirement already demands; the stall-window fallback stays for agents with nothing pending."
+    },
+    {
+      "id": "b66fe058",
+      "status": "closed",
+      "created_at_ms": 1795826134514,
+      "closed_at_ms": 1795831724765,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-b66fe058-20261128-020844.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A flake fix in remote node checkout preparation or test helpers; no specified behavior changes."
+    },
+    {
+      "id": "0536867d",
+      "status": "closed",
+      "created_at_ms": 1795830078075,
+      "closed_at_ms": 1795835907799,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-0536867d-20261128-031827.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Test-measurement fix for the reconcile backoff; product behaviour is unchanged unless the diagnosis finds uncapped doubling."
+    },
+    {
+      "id": "e512b228",
+      "status": "closed",
+      "created_at_ms": 1795841047883,
+      "closed_at_ms": 1795859674744,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-e512b228-20261128-095434.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A flake or ordering fix on the steer-deadline finish path; the specified notice behaviour is unchanged."
+    },
+    {
+      "id": "347f4f78",
+      "status": "closed",
+      "created_at_ms": 1795858675368,
+      "closed_at_ms": 1795896756002,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-347f4f78-20261128-201236.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Internal refactor of how Mnemo calls git, plus test infrastructure; no specified behaviour changes."
+    },
+    {
+      "id": "25feccaf",
+      "status": "closed",
+      "created_at_ms": 1795862164634,
+      "closed_at_ms": 1795875437909,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-25feccaf-20261128-141717.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds display fields (elapsed time, token breakdown, cost) for agent workers; no specified lifecycle behaviour changes."
+    },
+    {
+      "id": "471525a2",
+      "status": "closed",
+      "created_at_ms": 1795862543493,
+      "closed_at_ms": 1795896741557,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-471525a2-20261128-201221.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A reliability fix in the WorktreeCreate hook path; the specified agent-worker lifecycle is unchanged."
+    },
+    {
+      "id": "aea46158",
+      "status": "closed",
+      "created_at_ms": 1795868862064,
+      "closed_at_ms": 1795905099609,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-aea46158-20261128-223139.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A read-only Mission Control view of existing check-run state; no specified behaviour changes."
+    },
+    {
+      "id": "0855d667",
+      "status": "closed",
+      "created_at_ms": 1795879878121,
+      "closed_at_ms": 1795887349747,
+      "report_path": "D:\\Mnemo\\.coding\\reviews\\team-0855d667-20261128-173549.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Test isolation and a check-run guard; no specified behaviour changes."
     }
   ]
 }

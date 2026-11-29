@@ -1306,6 +1306,7 @@ simple = ["ep1/exec-model"]
             config_dir: Some(config.path().to_path_buf()),
             state_dir: state.path().to_path_buf(),
             model: None,
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("the lead opens without Laya — no manager of its own");

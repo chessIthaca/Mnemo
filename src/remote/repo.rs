@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use crate::project::git_seam::{cli_git, Git, GitError};
 use crate::remote::link::StreamTx;
 use crate::remote::node::{checkout_path, CHECKOUTS_DIR};
 use crate::remote::RemoteError;
@@ -213,6 +214,11 @@ pub struct CheckoutListAnswer {
 pub struct CheckoutRelease {
     /// The checkout name.
     pub checkout: String,
+    /// The branch the hub saw the checkout on. When set, a checkout that is
+    /// on another branch by now (released and prepared for another worker in
+    /// between) is left alone; `None` releases whatever the checkout holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// `repo.tip`: what one checkout currently holds.
@@ -322,6 +328,9 @@ pub struct RepoHost {
     /// One lock per checkout (and per project while a pool is being picked), so
     /// two calls never drive the same worktree at once.
     checkout_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The git every repo, checkout and check call runs (plan 347f4f78):
+    /// [`cli_git`] unless a test passes another through [`RepoHost::with_git`].
+    git: Arc<dyn Git>,
 }
 
 impl RepoHost {
@@ -336,7 +345,14 @@ impl RepoHost {
             slots: slots.max(1),
             uploads: Mutex::new(HashMap::new()),
             checkout_locks: StdMutex::new(HashMap::new()),
+            git: cli_git(),
         }
+    }
+
+    /// The same host running `git` instead of the real git.
+    pub fn with_git(mut self, git: Arc<dyn Git>) -> Self {
+        self.git = git;
+        self
     }
 
     /// The node home this host works in.
@@ -570,6 +586,14 @@ impl RepoHost {
         let checkout_lock = self.lock(request.checkout.clone());
         let checkout_guard = checkout_lock.lock().await;
         let branch = self.branch(&path).await?;
+        // A stale release (the hub listed the pool on one worker's branch, the
+        // pool changed hands since) must not detach the new worker's checkout
+        // or delete its branch.
+        if let Some(expected) = request.branch.as_deref() {
+            if branch.as_deref() != Some(expected) {
+                return Ok(json!({}));
+            }
+        }
         self.checkout(&path, &["checkout", "--detach"]).await?;
         self.checkout(&path, &["reset", "--hard"]).await?;
         self.checkout(&path, &["clean", "-fd"]).await?;
@@ -855,21 +879,23 @@ impl RepoHost {
             return;
         }
         let repo = self.repo_dir(project);
-        tokio::task::spawn_blocking(move || {
-            for path in doomed {
-                let _ = std::fs::remove_dir_all(&path);
-            }
+        let git = self.git.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                for path in doomed {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            })
+            .await;
             // Drop the deleted worktrees' admin entries; a failure here only
             // leaves stale metadata behind.
-            let _ = crate::project::git_ops::git_raw(
-                repo.parent().unwrap_or(&repo),
-                &[
-                    "--git-dir",
-                    &repo.to_string_lossy(),
-                    "worktree",
-                    "prune",
-                ],
-            );
+            let repo_text = repo.to_string_lossy().into_owned();
+            let _ = git
+                .run(
+                    repo.parent().unwrap_or(&repo),
+                    &["--git-dir", &repo_text, "worktree", "prune"],
+                )
+                .await;
         });
     }
 
@@ -1010,8 +1036,16 @@ impl RepoHost {
     }
 
     /// Up to 50 `git status --porcelain` lines.
+    ///
+    /// `--no-optional-locks`: `checkout.list` and `repo.tip` read a pool
+    /// without its checkout lock, and a plain status takes the pool's
+    /// `index.lock` to write back its refreshed index. A `prepare` running in
+    /// that pool meanwhile (`reset --hard`, `checkout -B`) then fails with
+    /// "index.lock': File exists".
     async fn dirty(&self, path: &Path) -> Result<Vec<String>, RemoteError> {
-        let status = self.checkout(path, &["status", "--porcelain"]).await?;
+        let status = self
+            .checkout(path, &["--no-optional-locks", "status", "--porcelain"])
+            .await?;
         Ok(status
             .lines()
             .take(50)
@@ -1070,16 +1104,23 @@ impl RepoHost {
         self.git(self.home.clone(), args).await
     }
 
-    /// Run one git command on the blocking pool.
+    /// Run one git command through the seam's passthrough: stdout on success,
+    /// the error text `git_raw` always gave otherwise.
     async fn git(&self, root: PathBuf, args: &[&str]) -> Result<String, RemoteError> {
-        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-        tokio::task::spawn_blocking(move || {
-            let borrow: Vec<&str> = owned.iter().map(String::as_str).collect();
-            crate::project::git_ops::git_raw(&root, &borrow)
-        })
-        .await
-        .map_err(|error| RemoteError::internal(format!("git task failed: {error}")))?
-        .map_err(RemoteError::internal)
+        let output = self.git.run(&root, args).await.map_err(|error| match error {
+            GitError::Spawn { message, .. } => {
+                RemoteError::internal(format!("failed to spawn git {args:?}: {message}"))
+            }
+            other => RemoteError::internal(other.to_string()),
+        })?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            Err(RemoteError::internal(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
     }
 }
 
@@ -1622,6 +1663,61 @@ mod tests {
         );
     }
 
+    /// A release that names the branch the hub listed is a no-op once the
+    /// pool changed hands: the new worker keeps its checkout and its branch.
+    #[tokio::test]
+    async fn a_stale_release_leaves_the_pools_new_worker_alone() {
+        let root = scratch("release-stale");
+        let source = root.join("source");
+        let base = source_repo(&source);
+        let host = RepoHost::new(root.join("home"), 2);
+        let project = "0123456789ab";
+        push_branch(&host, project, &source, "main").await;
+
+        let first = host
+            .prepare(json!({
+                "project": project,
+                "branch": "wt/agent-a",
+                "base": base,
+            }))
+            .await
+            .expect("first");
+        let first: CheckoutAnswer = serde_json::from_value(first).expect("answer");
+        // Worker a's pool is released and handed to worker b.
+        host.release(json!({ "checkout": first.checkout, "branch": "wt/agent-a" }))
+            .await
+            .expect("release a");
+        let second = host
+            .prepare(json!({
+                "project": project,
+                "branch": "wt/agent-b",
+                "base": base,
+            }))
+            .await
+            .expect("second");
+        let second: CheckoutAnswer = serde_json::from_value(second).expect("answer");
+        assert_eq!(first.checkout, second.checkout, "b reuses a's pool");
+
+        // A release the hub decided on when the pool was still a's arrives late.
+        host.release(json!({ "checkout": first.checkout, "branch": "wt/agent-a" }))
+            .await
+            .expect("a stale release is not an error");
+
+        let tip = host
+            .tip(json!({ "checkout": second.checkout }))
+            .await
+            .expect("tip");
+        let tip: TipAnswer = serde_json::from_value(tip).expect("answer");
+        assert_eq!(tip.branch.as_deref(), Some("wt/agent-b"));
+        let repo = host.repo_dir(project);
+        let exists = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/wt/agent-b"])
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(exists.status.success(), "worker b's branch survives");
+    }
+
     #[tokio::test]
     async fn release_never_trims_a_busy_pool() {
         let root = scratch("release-busy");
@@ -1744,5 +1840,64 @@ mod tests {
             .await
             .expect_err("a path escape is refused");
         assert_eq!(error.code, crate::remote::CODE_BAD_PARAMS);
+    }
+
+    /// The read-only answers (`checkout.list`, `repo.tip`) run in a pool
+    /// without its checkout lock, so they must never take the pool's
+    /// `index.lock`: a plain `git status` does (it refreshes and rewrites a
+    /// stale index), and a `prepare` running in that pool at the same moment
+    /// then fails with "index.lock': File exists".
+    #[tokio::test]
+    async fn listing_never_writes_a_pools_index() {
+        let root = scratch("listing-index");
+        let source = root.join("source");
+        let base = source_repo(&source);
+        let host = RepoHost::new(root.join("home"), 2);
+        let project = "0123456789ab";
+        push_branch(&host, project, &source, "main").await;
+        let answer = host
+            .prepare(json!({
+                "project": project,
+                "branch": "wt/agent-listing",
+                "base": base,
+            }))
+            .await
+            .expect("prepare");
+        let answer: CheckoutAnswer = serde_json::from_value(answer).expect("answer");
+        let index = host
+            .repo_dir(project)
+            .join("worktrees")
+            .join(&answer.checkout)
+            .join("index");
+        // A tracked file whose stat data no longer matches the index (same
+        // content, newer mtime): a status that may write refreshes the index.
+        let readme = std::fs::File::options()
+            .write(true)
+            .open(Path::new(&answer.path).join("README.md"))
+            .expect("open README.md");
+        readme
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .expect("touch README.md");
+        drop(readme);
+        let before = std::fs::read(&index).expect("read the pool index");
+
+        let listed = host
+            .list_checkouts(json!({ "project": project }))
+            .await
+            .expect("list");
+        let listed: CheckoutListAnswer = serde_json::from_value(listed).expect("list answer");
+        assert_eq!(listed.checkouts.len(), 1);
+        assert!(!listed.checkouts[0].dirty, "a touched file is not a change");
+        let tip = host
+            .tip(json!({ "checkout": answer.checkout }))
+            .await
+            .expect("tip");
+        let tip: TipAnswer = serde_json::from_value(tip).expect("tip answer");
+        assert!(tip.dirty.is_empty());
+
+        assert!(
+            std::fs::read(&index).expect("read the pool index again") == before,
+            "checkout.list and repo.tip rewrote the pool index, so they took its index.lock"
+        );
     }
 }

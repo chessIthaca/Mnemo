@@ -87,7 +87,41 @@ fn drain_prints_the_queued_notices_as_post_tool_use_context() {
     );
     let sent = server.requests_to("/lead/notices");
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].json(), json!({ "root": sandbox.project_str(), "mode": "drain", "session": "s-1" }));
+    assert_eq!(
+        sent[0].json(),
+        json!({
+            "root": sandbox.project_str(),
+            "mode": "drain",
+            "session": "s-1",
+            "max_chars": HOOK_NOTICE_CHARS,
+        })
+    );
+}
+
+/// Claude Code shows long hook context only as a file preview, so the server
+/// keeps notices that do not fit queued; the hook says so instead of showing a
+/// cut-off notice.
+#[test]
+fn drain_names_the_notices_too_long_for_a_hook() {
+    let sandbox = Sandbox::new();
+    let mut reply = notices_reply(true, &["short one"], 0, false, "");
+    reply["held"] = json!(1);
+    let _server = server_with(&sandbox, "/lead/notices", reply);
+    let output = notices(&sandbox.env(), NoticesMode::Drain, &hook_stdin(&sandbox.deep, json!({})));
+    assert_eq!(
+        parsed(output)["hookSpecificOutput"]["additionalContext"],
+        "Mnemo notices:\n- short one\n\n1 more Mnemo notice(s) are queued and too long to show here: call team_status, whose result carries them in full."
+    );
+
+    let only_held = Sandbox::new();
+    let mut reply = notices_reply(true, &[], 0, false, "");
+    reply["held"] = json!(2);
+    let _server = server_with(&only_held, "/lead/notices", reply);
+    let output = notices(&only_held.env(), NoticesMode::Drain, &hook_stdin(&only_held.deep, json!({})));
+    assert_eq!(
+        parsed(output)["hookSpecificOutput"]["additionalContext"],
+        "2 more Mnemo notice(s) are queued and too long to show here: call team_status, whose result carries them in full."
+    );
 }
 
 #[test]
@@ -306,14 +340,32 @@ fn a_subagents_tool_calls_leave_the_leads_notices_alone() {
     let subagent = hook_stdin(&sandbox.deep, json!({ "agent_id": "agent-7f3a", "agent_type": "Explore" }));
     assert!(notices(&env, NoticesMode::Drain, &subagent).is_none());
     assert!(notices(&env, NoticesMode::StopCheck, &subagent).is_none());
-    assert!(server.requests().is_empty(), "a subagent hook must not even ask the server");
+    // Only the PostToolUse one says the lead's session is still there:
+    // presence, never a drain, a re-attach or a stop check.
+    let sent = server.requests_to("/lead/notices");
+    assert_eq!(sent.len(), 1, "one presence ping and nothing else");
+    assert_eq!(
+        sent[0].json(),
+        json!({ "root": sandbox.project_str(), "mode": "presence", "session": "s-1" })
+    );
 
     // The same hook for the lead itself (no agent_id, or an empty one) drains.
     for extra in [json!({}), json!({ "agent_id": "" }), json!({ "agent_id": "  " }), json!({ "agent_id": null })] {
         let output = notices(&env, NoticesMode::Drain, &hook_stdin(&sandbox.deep, extra.clone()));
         assert!(output.is_some(), "{extra}");
     }
-    assert_eq!(server.requests_to("/lead/notices").len(), 4);
+    assert_eq!(server.requests_to("/lead/notices").len(), 5);
+}
+
+/// A subagent hook that names no session cannot prove it is the lead's: it
+/// sends nothing at all.
+#[test]
+fn a_subagent_hook_without_a_session_sends_no_presence() {
+    let sandbox = Sandbox::new();
+    let server = server_with(&sandbox, "/lead/notices", notices_reply(true, &["n"], 2, false, ""));
+    let stdin = json!({ "cwd": sandbox.deep.to_string_lossy(), "agent_id": "agent-1" }).to_string();
+    assert!(notices(&sandbox.env(), NoticesMode::Drain, &stdin).is_none());
+    assert!(server.requests().is_empty());
 }
 
 #[test]
@@ -895,7 +947,7 @@ fn a_hook_without_a_session_id_sends_none() {
     assert!(notices(&sandbox.env(), NoticesMode::Drain, &stdin).is_none());
     assert_eq!(
         server.requests_to("/lead/notices")[0].json(),
-        json!({ "root": sandbox.project_str(), "mode": "drain" })
+        json!({ "root": sandbox.project_str(), "mode": "drain", "max_chars": HOOK_NOTICE_CHARS })
     );
 }
 
@@ -987,10 +1039,98 @@ fn worktree_input(cwd: &std::path::Path, name: &str) -> String {
     )
 }
 
+/// `sandbox.project` as a git repository with one commit and a linked
+/// worktree at `.worktrees/<pool>`: the shape of a Mnemo pool.
+fn project_with_pool(sandbox: &Sandbox, pool: &str) -> std::path::PathBuf {
+    let repo = sandbox.project.clone();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("file");
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let dir = repo.join(".worktrees").join(pool);
+    git(&repo, &["worktree", "add", "-q", "-b", &format!("wt/{pool}"), &dir.to_string_lossy()]);
+    dir
+}
+
+/// Bug 471525a2: Claude Code checks the folder the hook answers by running
+/// `git rev-parse` in it (and in the main checkout) with a 2 s limit, and
+/// refuses the launch when that fails. The hook must not answer a pool git
+/// cannot resolve yet: here the claimed pool is still being provisioned
+/// when the claim answers, and only becomes a worktree a moment later.
+#[test]
+fn worktree_create_answers_only_once_git_can_verify_the_pool() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.project.clone();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("file");
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let pool = repo.join(".worktrees").join("pool-5");
+    let _server = server_with(
+        &sandbox,
+        "/lead/worktree-claim",
+        json!({ "worktree": pool.to_string_lossy(), "worker_id": "agentWork05" }),
+    );
+    let provisioner = {
+        let (repo, pool) = (repo.clone(), pool.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            git(&repo, &["worktree", "add", "-q", "-b", "wt/pool-5", &pool.to_string_lossy()]);
+        })
+    };
+    let answer = worktree_create(&sandbox.env(), &worktree_input(&sandbox.deep, "agent-a1b2c5"))
+        .expect("the pool");
+    // What Claude Code runs right after the hook answers.
+    let verified = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&answer)
+        .args(["rev-parse", "--absolute-git-dir", "--show-toplevel", "--git-common-dir"])
+        .output()
+        .expect("git runs");
+    provisioner.join().expect("provisioned");
+    assert_eq!(std::path::PathBuf::from(&answer), pool);
+    assert!(
+        verified.status.success(),
+        "the hook answered {answer} before git could resolve it: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+}
+
+/// The hook's wait follows Claude Code's limit: a check that answers, but
+/// slower than the margin under Claude Code's 2 s, is tried again; checks
+/// that never settle give up at the budget instead of holding the launch.
+#[test]
+fn git_readiness_waits_out_slow_git_within_a_budget() {
+    let pool = std::path::Path::new("pool");
+    let main = std::path::Path::new("main");
+    let mut calls = Vec::new();
+    let mut probe = |dir: &std::path::Path| {
+        calls.push(dir.to_path_buf());
+        // The first two rounds are slow, as git is under load.
+        if calls.len() <= 4 {
+            Ok(Duration::from_millis(1900))
+        } else {
+            Ok(Duration::from_millis(80))
+        }
+    };
+    assert_eq!(
+        await_git_ready(&[pool, main], Duration::from_secs(10), Duration::ZERO, &mut probe),
+        Ok(())
+    );
+    assert_eq!(calls.len(), 6, "{calls:?}");
+
+    let mut failing = |_: &std::path::Path| -> Result<Duration, String> { Err("not a git repository".to_string()) };
+    let started = Instant::now();
+    let error = await_git_ready(&[pool], Duration::from_millis(200), Duration::from_millis(20), &mut failing)
+        .expect_err("never ready");
+    assert!(error.contains("not a git repository"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 #[test]
 fn worktree_create_hands_out_the_claimed_pool() {
     let sandbox = Sandbox::new();
-    let pool = sandbox.project.join(".worktrees").join("pool-3");
+    let pool = project_with_pool(&sandbox, "pool-3");
     let server = server_with(
         &sandbox,
         "/lead/worktree-claim",
@@ -1079,4 +1219,148 @@ fn gate_agent_passes_the_isolation_on() {
     let sent = server.requests_to("/lead/gate-agent");
     assert_eq!(sent[0].json()["isolation"], "worktree");
     assert!(sent[1].json().get("isolation").is_none(), "no isolation, no field");
+}
+
+// ---- the waiter's five-minute check ---------------------------------------
+
+/// What the fake Mnemo2's `/lead/reconcile` reports.
+#[derive(Default)]
+struct Board {
+    workers: Vec<Value>,
+    announced: Vec<(u64, String)>,
+}
+
+type SharedBoard = Arc<std::sync::Mutex<Board>>;
+
+fn board_worker(status: &str, extra: Value) -> Value {
+    let mut worker = json!({
+        "id": "w1", "status": status, "turn": "1.1",
+        "review_tip": null, "merge": null, "checks": [],
+    });
+    if let (Some(map), Some(more)) = (worker.as_object_mut(), extra.as_object()) {
+        map.extend(more.clone());
+    }
+    worker
+}
+
+fn four_passed_checks(tip: &str) -> Value {
+    json!(["fmt", "clippy", "test", "build"]
+        .iter()
+        .map(|name| json!({ "name": name, "status": "passed", "tip": tip }))
+        .collect::<Vec<_>>())
+}
+
+fn board_with(worker: Value) -> SharedBoard {
+    Arc::new(std::sync::Mutex::new(Board {
+        workers: vec![worker],
+        ..Board::default()
+    }))
+}
+
+/// A fake Mnemo2 whose `/lead/wait` always times out and whose
+/// `/lead/reconcile` answers from `board` and records `ack` keys as announced.
+fn board_server(sandbox: &Sandbox, board: &SharedBoard) -> FakeServer {
+    let project = sandbox.project_str();
+    let board = Arc::clone(board);
+    let server = FakeServer::start("tok", move |req| match req.path.as_str() {
+        "/health" => health(55, Some(&project)),
+        "/lead/wait" => json_reply(json!({ "notices": [], "status": "timeout" })),
+        "/lead/reconcile" => {
+            let mut board = board.lock().expect("board");
+            let acked: Vec<String> = req.json()["ack"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(|key| key.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            for key in acked {
+                let seq = board.announced.len() as u64 + 1;
+                board.announced.push((seq, key));
+            }
+            json_reply(json!({
+                "workers": board.workers,
+                "announced": board.announced.iter().map(|(seq, key)| json!({ "seq": seq, "key": key })).collect::<Vec<_>>(),
+                "seq": board.announced.len(),
+            }))
+        }
+        _ => Reply::Status(404, String::new()),
+    });
+    sandbox.write_run(55, server.port, "tok", Some(&sandbox.project_str()));
+    server
+}
+
+/// Change the board shortly after the waiter has taken its first snapshot.
+fn change_board_soon(board: &SharedBoard, change: impl FnOnce(&mut Board) + Send + 'static) {
+    let board = Arc::clone(board);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        change(&mut board.lock().expect("board"));
+    });
+}
+
+/// The test-only override: re-check every 300 ms.
+fn quick_env(sandbox: &Sandbox) -> Env {
+    let mut env = sandbox.env();
+    env.reconcile_every = Duration::from_millis(300);
+    env
+}
+
+const TIP: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+#[test]
+fn the_waiter_recovers_a_missed_checks_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+    });
+    let env = quick_env(&sandbox);
+    let started = Instant::now();
+    let text = wait(&env, 30, None);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert_eq!(
+        text,
+        format!(
+            "{RECOVERED_PREFIX}\nworker_id=w1 Mnemo's checks for w1 at abcdef01 finished: 4 passed, 0 failed (recovered). Merge it with team_merge."
+        )
+    );
+    // It is marked announced, so it is shown once.
+    let announced = board.lock().expect("board").announced.clone();
+    assert_eq!(announced, vec![(1, "w1|checks|abcdef01".to_string())]);
+}
+
+#[test]
+fn the_waiter_does_not_repeat_a_delivered_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // The real notice reached the lead: the change and its announcement.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+        board.announced.push((1, "w1|checks|abcdef01".to_string()));
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+
+    // A change recovered once is not shown again to the next waiter.
+    let board = board_with(board_worker("working", json!({})));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| board.workers = vec![board_worker("failed", json!({}))]);
+    let first = wait(&quick_env(&sandbox), 30, None);
+    assert!(first.contains("worker_id=w1 failed (recovered)"), "{first}");
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+}
+
+#[test]
+fn the_waiter_ignores_changes_that_need_no_lead_action() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("working", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // Activity, a review tip, a merge commit and a pause are no cause to wake
+    // the lead.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker(
+            "paused",
+            json!({ "last_activity_ms": 99, "review_tip": TIP, "merge": TIP }),
+        )];
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
 }

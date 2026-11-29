@@ -107,6 +107,13 @@ pub struct FileMeta {
     pub content_hash: Option<String>,
     /// The stored mtime (None when the file has no `cg_files` row).
     pub mtime: Option<i64>,
+    /// The millis clock of the index pass that recorded `mtime` (plan
+    /// f56d7f6a) — the racy-mtime guard. The mtime fast path may trust an
+    /// unchanged mtime only when it is safely older than this clock
+    /// (`mtime < indexed_at_ms - RACY_MARGIN_MS`); `None` (a row written
+    /// before the column existed) is racy: the file is hashed once and the
+    /// clock is recorded by that pass. See [`Store::upsert_file_at`].
+    pub indexed_at_ms: Option<i64>,
     /// Whether the file has a `cg_content_meta` row (the FTS backfill
     /// check — false for files indexed before the content index existed).
     pub has_content: bool,
@@ -127,13 +134,28 @@ pub struct UpsertEntry {
     pub path: String,
     /// The content hash (hex string).
     pub content_hash: String,
-    /// The on-disk mtime (Unix seconds).
+    /// The on-disk mtime (Unix millis — the unit [`crate::codegraph::mtime_of`]
+    /// produces).
     pub mtime: i64,
     /// The extracted symbols/refs/contains edges (empty for content-only
     /// files).
     pub data: FileData,
     /// The file's source text (the FTS content rows).
     pub content: String,
+}
+
+/// One file whose content hash was verified unchanged but whose `cg_files`
+/// meta needed refreshing (plan f56d7f6a): the recorded mtime caught up to
+/// the disk mtime (a touch without a content edit) and the pass clock was
+/// recorded, so the next pass can take the mtime fast path instead of
+/// hashing the file again. This is a meta-only update — symbol, ref, edge
+/// and FTS rows are untouched.
+#[derive(Debug, Clone)]
+pub struct MetaTouch {
+    /// Project-relative path with `/` separators (the DB key).
+    pub path: String,
+    /// The on-disk mtime observed this pass (Unix millis).
+    pub mtime: i64,
 }
 
 /// One embeddable symbol awaiting a vector (plan d3336a8a step 9): the
@@ -309,12 +331,14 @@ impl Store {
         })
     }
 
-    /// The mtime recorded for `path` at last index, if indexed. The indexer
-    /// uses this as a fast-path: when the on-disk mtime is unchanged the file's
-    /// content cannot have changed, so the read+hash can be skipped entirely
-    /// (the stored hash is still valid). When the mtime *did* advance, the
-    /// authoritative hash comparison still runs — so editors that touch a file
-    /// without changing its content do not trigger a re-parse.
+    /// The mtime recorded for `path` at last index, if indexed — the raw
+    /// value the indexer compares against the disk. The mtime alone is not
+    /// proof of "unchanged": a write landing in the same millisecond tick
+    /// keeps the mtime identical, so the fast path also requires the row's
+    /// recording clock ([`FileMeta::indexed_at_ms`]) to be safely newer than
+    /// the mtime (plan f56d7f6a). When the mtime *did* advance, the
+    /// authoritative hash comparison still runs — so editors that touch a
+    /// file without changing its content do not trigger a re-parse.
     pub fn file_mtime(&self, path: &str) -> Result<Option<i64>> {
         let mut stmt = self
             .conn
@@ -353,14 +377,14 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// All stored files' `(content_hash, mtime, has_content)` in ONE
-    /// round-trip — the parallel index pass (backlog 5a85e36c) loads this
-    /// snapshot once instead of paying [`Store::file_hash`] +
-    /// [`Store::file_mtime`] + [`Store::has_content`] per file under the
-    /// lock.
+    /// All stored files' `(content_hash, mtime, has_content, extract_version,
+    /// indexed_at_ms)` in ONE round-trip — the parallel index pass (backlog
+    /// 5a85e36c) loads this snapshot once instead of paying
+    /// [`Store::file_hash`] + [`Store::file_mtime`] + [`Store::has_content`]
+    /// per file under the lock.
     pub fn stored_file_meta(&self) -> Result<HashMap<String, FileMeta>> {
         let mut stmt = self.conn.prepare(
-            "SELECT f.path, f.content_hash, f.mtime, \
+            "SELECT f.path, f.content_hash, f.mtime, f.indexed_at_ms, \
              (SELECT COUNT(*) FROM cg_content_meta m WHERE m.path = f.path), \
              (SELECT e.version FROM cg_extract_meta e WHERE e.path = f.path) \
              FROM cg_files f",
@@ -371,8 +395,9 @@ impl Store {
                 FileMeta {
                     content_hash: r.get(1)?,
                     mtime: r.get(2)?,
-                    has_content: r.get::<_, i64>(3)? > 0,
-                    extract_version: r.get(4)?,
+                    indexed_at_ms: r.get(3)?,
+                    has_content: r.get::<_, i64>(4)? > 0,
+                    extract_version: r.get(5)?,
                 },
             ))
         })?;
@@ -390,6 +415,13 @@ impl Store {
     /// Call/import edges are re-derived globally by [`Store::rebuild_edges`];
     /// contains edges are re-inserted here from `data.contains`.
     ///
+    /// The row's index clock is recorded as the mtime itself — i.e. "not
+    /// safely older than the recording pass", so the next index pass hashes
+    /// the file once and re-stamps the clock via [`Store::touch_files`]. A
+    /// direct call has no pass start in hand and must never let the mtime
+    /// fast path trust the row (plan f56d7f6a); indexing paths call
+    /// [`Store::upsert_file_at`] with the pass clock instead.
+    ///
     /// `content` is the file's source text: its non-blank lines replace the
     /// file's FTS rows (`cg_content`, keyed by 1-based line number) and the
     /// `cg_content_meta` hash row is rewritten — all in the same transaction,
@@ -402,23 +434,73 @@ impl Store {
         data: &FileData,
         content: &str,
     ) -> Result<()> {
+        self.upsert_file_at(path, content_hash, mtime, mtime, data, content)
+    }
+
+    /// [`Store::upsert_file`] with an explicit index clock: `indexed_at_ms` is
+    /// the millis timestamp of the pass that read `mtime` (plan f56d7f6a).
+    /// The indexer records the pass's START so a later pass can prove the
+    /// mtime is not racy — it predates every read and every write the pass
+    /// could have raced with.
+    pub fn upsert_file_at(
+        &mut self,
+        path: &str,
+        content_hash: &str,
+        mtime: i64,
+        indexed_at_ms: i64,
+        data: &FileData,
+        content: &str,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        Self::upsert_entry(&tx, path, content_hash, mtime, data, content)?;
+        Self::upsert_entry(&tx, path, content_hash, mtime, indexed_at_ms, data, content)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Apply a whole wave of file upserts in ONE transaction (backlog
     /// 5a85e36c: the parallel index pass pays one store round-trip per
-    /// wave, not one transaction per file). Entries are applied in the
-    /// given order — the walk's sorted order, so the result is
-    /// deterministic regardless of worker interleaving. A failure rolls
-    /// the whole wave back (the caller falls back to per-file application
-    /// so one bad file cannot lose the wave).
-    pub fn upsert_files(&mut self, entries: &[UpsertEntry]) -> Result<()> {
+    /// wave, not one transaction per file). `indexed_at_ms` is the pass
+    /// clock recorded on every row (see [`Store::upsert_file_at`]). Entries
+    /// are applied in the given order — the walk's sorted order, so the
+    /// result is deterministic regardless of worker interleaving. A failure
+    /// rolls the whole wave back (the caller falls back to per-file
+    /// application so one bad file cannot lose the wave).
+    pub fn upsert_files(&mut self, entries: &[UpsertEntry], indexed_at_ms: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         for e in entries {
-            Self::upsert_entry(&tx, &e.path, &e.content_hash, e.mtime, &e.data, &e.content)?;
+            Self::upsert_entry(
+                &tx,
+                &e.path,
+                &e.content_hash,
+                e.mtime,
+                indexed_at_ms,
+                &e.data,
+                &e.content,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Refresh the meta only for files whose content hash was verified
+    /// unchanged this pass (plan f56d7f6a): record the observed `mtime` and
+    /// the pass clock as `indexed_at_ms`, touching no symbol/ref/edge/FTS
+    /// row. This is what lets a touched file (mtime advanced, same content)
+    /// and a pre-column DB row (no clock yet) become fast-path skippable on
+    /// the NEXT pass — without it they would be hashed on every pass, and
+    /// an old DB would never gain a clock. One transaction for the wave.
+    pub fn touch_files(&mut self, touches: &[MetaTouch], indexed_at_ms: i64) -> Result<()> {
+        if touches.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE cg_files SET mtime = ?1, indexed_at_ms = ?2 WHERE path = ?3",
+            )?;
+            for t in touches {
+                upd.execute(params![t.mtime, indexed_at_ms, t.path])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -436,6 +518,7 @@ impl Store {
         path: &str,
         content_hash: &str,
         mtime: i64,
+        indexed_at_ms: i64,
         data: &FileData,
         content: &str,
     ) -> Result<()> {
@@ -495,10 +578,10 @@ impl Store {
 
         let now = now_secs();
         tx.prepare_cached(
-            "INSERT INTO cg_files (path, content_hash, mtime, indexed_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO cg_files (path, content_hash, mtime, indexed_at, indexed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
-        .execute(params![path, content_hash, mtime, now])?;
+        .execute(params![path, content_hash, mtime, now, indexed_at_ms])?;
         tx.prepare_cached("INSERT INTO cg_content_meta (path, content_hash) VALUES (?1, ?2)")?
             .execute(params![path, content_hash])?;
         // The extractor version stamps every upsert (even content-only
@@ -1325,6 +1408,16 @@ impl Store {
         Ok(out)
     }
 
+    /// Test seam (plan f56d7f6a): clear every row's index clock — the exact
+    /// state of a DB created before `cg_files.indexed_at_ms` existed, whose
+    /// files the next pass must hash once and then re-stamp.
+    #[cfg(test)]
+    pub(crate) fn clear_index_clocks_for_test(&mut self) -> Result<()> {
+        self.conn
+            .execute("UPDATE cg_files SET indexed_at_ms = NULL", [])?;
+        Ok(())
+    }
+
     /// Test seam (plan d3336a8a step 9): stamp every stored vector row
     /// with a different model id — the exact state a future
     /// `CODE_EMBEDDING_MODEL` change leaves behind, proving the pass
@@ -1342,6 +1435,15 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Current time as unix millis — the unit of `cg_files.mtime` and of the
+/// racy-mtime clock (`indexed_at_ms`), so the two compare directly.
+pub(crate) fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 

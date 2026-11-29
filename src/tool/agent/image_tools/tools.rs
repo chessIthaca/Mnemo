@@ -755,19 +755,9 @@ mod tests {
         (dir, sandbox)
     }
 
-    macro_rules! assert_tool_meta {
-        ($tool:expr, $name:expr) => {{
-            // Bind once so a value expression (which may move its inputs) is
-            // evaluated only once, not once per assertion.
-            let tool = $tool;
-            assert_eq!(tool.name(), $name);
-            assert_eq!(tool.category(), ToolCategory::Agent);
-            assert_eq!(tool.safety(), SafetyLevel::NeedsApproval);
-            let schema = tool.schema();
-            assert_eq!(schema.name, $name);
-        }};
-    }
-
+    /// Every image tool that sends one image must require it, or the model
+    /// can omit it and the tool fails after the approval prompt instead of
+    /// before it.
     #[test]
     fn schemas_have_required_image_field() {
         let (_d, sandbox) = make_sandbox_with_png();
@@ -808,35 +798,53 @@ mod tests {
         assert!(required.iter().any(|r| r == "image_b"));
     }
 
+    /// The seven image tools' routing/approval metadata: these values decide
+    /// which tools the model is offered, how the UI groups them, and whether a
+    /// call needs the approval prompt — a wrong one is a real behaviour defect,
+    /// not cosmetics. Table-driven so a failure names the tool it is about.
     #[test]
     fn all_seven_tool_names_and_meta() {
         let (_d, sandbox) = make_sandbox_with_png();
         let vision: Arc<dyn ImageDescriber> = Arc::new(MockDescriber::new("x"));
-        assert_tool_meta!(
-            ImageUiToArtifactTool::new(sandbox.clone(), vision.clone()),
-            "image_ui_to_artifact"
-        );
-        assert_tool_meta!(
-            ImageExtractTextTool::new(sandbox.clone(), vision.clone()),
-            "image_extract_text"
-        );
-        assert_tool_meta!(
-            ImageDiagnoseErrorTool::new(sandbox.clone(), vision.clone()),
-            "image_diagnose_error"
-        );
-        assert_tool_meta!(
-            ImageUnderstandDiagramTool::new(sandbox.clone(), vision.clone()),
-            "image_understand_diagram"
-        );
-        assert_tool_meta!(
-            ImageAnalyzeChartTool::new(sandbox.clone(), vision.clone()),
-            "image_analyze_chart"
-        );
-        assert_tool_meta!(
-            ImageUiDiffTool::new(sandbox.clone(), vision.clone()),
-            "image_ui_diff"
-        );
-        assert_tool_meta!(ImageAnalysisTool::new(sandbox, vision), "image_analysis");
+        let tools: [(Box<dyn Tool>, &str); 7] = [
+            (
+                Box::new(ImageUiToArtifactTool::new(sandbox.clone(), vision.clone())),
+                "image_ui_to_artifact",
+            ),
+            (
+                Box::new(ImageExtractTextTool::new(sandbox.clone(), vision.clone())),
+                "image_extract_text",
+            ),
+            (
+                Box::new(ImageDiagnoseErrorTool::new(sandbox.clone(), vision.clone())),
+                "image_diagnose_error",
+            ),
+            (
+                Box::new(ImageUnderstandDiagramTool::new(
+                    sandbox.clone(),
+                    vision.clone(),
+                )),
+                "image_understand_diagram",
+            ),
+            (
+                Box::new(ImageAnalyzeChartTool::new(sandbox.clone(), vision.clone())),
+                "image_analyze_chart",
+            ),
+            (
+                Box::new(ImageUiDiffTool::new(sandbox.clone(), vision.clone())),
+                "image_ui_diff",
+            ),
+            (
+                Box::new(ImageAnalysisTool::new(sandbox, vision)),
+                "image_analysis",
+            ),
+        ];
+        for (tool, name) in tools {
+            assert_eq!(tool.name(), name, "{name}: name()");
+            assert_eq!(tool.category(), ToolCategory::Agent, "{name}: category()");
+            assert_eq!(tool.safety(), SafetyLevel::NeedsApproval, "{name}: safety()");
+            assert_eq!(tool.schema().name, name, "{name}: schema().name");
+        }
     }
 
     #[tokio::test]

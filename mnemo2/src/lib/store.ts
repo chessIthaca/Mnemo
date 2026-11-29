@@ -49,6 +49,7 @@ import {
   openTrace,
   openWorkerPanel,
   selectWorker,
+  setMissionView,
   setTeamFilter,
   toggleTeamPeek,
 } from "./store/navigation";
@@ -171,6 +172,7 @@ export const actions = {
   toggleTeamPeek,
   selectWorker,
   setTeamFilter,
+  setMissionView,
   openWorkerPanel,
   closeWorkerPanel,
   openWorkbench,

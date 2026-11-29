@@ -537,6 +537,60 @@ mod tests {
         std::fs::read_to_string(entries.pop().unwrap()).unwrap()
     }
 
+    /// Review B (test-quality) §3 row 3: `resolve_under_reviews` is the
+    /// containment guard between the caller-supplied filename and the reviews
+    /// dir. The tool-level `rejects_*` tests only cover the argument shape, so
+    /// a resolver regression (a widened reviews dir, a missing containment
+    /// check) had no test.
+    #[test]
+    fn write_review_report_resolves_under_the_reviews_dir_only() {
+        let (tool, dir) = tool_in_temp();
+        let reviews = tool.reviews_dir.canonicalize().unwrap();
+        // A bare filename resolves INSIDE the reviews dir.
+        let resolved = tool
+            .resolve_under_reviews("2026-04-04-review.md")
+            .expect("a bare filename must resolve");
+        assert_eq!(resolved, reviews.join("2026-04-04-review.md"));
+        // Traversal spellings are refused before any filesystem effect.
+        for path in ["../evil.md", "sub/evil.md", "..\\evil.md"] {
+            let err = tool.resolve_under_reviews(path).unwrap_err();
+            assert!(
+                err.contains("bare filename"),
+                "path {path:?} must be refused as traversal: {err}"
+            );
+        }
+        // An absolute path is refused as such (drive-qualified on Windows).
+        let absolute = std::env::current_dir().unwrap().join("evil.md");
+        let err = tool
+            .resolve_under_reviews(&absolute.to_string_lossy())
+            .unwrap_err();
+        assert!(err.contains("absolute"), "msg: {err}");
+        // A bare filename that IS a directory link is the one argument shape
+        // the early checks let through — the canonical containment check is
+        // the real guard, so a link resolving outside must be refused there.
+        // The repo's junction fixture is privilege-free on Windows.
+        use crate::tool::agent::sandbox::link_fixture::plant_dir_link;
+
+        let outside_dir = dir.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let link = tool.reviews_dir.join("linked");
+        if plant_dir_link(&outside_dir, &link) {
+            let err = tool.resolve_under_reviews("linked").unwrap_err();
+            assert!(
+                err.contains("resolves outside"),
+                "a link out of the reviews dir must be refused by the containment \
+                 check, not resolve: {err}"
+            );
+        } else {
+            eprintln!(
+                "SKIP: could not plant a directory link; the canonical containment \
+                 branch of resolve_under_reviews stays unexercised"
+            );
+        }
+        // Nothing escaped into the tempdir beside the reviews dir.
+        assert!(!dir.path().join("evil.md").exists());
+    }
+
     #[tokio::test]
     async fn a_fresh_report_ends_with_the_reviewed_revision() {
         // Backlog 85313a7e: a newly created report names the revision its round
@@ -673,15 +727,33 @@ mod tests {
     #[tokio::test]
     async fn accepts_findings_verdict_line() {
         // A FINDINGS verdict (with the severity counts) is a valid report —
-        // the main agent must fix the findings before finish.
+        // the main agent must fix the findings before finish. The verdict line
+        // is what `finish` re-reads, so prove it landed and that the result's
+        // path names the written report (backlog 5b46674d normalization).
         let (tool, _dir) = tool_in_temp();
+        let content = "## Verdict: FINDINGS (2 high, 1 low)\n\n- high: crash in x";
         let result = tool
             .execute(serde_json::json!({
                 "path": "2026-04-04-findings.md",
-                "content": "## Verdict: FINDINGS (2 high, 1 low)\n\n- high: crash in x"
+                "content": content
             }))
             .await;
         assert!(result.success, "output: {}", result.output);
+        let expected = format!(".coding/reviews/{}-findings.md", today_prefix());
+        let path = result
+            .data
+            .as_ref()
+            .and_then(|d| d.get("path"))
+            .and_then(|v| v.as_str())
+            .expect("with_data carries the path");
+        assert_eq!(path, expected, "the returned path must name the report");
+        let written = read_report(&tool);
+        assert_eq!(written, content, "the verdict line must land verbatim");
+        assert_eq!(
+            written.lines().next(),
+            Some("## Verdict: FINDINGS (2 high, 1 low)"),
+            "the report must open with the verdict line: {written}"
+        );
     }
 
     #[tokio::test]

@@ -117,6 +117,7 @@ export async function openProject(projectId: string, allowConflict = false): Pro
     teamSlots: 0,
     teamActive: 0,
     projectUsage: emptyProjectUsage(),
+    checkActivity: null,
     workbenchOpen: false,
     workerPanelId: null,
     browserUrl: "about:blank",
@@ -294,6 +295,7 @@ async function closeProjectNow(): Promise<void> {
     teamSlots: 0,
     teamActive: 0,
     projectUsage: emptyProjectUsage(),
+    checkActivity: null,
     workbenchOpen: false,
     workerPanelId: null,
   }));

@@ -54,6 +54,9 @@ uuid = { version = "1", features = ["v4"] }
 # The `[claude_lead]` agent allow-list in config.toml (mnemo2/mcp_server.rs);
 # same version the mnemo lib pins, so the crate unifies.
 toml = "1"
+# The `[paths]` globs of .coding/checks.toml (mnemo2/team/spawn.rs); same
+# version the mnemo lib pins, so the crate unifies.
+glob = "0.3"
 # The local HH:MM a usage-limited model returns at, in the lead's failure
 # notice (mnemo2/team/routing.rs). Already in the lockfile through serde_with,
 # so the crate unifies; only the clock (local time zone) is needed.
@@ -71,6 +74,9 @@ auto-update = ["mnemo2", "dep:tauri-plugin-updater"]
 
 [dev-dependencies]
 tempfile = "3"
+# Line counts of the git fake's `diff --numstat` (mnemo2/git_fake); already
+# in the lockfile through `mnemo`, so nothing is downloaded.
+similar = "3"
 # `futures` is a transitive dep via `mnemo`; pinned here so test mocks can
 # name `futures::stream::BoxStream` (the LlmClient::complete return type).
 futures = "0.3"

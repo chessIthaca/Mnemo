@@ -54,7 +54,7 @@ const EVENT_BUFFER: usize = 512;
 const SETTINGS_NOTICE_BUFFER: usize = 8;
 
 /// Runtime startup options.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LeadRuntimeOptions {
     /// The selected project root.
     pub workspace_root: PathBuf,
@@ -65,6 +65,20 @@ pub struct LeadRuntimeOptions {
     /// An explicit lead model (`endpoint/model`); `None` restores the saved
     /// model, then the configured default, then the first configured model.
     pub model: Option<String>,
+    /// The git the team runs (plan 347f4f78): production passes
+    /// [`mnemo::project::git_seam::cli_git`]; logic tests pass the fake.
+    pub git: Arc<dyn mnemo::project::git_seam::Git>,
+}
+
+impl std::fmt::Debug for LeadRuntimeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeadRuntimeOptions")
+            .field("workspace_root", &self.workspace_root)
+            .field("config_dir", &self.config_dir)
+            .field("state_dir", &self.state_dir)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One configured model that the lead may run on.
@@ -312,6 +326,8 @@ pub struct LeadRuntime {
     /// (`open_inner_without_code_embedder`), so no test downloads the
     /// code model.
     code_embedder: mnemo::headless::CodeEmbedder,
+    /// The git handed to the team ([`LeadRuntimeOptions::git`]).
+    git: Arc<dyn mnemo::project::git_seam::Git>,
 }
 
 /// The project stores the engine wired into its own agent registries. The
@@ -468,6 +484,7 @@ impl LeadRuntime {
             laya: std::sync::Mutex::new(None),
             trace_support: std::sync::Mutex::new(None),
             code_embedder,
+            git: options.git,
         };
         runtime.start_engine(provider).await?;
         let engine = runtime.engine_handle().await?;
@@ -486,6 +503,7 @@ impl LeadRuntime {
             slots: None,
             models: runtime.models(),
             pricing: runtime.pricing()?,
+            git: runtime.git.clone(),
         })
         .await?;
         let team = Arc::new(team);
@@ -1131,14 +1149,23 @@ impl LeadRuntime {
         // agent workers go back to Mnemo right away, so their notices travel
         // with the held ones.
         let was_attached = team.leave_external_lead().await;
+        self.hand_held_notices_to_in_app_lead(&team).await;
+        was_attached
+    }
+
+    /// Give the in-app lead the notices held on the team's undelivered list
+    /// (one message). If it cannot take them they stay there (logged).
+    /// Detaches nothing: the idle hold's end calls this alone, so a lead that
+    /// re-attached meanwhile (and took the held notices) is left alone.
+    pub(crate) async fn hand_held_notices_to_in_app_lead(&self, team: &Arc<TeamRuntime>) {
         let held = team.current_notices(team.take_undelivered_notices()).await;
         if held.is_empty() {
-            return was_attached;
+            return;
         }
         let session_id = self.live.lock().await.as_ref().map(|live| live.session.id());
         let delivered = match session_id {
             Some(session_id) => {
-                send_to_in_app_lead(&self.engine, session_id, &team, held.join("\n\n")).await
+                send_to_in_app_lead(&self.engine, session_id, team, held.join("\n\n")).await
             }
             None => false,
         };
@@ -1149,7 +1176,19 @@ impl LeadRuntime {
             );
             team.restore_undelivered_notices(held);
         }
-        was_attached
+    }
+
+    /// Release an external lead that has been silent too long, marking it
+    /// idle at `at_ms`. Unlike [`LeadRuntime::release_external_lead`] its
+    /// unread notices stay held for it, with every notice produced until it
+    /// attaches again (`TeamRuntime::idle_release_external_lead`): the
+    /// in-app lead must not act on them while the external lead may come
+    /// back. Returns `true` when an external lead was attached.
+    pub(crate) async fn idle_release_external_lead(&self, at_ms: u64) -> bool {
+        let Ok(team) = self.team_handle().await else {
+            return false;
+        };
+        team.idle_release_external_lead(at_ms).await
     }
 
     /// Stop the session and discard the engine handles.
@@ -1689,12 +1728,21 @@ async fn pump_team_notifications(
                 if worker.status == crate::mnemo2::team::WorkerStatus::Completed
                     && worker.kind != "audit" =>
             {
+                // The checkout's uncommitted paths (plan f8088ffd step 16):
+                // a Mnemo worker that ended dirty twice, or a Claude agent.
+                // A Mnemo worker's pump already read them when the turn ended; only a
+                // Claude agent worker has no pump to do it.
+                let dirty = if worker.claude_agent.is_some() {
+                    crate::mnemo2::team::finished_dirty_paths(&**team.git(), &worker).await
+                } else {
+                    worker.finish_dirty.clone()
+                };
                 (
                     format!(
                         "{}:{}:finished:{}",
                         worker.id, event.generation, worker.turns
                     ),
-                    finished_notice(&worker),
+                    finished_notice(&worker, &dirty),
                     Some(NoticeState::Finished),
                 )
             }
@@ -1737,7 +1785,16 @@ async fn pump_team_notifications(
 /// the next move toward a merge (review, close findings, or merge). Shared
 /// with `team_agent_done`, which closes a Claude Code agent worker with the
 /// same notice shape.
-pub(crate) fn finished_notice(worker: &crate::mnemo2::team::WorkerRecord) -> String {
+///
+/// `dirty` lists the uncommitted paths of the worker's checkout (empty for a
+/// clean one): a Mnemo worker that ended its turn dirty a second time gets a
+/// "checkout still has uncommitted changes" line; a Claude agent worker, which
+/// cannot be messaged automatically, gets a line telling the lead to have it
+/// commit or restore them.
+pub(crate) fn finished_notice(
+    worker: &crate::mnemo2::team::WorkerRecord,
+    dirty: &[String],
+) -> String {
     let step = match (&worker.plan_id, worker.plan_step) {
         (Some(plan), Some(step)) => format!(" on plan {plan} step {}", step + 1),
         _ => String::new(),
@@ -1754,7 +1811,18 @@ pub(crate) fn finished_notice(worker: &crate::mnemo2::team::WorkerRecord) -> Str
     } else {
         "Its tip is reviewed with no open findings: it is ready for team_merge (the merge ticks its step).".to_string()
     };
-    format!("{} finished its turn{step}. {next}", worker.name)
+    let dirt = match (dirty.is_empty(), worker.claude_agent.is_some()) {
+        (true, _) => String::new(),
+        (false, true) => format!(
+            "\nIts checkout has uncommitted changes: {}. Have the agent commit them or restore them (a deliberate break must be reverted) before you review.",
+            crate::mnemo2::team::dirty_paths_text(dirty)
+        ),
+        (false, false) => format!(
+            "\ncheckout still has uncommitted changes: {}",
+            crate::mnemo2::team::dirty_paths_text(dirty)
+        ),
+    };
+    format!("{} finished its turn{step}. {next}{dirt}", worker.name)
 }
 
 /// Send a TeamManager notice to the lead: a steer while it works, a prompt

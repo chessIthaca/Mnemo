@@ -5,14 +5,21 @@
 //! Phase A exit-criteria test — the IPC bridge round-trip.
 //!
 //! Verifies that:
-//! 1. AgentEvents convert to serializable form correctly.
-//! 2. The approval round-trip works: the oneshot is held in PendingApprovals,
-//!    resolved by `resolve()`, and the agent receives the `Approval`.
-//! 3. The serialized events round-trip through JSON (what the frontend sees).
+//! 1. AgentEvents convert to serializable form correctly: a responder event
+//!    hands its oneshot to the matching sender slot and only there, and a
+//!    payload-only event hands over nothing.
+//! 2. The approval round-trip works: the sender is extracted, resolved, and
+//!    the agent receives the `Approval`.
+//!
+//! The wire payloads themselves (one sample per variant) are locked exactly
+//! by the golden fixtures in `tests/integration/contract_fixtures.rs`, so the
+//! per-variant serde tests the review listed are deleted here instead of
+//! re-asserting the same shapes (plan 35da667e C1).
 
-use mnemo::provider::{ApprovalPreview, FinishReason};
-use mnemo::runtime::channels::{AgentEvent, Approval, SerializableAgentEvent, SerializedEvent};
-use mnemo::tool::ToolResult;
+use mnemo::provider::ApprovalPreview;
+use mnemo::runtime::channels::{
+    AgentEvent, Approval, HookKind, SerializableAgentEvent, SerializedEvent,
+};
 
 // We can't import from src-tauri (it's a separate crate), so we re-test the
 // core logic that the serialized-event channel relies on: into_serializable +
@@ -104,149 +111,113 @@ async fn approval_deny_roundtrip() {
     assert_eq!(rx.await.unwrap(), Approval::Deny);
 }
 
+/// Every event that awaits a responder must project its oneshot into the
+/// matching sender slot — and only that slot — so the host's pending maps
+/// resolve the right future; a payload-only event must hand over nothing.
+///
+/// The wire payloads themselves are locked exactly by
+/// `contract_fixtures.rs::event_fixtures_match_serde` (one sample per
+/// variant), so this test does not repeat self-round-trips: it pins the
+/// sender extraction and that the projection keeps the event's variant
+/// (plan 35da667e, review C §2.5–2.6).
 #[tokio::test]
-async fn tool_result_serializes() {
-    let event = AgentEvent::ToolResult {
-        tool_call_id: "call_3".into(),
-        result: ToolResult::success("file contents here"),
-    };
-    let SerializedEvent {
-        event: serial,
-        approval_sender: sender,
-        ..
-    } = event.into_serializable();
-    assert!(sender.is_none());
-    let json = serde_json::to_string(&serial).unwrap();
-    assert!(json.contains("tool_result"));
-    assert!(json.contains("file contents here"));
-    let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-    match back {
-        SerializableAgentEvent::ToolResult { result, .. } => {
-            assert!(result.success);
-            assert_eq!(result.output, "file contents here");
-        }
-        _ => panic!("expected ToolResult"),
+async fn into_serializable_extracts_the_matching_sender() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Slot {
+        Approval,
+        Question,
+        HostTool,
+        PolicyHook,
+        None,
     }
-}
 
-#[tokio::test]
-async fn workflow_state_changed_serializes() {
-    let event = AgentEvent::WorkflowStateChanged {
-        state: format!("{:?}", mnemo::app::workflow::WorkflowState::Executing).to_lowercase(),
-        top_plan_id: Some("abc123".into()),
-    };
-    let SerializedEvent { event: serial, .. } = event.into_serializable();
-    let json = serde_json::to_string(&serial).unwrap();
-    assert!(json.contains("workflow_state_changed"));
-    assert!(json.contains("executing"));
-    assert!(json.contains("abc123"));
-}
+    let (approval_tx, _approval_rx) = tokio::sync::oneshot::channel();
+    let (question_tx, _question_rx) = tokio::sync::oneshot::channel();
+    let (host_tool_tx, _host_tool_rx) = tokio::sync::oneshot::channel();
+    let (policy_hook_tx, _policy_hook_rx) = tokio::sync::oneshot::channel();
 
-#[tokio::test]
-async fn usage_serializes() {
-    let event = AgentEvent::Usage {
-        prompt_tokens: 1200,
-        completion_tokens: 340,
-        reasoning_tokens: 280,
-        cached_tokens: 900,
-        ttft_ms: Some(420),
-        generation_ms: Some(3100),
-    };
-    let SerializedEvent {
-        event: serial,
-        approval_sender: sender,
-        ..
-    } = event.into_serializable();
-    assert!(sender.is_none(), "usage has no oneshot sender");
-    let json = serde_json::to_string(&serial).unwrap();
-    assert!(json.contains("\"kind\":\"usage\""));
-    assert!(json.contains("1200"));
-    assert!(json.contains("340"));
-    assert!(json.contains("280"));
-    assert!(json.contains("900"));
-    assert!(json.contains("420"));
-    assert!(json.contains("3100"));
-    // Round-trip (what the frontend receives).
-    let back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
-    match back {
-        SerializableAgentEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-            reasoning_tokens,
-            cached_tokens,
-            ttft_ms,
-            generation_ms,
-        } => {
-            assert_eq!(prompt_tokens, 1200);
-            assert_eq!(completion_tokens, 340);
-            assert_eq!(reasoning_tokens, 280);
-            assert_eq!(cached_tokens, 900);
-            assert_eq!(ttft_ms, Some(420));
-            assert_eq!(generation_ms, Some(3100));
-        }
-        _ => panic!("expected Usage"),
-    }
-}
-
-#[tokio::test]
-async fn finished_serializes() {
-    let event = AgentEvent::Finished {
-        reason: FinishReason::Stop,
-    };
-    let SerializedEvent { event: serial, .. } = event.into_serializable();
-    let json = serde_json::to_string(&serial).unwrap();
-    assert!(json.contains("finished"));
-    assert!(json.contains("stop"));
-}
-
-#[tokio::test]
-async fn error_serializes() {
-    let event = AgentEvent::Error {
-        error: "something broke".into(),
-        retrying: false,
-    };
-    let SerializedEvent { event: serial, .. } = event.into_serializable();
-    let json = serde_json::to_string(&serial).unwrap();
-    assert!(json.contains("error"));
-    assert!(json.contains("something broke"));
-    assert!(json.contains("retrying"));
-}
-
-#[tokio::test]
-async fn full_agent_event_lifecycle_serializes() {
-    // Simulate a full turn: Started → TextDelta → ToolCallStart → ToolCallArgDelta
-    // → ToolResult → Finished. All should serialize cleanly.
-    let events = vec![
-        AgentEvent::Started,
-        AgentEvent::TextDelta("Let me read ".into()),
-        AgentEvent::TextDelta("the file.".into()),
-        AgentEvent::ToolCallStart {
-            index: 0,
-            id: "call_1".into(),
-            name: "file_read".into(),
-        },
-        AgentEvent::ToolCallArgDelta {
-            index: 0,
-            fragment: r#"{"path":"a.rs"}"#.into(),
-        },
-        AgentEvent::ToolResult {
-            tool_call_id: "call_1".into(),
-            result: ToolResult::success("fn main() {}"),
-        },
-        AgentEvent::Finished {
-            reason: FinishReason::Stop,
-        },
+    let rows = vec![
+        (
+            AgentEvent::ApprovalRequest {
+                tool_call_id: "call_1".into(),
+                tool_name: "file_edit".into(),
+                args: serde_json::json!({"path": "a.rs"}),
+                preview: None,
+                core_operation: false,
+                responder: approval_tx,
+            },
+            Slot::Approval,
+            "approval_request",
+        ),
+        (
+            AgentEvent::UserQuestion {
+                question_id: "q_1".into(),
+                question: "which file?".into(),
+                options: vec![],
+                responder: question_tx,
+            },
+            Slot::Question,
+            "user_question",
+        ),
+        (
+            AgentEvent::HostToolCall {
+                call_id: "call_2".into(),
+                name: "open_url".into(),
+                args: serde_json::json!({"url": "https://example.test"}),
+                responder: host_tool_tx,
+            },
+            Slot::HostTool,
+            "host_tool_call",
+        ),
+        (
+            AgentEvent::PolicyHook {
+                hook_id: "hook_1".into(),
+                hook_kind: HookKind::SessionEnd,
+                payload: serde_json::json!({}),
+                responder: policy_hook_tx,
+            },
+            Slot::PolicyHook,
+            "policy_hook",
+        ),
+        (
+            AgentEvent::TextDelta("no responder here".into()),
+            Slot::None,
+            "text_delta",
+        ),
     ];
 
-    for event in events {
+    for (event, expected, wire_kind) in rows {
         let SerializedEvent {
             event: serial,
-            approval_sender: sender,
-            ..
+            approval_sender,
+            question_sender,
+            host_tool_sender,
+            policy_hook_sender,
         } = event.into_serializable();
-        assert!(sender.is_none(), "no approval in lifecycle events");
-        // Must serialize (this is what crosses the IPC boundary).
-        let json = serde_json::to_string(&serial).unwrap();
-        let _back: SerializableAgentEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            approval_sender.is_some(),
+            expected == Slot::Approval,
+            "{wire_kind}: approval sender slot"
+        );
+        assert_eq!(
+            question_sender.is_some(),
+            expected == Slot::Question,
+            "{wire_kind}: question sender slot"
+        );
+        assert_eq!(
+            host_tool_sender.is_some(),
+            expected == Slot::HostTool,
+            "{wire_kind}: host-tool sender slot"
+        );
+        assert_eq!(
+            policy_hook_sender.is_some(),
+            expected == Slot::PolicyHook,
+            "{wire_kind}: policy-hook sender slot"
+        );
+        assert_eq!(
+            serde_json::to_value(&serial).unwrap()["kind"],
+            serde_json::json!(wire_kind),
+            "{wire_kind}: the projection must keep the event's variant"
+        );
     }
 }

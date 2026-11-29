@@ -66,6 +66,13 @@ pub const EVENT_RING: usize = 8192;
 /// drops the link and retries.
 pub const CATALOG_WAIT: Duration = Duration::from_secs(30);
 
+/// How many times one catalog note tries to apply before it gives up (the
+/// next note or reconnect brings the catalog again).
+const CATALOG_APPLY_ATTEMPTS: u32 = 3;
+
+/// The pause before the first catalog apply retry; it doubles per retry.
+const CATALOG_RETRY_PAUSE: Duration = Duration::from_millis(500);
+
 /// The first redial delay after a failed dial.
 const BACKOFF_START: Duration = Duration::from_millis(500);
 /// The redial delay cap.
@@ -316,6 +323,25 @@ struct NodeState {
     ring: Arc<StdMutex<Ring>>,
     /// The model catalog currently mirrored, with the revision it carries.
     applied: StdMutex<Option<ModelCatalog>>,
+    /// The newest catalog a `catalog.changed` note delivered that no applier
+    /// has taken yet. Notes replace it in arrival order, so the applier that
+    /// next holds the engine lock installs the newest one, never an older one
+    /// that merely won the race for the lock.
+    pending_catalog: StdMutex<Option<ModelCatalog>>,
+    /// How many `catalog.changed` notes the node has finished handling
+    /// (applied, skipped or failed), so a waiter can tell when they settled.
+    catalog_notes_done: watch::Sender<u64>,
+    /// Test hook: a note whose catalog revision is listed here waits for the
+    /// gate before its applier runs, so a test can fix the appliers' order.
+    #[cfg(test)]
+    catalog_gates: StdMutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Test hook: this many catalog applies fail before touching anything.
+    #[cfg(test)]
+    catalog_apply_failures: std::sync::atomic::AtomicU32,
+    /// Test hook: an injected failure signals the first channel, then waits
+    /// for the second before it returns, so a test can act mid-apply.
+    #[cfg(test)]
+    catalog_fail_pause: StdMutex<Option<CatalogFailPause>>,
     /// The repo, checkout and check surface the hub's `repo.*` calls drive.
     repo: RepoHost,
     /// The last hub epoch this node attached to.
@@ -323,6 +349,14 @@ struct NodeState {
     /// Set when the runtime stops; the forwarder and the dial loop watch it.
     shutdown: watch::Sender<bool>,
 }
+
+/// Test hook: (signalled when an injected failure starts, awaited before it
+/// returns).
+#[cfg(test)]
+type CatalogFailPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// One open session as the node keeps it.
 struct SessionEntry {
@@ -345,6 +379,14 @@ impl NodeState {
             sessions: Mutex::new(HashMap::new()),
             ring: Arc::new(StdMutex::new(Ring::new())),
             applied: StdMutex::new(None),
+            pending_catalog: StdMutex::new(None),
+            catalog_notes_done: watch::channel(0).0,
+            #[cfg(test)]
+            catalog_gates: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            catalog_apply_failures: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            catalog_fail_pause: StdMutex::new(None),
             repo,
             last_epoch: StdMutex::new(None),
             shutdown,
@@ -368,6 +410,16 @@ impl NodeState {
             }
         }
         *last = Some(epoch.to_string());
+    }
+
+    /// Test hook: the gate the note carrying `revision` waits for, if any.
+    #[cfg(test)]
+    fn catalog_gate(&self, revision: &str) -> Option<Arc<tokio::sync::Notify>> {
+        self.catalog_gates
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(revision)
+            .cloned()
     }
 
     /// Stop the runtime's background work (not the engine: `finish` owns it).
@@ -502,11 +554,26 @@ impl LinkHandler for NodeHandler {
                     eprintln!("mnemo node: the hub sent a malformed catalog");
                     return;
                 };
+                #[cfg(test)]
+                let revision = catalog.revision.clone();
+                // The link delivers notes one at a time in arrival order, so
+                // queueing here (the newest replacing any not yet applied)
+                // keeps that order; the spawned tasks may run in any order.
+                *self
+                    .state
+                    .pending_catalog
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(catalog);
+                #[cfg(test)]
+                let gate = self.state.catalog_gate(&revision);
                 let state = self.state.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = apply_catalog(state, catalog).await {
-                        eprintln!("mnemo node: could not apply the model catalog: {error}");
+                    #[cfg(test)]
+                    if let Some(gate) = gate {
+                        gate.notified().await;
                     }
+                    apply_catalog_with_retry(&state).await;
+                    state.catalog_notes_done.send_modify(|done| *done += 1);
                 });
             }
             MEM_VERSION => {
@@ -527,10 +594,85 @@ impl LinkHandler for NodeHandler {
     }
 }
 
-/// Mirror `catalog` and install it in the engine (building the engine on the
-/// first catalog).
-async fn apply_catalog(state: Arc<NodeState>, catalog: ModelCatalog) -> Result<(), NodeError> {
+/// Apply the newest queued catalog, if an earlier applier has not already.
+///
+/// The queue is taken only under the engine lock: whichever applier holds it
+/// installs the newest catalog delivered so far, and a note that arrives
+/// meanwhile queues a newer one for the next applier.
+///
+/// A failed apply puts its catalog back unless a newer note already queued
+/// one, so the retry (or the next applier) still installs the newest catalog.
+async fn apply_pending_catalog(state: &Arc<NodeState>) -> Result<(), NodeError> {
     let mut engine = state.engine.lock().await;
+    let pending = state
+        .pending_catalog
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
+    let Some(catalog) = pending else {
+        return Ok(());
+    };
+    let result = apply_catalog(state, &mut engine, catalog.clone()).await;
+    if result.is_err() {
+        state
+            .pending_catalog
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get_or_insert(catalog);
+    }
+    result
+}
+
+/// Apply the newest queued catalog, retrying a failed apply a bounded number
+/// of times with a growing pause (a mirror write or config load can fail
+/// transiently, and the node must not stay on an older catalog for it).
+async fn apply_catalog_with_retry(state: &Arc<NodeState>) {
+    let mut pause = CATALOG_RETRY_PAUSE;
+    for attempt in 1..=CATALOG_APPLY_ATTEMPTS {
+        match apply_pending_catalog(state).await {
+            Ok(()) => return,
+            Err(error) if attempt < CATALOG_APPLY_ATTEMPTS => {
+                eprintln!(
+                    "mnemo node: could not apply the model catalog (attempt {attempt}, retrying): {error}"
+                );
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+            Err(error) => {
+                eprintln!("mnemo node: could not apply the model catalog: {error}");
+            }
+        }
+    }
+}
+
+/// Mirror `catalog` and install it in the engine (building the engine on the
+/// first catalog). The caller holds the engine lock.
+async fn apply_catalog(
+    state: &Arc<NodeState>,
+    engine: &mut Option<Arc<Engine>>,
+    catalog: ModelCatalog,
+) -> Result<(), NodeError> {
+    #[cfg(test)]
+    if state
+        .catalog_apply_failures
+        .try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        )
+        .is_ok()
+    {
+        let pause = state
+            .catalog_fail_pause
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        return Err(NodeError::Io("injected catalog apply failure".into()));
+    }
     let current = state
         .applied
         .lock()
@@ -552,7 +694,7 @@ async fn apply_catalog(state: Arc<NodeState>, catalog: ModelCatalog) -> Result<(
             false
         }
         None => {
-            *engine = Some(Arc::new(build_engine(&state, config).await?));
+            *engine = Some(Arc::new(build_engine(state, config).await?));
             true
         }
     };
@@ -2355,6 +2497,172 @@ mod tests {
         }
     }
 
+    /// The suite's hang guard: a wait that should settle quickly gives up
+    /// only after this, so a slow machine never fails it.
+    const HANG_GUARD: Duration = Duration::from_secs(120);
+
+    /// A node runtime state with no link and no hub, for driving the handler
+    /// directly.
+    fn bare_node_state(tag: &str) -> Arc<NodeState> {
+        let root = scratch(tag);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let cfg = NodeConfig {
+            home: root.join("node"),
+            workspace,
+            outage_budget: Duration::from_secs(20),
+            index_codegraph: false,
+            slots: crate::remote::repo::DEFAULT_NODE_SLOTS,
+            extension: None,
+        };
+        let identity = NodeIdentity {
+            hub: "127.0.0.1:9".into(),
+            node_id: "0".repeat(32),
+            token: "0".repeat(64),
+            hub_id: "test hub".into(),
+            paired_ms: 0,
+        };
+        Arc::new(NodeState::new(cfg, identity))
+    }
+
+    /// Wait until the node has finished handling `count` catalog notes.
+    async fn catalog_notes_settle(state: &NodeState, count: u64) {
+        let mut done = state.catalog_notes_done.subscribe();
+        tokio::time::timeout(HANG_GUARD, done.wait_for(|done| *done >= count))
+            .await
+            .expect("the catalog notes should settle")
+            .expect("the node state is alive");
+    }
+
+    fn applied_revision(state: &NodeState) -> Option<String> {
+        state
+            .applied
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(|catalog| catalog.revision.clone())
+    }
+
+    /// A node state whose engine the first catalog already built, with the
+    /// handler that feeds it notes.
+    async fn node_with_engine(tag: &str) -> (Arc<NodeState>, NodeHandler, watch::Sender<bool>) {
+        let state = bare_node_state(tag);
+        let (cancel_tx, cancel) = watch::channel(false);
+        let handler = NodeHandler {
+            state: state.clone(),
+            cancel,
+        };
+        let initial = ModelCatalog::from_config(&test_config(vec![endpoint("hub")]), "initial".into());
+        handler.note(CATALOG_CHANGED, catalog_note(&initial));
+        catalog_notes_settle(&state, 1).await;
+        assert_eq!(applied_revision(&state), Some(initial.revision.clone()));
+        (state, handler, cancel_tx)
+    }
+
+    fn catalog_note(catalog: &ModelCatalog) -> Value {
+        json!({ "catalog": catalog })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn catalog_notes_apply_in_arrival_order() {
+        let (state, handler, _cancel) = node_with_engine("catalog-order").await;
+        let config = test_config(vec![endpoint("hub")]);
+        for round in 0..20 {
+            let older = ModelCatalog::from_config(&config, format!("round {round} older"));
+            let newer = ModelCatalog::from_config(&config, format!("round {round} newer"));
+            assert_ne!(older.revision, newer.revision);
+            // The older note's applier waits at this gate, so it reaches the
+            // engine lock only after the newer note's applier finished: the
+            // worst order the runtime could pick.
+            let gate = Arc::new(tokio::sync::Notify::new());
+            state
+                .catalog_gates
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(older.revision.clone(), gate.clone());
+            let before = *state.catalog_notes_done.borrow();
+            {
+                // Both notes arrive back to back while an apply is in flight
+                // (the engine lock held), as an attach's catalog and the next
+                // push can.
+                let _in_flight = state.engine.lock().await;
+                handler.note(CATALOG_CHANGED, catalog_note(&older));
+                handler.note(CATALOG_CHANGED, catalog_note(&newer));
+            }
+            catalog_notes_settle(&state, before + 1).await;
+            gate.notify_one();
+            catalog_notes_settle(&state, before + 2).await;
+            assert_eq!(
+                applied_revision(&state),
+                Some(newer.revision.clone()),
+                "round {round}: the node must end on the newer catalog"
+            );
+        }
+        state.finish().await.expect("the node state finishes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_older_apply_keeps_the_newer_queued_catalog() {
+        let (state, handler, _cancel) = node_with_engine("catalog-put-back").await;
+        let config = test_config(vec![endpoint("hub")]);
+        let older = ModelCatalog::from_config(&config, "older".into());
+        let newer = ModelCatalog::from_config(&config, "newer".into());
+        // The applier that takes the older catalog fails, and pauses inside
+        // that failure until the newer note is queued.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *state
+            .catalog_fail_pause
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((entered_tx, release_rx));
+        state
+            .catalog_apply_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let before = *state.catalog_notes_done.borrow();
+        handler.note(CATALOG_CHANGED, catalog_note(&older));
+        tokio::time::timeout(HANG_GUARD, entered_rx)
+            .await
+            .expect("the older apply should start failing")
+            .expect("the pause sender is alive");
+        handler.note(CATALOG_CHANGED, catalog_note(&newer));
+        release_tx.send(()).expect("the failing apply waits");
+        catalog_notes_settle(&state, before + 2).await;
+        assert_eq!(
+            applied_revision(&state),
+            Some(newer.revision.clone()),
+            "the failed apply must not put its older catalog over the newer queued one"
+        );
+        state.finish().await.expect("the node state finishes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_catalog_apply_failure_ends_on_newest_catalog() {
+        let (state, handler, _cancel) = node_with_engine("catalog-retry").await;
+        let config = test_config(vec![endpoint("hub")]);
+        let newest = ModelCatalog::from_config(&config, "newest".into());
+        // The applier that takes the newest catalog fails once (a mirror
+        // write or config load that fails transiently).
+        state
+            .catalog_apply_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let before = *state.catalog_notes_done.borrow();
+        handler.note(CATALOG_CHANGED, catalog_note(&newest));
+        catalog_notes_settle(&state, before + 1).await;
+        assert_eq!(
+            state
+                .catalog_apply_failures
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the injected failure must have been hit"
+        );
+        assert_eq!(
+            applied_revision(&state),
+            Some(newest.revision.clone()),
+            "the retry must still install the newest catalog"
+        );
+        state.finish().await.expect("the node state finishes");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn catalog_change_reaches_node_resolver() {
         let hub = TestHub::start("catalog").await;
@@ -2379,7 +2687,7 @@ mod tests {
         // until the node reports the new catalog revision before spawning.
         let revision = hub.services.catalog().revision;
         let mut applied = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         while tokio::time::Instant::now() < deadline {
             if let Ok(status) = handle.status().await {
                 if status.get("catalog_revision").and_then(Value::as_str)

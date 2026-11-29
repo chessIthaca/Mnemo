@@ -5,7 +5,7 @@
 //! Tests for run-file selection, project resolution and starting Mnemo2.
 
 use super::*;
-use crate::testutil::{closed_port, health, json_reply, write_run_file, FakeServer, Reply, Sandbox};
+use crate::testutil::{reserved_closed_port, health, json_reply, write_run_file, FakeServer, Reply, Sandbox};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -61,7 +61,7 @@ fn a_dead_entry_is_skipped_and_its_run_file_removed() {
     let sandbox = Sandbox::new();
     let project = sandbox.project_str();
     // The dead one is newer, so it is tried first.
-    let dead = write_run_file(&sandbox.run_dir, 201, closed_port(), "tok", Some(&project), 5000);
+    let dead = write_run_file(&sandbox.run_dir, 201, reserved_closed_port(), "tok", Some(&project), 5000);
     let server = live(202, Some(&project));
     write_run_file(&sandbox.run_dir, 202, server.port, "tok", Some(&project), 1000);
     let found = find_instance(&sandbox.env(), &sandbox.deep).expect("live instance");
@@ -917,24 +917,31 @@ fn a_hook_lookup_stops_probing_once_its_budget_is_spent() {
     let sandbox = Sandbox::new();
     let project = sandbox.project_str();
     let env = sandbox.env();
-    // Three busy candidates at ~100 ms each; a 150 ms budget probes at most two.
-    let servers: Vec<FakeServer> = (0..3)
+    // Candidates are probed newest first. The two newest never answer within
+    // the probe timeout; the oldest answers at once, so a probe that reaches
+    // it finds an instance. Each busy probe waits at least `health_timeout`,
+    // so the oldest could be probed no earlier than 2 x 500 ms after the
+    // start, past the 750 ms budget: the cut does not depend on how slow the
+    // machine is. Load can only cut earlier, never let the third probe in.
+    let _busy: Vec<FakeServer> = (1..3)
         .map(|index| {
-            let server = slow_health(950 + index, &project, usize::MAX, Duration::from_millis(400));
+            let server = slow_health(950 + index, &project, usize::MAX, Duration::from_secs(5));
             write_run_file(&sandbox.run_dir, 950 + index, server.port, "tok", Some(&project), u64::from(index));
             server
         })
         .collect();
+    let answering = slow_health(950, &project, 0, Duration::ZERO);
+    write_run_file(&sandbox.run_dir, 950, answering.port, "tok", Some(&project), 0);
     let limits = Limits {
-        health_timeout: Duration::from_millis(100),
-        budget: Some(Duration::from_millis(150)),
+        health_timeout: Duration::from_millis(500),
+        budget: Some(Duration::from_millis(750)),
     };
-    let started = Instant::now();
     let found = lookup(&env, &sandbox.deep, limits);
-    assert!(found.instance.is_none() && found.busy);
-    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
-    let probed = servers.iter().filter(|server| !server.requests().is_empty()).count();
-    assert_eq!(probed, 2, "the budget should have cut the third probe");
+    assert!(found.busy, "the first candidate is always probed and is busy");
+    assert!(
+        found.instance.is_none(),
+        "the budget should have cut the probe of the answering third candidate"
+    );
 }
 
 #[test]

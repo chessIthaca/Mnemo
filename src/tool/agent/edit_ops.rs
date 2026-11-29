@@ -2433,4 +2433,39 @@ mod tests {
         assert!(!err.contains("ops[2]"), "op 3 is not blamed: {err}");
         assert!(err.contains("0 → 1"), "{err}");
     }
+
+    /// The Rust brace-deficit lexer behind the emission-artifact guard: it must
+    /// count REAL openers only — comments, strings, raw strings, char literals
+    /// and lifetimes must not leak a brace into the balance — and report an
+    /// unterminated raw string as the unbounded sentinel. The artifact tests
+    /// above exercise it end to end on one path; this pins the lexical forms
+    /// that path never produces (review-tool.md row 13).
+    #[test]
+    fn rust_brace_deficit_skips_comments_strings_and_char_literals() {
+        // Plain balanced code is the baseline.
+        assert_eq!(rust_brace_deficit("fn a() { let x = [1]; }\n"), 0);
+        // Line and nested block comments hide their braces.
+        assert_eq!(rust_brace_deficit("// { {\nfn a() {}\n"), 0);
+        assert_eq!(rust_brace_deficit("/* { /* { } */ } */ fn a() {}"), 0);
+        // Plain strings hide braces, escapes included (skipped in one step).
+        assert_eq!(rust_brace_deficit("let s = \"{ \\\" }\";"), 0);
+        // Raw strings hide braces for any hash count.
+        assert_eq!(rust_brace_deficit(r##"let s = r#"{"#;"##), 0);
+        // Char literals hide braces, including the one inside a unicode escape.
+        assert_eq!(rust_brace_deficit("let c = '{';"), 0);
+        assert_eq!(rust_brace_deficit("let c = '\\u{1F600}';"), 0);
+        assert_eq!(rust_brace_deficit("let c = '\\'';"), 0);
+        // Lifetimes and labels are not char literals, so their text is skipped
+        // as identifiers and the braces around them still count.
+        assert_eq!(rust_brace_deficit("fn a<'x>(v: &'x u8) -> &'x u8 { v }"), 0);
+        assert_eq!(rust_brace_deficit("'outer: loop { break 'outer; }"), 0);
+        // Real openers and mismatched closers still count.
+        assert_eq!(rust_brace_deficit("{"), 1);
+        assert_eq!(rust_brace_deficit("}"), 1);
+        assert_eq!(rust_brace_deficit("{("), 2);
+        assert_eq!(rust_brace_deficit("(]"), 1);
+        assert_eq!(rust_brace_deficit("({"), 2);
+        // An unterminated raw string is the sentinel, never a huge count.
+        assert_eq!(rust_brace_deficit(r##"let s = r#"{"##), usize::MAX);
+    }
 }

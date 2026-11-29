@@ -1946,6 +1946,86 @@ mod tests {
         assert_eq!(args["files"][0]["ops"], serde_json::json!(["d2"]));
     }
 
+    /// Review B11: the draft-04 tuple form of `items` (`"items": [s0, s1]`)
+    /// is walked positionally by the null repair — each element with ITS
+    /// schema — so an optional "null" inside a tuple element is dropped, a
+    /// required one is kept, and an element beyond the tuple is untouched.
+    #[test]
+    fn tool_mod_sanitize_stringified_nulls_repairs_draft04_tuple_items() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    "items": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "note": {"type": ["string", "null"]}
+                            },
+                            "required": ["path"]
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"label": {"type": ["string", "null"]}}
+                        }
+                    ]
+                }
+            }
+        });
+        let mut args = serde_json::json!({
+            "pair": [
+                {"path": "a.rs", "note": "null"},
+                {"label": "null"},
+                {"label": "null"}
+            ]
+        });
+        drop_stringified_nulls(&schema, &mut args);
+        assert_eq!(args["pair"][0], serde_json::json!({"path": "a.rs"}));
+        assert_eq!(args["pair"][1], serde_json::json!({}));
+        // Beyond the tuple there is no positional schema: untouched.
+        assert_eq!(args["pair"][2], serde_json::json!({"label": "null"}));
+    }
+
+    /// Review B11: the same positional tuple walk in the sequence repair — a
+    /// stringified array inside a tuple element is spliced, and an element
+    /// beyond the tuple keeps its string for the tool's own error.
+    #[test]
+    fn tool_mod_repair_stringified_sequences_repairs_draft04_tuple_items() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    "items": [
+                        {"type": "object", "properties": {"files": {"type": "array"}}},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "tags": {"type": "array", "items": {"type": "string"}}
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let mut args = serde_json::json!({
+            "pair": [
+                {"files": "[{\"path\": \"a.rs\"}]"},
+                {"tags": "[\"x\", \"y\"]"},
+                {"files": "[\"d2\"]"}
+            ]
+        });
+        repair_stringified_sequences(&schema, &mut args);
+        assert_eq!(
+            args["pair"][0]["files"],
+            serde_json::json!([{"path": "a.rs"}])
+        );
+        assert_eq!(args["pair"][1]["tags"], serde_json::json!(["x", "y"]));
+        assert_eq!(args["pair"][2]["files"], serde_json::json!("[\"d2\"]"));
+    }
+
     /// Regression (plan f89fd63d step 4, simFactories01[389]): a
     /// line-range parameter delivered as TEXT — `"108, 130"`, `"108-130"`,
     /// `"108..130"`, `"108:130"`, `"[108, 130]"` — becomes the integer

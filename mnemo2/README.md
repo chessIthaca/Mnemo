@@ -223,7 +223,9 @@ only the app.
   telemetry, review, inbox messages, checkout, and `wt/agent-*` branch. A live
   session is stopped first; a merge in progress blocks deletion. Unmerged
   commits and uncommitted changes are discarded only when the confirmation
-  says so (`team_delete` with `discard_work`). Deletion releases a pool checkout
+  says so (`team_delete` with `discard_work`). When some of the selected
+  workers hold work the lead branch lacks, the sheet also offers to delete the
+  others and keep those workers. Deletion releases a pool checkout
   instead of removing its folder. A branch that another worker record still
   uses (legacy ids sharing an 8-character prefix) is kept until its last record
   is deleted. The lead has no delete tool.
@@ -361,8 +363,13 @@ all live. Setup and day-to-day use are in
     anyway" reveals the chat behind a slim bar. Detaching brings the plain
     chat back.
   - Sending to the built-in lead asks for confirmation.
-  - The lead detaches when the Claude session ends or after 10 minutes
-    without a call or a waiter.
+  - The lead detaches when the Claude session ends. After 10 minutes without
+    a call or a waiter it is only released for silence: worker notices wait for
+    its next call, waiter or hook and arrive in order. If it does not come back
+    within 30 minutes (`agent_hand_back_minutes`), the release becomes a detach
+    and the built-in lead takes over. A running waiter also re-checks the
+    workers every 5 minutes itself, with no model, and reports a change no
+    notice announced.
 - **Claude Code's own agents.** While a project is attached, a PreToolUse hook
   makes Claude Code ask the user before `Agent`/`Task`/`Workflow` runs, so
   delegated work goes to Mnemo workers. `Explore` and `claude-code-guide`

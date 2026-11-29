@@ -498,12 +498,30 @@ mod tests {
 
     #[tokio::test]
     async fn path_traversal_rejected() {
-        let dir = tempdir().unwrap();
-        let tool = make_tool(dir.path());
+        // The escape target EXISTS beside the sandbox root, so the refusal
+        // comes from the write ladder's containment check (PathOutsideRoot) —
+        // not from an incidental "parent directory does not exist" error.
+        let base = tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = base.path().join("escape.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let tool = make_tool(&root);
         let result = tool
             .execute(json!({"path": "../escape.txt", "content": "x"}))
             .await;
-        assert!(!result.success);
+        assert!(
+            !result.success,
+            "the write escaped the root: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("path outside project root"),
+            "the refusal must name the sandbox reason: {}",
+            result.output
+        );
+        // Nothing outside the root was written.
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
     }
 
     #[tokio::test]

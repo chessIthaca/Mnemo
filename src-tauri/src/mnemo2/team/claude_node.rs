@@ -22,7 +22,7 @@
 //! resolve inside that folder without links, as the local agent watch already
 //! requires.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +34,8 @@ use serde_json::Value;
 use mnemo::provider::Role;
 use mnemo::remote::node::{checkout_path, NodeCallCtx, NodeExtension};
 use mnemo::remote::RemoteError;
+
+use crate::mnemo2::pricing::ModelTokens;
 
 use super::agent_log;
 use super::agent_watch::{
@@ -98,6 +100,13 @@ pub struct ClaudeWatchAnswer {
     pub tool_calls: u64,
     /// Tokens the session used, counted from the transcript.
     pub tokens: u64,
+    /// The same tokens by kind and model; absent from an older node.
+    #[serde(default)]
+    pub usage_by_model: BTreeMap<String, ModelTokens>,
+    /// The transcript's first timestamp, in Unix milliseconds; absent from an
+    /// older node.
+    #[serde(default)]
+    pub started_ms: Option<u64>,
     /// Whether the session's last word was the end of an assistant turn.
     pub turn_ended: bool,
     /// The turn's last assistant text; present only when it ended.
@@ -266,6 +275,8 @@ fn file_answer(path: &Path, now_ms: u64) -> Option<ClaudeWatchAnswer> {
             || last_activity_ms
                 .is_some_and(|modified| now_ms.saturating_sub(modified) >= QUIET_MS));
     let (tool_calls, tokens) = (observed.tool_calls, observed.tokens);
+    let usage_by_model = observed.usage_by_model.clone();
+    let started_ms = observed.started_ms.and_then(|ms| u64::try_from(ms).ok());
     drop(cache);
     let last_text = if turn_ended {
         agent_log::last_assistant_text_of(path).map(cut_last_text)
@@ -282,6 +293,8 @@ fn file_answer(path: &Path, now_ms: u64) -> Option<ClaudeWatchAnswer> {
         last_activity_ms,
         tool_calls,
         tokens,
+        usage_by_model,
+        started_ms,
         turn_ended,
         last_text,
         matches: 0,
@@ -528,151 +541,163 @@ mod tests {
     /// `[A-Za-z0-9]` with `-`, Claude Code's own naming.
     #[test]
     fn slug_replaces_every_non_alphanumeric() {
-        assert_eq!(slug(Path::new(r"D:\Mnemo")), "D--Mnemo");
-        assert_eq!(
-            slug(Path::new(r"C:\Mnemo\.worktrees\agent-1")),
-            "C--Mnemo--worktrees-agent-1"
-        );
-        assert_eq!(
-            slug(Path::new("/Users/me/My Project")),
-            "-Users-me-My-Project"
-        );
+        crate::mnemo2::test_budget::within_budget_sync("slug_replaces_every_non_alphanumeric", move || {
+            assert_eq!(slug(Path::new(r"D:\Mnemo")), "D--Mnemo");
+            assert_eq!(
+                slug(Path::new(r"C:\Mnemo\.worktrees\agent-1")),
+                "C--Mnemo--worktrees-agent-1"
+            );
+            assert_eq!(
+                slug(Path::new("/Users/me/My Project")),
+                "-Users-me-My-Project"
+            );
+        });
     }
 
     /// A session in the checkout's own projects folder is found by its prompt
     /// marker, and its ended turn is answered with its last text.
     #[test]
     fn watch_finds_the_session_by_marker_in_the_slug_dir() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let body = format!(
-            "{}\n{}\n",
-            prompt_record(),
-            assistant_record(json!([text_block("Done.")]), Some("end_turn"))
-        );
-        let path = write_transcript(projects.path(), &slug(&checkout), "session-a", &body);
-        // The answer names the transcript's canonical path, as the local
-        // agent watch does.
-        let canonical = std::fs::canonicalize(&path).expect("the canonical transcript");
-        let answer = watch_at(projects.path(), &checkout, &request(), now_ms());
-        assert_eq!(answer.session.as_deref(), Some("session-a"));
-        assert_eq!(
-            answer.transcript.as_deref(),
-            Some(&*canonical.to_string_lossy())
-        );
-        assert_eq!(answer.matches, 1);
-        assert!(answer.turn_ended);
-        assert_eq!(answer.last_text.as_deref(), Some("Done."));
+        crate::mnemo2::test_budget::within_budget_sync("watch_finds_the_session_by_marker_in_the_slug_dir", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let body = format!(
+                "{}\n{}\n",
+                prompt_record(),
+                assistant_record(json!([text_block("Done.")]), Some("end_turn"))
+            );
+            let path = write_transcript(projects.path(), &slug(&checkout), "session-a", &body);
+            // The answer names the transcript's canonical path, as the local
+            // agent watch does.
+            let canonical = std::fs::canonicalize(&path).expect("the canonical transcript");
+            let answer = watch_at(projects.path(), &checkout, &request(), now_ms());
+            assert_eq!(answer.session.as_deref(), Some("session-a"));
+            assert_eq!(
+                answer.transcript.as_deref(),
+                Some(&*canonical.to_string_lossy())
+            );
+            assert_eq!(answer.matches, 1);
+            assert!(answer.turn_ended);
+            assert_eq!(answer.last_text.as_deref(), Some("Done."));
+        });
     }
 
     /// A transcript written before the dispatch and one without the worker's
     /// marker are not this worker's session.
     #[test]
     fn watch_ignores_older_and_unmarked_sessions() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let folder = slug(&checkout);
-        let marked = format!(
-            "{}\n{}\n",
-            prompt_record(),
-            assistant_record(json!([text_block("Old.")]), Some("end_turn"))
-        );
-        let old = write_transcript(projects.path(), &folder, "session-old", &marked);
-        age(&old, Duration::from_secs(600));
-        let unmarked = format!(
-            "{}\n{}\n",
-            user_record("some other session"),
-            assistant_record(json!([text_block("Hi.")]), Some("end_turn"))
-        );
-        write_transcript(projects.path(), &folder, "session-unmarked", &unmarked);
-        let now = now_ms();
-        let request = ClaudeWatch {
-            since_ms: now - 1_000,
-            ..request()
-        };
-        let answer = watch_at(projects.path(), &checkout, &request, now);
-        assert_eq!(answer.session, None);
-        assert_eq!(answer.transcript, None);
-        assert_eq!(answer.matches, 0);
+        crate::mnemo2::test_budget::within_budget_sync("watch_ignores_older_and_unmarked_sessions", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let folder = slug(&checkout);
+            let marked = format!(
+                "{}\n{}\n",
+                prompt_record(),
+                assistant_record(json!([text_block("Old.")]), Some("end_turn"))
+            );
+            let old = write_transcript(projects.path(), &folder, "session-old", &marked);
+            age(&old, Duration::from_secs(600));
+            let unmarked = format!(
+                "{}\n{}\n",
+                user_record("some other session"),
+                assistant_record(json!([text_block("Hi.")]), Some("end_turn"))
+            );
+            write_transcript(projects.path(), &folder, "session-unmarked", &unmarked);
+            let now = now_ms();
+            let request = ClaudeWatch {
+                since_ms: now - 1_000,
+                ..request()
+            };
+            let answer = watch_at(projects.path(), &checkout, &request, now);
+            assert_eq!(answer.session, None);
+            assert_eq!(answer.transcript, None);
+            assert_eq!(answer.matches, 0);
+        });
     }
 
     /// A subagent transcript sits one level deeper than a session and is never
     /// this watch's.
     #[test]
     fn watch_ignores_subagent_files() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let body = format!(
-            "{}\n{}\n",
-            prompt_record(),
-            assistant_record(json!([text_block("Done.")]), Some("end_turn"))
-        );
-        write_transcript(
-            projects.path(),
-            &format!("{}/sessions", slug(&checkout)),
-            "agent-abcd1234",
-            &body,
-        );
-        let answer = watch_at(projects.path(), &checkout, &request(), now_ms());
-        assert_eq!(answer.session, None);
-        assert_eq!(answer.matches, 0);
+        crate::mnemo2::test_budget::within_budget_sync("watch_ignores_subagent_files", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let body = format!(
+                "{}\n{}\n",
+                prompt_record(),
+                assistant_record(json!([text_block("Done.")]), Some("end_turn"))
+            );
+            write_transcript(
+                projects.path(),
+                &format!("{}/sessions", slug(&checkout)),
+                "agent-abcd1234",
+                &body,
+            );
+            let answer = watch_at(projects.path(), &checkout, &request(), now_ms());
+            assert_eq!(answer.session, None);
+            assert_eq!(answer.matches, 0);
+        });
     }
 
     /// An assistant record without `end_turn` ends its turn only once the
     /// transcript stayed unchanged through the quiet window.
     #[test]
     fn turn_end_needs_end_turn_or_quiet() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let folder = slug(&checkout);
-        let body = format!(
-            "{}\n{}\n",
-            prompt_record(),
-            assistant_record(json!([text_block("Working.")]), None)
-        );
-        write_transcript(projects.path(), &folder, "session-fresh", &body);
-        let quiet = write_transcript(projects.path(), &folder, "session-quiet", &body);
-        age(&quiet, Duration::from_secs(QUIET_MS / 1000 + 60));
-        let now = now_ms();
-        let fresh = ClaudeWatch {
-            session: Some("session-fresh".to_string()),
-            ..request()
-        };
-        assert!(
-            !watch_at(projects.path(), &checkout, &fresh, now).turn_ended,
-            "a fresh assistant record without end_turn is still working"
-        );
-        let quiet = ClaudeWatch {
-            session: Some("session-quiet".to_string()),
-            ..request()
-        };
-        assert!(
-            watch_at(projects.path(), &checkout, &quiet, now).turn_ended,
-            "silence past the quiet window ends the turn"
-        );
+        crate::mnemo2::test_budget::within_budget_sync("turn_end_needs_end_turn_or_quiet", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let folder = slug(&checkout);
+            let body = format!(
+                "{}\n{}\n",
+                prompt_record(),
+                assistant_record(json!([text_block("Working.")]), None)
+            );
+            write_transcript(projects.path(), &folder, "session-fresh", &body);
+            let quiet = write_transcript(projects.path(), &folder, "session-quiet", &body);
+            age(&quiet, Duration::from_secs(QUIET_MS / 1000 + 60));
+            let now = now_ms();
+            let fresh = ClaudeWatch {
+                session: Some("session-fresh".to_string()),
+                ..request()
+            };
+            assert!(
+                !watch_at(projects.path(), &checkout, &fresh, now).turn_ended,
+                "a fresh assistant record without end_turn is still working"
+            );
+            let quiet = ClaudeWatch {
+                session: Some("session-quiet".to_string()),
+                ..request()
+            };
+            assert!(
+                watch_at(projects.path(), &checkout, &quiet, now).turn_ended,
+                "silence past the quiet window ends the turn"
+            );
+        });
     }
 
     /// A session whose last word is a tool call is still working, however long
     /// its transcript has been quiet.
     #[test]
     fn tool_use_last_is_not_turn_end() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let body = format!(
-            "{}\n{}\n",
-            prompt_record(),
-            assistant_record(json!([tool_use_block()]), Some("tool_use"))
-        );
-        let path = write_transcript(projects.path(), &slug(&checkout), "session-tool", &body);
-        age(&path, Duration::from_secs(QUIET_MS / 1000 + 60));
-        let request = ClaudeWatch {
-            session: Some("session-tool".to_string()),
-            ..request()
-        };
-        let answer = watch_at(projects.path(), &checkout, &request, now_ms());
-        assert!(!answer.turn_ended);
-        assert_eq!(answer.tool_calls, 1);
-        assert_eq!(answer.last_text, None);
+        crate::mnemo2::test_budget::within_budget_sync("tool_use_last_is_not_turn_end", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let body = format!(
+                "{}\n{}\n",
+                prompt_record(),
+                assistant_record(json!([tool_use_block()]), Some("tool_use"))
+            );
+            let path = write_transcript(projects.path(), &slug(&checkout), "session-tool", &body);
+            age(&path, Duration::from_secs(QUIET_MS / 1000 + 60));
+            let request = ClaudeWatch {
+                session: Some("session-tool".to_string()),
+                ..request()
+            };
+            let answer = watch_at(projects.path(), &checkout, &request, now_ms());
+            assert!(!answer.turn_ended);
+            assert_eq!(answer.tool_calls, 1);
+            assert_eq!(answer.last_text, None);
+        });
     }
 
     /// A continued session reports each of its turns once: the previous turn's
@@ -680,86 +705,92 @@ mod tests {
     /// new user line does not either.
     #[test]
     fn continued_session_turn_runs_again() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let first = format!(
-            "{}\n{}\n",
-            prompt_record(),
-            assistant_record(json!([text_block("First answer.")]), Some("end_turn"))
-        );
-        let path = write_transcript(projects.path(), &slug(&checkout), "session-turn", &first);
-        let request = ClaudeWatch {
-            session: Some("session-turn".to_string()),
-            ..request()
-        };
-        let now = now_ms();
-        let answer = watch_at(projects.path(), &checkout, &request, now);
-        assert!(answer.turn_ended);
-        assert_eq!(answer.last_text.as_deref(), Some("First answer."));
-        // The lead's next message, then an assistant record whose stop_reason
-        // is still null: the continued turn runs.
-        let mut body = std::fs::read_to_string(&path).expect("the transcript");
-        body.push_str(&format!(
-            "{}\n{}\n",
-            user_record("Keep going."),
-            assistant_record(json!([text_block("Working again.")]), None)
-        ));
-        std::fs::write(&path, &body).expect("the continued transcript");
-        let answer = watch_at(projects.path(), &checkout, &request, now);
-        assert!(
-            !answer.turn_ended,
-            "no end_turn and a fresh write: the continued turn still runs"
-        );
-        // Its real end.
-        let mut body = std::fs::read_to_string(&path).expect("the transcript");
-        body.push_str(&format!(
-            "{}\n",
-            assistant_record(json!([text_block("Second answer.")]), Some("end_turn"))
-        ));
-        std::fs::write(&path, &body).expect("the ended transcript");
-        let answer = watch_at(projects.path(), &checkout, &request, now);
-        assert!(answer.turn_ended);
-        assert_eq!(answer.last_text.as_deref(), Some("Second answer."));
+        crate::mnemo2::test_budget::within_budget_sync("continued_session_turn_runs_again", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let first = format!(
+                "{}\n{}\n",
+                prompt_record(),
+                assistant_record(json!([text_block("First answer.")]), Some("end_turn"))
+            );
+            let path = write_transcript(projects.path(), &slug(&checkout), "session-turn", &first);
+            let request = ClaudeWatch {
+                session: Some("session-turn".to_string()),
+                ..request()
+            };
+            let now = now_ms();
+            let answer = watch_at(projects.path(), &checkout, &request, now);
+            assert!(answer.turn_ended);
+            assert_eq!(answer.last_text.as_deref(), Some("First answer."));
+            // The lead's next message, then an assistant record whose stop_reason
+            // is still null: the continued turn runs.
+            let mut body = std::fs::read_to_string(&path).expect("the transcript");
+            body.push_str(&format!(
+                "{}\n{}\n",
+                user_record("Keep going."),
+                assistant_record(json!([text_block("Working again.")]), None)
+            ));
+            std::fs::write(&path, &body).expect("the continued transcript");
+            let answer = watch_at(projects.path(), &checkout, &request, now);
+            assert!(
+                !answer.turn_ended,
+                "no end_turn and a fresh write: the continued turn still runs"
+            );
+            // Its real end.
+            let mut body = std::fs::read_to_string(&path).expect("the transcript");
+            body.push_str(&format!(
+                "{}\n",
+                assistant_record(json!([text_block("Second answer.")]), Some("end_turn"))
+            ));
+            std::fs::write(&path, &body).expect("the ended transcript");
+            let answer = watch_at(projects.path(), &checkout, &request, now);
+            assert!(answer.turn_ended);
+            assert_eq!(answer.last_text.as_deref(), Some("Second answer."));
+        });
     }
 
     /// CRLF transcripts count and end like LF ones: a trailing `\r` is JSON
     /// whitespace.
     #[test]
     fn crlf_lines_count() {
-        let projects = tempfile::tempdir().expect("a projects root");
-        let checkout = checkout();
-        let with_usage = json!({
-            "type": "assistant",
-            "message": {
-                "role": "assistant",
-                "content": [tool_use_block()],
-                "usage": {"input_tokens": 10, "output_tokens": 5},
-                "stop_reason": "tool_use"
-            }
-        })
-        .to_string();
-        let body = [
-            prompt_record(),
-            with_usage,
-            assistant_record(json!([text_block("Done.")]), Some("end_turn")),
-        ]
-        .join("\r\n")
-            + "\r\n";
-        write_transcript(projects.path(), &slug(&checkout), "session-crlf", &body);
-        let request = ClaudeWatch {
-            session: Some("session-crlf".to_string()),
-            ..request()
-        };
-        let answer = watch_at(projects.path(), &checkout, &request, now_ms());
-        assert_eq!(answer.tool_calls, 1);
-        assert_eq!(answer.tokens, 15);
-        assert!(answer.turn_ended);
-        assert_eq!(answer.last_text.as_deref(), Some("Done."));
+        crate::mnemo2::test_budget::within_budget_sync("crlf_lines_count", move || {
+            let projects = tempfile::tempdir().expect("a projects root");
+            let checkout = checkout();
+            let with_usage = json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [tool_use_block()],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "stop_reason": "tool_use"
+                }
+            })
+            .to_string();
+            let body = [
+                prompt_record(),
+                with_usage,
+                assistant_record(json!([text_block("Done.")]), Some("end_turn")),
+            ]
+            .join("\r\n")
+                + "\r\n";
+            write_transcript(projects.path(), &slug(&checkout), "session-crlf", &body);
+            let request = ClaudeWatch {
+                session: Some("session-crlf".to_string()),
+                ..request()
+            };
+            let answer = watch_at(projects.path(), &checkout, &request, now_ms());
+            assert_eq!(answer.tool_calls, 1);
+            assert_eq!(answer.tokens, 15);
+            assert!(answer.turn_ended);
+            assert_eq!(answer.last_text.as_deref(), Some("Done."));
+        });
     }
 
     /// The extension over the real link: `claude.status` names the folder it
     /// reads and `claude.watch` finds the session in the node's checkout.
+    // Real-git tier: the remote rig runs a real hub and node, whose repository work is real git.
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn watch_over_link_uses_extension() {
         use std::sync::Arc;
 

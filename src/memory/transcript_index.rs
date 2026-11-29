@@ -811,6 +811,12 @@ mod tests {
                 .search(query, None, 10)
                 .unwrap_or_else(|err| panic!("{query}: {err}"));
         }
+        // Positive control: the same index still finds a plain query, so the
+        // loop above was not passing on an index that returns nothing.
+        let hits = index.search("alpha", None, 10).expect("plain query");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].source, "agent-a");
+        assert!(hits[0].text.contains("alpha"), "{}", hits[0].text);
     }
 
     #[test]

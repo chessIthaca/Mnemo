@@ -154,4 +154,18 @@ mod tests {
         assert_eq!(tool.category(), ToolCategory::Agent);
         assert_eq!(tool.safety(), SafetyLevel::AutoRun);
     }
+
+    /// `git_diff` takes no arguments, and the schema must advertise exactly
+    /// that: a stray `required` entry would make the model believe the call
+    /// needs an argument it has none of (review B7's descriptor gap). name/
+    /// category/safety stay in `name_and_category` above.
+    #[test]
+    fn schema_takes_no_arguments() {
+        let schema = GitDiffTool::new("/tmp").schema();
+        assert_eq!(
+            schema.parameters,
+            json!({"type": "object", "properties": {}}),
+            "git_diff schema must declare an argument-free object"
+        );
+    }
 }

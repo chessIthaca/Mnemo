@@ -1420,6 +1420,40 @@ mod tests {
         job_id(&result)
     }
 
+    /// `never_auto_for` (the Autonomous-mode gate) on the JOB tool: a job
+    /// running a core git op must still raise the interactive prompt, exactly
+    /// like `shell` — otherwise a job is a way around the gate.
+    #[test]
+    fn never_auto_for_gates_core_git_ops_in_a_job() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let jobs = registry(&dir);
+        // The seeded default (merge/push) plus a runtime-list entry — the
+        // factory hands the tool the same list `ShellTool` gates on.
+        let tool = JobTool::new(
+            Arc::clone(&jobs),
+            Arc::new(RwLock::new(vec![
+                "merge".to_string(),
+                "push".to_string(),
+                "checkout".to_string(),
+            ])),
+        );
+        for command in ["git merge topic", "git push origin main", "git checkout main"] {
+            assert!(
+                tool.never_auto_for(&json!({ "command": command })),
+                "{command} must gate in a job"
+            );
+        }
+        for command in ["git status", "cargo test", "echo git push"] {
+            assert!(
+                !tool.never_auto_for(&json!({ "command": command })),
+                "{command} must stay auto-runnable in a job"
+            );
+        }
+        // A malformed call (no command string) must not gate.
+        assert!(!tool.never_auto_for(&json!({})));
+        assert!(!tool.never_auto_for(&json!({ "command": 7 })));
+    }
+
     #[tokio::test]
     async fn job_wait_returns_exit_code_and_tail() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1530,12 +1564,48 @@ mod tests {
         wait_for_temp_dir_release(dir.path()).await;
     }
 
+    /// Wait (the file's long guard: 120 s) until the job's shell has written
+    /// its pid and started its heartbeat; return the pid.
+    async fn wait_for_pid_and_heartbeat(
+        pid_path: &std::path::Path,
+        beat: &std::path::Path,
+    ) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let pid = std::fs::read_to_string(pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if let Some(pid) = pid {
+                if beat.exists() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the job's shell never wrote its pid ({}) and heartbeat ({})",
+                pid_path.display(),
+                beat.display()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Regression (plan 5b85ab61 step 2; review-tool.md row 9): dropping the
+    /// registry — a job's only owner — must kill the job's process tree, not
+    /// just abort the wait.
+    ///
+    /// The old check was time-based: a fixed 900 ms settle, then a 700 ms
+    /// "the heartbeat file stopped growing" window. On a loaded machine the
+    /// 200 ms heartbeat can tick slower than the window, so the test could pass
+    /// while the shell was still alive. The shell writes its own pid before the
+    /// heartbeat starts, so the pid's death is the deterministic signal the
+    /// shell tool's own regression tests use.
     #[tokio::test]
     async fn dropping_the_registry_kills_running_jobs() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().to_path_buf();
         let jobs = registry(&dir);
-        let command = crate::tool::agent::shell::test_heartbeat("beat.txt");
+        let command = crate::tool::agent::shell::test_heartbeat("beat.txt", "job.pid");
         let state = jobs
             .start(&command, "heartbeat", root.clone())
             .await
@@ -1547,26 +1617,18 @@ mod tests {
             .to_path_buf();
         assert!(log_dir.is_dir(), "the log folder was not created");
         let beat = root.join("beat.txt");
-        let mut waited = Duration::ZERO;
-        while !beat.exists() && waited < Duration::from_secs(30) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            waited += Duration::from_millis(100);
-        }
-        assert!(beat.exists(), "the heartbeat never started");
+        let pid = wait_for_pid_and_heartbeat(&root.join("job.pid"), &beat).await;
         // Drop the registry — the job's only owner.
         drop(jobs);
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        let after = std::fs::metadata(&beat).expect("heartbeat metadata").len();
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let later = std::fs::metadata(&beat).expect("heartbeat metadata").len();
-        assert_eq!(
-            after, later,
-            "the heartbeat outlived the registry drop: the job's tree survived"
-        );
+        crate::tool::agent::shell::assert_eventually_dead(pid).await;
+        // Secondary signal: the heartbeat's writer is gone, so the file cannot
+        // grow while the log folder's cleanup completes (a leaked or re-spawned
+        // tree would resume writing it).
+        let after_death = std::fs::metadata(&beat).expect("heartbeat metadata").len();
         // The session's log folder goes too (the cleanup retries on Windows
         // while the aborted tasks close the file).
         let mut waited = Duration::ZERO;
-        while log_dir.exists() && waited < Duration::from_secs(10) {
+        while log_dir.exists() && waited < Duration::from_secs(120) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             waited += Duration::from_millis(100);
         }
@@ -1574,6 +1636,11 @@ mod tests {
             !log_dir.exists(),
             "the log folder survived the registry drop: {}",
             log_dir.display()
+        );
+        assert_eq!(
+            std::fs::metadata(&beat).expect("heartbeat metadata").len(),
+            after_death,
+            "the heartbeat outlived the registry drop: the job's tree survived"
         );
     }
 

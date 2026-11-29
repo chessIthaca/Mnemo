@@ -80,7 +80,14 @@ pub struct Env {
     /// Pause between those `wait` lookups, and between the lookups `serve`
     /// makes after a failed start (the user may start Mnemo2 by hand).
     pub wait_poll: Duration,
+    /// How often a waiting `wait` re-reads the workers' state itself
+    /// ([`RECONCILE_EVERY`]); tests shorten it.
+    pub reconcile_every: Duration,
 }
+
+/// How often a running waiter re-checks the workers (no model involved), in
+/// case a notice was lost on the way.
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(300);
 
 impl Env {
     /// The real environment of this process.
@@ -118,6 +125,7 @@ impl Env {
             health_timeout: HEALTH_TIMEOUT,
             wait_reach_timeout: Duration::from_secs(60),
             wait_poll: Duration::from_secs(2),
+            reconcile_every: RECONCILE_EVERY,
         }
     }
 }

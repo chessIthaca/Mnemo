@@ -241,7 +241,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{closed_port, json_reply, FakeServer, Reply};
+    use crate::testutil::{reserved_closed_port, json_reply, FakeServer, Reply};
 
     fn endpoint(server: &FakeServer) -> Endpoint {
         Endpoint {
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn a_refused_connection_is_a_connect_error() {
         let dead = Endpoint {
-            port: closed_port(),
+            port: reserved_closed_port(),
             token: "t".to_string(),
         };
         let err = post(&dead, "/health", &[], "{}", Some(Duration::from_secs(5))).expect_err("refused");
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn header_values_cannot_inject_lines() {
         let dead = Endpoint {
-            port: closed_port(),
+            port: 9,
             token: "t".to_string(),
         };
         let err = post(&dead, "/x", &[("X-Mnemo-Root", "a\r\nEvil: 1")], "{}", None).expect_err("rejected");

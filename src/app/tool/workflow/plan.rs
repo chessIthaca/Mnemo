@@ -2625,8 +2625,17 @@ mod tests {
     use crate::project::git_ops::mock_git::MockGit;
     use tempfile::tempdir;
 
+    /// The plans dir of a test project rooted at `dir`: `<dir>/.coding/plans`,
+    /// so the project root `create_plan` runs git in is `dir` itself. A plans
+    /// dir of `<dir>/plans` made the root `dir`'s parent, the checkout's own
+    /// `target/`, and git there switched a detached merge-train checkout to
+    /// `main` and `wt/target` mid-run (plan 0855d667).
+    fn plans_dir(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join(".coding").join("plans")
+    }
+
     fn make_workflow(dir: &std::path::Path) -> Arc<Mutex<Workflow>> {
-        Arc::new(Mutex::new(Workflow::new(dir.join("plans"))))
+        Arc::new(Mutex::new(Workflow::new(plans_dir(dir))))
     }
 
     #[test]
@@ -2682,7 +2691,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let wf = make_workflow(dir.path());
         let board = Arc::new(crate::app::plan_board::PlanBoard::new(
-            dir.path().join("plans"),
+            plans_dir(dir.path()),
             dir.path().join("reviews"),
         ));
         let schemas = [
@@ -2716,29 +2725,46 @@ mod tests {
         // form is exactly what crosses the wire.
         let dir = tempdir().expect("temp dir for workflow state");
         let wf = make_workflow(dir.path());
-        let create = CreatePlanTool::new(wf.clone());
-        let params = serde_json::to_string(&create.schema().parameters)
-            .expect("create_plan parameters serialize");
-        assert!(
-            params.contains("\"anyOf\""),
-            "create_plan parameters must carry anyOf: {params}"
-        );
-        assert!(
-            !params.contains("\"oneOf\""),
-            "create_plan parameters must not carry oneOf — muse (Meta) 400s on it: {params}"
-        );
+        let schemas = [
+            ("create_plan", CreatePlanTool::new(wf.clone()).schema()),
+            ("update_plan", UpdatePlanTool::new(wf).schema()),
+        ];
+        for (tool, schema) in schemas {
+            let params = schema.parameters;
+            let mut keys = Vec::new();
+            collect_schema_keys(&params, &mut keys);
+            assert!(
+                keys.iter().any(|key| key == "anyOf"),
+                "{tool} parameters must carry anyOf: {params}"
+            );
+            // Asserted on the JSON STRUCTURE, at every depth: a `oneOf`
+            // nested inside an item schema is just as fatal as a top-level
+            // one, and a substring check would miss a differently-spelled
+            // occurrence.
+            assert!(
+                !keys.iter().any(|key| key == "oneOf"),
+                "{tool} parameters must not carry oneOf at any depth — muse (Meta) 400s on it: {params}"
+            );
+        }
+    }
 
-        let update = UpdatePlanTool::new(wf);
-        let params = serde_json::to_string(&update.schema().parameters)
-            .expect("update_plan parameters serialize");
-        assert!(
-            params.contains("\"anyOf\""),
-            "update_plan parameters must carry anyOf: {params}"
-        );
-        assert!(
-            !params.contains("\"oneOf\""),
-            "update_plan parameters must not carry oneOf — muse (Meta) 400s on it: {params}"
-        );
+    /// Collect every object key in a JSON value, at every depth, so a schema
+    /// assertion can speak about structure instead of substrings.
+    fn collect_schema_keys(value: &serde_json::Value, keys: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                keys.extend(map.keys().cloned());
+                for child in map.values() {
+                    collect_schema_keys(child, keys);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_schema_keys(item, keys);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn make_store() -> Arc<MemoryStore> {
@@ -3520,7 +3546,7 @@ mod tests {
         // RESTART: a fresh Workflow over the same directory re-derives the
         // plan from disk — the sub-step marks must survive.
         let wf2 = Arc::new(Mutex::new({
-            let mut w = Workflow::new(dir.path().join("plans"));
+            let mut w = Workflow::new(plans_dir(dir.path()));
             w.load_latest().unwrap();
             w
         }));
@@ -4933,7 +4959,7 @@ mod tests {
         // The completed frame must render NO open checkbox — the appended
         // steps are done, never dropped (the frame is the crash-resumption
         // document).
-        let plan_file = dir.path().join("plans").join(format!("{plan_id}.md"));
+        let plan_file = plans_dir(dir.path()).join(format!("{plan_id}.md"));
         let text = std::fs::read_to_string(&plan_file).unwrap();
         assert!(
             !text.lines().any(|l| l.trim_start().starts_with("- [ ]")),
@@ -5083,7 +5109,7 @@ mod tests {
             crate::app::workflow::WorkflowState::Complete
         );
 
-        let plan_file = dir.path().join("plans").join(format!("{plan_id}.md"));
+        let plan_file = plans_dir(dir.path()).join(format!("{plan_id}.md"));
         let text = std::fs::read_to_string(&plan_file).unwrap();
         assert!(text.contains("## Cost report"), "{text}");
         assert!(
@@ -5121,7 +5147,7 @@ mod tests {
             .await;
         assert!(res.success, "{}", res.output);
         assert!(!res.output.contains("cost report"), "{}", res.output);
-        let plan_file = dir.path().join("plans").join(format!("{plan_id}.md"));
+        let plan_file = plans_dir(dir.path()).join(format!("{plan_id}.md"));
         let text = std::fs::read_to_string(&plan_file).unwrap();
         assert!(!text.contains("## Cost report"), "{text}");
     }
@@ -5147,7 +5173,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let plan_file = dir.path().join("plans").join(format!("{plan_id}.md"));
+        let plan_file = plans_dir(dir.path()).join(format!("{plan_id}.md"));
         std::fs::remove_file(&plan_file).unwrap();
 
         let finish = FinishTool::new(wf.clone(), reviews_dir).with_memory(store);
@@ -6267,7 +6293,7 @@ mod tests {
             .execute(json!({"title": "Active", "goal": "G", "context": GOOD_CTX, "steps": ["edit src/widget.rs"]}))
             .await;
         // A finished plan file with a known stem sits in the plans dir.
-        let plans_dir = dir.path().join("plans");
+        let plans_dir = plans_dir(dir.path());
         std::fs::write(plans_dir.join("deadbeef.md"), "# Plan: Old\n").unwrap();
         let complete = CompleteStepTool::new(wf);
         let result = complete

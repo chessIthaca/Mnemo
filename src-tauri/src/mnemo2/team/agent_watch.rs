@@ -10,8 +10,14 @@
 //! Claude Code writes under `~/.claude/projects/<slug>/<session>/subagents/`,
 //! for the three facts a worker's session would give it: when it last did
 //! something, how many tool calls it made and how many tokens it used. The
-//! `finished` flag of the `agent-<id>.meta.json` beside it says the agent has
-//! ended. A watcher task turns silence and the end into one notice each.
+//! agent's `SubagentHandback` call in the current run says it has ended, and
+//! its message is the run's report. The `finished` flag of the
+//! `agent-<id>.meta.json` beside it is also set while the agent only waits on
+//! its own background work, so it ends a run without a hand-back only after
+//! the stall window of silence — and only when no background command it
+//! started is still pending: a task notification in the transcript ends one,
+//! and one pending past [`BACKGROUND_CAP_MS`] no longer holds the fallback
+//! back. A watcher task turns silence and the end into one notice each.
 //!
 //! The transcript is read incrementally: each worker keeps the byte offset
 //! after its last complete line, so a long transcript is never parsed twice.
@@ -23,7 +29,8 @@
 //! so each pass asks the host (`claude.watch`) instead and keeps the answer
 //! ([`RemoteSeen`]); the same finish and stall rules then apply to it.
 
-use std::collections::HashMap;
+use mnemo::project::git_seam::{Git, Untracked};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -33,12 +40,15 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 use mnemo::app::worktrees::is_link_or_junction;
+use mnemo::config::PricingEntry;
 use mnemo::provider::Role;
 
 use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
 use crate::mnemo2::phase3;
+use crate::mnemo2::pricing::{agent_cost, AgentCost, ModelTokens, TokenSums};
 use crate::mnemo2::runtime::TEAM_NOTICE_PREFIX;
 
+use super::agent_log;
 use super::claude_node::{ClaudeWatch, ClaudeWatchAnswer, CLAUDE_WATCH};
 use super::dispatch::BoxFuture;
 use super::pump::save_workers;
@@ -53,6 +63,11 @@ use super::{BoardSignal, TeamRuntime};
 /// stalled. Fixed: there is no setting.
 pub(super) const STALL_MS: u128 = 10 * 60 * 1000;
 
+/// How long a background command an agent started may stay unreported before
+/// it stops holding the silence fallback back: a lost task notification must
+/// not keep a worker working forever. Fixed: there is no setting.
+pub(super) const BACKGROUND_CAP_MS: u128 = 2 * 60 * 60 * 1000;
+
 /// How often the watcher looks.
 const WATCH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -64,6 +79,12 @@ pub(super) struct AgentView {
     pub(super) last_activity_ms: Option<u128>,
     pub(super) tool_calls: u64,
     pub(super) tokens: u64,
+    /// The transcript's token sums by kind, each assistant message once.
+    pub(super) usage: TokenSums,
+    /// When the current run's first transcript line was written.
+    pub(super) started_ms: Option<u128>,
+    /// What the transcript's tokens cost at the Claude prices.
+    pub(super) cost: AgentCost,
     pub(super) finished: bool,
     pub(super) stalled: bool,
 }
@@ -76,6 +97,13 @@ impl AgentView {
             "last_activity_ms": self.last_activity_ms,
             "tool_calls": self.tool_calls,
             "tokens": self.tokens,
+            "input_tokens": self.usage.input_tokens,
+            "output_tokens": self.usage.output_tokens,
+            "cache_read_tokens": self.usage.cache_read_tokens,
+            "cache_write_tokens": self.usage.cache_write_tokens,
+            "started_ms": self.started_ms,
+            "cost_micros": self.cost.micros,
+            "cost_note": self.cost.note(),
             "finished": self.finished,
             "stalled": self.stalled,
         })
@@ -106,8 +134,21 @@ pub(super) struct Observed {
     fingerprint: Option<(u64, u64)>,
     /// Tool calls the transcript's assistant records carried.
     pub(super) tool_calls: u64,
-    /// Tokens the transcript's assistant records reported.
+    /// Tokens the transcript's assistant messages reported, all four kinds
+    /// together.
     pub(super) tokens: u64,
+    /// The same tokens by kind.
+    pub(super) usage: TokenSums,
+    /// The same tokens by kind and by `message.model`, so a mixed-model
+    /// transcript is priced per model.
+    pub(super) usage_by_model: BTreeMap<String, ModelTokens>,
+    /// The id of the last assistant message counted: Claude Code writes one
+    /// line per content block, each repeating the message's id and usage,
+    /// and those lines follow each other, so a repeat is skipped.
+    last_message_id: Option<String>,
+    /// The timestamp of the first line past the run floor: when the current
+    /// run started.
+    pub(super) started_ms: Option<u128>,
     /// Who spoke last in the transcript: the turn's last word.
     pub(super) last_role: Option<Role>,
     /// The latest non-null `stop_reason` among the current turn's assistant
@@ -131,6 +172,14 @@ pub(super) struct Observed {
     /// When the current run was started by a continuation or fix round: the
     /// silence clock starts there, not at the old transcript's last write.
     run_start_ms: u128,
+    /// The byte offset just past the last line that handed the agent's report
+    /// back (a `SubagentHandback` call): the run it lies in has ended.
+    handback_at: Option<u64>,
+    /// Background commands the agent started and that have not reported back
+    /// yet: each id with the byte offset just past the record that started it.
+    /// Claude Code flags a waiting agent finished, so these hold the silence
+    /// fallback back, for up to [`BACKGROUND_CAP_MS`].
+    pending_background: Vec<(String, u64)>,
 }
 
 /// An agent run Mnemo finished itself, as the completed record shows it:
@@ -155,8 +204,9 @@ pub(super) struct FinishedRun {
     /// The agent's transcript, for its last message; `None` for a remote
     /// worker, whose transcript lives on its host.
     pub(super) transcript: Option<String>,
-    /// The run's report as the host already read it (a remote worker's last
-    /// assistant text); preferred over reading `transcript`.
+    /// The run's report as already read: a remote worker's last assistant
+    /// text from its host, or a local agent's hand-back message; preferred
+    /// over reading `transcript`.
     pub(super) report: Option<String>,
 }
 
@@ -175,6 +225,10 @@ pub(super) struct RemoteSeen {
     pub(super) last_activity_ms: Option<u64>,
     pub(super) tool_calls: u64,
     pub(super) tokens: u64,
+    /// The session's tokens by kind and model.
+    pub(super) usage_by_model: BTreeMap<String, ModelTokens>,
+    /// When the session's transcript began, in the host's Unix milliseconds.
+    pub(super) started_ms: Option<u64>,
     /// Whether the session's last word ended an assistant turn.
     pub(super) turn_ended: bool,
     /// The ended turn's last assistant text: the run's report.
@@ -215,9 +269,26 @@ struct Inner {
 #[derive(Clone, Default)]
 pub(super) struct AgentWatch {
     inner: Arc<StdMutex<Inner>>,
+    /// The user's `[[pricing]]` rows, shared with the runtime: they beat the
+    /// built-in Claude prices.
+    pricing: Arc<std::sync::RwLock<Vec<PricingEntry>>>,
 }
 
 impl AgentWatch {
+    /// A watch that prices agents with the runtime's pricing rows.
+    pub(super) fn with_pricing(pricing: Arc<std::sync::RwLock<Vec<PricingEntry>>>) -> Self {
+        Self {
+            inner: Arc::default(),
+            pricing,
+        }
+    }
+
+    /// The cost of per-model token sums at the current prices.
+    fn cost_of(&self, usage_by_model: &BTreeMap<String, ModelTokens>) -> AgentCost {
+        let pricing = self.pricing.read().unwrap_or_else(|e| e.into_inner());
+        agent_cost(usage_by_model, &pricing)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -290,11 +361,11 @@ impl AgentWatch {
 
     /// A registered agent worker went back to work (a continuation or a fix
     /// round): its next finish must come from the transcript growing past
-    /// where it is now, and its silence counts from now.
-    pub(super) fn note_run_start(&self, worker: &WorkerRecord, now: u128) {
-        let Some(agent_id) = worker.claude_agent_id.clone() else {
-            return;
-        };
+    /// where it is now, and its silence counts from now. Returns the floor
+    /// for the caller to keep on the record, so a restart does not reopen the
+    /// previous run; `None` when the worker has no registered agent.
+    pub(super) fn note_run_start(&self, worker: &WorkerRecord, now: u128) -> Option<u64> {
+        let agent_id = worker.claude_agent_id.clone()?;
         // A remote worker's transcript lives on its host: the floor is the
         // length the host last reported, never a hub path's.
         let local_len = || {
@@ -312,15 +383,15 @@ impl AgentWatch {
         let mut inner = self.lock();
         let observed = inner.states.entry(worker.id.clone()).or_default();
         if observed.agent_id != agent_id {
-            *observed = Observed {
-                agent_id,
-                registered_ms: now,
-                ..Observed::default()
-            };
+            // The floor is set below, from this run's start.
+            *observed = Observed::starting(&agent_id, now, None);
         }
         observed.run_floor = Some(len);
         observed.run_start_ms = now;
         observed.stall_noticed = false;
+        // The new run starts with the first line past the new floor.
+        observed.started_ms = None;
+        Some(len)
     }
 
     /// Stop the watcher task, and wait until the aborted task is dropped (it
@@ -500,14 +571,31 @@ fn epoch_ms(time: std::time::SystemTime) -> u128 {
         .unwrap_or(0)
 }
 
-/// Count one transcript line into `observed`; anything malformed adds
-/// nothing.
-fn read_line(observed: &mut Observed, line: &[u8]) {
+/// Count one transcript line, which ends at byte offset `end`, into
+/// `observed`; anything malformed adds nothing.
+fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
     // A CRLF line ends in `\r`, which JSON treats as whitespace like `\n`.
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return;
     };
+    if observed.started_ms.is_none() && observed.run_floor.is_none_or(|floor| end > floor) {
+        observed.started_ms = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(timestamp_ms);
+    }
+    if agent_log::handback_message(&value).is_some() {
+        observed.handback_at = Some(end);
+    }
+    // A background command the agent started of its own: its task
+    // notification, when it comes, is what lets the silence fallback apply.
+    if let Some(id) = agent_log::background_start_id(&value) {
+        observed.pending_background.push((id, end));
+    }
+    for id in agent_log::background_ended_ids(&value) {
+        observed.pending_background.retain(|(pending, _)| *pending != id);
+    }
     let Some(message) = value.get("message") else {
         return;
     };
@@ -558,16 +646,50 @@ fn read_line(observed: &mut Observed, line: &[u8]) {
         observed.tool_calls = observed.tool_calls.saturating_add(calls as u64);
     }
     if let Some(usage) = message.get("usage") {
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ] {
-            let tokens = usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-            observed.tokens = observed.tokens.saturating_add(tokens);
+        // One line per content block, each repeating the message's id and
+        // usage: the message counts once.
+        if let Some(id) = message.get("id").and_then(Value::as_str) {
+            if observed.last_message_id.as_deref() == Some(id) {
+                return;
+            }
+            observed.last_message_id = Some(id.to_string());
+        }
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let cache_write_tokens = count("cache_creation_input_tokens");
+        // The 1-hour part of the cache writes, when the usage splits them;
+        // without a split every write counts as a 5-minute one.
+        let cache_write_1h_tokens = usage
+            .get("cache_creation")
+            .and_then(|split| split.get("ephemeral_1h_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(cache_write_tokens);
+        let sums = TokenSums {
+            input_tokens: count("input_tokens"),
+            output_tokens: count("output_tokens"),
+            cache_read_tokens: count("cache_read_input_tokens"),
+            cache_write_tokens,
+            cache_write_1h_tokens,
+        };
+        observed.tokens = observed.tokens.saturating_add(sums.total());
+        observed.usage.add(&sums);
+        // A message that used nothing (Claude Code's own synthetic records)
+        // names no model worth pricing.
+        if sums.total() > 0 {
+            let model = message.get("model").and_then(Value::as_str).unwrap_or("unknown");
+            observed
+                .usage_by_model
+                .entry(model.to_string())
+                .or_default()
+                .add_request(&sums);
         }
     }
+}
+
+/// An RFC 3339 transcript timestamp in Unix milliseconds.
+fn timestamp_ms(text: &str) -> Option<u128> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    u128::try_from(parsed.timestamp_millis()).ok()
 }
 
 /// The longest unfinished line kept between looks; a longer line is skipped.
@@ -595,17 +717,50 @@ fn fingerprint(file: &mut std::fs::File, len: u64) -> Option<u64> {
 }
 
 impl Observed {
+    /// A fresh reading state for `agent_id` at `at_ms`, seeded with the run
+    /// floor the record carries: after a restart, or when the watch first
+    /// sees the worker, the previous run's hand-back stays before the floor.
+    fn starting(agent_id: &str, at_ms: u128, run_floor: Option<u64>) -> Observed {
+        Observed {
+            agent_id: agent_id.to_string(),
+            registered_ms: at_ms,
+            run_floor,
+            ..Observed::default()
+        }
+    }
+
     /// Forget everything read: the file is new or was replaced.
     fn reset_reading(&mut self) {
         self.offset = 0;
         self.tool_calls = 0;
         self.tokens = 0;
+        self.usage = TokenSums::default();
+        self.usage_by_model.clear();
+        self.last_message_id = None;
+        self.started_ms = None;
         self.last_role = None;
         self.last_stop = None;
         self.last_tool_use = false;
         self.tail.clear();
         self.skipping = false;
         self.fingerprint = None;
+        self.handback_at = None;
+        self.pending_background.clear();
+    }
+
+    /// Whether a background command the current run started has not reported
+    /// back yet: the agent is waiting on its own work, not finished.
+    fn waiting_on_background(&self) -> bool {
+        self.pending_background
+            .iter()
+            .any(|(_, at)| self.run_floor.is_none_or(|floor| *at > floor))
+    }
+
+    /// Whether the agent handed its report back in the current run: after
+    /// the transcript length the run started at, if a continuation started it.
+    fn handed_back(&self) -> bool {
+        self.handback_at
+            .is_some_and(|at| self.run_floor.is_none_or(|floor| at > floor))
     }
 
     /// The longest line that is parsed.
@@ -620,6 +775,8 @@ impl Observed {
     /// Count the complete lines in `tail`, keeping the unfinished rest.
     fn drain_lines(&mut self) {
         let cap = self.line_cap();
+        // The file offset of the tail's first byte.
+        let base = self.offset.saturating_sub(self.tail.len() as u64);
         let mut start = 0;
         while let Some(found) = self.tail[start..].iter().position(|byte| *byte == 10) {
             let end = start + found;
@@ -629,7 +786,7 @@ impl Observed {
                 // A line over the cap is skipped, though it is complete.
             } else if end > start {
                 let line = self.tail[start..end].to_vec();
-                read_line(self, &line);
+                read_line(self, &line, base + end as u64 + 1);
             }
             start = end + 1;
         }
@@ -728,24 +885,20 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
     let mut inner = watch.lock();
     let observed = inner.states.entry(worker.id.clone()).or_default();
     if observed.agent_id != agent_id {
-        *observed = Observed {
-            agent_id: agent_id.clone(),
-            registered_ms: now,
-            ..Observed::default()
-        };
+        *observed = Observed::starting(&agent_id, now, worker.claude_agent_run_floor);
     }
     if observed.path != path {
         observed.path = path.clone();
         observed.reset_reading();
     }
     let mut last_activity = None;
-    let mut finished = false;
+    let mut meta_done = false;
     if let Some(path) = &path {
         if let Ok(meta) = std::fs::metadata(path) {
             last_activity = meta.modified().ok().map(epoch_ms);
             read_new(observed, path, meta.len());
         }
-        finished = meta_finished(path);
+        meta_done = meta_finished(path);
     }
     // With a transcript, its last write (or the current run's start, when
     // later); without one, the record's last activity, which survives a
@@ -756,14 +909,34 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
         None => observed.registered_ms.max(observed.run_start_ms),
     };
     let running = matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing);
-    let stalled = running && !finished && now.saturating_sub(last) >= STALL_MS;
+    let silent = now.saturating_sub(last) >= STALL_MS;
+    // The agent's hand-back in the current run ends it. Claude Code also
+    // flags an agent finished while it only waits on its own background
+    // work, so the flag alone ends a run only once the transcript grew in
+    // this run and then stayed silent for the stall window.
+    let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
+    // An agent that waits on a background command it started writes nothing
+    // while it waits, and Claude Code flags it finished all the same: those
+    // commands hold the silence fallback and the stall notice back, up to
+    // [`BACKGROUND_CAP_MS`], which a lost notification cannot outlast.
+    let waiting =
+        observed.waiting_on_background() && now.saturating_sub(last) < BACKGROUND_CAP_MS;
+    let finished = observed.handed_back() || (meta_done && grown && silent && !waiting);
+    let stalled = running && !finished && silent && !waiting;
+    let (usage, started_ms, usage_by_model) =
+        (observed.usage, observed.started_ms, observed.usage_by_model.clone());
+    let (tool_calls, tokens) = (observed.tool_calls, observed.tokens);
+    drop(inner);
     Some(Looked {
         view: AgentView {
             id: agent_id,
             transcript: path.map(|path| path.to_string_lossy().into_owned()),
             last_activity_ms: last_activity,
-            tool_calls: observed.tool_calls,
-            tokens: observed.tokens,
+            tool_calls,
+            tokens,
+            usage,
+            started_ms,
+            cost: watch.cost_of(&usage_by_model),
             finished,
             stalled,
         },
@@ -780,11 +953,7 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
     let seen = inner.remote_seen.get(&worker.id).cloned().unwrap_or_default();
     let observed = inner.states.entry(worker.id.clone()).or_default();
     if observed.agent_id != agent_id {
-        *observed = Observed {
-            agent_id: agent_id.clone(),
-            registered_ms: now,
-            ..Observed::default()
-        };
+        *observed = Observed::starting(&agent_id, now, worker.claude_agent_run_floor);
     }
     observed.offset = seen.size;
     observed.tool_calls = seen.tool_calls;
@@ -802,6 +971,18 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
         .as_ref()
         .is_some_and(|remote| remote.offline_since_ms.is_some());
     let stalled = running && !finished && !offline && now.saturating_sub(last) >= STALL_MS;
+    // The host follows the whole session; a continuation's run starts when
+    // the hub put the worker back to work.
+    let started_ms = if observed.run_start_ms > 0 {
+        Some(observed.run_start_ms)
+    } else {
+        seen.started_ms.map(u128::from)
+    };
+    drop(inner);
+    let mut usage = TokenSums::default();
+    for tokens in seen.usage_by_model.values() {
+        usage.add(&tokens.all);
+    }
     Looked {
         view: AgentView {
             id: agent_id,
@@ -812,6 +993,18 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
             last_activity_ms: last_activity,
             tool_calls: seen.tool_calls,
             tokens: seen.tokens,
+            usage,
+            started_ms,
+            // A host too old to report its models says only a total: unknown,
+            // never zero.
+            cost: if seen.usage_by_model.is_empty() && seen.tokens > 0 {
+                AgentCost {
+                    micros: None,
+                    unpriced: vec!["the host's model".to_string()],
+                }
+            } else {
+                watch.cost_of(&seen.usage_by_model)
+            },
             finished,
             stalled,
         },
@@ -996,7 +1189,8 @@ async fn refresh(
     let looked = look(watch, worker, phase3::now_ms())?;
     let found = looked.found.clone();
     let last = looked.view.last_activity_ms;
-    if found.is_some() || last.is_some() {
+    let cost = looked.view.cost.micros;
+    {
         let mut records = records.lock().await;
         if let Some(record) = records.iter_mut().find(|record| record.id == worker.id) {
             // Only while it is still the same agent.
@@ -1007,6 +1201,10 @@ async fn refresh(
                 if let Some(last) = last {
                     record.last_activity_ms = record.last_activity_ms.max(last);
                 }
+                // The agent's whole cost as priced now, replacing the last
+                // look's: kept apart from the sessions' `cost_micros`, so a
+                // worker that ran both keeps both and no look counts twice.
+                record.agent_cost_micros = cost;
             }
         }
     }
@@ -1053,6 +1251,8 @@ async fn tick(
         };
         let now = phase3::now_ms();
         let mut notice = None;
+        // A local agent's hand-back to read its report from, outside the lock.
+        let mut handback_from = None;
         {
             let mut inner = watch.lock();
             // A remote worker's host already read the report.
@@ -1083,6 +1283,9 @@ async fn tick(
                     let (transcript, report) = if worker.remote.is_some() {
                         (None, remote_report)
                     } else {
+                        if observed.handed_back() {
+                            handback_from = view.transcript.clone();
+                        }
                         (view.transcript.clone(), None)
                     };
                     finished.push(FinishedRun {
@@ -1110,6 +1313,13 @@ async fn tick(
             } else {
                 // Activity resumed: the next silence is a new episode.
                 observed.stall_noticed = false;
+            }
+        }
+        if let Some(path) = handback_from {
+            // The hand-back's message is the run's report; without one in the
+            // file's tail the agent's last message stands in.
+            if let Some(run) = finished.last_mut() {
+                run.report = agent_log::last_handback_message_of(Path::new(&path));
             }
         }
         if let Some((key, text)) = notice {
@@ -1191,6 +1401,7 @@ async fn watch_remote(
                         (None, Some(session)) if worker.claude_agent_id.is_none() => {
                             record.claude_agent_id = Some(session.clone());
                             record.claude_agent_transcript = answer.transcript.clone();
+                            record.claude_agent_run_floor = None;
                             discovered = true;
                             true
                         }
@@ -1214,6 +1425,8 @@ async fn watch_remote(
                 last_activity_ms: answer.last_activity_ms,
                 tool_calls: answer.tool_calls,
                 tokens: answer.tokens,
+                usage_by_model: answer.usage_by_model.clone(),
+                started_ms: answer.started_ms,
                 turn_ended: answer.turn_ended,
                 last_text: answer.last_text.clone(),
                 failed: false,
@@ -1346,6 +1559,7 @@ pub(super) fn hand_back(worker: &mut WorkerRecord, at_ms: u64) {
     worker.claude_agent_effort = None;
     worker.claude_agent_id = None;
     worker.claude_agent_transcript = None;
+    worker.claude_agent_run_floor = None;
     worker.compacting = false;
     worker.status = WorkerStatus::Interrupted;
     worker.error = Some(HANDED_BACK_REASON.to_string());
@@ -1355,12 +1569,12 @@ pub(super) fn hand_back(worker: &mut WorkerRecord, at_ms: u64) {
 /// untracked, ignored files excluded (the pool check's rule). A checkout
 /// Git cannot read counts as dirty, which only ever refuses a takeover; a
 /// worker without a checkout has nothing to overwrite.
-pub(super) async fn checkout_dirty(worktree: &Path) -> bool {
+pub(super) async fn checkout_dirty(git: &dyn Git, worktree: &Path) -> bool {
     if worktree.as_os_str().is_empty() || !worktree.is_dir() {
         return false;
     }
-    match phase3::git_value(worktree, &["status", "--porcelain", "-uall"]).await {
-        Ok(status) => !status.trim().is_empty(),
+    match git.status(worktree, Untracked::All).await {
+        Ok(status) => !status.is_empty(),
         Err(_) => true,
     }
 }
@@ -1379,7 +1593,7 @@ impl TeamRuntime {
                     Ok(tip) => !tip.dirty.is_empty(),
                     Err(_) => true,
                 },
-                None => checkout_dirty(&worker.worktree).await,
+                None => checkout_dirty(&*self.git, &worker.worktree).await,
             }
         })
     }
@@ -1818,7 +2032,23 @@ impl TeamRuntime {
     /// `team_agent_started`: register the Claude Code agent the lead
     /// launched for a worker, so Mnemo can follow its transcript. Returns
     /// the worker and the sentence the lead reads.
+    ///
+    /// An audit's agent is refused here (plan c0387e12): only the gated
+    /// WorktreeCreate claim registers it ([`Self::claim_agent_checkout`]).
     pub(super) async fn agent_started(
+        &self,
+        worker_id: &str,
+        agent_id: &str,
+        transcript_path: Option<&str>,
+    ) -> Result<(WorkerRecord, String), String> {
+        if self.is_audit_worker(worker_id).await {
+            return Err(super::audit::audit_agent_started_refusal(worker_id));
+        }
+        self.register_agent(worker_id, agent_id, transcript_path).await
+    }
+
+    /// The registration behind [`Self::agent_started`], for any agent worker.
+    async fn register_agent(
         &self,
         worker_id: &str,
         agent_id: &str,
@@ -1870,7 +2100,15 @@ impl TeamRuntime {
                 }
             }
             record.claude_agent_id = Some(agent_id.to_string());
+            if record.kind == "audit" {
+                // An audit's launch prompt is spent with its first claim, in
+                // this same mutation: no agent gate call can see the token
+                // live once the agent is registered (plan 5e5ca83b).
+                record.launch_token = None;
+            }
             record.claude_agent_transcript = transcript.clone();
+            // A new agent has a new transcript: no run floor yet.
+            record.claude_agent_run_floor = None;
             // The launch is activity: an agent whose transcript never shows
             // up stalls ten minutes from now, also across a restart.
             record.last_activity_ms = record.last_activity_ms.max(phase3::now_ms());
@@ -1908,6 +2146,12 @@ impl TeamRuntime {
             let _ = self.signals.send(BoardSignal::Changed);
         }
         let worker = self.worker(worker_id).await?;
+        // An agent that landed in a worktree of Claude Code's own instead of
+        // the pool (bug 471525a2) is named, with what Mnemo does about it.
+        let text = format!(
+            "{text}{}",
+            super::fallback_worktree::started_outside_pool_note(&worker)
+        );
         Ok((worker, text))
     }
 
@@ -1951,6 +2195,7 @@ impl TeamRuntime {
                 // Another session: its transcript is found afresh.
                 record.claude_agent_id = None;
                 record.claude_agent_transcript = None;
+                record.claude_agent_run_floor = None;
                 replaced = true;
             }
             record.claude_session = Some(session.to_string());
@@ -2022,8 +2267,19 @@ impl TeamRuntime {
             .filter(|worker| waits_for_local_agent(worker))
             .map(|worker| worker.id.clone())
             .collect();
+        // A pending audit launch approval belongs to this launch; while the
+        // audit it names no longer waits, the launch gets neither an
+        // ordinary worktree nor another worker's checkout.
+        if let Some(audit_id) = self.armed_audit_launch() {
+            if !waiting.contains(&audit_id) {
+                return Err(super::audit::stale_audit_approval_claim(&audit_id));
+            }
+        }
         let worker_id = match waiting.as_slice() {
-            [] => return Ok(None),
+            [] => match self.refused_launch_worker().await {
+                Some(worker_id) => worker_id,
+                None => return Ok(None),
+            },
             [one] => one.clone(),
             many => {
                 return Err(format!(
@@ -2043,10 +2299,78 @@ impl TeamRuntime {
             )
         });
         let guess = guess.map(|path| path.to_string_lossy().into_owned());
-        self.agent_started(&worker_id, agent_id, guess.as_deref())
+        // A waiting audit's checkout goes only to the launch the agent gate
+        // auto-approved as the read-only audit agent moments ago (plan
+        // c0387e12): decided under the merge lock, for the worker chosen.
+        let audit = self.is_audit_worker(&worker_id).await;
+        if audit && !self.take_audit_launch(&worker_id) {
+            return Err(super::audit::unapproved_audit_claim(&worker_id));
+        }
+        // Registering an audit's agent spends its launch prompt in the same
+        // records mutation (see `register_agent`).
+        self.register_agent(&worker_id, agent_id, guess.as_deref())
             .await?;
         let worker = self.worker(&worker_id).await?;
         Ok(Some((worker.worktree, worker_id)))
+    }
+
+    /// The local agent worker whose registered agent never ran (bug 471525a2):
+    /// Claude Code refused that launch after the claim had registered it, so
+    /// its transcript does not exist or holds no line. The relaunch gets the
+    /// pool instead of a worktree of Claude Code's own. An agent with a
+    /// written transcript keeps its pool, so two agents never share one; an
+    /// audit is never handed over this way (its launch is gated). `None` when
+    /// there is not exactly one such worker.
+    async fn refused_launch_worker(&self) -> Option<String> {
+        let candidates: Vec<WorkerRecord> = self
+            .records
+            .lock()
+            .await
+            .iter()
+            .filter(|worker| {
+                runs_as_agent(worker)
+                    && worker.remote.is_none()
+                    && worker.kind != "audit"
+                    && worker.claude_agent_id.is_some()
+                    && !worker.worktree.as_os_str().is_empty()
+            })
+            .cloned()
+            .collect();
+        let mut refused = candidates
+            .into_iter()
+            .filter(|worker| self.agent_never_ran(worker))
+            .map(|worker| worker.id);
+        match (refused.next(), refused.next()) {
+            (Some(one), None) => Some(one),
+            _ => None,
+        }
+    }
+
+    /// True when the worker's registered agent has written nothing: no
+    /// transcript is found for it, or the one found holds no line.
+    fn agent_never_ran(&self, worker: &WorkerRecord) -> bool {
+        let Some(agent_id) = worker.claude_agent_id.as_deref() else {
+            return false;
+        };
+        let path = worker
+            .claude_agent_transcript
+            .clone()
+            .or_else(|| find_transcript(&self.agent_watch, agent_id, None).path);
+        let Some(path) = path else {
+            return true;
+        };
+        // The start of the file is enough: a line anywhere starts there.
+        let mut head = Vec::new();
+        match std::fs::File::open(&path) {
+            Ok(file) => {
+                use std::io::Read;
+                if file.take(64 * 1024).read_to_end(&mut head).is_err() {
+                    return false;
+                }
+                head.iter().all(u8::is_ascii_whitespace)
+            }
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     /// `team_progress`: a one-line note from a worker's own Claude Code
@@ -2095,5 +2419,171 @@ impl TeamRuntime {
             text: format!("worker_id={worker_id}\n{worker_id} progress: {note}"),
         });
         self.worker(worker_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixture folder under the workspace's `target/`, never the system temp.
+    fn fixture_dir() -> tempfile::TempDir {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join("agent-watch-tests");
+        std::fs::create_dir_all(&parent).expect("fixture parent");
+        tempfile::tempdir_in(&parent).expect("fixture folder")
+    }
+
+    fn assistant_line(id: &str, model: &str, at: &str, block: &str, usage: &str) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{at}\",\"message\":{{\"id\":\"{id}\",\"model\":\"{model}\",\"role\":\"assistant\",\"content\":[{block}],\"usage\":{usage}}}}}\n"
+        )
+    }
+
+    fn read_all(observed: &mut Observed, path: &Path) {
+        let len = std::fs::metadata(path).expect("transcript").len();
+        read_new(observed, path, len);
+    }
+
+    fn epoch(text: &str) -> u128 {
+        timestamp_ms(text).expect("a timestamp")
+    }
+
+    #[test]
+    fn usage_sums_split_by_kind_and_dedupe_by_message_id() {
+        crate::mnemo2::test_budget::within_budget_sync("usage_sums_split_by_kind_and_dedupe_by_message_id", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a1.jsonl");
+            let usage = "{\"input_tokens\":2,\"output_tokens\":124,\"cache_read_input_tokens\":39675,\"cache_creation_input_tokens\":17402}";
+            // One message written as two content-block lines with the same id and
+            // usage, as Claude Code writes them, then a tool result.
+            let mut text = String::new();
+            text.push_str(&assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:43:06.362Z",
+                "{\"type\":\"text\",\"text\":\"looking\"}",
+                usage,
+            ));
+            text.push_str(&assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:43:06.900Z",
+                "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}",
+                usage,
+            ));
+            text.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n");
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a1", 0, None);
+            read_all(&mut observed, &path);
+            let once = TokenSums {
+                input_tokens: 2,
+                output_tokens: 124,
+                cache_read_tokens: 39_675,
+                cache_write_tokens: 17_402,
+                cache_write_1h_tokens: 0,
+            };
+            assert_eq!(observed.usage, once, "the repeated message counts once");
+            assert_eq!(observed.tokens, once.total());
+            assert_eq!(observed.tool_calls, 1);
+            assert_eq!(observed.usage_by_model.len(), 1);
+            assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
+
+            // A second message on another model, appended: read incrementally, the
+            // first one is not counted again.
+            text.push_str(&assistant_line(
+                "msg_2",
+                "claude-sonnet-5-5",
+                "2026-11-27T09:43:08.000Z",
+                "{\"type\":\"text\",\"text\":\"done\"}",
+                "{\"input_tokens\":1,\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}",
+            ));
+            std::fs::write(&path, &text).expect("append");
+            read_all(&mut observed, &path);
+            read_all(&mut observed, &path);
+            assert_eq!(observed.usage.input_tokens, 3);
+            assert_eq!(observed.usage.output_tokens, 126);
+            assert_eq!(observed.usage.cache_read_tokens, 39_678);
+            assert_eq!(observed.usage.cache_write_tokens, 17_406);
+            assert_eq!(observed.usage_by_model["claude-opus-5-5"].all, once);
+            assert_eq!(observed.usage_by_model["claude-sonnet-5-5"].all.total(), 10);
+
+            // A fresh reading of the same file (a restart) arrives at the same sums.
+            let mut again = Observed::starting("a1", 0, None);
+            read_all(&mut again, &path);
+            assert_eq!(again.usage, observed.usage);
+            assert_eq!(again.usage_by_model, observed.usage_by_model);
+        });
+    }
+
+    #[test]
+    fn usage_sums_keep_the_one_hour_cache_writes_apart() {
+        crate::mnemo2::test_budget::within_budget_sync("usage_sums_keep_the_one_hour_cache_writes_apart", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a3.jsonl");
+            let text = assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:43:06.362Z",
+                "{\"type\":\"text\",\"text\":\"ok\"}",
+                "{\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}",
+            );
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a3", 0, None);
+            read_all(&mut observed, &path);
+            assert_eq!(observed.usage.cache_write_tokens, 4_000);
+            assert_eq!(observed.usage.cache_write_1h_tokens, 1_000);
+            // 1 x 4 + 1 x 20 + 3000 x 5 (5-minute) + 1000 x 8 (1-hour).
+            let cost = agent_cost(&observed.usage_by_model, &[]);
+            assert_eq!(cost.micros, Some(23_024));
+        });
+    }
+
+    #[test]
+    fn agent_started_ms_is_the_first_line_of_the_current_run() {
+        crate::mnemo2::test_budget::within_budget_sync("agent_started_ms_is_the_first_line_of_the_current_run", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a2.jsonl");
+            let usage = "{\"input_tokens\":1,\"output_tokens\":1}";
+            let mut text = String::from(
+                "{\"type\":\"user\",\"timestamp\":\"2026-11-27T09:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"do the step\"}}\n",
+            );
+            text.push_str(&assistant_line(
+                "msg_1",
+                "claude-opus-5-5",
+                "2026-11-27T09:00:05.000Z",
+                "{\"type\":\"text\",\"text\":\"done\"}",
+                usage,
+            ));
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a2", 0, None);
+            read_all(&mut observed, &path);
+            assert_eq!(observed.started_ms, Some(epoch("2026-11-27T09:00:00.000Z")));
+
+            // A continuation: the run floor is the transcript's length then, and
+            // the run starts with the first line written past it.
+            let floor = text.len() as u64;
+            text.push_str("{\"type\":\"user\",\"timestamp\":\"2026-11-27T10:30:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"continue\"}}\n");
+            text.push_str(&assistant_line(
+                "msg_2",
+                "claude-opus-5-5",
+                "2026-11-27T10:30:09.000Z",
+                "{\"type\":\"text\",\"text\":\"more\"}",
+                usage,
+            ));
+            std::fs::write(&path, &text).expect("append");
+            let second_run = Some(epoch("2026-11-27T10:30:00.000Z"));
+            // After a restart: a fresh reading seeded with the record's floor.
+            let mut restarted = Observed::starting("a2", 0, Some(floor));
+            read_all(&mut restarted, &path);
+            assert_eq!(restarted.started_ms, second_run);
+            // The live reading, as `note_run_start` moves it to the new run.
+            observed.run_floor = Some(floor);
+            observed.started_ms = None;
+            read_all(&mut observed, &path);
+            assert_eq!(observed.started_ms, second_run);
+        });
     }
 }

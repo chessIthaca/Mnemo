@@ -106,6 +106,24 @@ test("refresh_installs_the_helper_into_the_installed_copy", (t) => {
   assert.match(result.stdout, /refreshed the installed plugin copy/);
 });
 
+test("refreshes_the_installed_plugins_agents_folder", (t) => {
+  const box = sandbox(t);
+  const cache = installedCopy(box, "helper-from-november-16");
+  write(
+    join(box.dir, "mnemo2", "plugin", "agents", "mnemo-audit.md"),
+    "# read-only audit agent\n",
+  );
+
+  const result = run(box);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    readFileSync(join(cache, "agents", "mnemo-audit.md"), "utf8"),
+    "# read-only audit agent\n",
+    "a rebuild must copy agents/ too, or mnemo:mnemo-audit cannot resolve",
+  );
+});
+
 test("a_failing_installed_copy_never_fails_the_install", (t) => {
   const box = sandbox(t);
   const cache = join(box.home, "cache", "mnemo", "mnemo", "2.5.0");

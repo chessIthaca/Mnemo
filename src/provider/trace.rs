@@ -2252,7 +2252,7 @@ impl Default for LlmRequestLog {
 mod tests {
     use super::*;
 
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn json_body() -> serde_json::Value {
         serde_json::json!({ "model": "test-model", "messages": [{ "role": "user", "content": "hi" }] })
@@ -3785,51 +3785,63 @@ mod tests {
         );
 
         let id = log.start("m", "http://u/v1/", "p", json_body());
+        let writer = log.ensure_writer();
 
-        // Hold `records` so the writer cannot finish its mirror early — any
-        // writer reaching `records.lock()` parks here, and we can observe
-        // whether it still holds `log_path` at that point.
+        // A thread that is meant to finish reports through its channel; these
+        // waits expire only when the lock order is broken, never because a
+        // legitimate critical section ran slowly on a loaded machine.
+        const WEDGED: Duration = Duration::from_secs(10);
+
+        // Drain first, so the writer provably holds nothing: a `Flush` with no
+        // mirror work queued is acknowledged at the very end of a batch, and
+        // the thread parks on `rx.recv()` right after.
+        let (warm_tx, warm_rx) = std::sync::mpsc::channel::<()>();
+        writer.send(Msg::Flush(warm_tx)).expect("queue the warm-up flush");
+        warm_rx
+            .recv_timeout(WEDGED)
+            .expect("the writer must acknowledge an idle flush");
+
+        // Hold `records` so any writer that reaches `records.lock()` parks
+        // there, then hand it `log_path`: take the guard, queue the mirror
+        // request, release. The writer is the only waiter, so it runs its
+        // `log_path → records` prologue before the probe below starts.
         let records_guard = log
             .shared
             .records
             .lock()
             .expect("LlmRequestLog lock poisoned");
+        let handed = log
+            .shared
+            .log_path
+            .lock()
+            .expect("LlmRequestLog lock poisoned");
+        writer
+            .send(Msg::DirtyForced(id))
+            .expect("queue the mirror request");
+        drop(handed);
 
-        // Wake the writer with a mirror request for this id.
-        log.ensure_writer().send(Msg::DirtyForced(id)).unwrap();
+        // The barrier: the probe BLOCKS on `log_path` and signals through a
+        // channel once it has the guard — no sampling, no sleeps. Post-fix the
+        // writer's guard covers only the path clone, so the probe acquires it
+        // however long the writer stays descheduled. Pre-fix the writer keeps
+        // the guard until `records` arrives (we hold it), the probe never gets
+        // it, and the wait expires: the inversion.
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel::<()>();
+        let probe_shared = Arc::clone(&log.shared);
+        std::thread::spawn(move || {
+            let guard = probe_shared
+                .log_path
+                .lock()
+                .expect("LlmRequestLog lock poisoned");
+            drop(guard);
+            let _ = probe_tx.send(());
+        });
+        let inversion = probe_rx.recv_timeout(WEDGED).is_err();
 
-        // Watch `log_path` while the writer is parked on `records`. A single
-        // brief `Err` is the writer's momentary clone critical section
-        // (lock + clone + unlock ≈ nanoseconds); only a *sustained* hold
-        // (several consecutive polls) means the guard is alive across the
-        // records wait. Post-fix: clean streak → proceed. Pre-fix: sustained
-        // Err → inversion detected.
-        let mut inversion = false;
-        let mut clean_streak = 0;
-        let mut err_streak = 0;
-        let probe_deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < probe_deadline && clean_streak < 40 {
-            match log.shared.log_path.try_lock() {
-                Ok(g) => {
-                    drop(g);
-                    clean_streak += 1;
-                    err_streak = 0;
-                }
-                Err(_) => {
-                    err_streak += 1;
-                    if err_streak >= 10 {
-                        inversion = true;
-                        break;
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Drive the AB side: a thread that takes records then log_path, in
+        // Drive the AB side too: a thread that takes records then log_path, in
         // with_record's order. Post-fix it completes once we drop our guard;
-        // pre-fix it deadlocks against the writer (which holds log_path and
-        // waits on our records guard). The completion signal tells us which.
+        // against a pre-fix writer (which holds log_path and waits on our
+        // records guard) it wedges. The completion signal tells us which.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let shared = Arc::clone(&log.shared);
         std::thread::spawn(move || {
@@ -3841,10 +3853,12 @@ mod tests {
         });
 
         // Release records so the writer (post-fix) mirrors and the helper
-        // (post-fix) proceeds. Pre-fix the helper is still wedged on log_path.
+        // (post-fix) proceeds. A failed probe above has already recorded the
+        // inversion, and its thread is deliberately never joined: a wedged
+        // probe must not hang the suite.
         drop(records_guard);
 
-        let helper_done = done_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        let helper_done = done_rx.recv_timeout(WEDGED).is_ok();
 
         // Now that every guard we touched is released, assert the outcome.
         assert!(

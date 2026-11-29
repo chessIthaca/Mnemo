@@ -486,7 +486,44 @@ mod tests {
     fn schema_is_idempotent() {
         let conn = Connection::open_in_memory().unwrap();
         apply_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, tier, title, content, created_at, last_accessed_at)
+             VALUES ('keep', 'semantic', 'kept title', 'kept content', 5, 6)",
+            [],
+        )
+        .unwrap();
+        let schema_before = schema_dump(&conn);
+
         apply_schema(&conn).unwrap(); // second time should not error
+
+        // The row survived untouched and the schema did not change.
+        let (title, content, created): (String, String, i64) = conn
+            .query_row(
+                "SELECT title, content, created_at FROM memories WHERE id = 'keep'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (title.as_str(), content.as_str(), created),
+            ("kept title", "kept content", 5)
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(schema_dump(&conn), schema_before);
+    }
+
+    /// Every schema object's name and SQL, in a stable order.
+    fn schema_dump(conn: &Connection) -> Vec<(String, Option<String>)> {
+        let mut stmt = conn
+            .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, rusqlite::Error>>()
+            .unwrap()
     }
 
     #[test]
@@ -636,8 +673,27 @@ mod tests {
             );",
         )
         .unwrap();
+        // A legacy row written BEFORE the migration must survive it.
+        conn.execute(
+            "INSERT INTO memories (id, tier, title, content, created_at, last_accessed_at)
+             VALUES ('legacy', 'semantic', 'old title', 'old content', 1, 2)",
+            [],
+        )
+        .unwrap();
         // apply_schema must add the missing columns without error.
         apply_schema(&conn).unwrap();
+        // The legacy row survived with NULL fingerprint columns (stale →
+        // re-embedded on startup) and its original values.
+        let (title, model, dim): (String, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT title, embed_model, embed_dim FROM memories WHERE id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "old title");
+        assert_eq!(model, None);
+        assert_eq!(dim, None);
         // The columns now exist (INSERT referencing them must parse).
         conn.execute(
             "INSERT INTO memories (id, tier, title, content, created_at, last_accessed_at, embed_model, embed_dim)

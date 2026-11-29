@@ -46,6 +46,10 @@ const PLUGIN_FILES: &[(&str, &str)] = &[
         include_str!("../../../mnemo2/plugin/hooks/hooks.json"),
     ),
     (
+        "agents/mnemo-audit.md",
+        include_str!("../../../mnemo2/plugin/agents/mnemo-audit.md"),
+    ),
+    (
         "skills/mnemo-lead/SKILL.md",
         include_str!("../../../mnemo2/plugin/skills/mnemo-lead/SKILL.md"),
     ),

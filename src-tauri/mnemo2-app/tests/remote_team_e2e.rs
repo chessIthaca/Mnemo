@@ -18,6 +18,12 @@
 //! Every directory comes from `tempfile::tempdir()`, which lives under
 //! `target/` through the repository's `.cargo/config.toml` `TMP` setting, so no
 //! test leaves anything in the system temp folder.
+//!
+//! Gated behind mnemo2-app's `slow-e2e` feature (`[[test]] required-features`):
+//! this suite spawns node processes against a hub and costs 20-300 s depending
+//! on machine load, so `cargo test --workspace` skips it and the `slow-e2e`
+//! check command in `.coding/checks.toml` runs it only for a change that can
+//! reach remote code. The lead, the merge train and CI run it always.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -67,14 +73,32 @@ const MACHINE_TITLE: &str = "remote e2e machine only";
 /// The worker the test dispatches.
 const WORKER_ID: &str = "remotee2e0001";
 
-/// The overall budget of one e2e test.
-const TEST_BUDGET: Duration = Duration::from_secs(240);
+/// The longest a wait on real node work (the host qualification, the worker's
+/// turn, a check run) may go without any visible progress before it fails, in
+/// seconds. The qualification starts only on one of the hub's host reconcile
+/// passes, which run every 60 s (`HOST_RECONCILE` in `team.rs`), so a node may
+/// sit idle for a whole pass before it clones; three passes leave room for one
+/// failed attempt and a slow pass on a machine running several workspace builds.
+const NODE_IDLE_SECS: u64 = 180;
+
+/// The ceiling of one wait on real node work even while it keeps showing
+/// progress, in seconds: a phase that churns forever still fails. The slowest
+/// observed qualification under a loaded workspace check ran past 120 s; this
+/// is five times that.
+const NODE_PHASE_SECS: u64 = 600;
+
+/// The overall budget of one e2e test: a backstop for a hang in a step with no
+/// guard of its own, sized above the node connect (60 s), the three node-work
+/// waits at their ceiling, the transcript (60 s) and index (30 s) waits and two
+/// minutes for the quick in-process steps, so a guarded wait always fails first
+/// with its own message.
+const TEST_BUDGET: Duration = Duration::from_secs(60 + 3 * NODE_PHASE_SECS + 60 + 30 + 120);
 
 /// Run `body` under the overall budget of one e2e test.
 async fn within<F: Future>(body: F) -> F::Output {
     tokio::time::timeout(TEST_BUDGET, body)
         .await
-        .expect("the e2e test exceeded its 240 s budget")
+        .unwrap_or_else(|_| panic!("the e2e test exceeded its {TEST_BUDGET:?} budget"))
 }
 
 // ── the hub's scripted model ───────────────────────────────────────────────
@@ -479,6 +503,14 @@ impl NodeProcess {
             .join("\n")
     }
 
+    /// How many lines the node printed so far: a progress signal.
+    fn log_lines(&self) -> usize {
+        self.logs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
     /// Kill the process and wait until it is gone.
     async fn kill(&mut self) {
         let _ = self.child.kill().await;
@@ -570,6 +602,61 @@ where
     }
 }
 
+/// Every file under each of `dirs` with its size: a fingerprint that changes
+/// while the node clones, checks out, logs or writes its engine's files.
+fn tree_state(dirs: &[&Path]) -> Vec<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_files(dir, &mut files);
+    }
+    let mut found: Vec<(PathBuf, u64)> = files
+        .into_iter()
+        .map(|file| {
+            let size = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
+            (file, size)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Poll `probe` until it answers `Some`, for a wait that covers real work on
+/// the node. It fails once `NODE_IDLE_SECS` pass with no change in `progress`
+/// (the node stalled), or once `NODE_PHASE_SECS` pass overall (it never ends).
+async fn wait_for_node<T, S, P, F, Fut>(what: &str, mut progress: P, mut probe: F) -> T
+where
+    S: PartialEq,
+    P: FnMut() -> S,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let idle = Duration::from_secs(NODE_IDLE_SECS);
+    let cap = Duration::from_secs(NODE_PHASE_SECS);
+    let start = std::time::Instant::now();
+    let mut seen = progress();
+    let mut moved = std::time::Instant::now();
+    loop {
+        if let Some(value) = probe().await {
+            return value;
+        }
+        let now = progress();
+        if now != seen {
+            seen = now;
+            moved = std::time::Instant::now();
+        }
+        assert!(
+            moved.elapsed() <= idle,
+            "the node showed no progress for {idle:?} ({:?} in all) waiting for {what}",
+            start.elapsed()
+        );
+        assert!(
+            start.elapsed() <= cap,
+            "timed out after {cap:?} waiting for {what}, though the node kept progressing"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 // ── the tests ───────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -651,6 +738,7 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
                     default_effort: None,
                 }],
                 pricing: Vec::new(),
+                git: mnemo::project::git_seam::cli_git(),
             })
             .await
             .expect("open the team"),
@@ -726,10 +814,18 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
         );
 
         // (6) the host monitor qualifies the node by running the project's
-        // checks there; wait until team_hosts reports them passed.
-        let host = wait_for(
+        // checks there; wait until team_hosts reports them passed. The clone and
+        // the check run take as long as the machine's load makes them: follow
+        // the node's files and log, not a fixed clock.
+        let node_progress = || {
+            (
+                node.log_lines(),
+                tree_state(&[&node_workspace, &node_config]),
+            )
+        };
+        let host = wait_for_node(
             "the node to pass the project's checks",
-            Duration::from_secs(120),
+            node_progress,
             || async {
                 let answer = team
                     .handle_lead_host_tool("team_hosts", json!({"action": "list"}))
@@ -765,9 +861,10 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
         assert!(answer.success, "dispatch failed: {}", answer.output);
 
         // (8) the scripted turn runs on the node; wait until it is finished.
-        let worker = wait_for(
+        // Each model call the node's session sends the hub counts as progress.
+        let worker = wait_for_node(
             "the remote worker's turn",
-            Duration::from_secs(180),
+            || (scripted.requests().len(), node_progress()),
             || async {
                 let worker = team.worker(WORKER_ID).await.ok()?;
                 matches!(worker.status, WorkerStatus::Idle | WorkerStatus::Completed)
@@ -875,9 +972,9 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
             .handle_lead_host_tool("team_run_checks", json!({"worker_id": WORKER_ID}))
             .await;
         assert!(answer.success, "team_run_checks failed: {}", answer.output);
-        wait_for(
+        wait_for_node(
             "git --version to pass at the worker tip",
-            Duration::from_secs(120),
+            node_progress,
             || async {
                 let answer = team
                     .handle_lead_host_tool(

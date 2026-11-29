@@ -436,10 +436,54 @@ mod tests {
 
     #[tokio::test]
     async fn set_running_for_unknown_agent_is_noop() {
-        // Setting running state for a non-existent agent must not panic.
-        let mgr = AgentManager::new(16);
+        // Setting the running flag for a non-existent agent must not panic —
+        // and must not register one or touch a real agent's state. The old
+        // version asserted nothing, so a `set_running` gutted to a no-op
+        // stayed green (plan 35da667e, review C §2.1).
+        let mut mgr = AgentManager::new(16);
+        let (tx, _rx) = mpsc::channel(1);
+        mgr.register(AgentHandle::new(1, "test".into(), tx));
+
         mgr.set_running(999, true);
         mgr.set_running(999, false);
+
+        assert!(mgr.get(999).is_none(), "an unknown id must not register");
+        assert_eq!(mgr.len(), 1, "the unknown id must not add an agent");
+        let known = mgr.get(1).unwrap();
+        assert!(
+            !known.is_running() && !known.has_ever_started(),
+            "an unknown id must not touch a known agent's state"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_running_propagates_to_a_known_agent() {
+        // The event forwarder flips the flag on Started/Finished, and
+        // list_agents reads it back. A `set_running` that drops the write
+        // leaves every agent permanently idle, so pin the propagation — and
+        // that it touches only the addressed agent (plan 35da667e, review C
+        // §2.1).
+        let mut mgr = AgentManager::new(16);
+        let (tx1, _r1) = mpsc::channel(1);
+        let (tx2, _r2) = mpsc::channel(1);
+        mgr.register(AgentHandle::new(1, "main".into(), tx1));
+        mgr.register(AgentHandle::new(2, "reviewer".into(), tx2));
+
+        mgr.set_running(1, true);
+        assert!(
+            mgr.get(1).unwrap().is_running(),
+            "the Started event must flip agent 1 to running"
+        );
+        assert!(
+            !mgr.get(2).unwrap().is_running(),
+            "agent 2 must not inherit agent 1's flag"
+        );
+
+        mgr.set_running(1, false);
+        assert!(
+            !mgr.get(1).unwrap().is_running(),
+            "the Finished event must clear the flag"
+        );
     }
 
     #[tokio::test]

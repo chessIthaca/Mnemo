@@ -22,6 +22,7 @@ use crate::mnemo2::dispatch_routing::RoutingMode;
 use crate::mnemo2::phase3::{self, ReviewEvidence};
 
 use super::agent_watch;
+use super::audit::{audit_agent_started_refusal, AuditDispatch};
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
 use super::findings_ledger;
@@ -122,7 +123,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_audit_dispatch".to_string(),
-                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
+                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. On a tier that runs as a Claude Code agent, while Claude Code leads and no model is passed, the answer carries a claude_agent block instead of a Mnemo session: launch it with the Agent tool using the block's subagent_type (the read-only mnemo:mnemo-audit agent), model, isolation and prompt unchanged; Mnemo finishes the audit when the agent ends and fails it if its checkout changed or its HEAD moved. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"reviewer_id":{"type":"string","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9]+$"},"tier":audit_tier,"model":{"type":"string"},"reasoning_effort":{"type":"string","enum":["max","high","medium","low","minimal","none"]},"brief":{"type":"string"}},"required":["worker_id","reviewer_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -143,8 +144,8 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_run_checks".to_string(),
-                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or in the lead checkout when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead checkout."}}}),
+                description: "Run every .coding/checks.toml command in a worker's checkout at its current tip, or on a snapshot of the lead branch's tip when worker_id is omitted, through the machine's heavy-command slots, and record each result as a check on that tip. Returns at once; a notice reports the results. Mnemo also starts it on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead branch."}}}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },
@@ -776,16 +777,19 @@ impl TeamRuntime {
                 .get("brief")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let result = self
-                .audit_dispatch_with_tier(
-                    worker_id,
-                    reviewer_id,
-                    Some(requested_tier),
-                    model,
-                    reasoning_effort,
-                    brief,
-                )
-                .await
+            // From the attached external lead, a tier that runs as a Claude
+            // Code agent audits as the lead's read-only agent: the answer's
+            // claude_agent block carries it (plan c0387e12).
+            let result = Box::pin(self.audit_dispatch_from(AuditDispatch {
+                worker_id,
+                reviewer_id,
+                tier: Some(requested_tier),
+                model,
+                reasoning_effort,
+                brief,
+                sender,
+            }))
+            .await
                 // Audits are never classified: no deferred label can land.
                 .map(|(worker, reused)| (worker, reused, false));
             return dispatch_result(
@@ -836,6 +840,12 @@ impl TeamRuntime {
                 return team_tool_error("team_agent_started requires an 'agent_id' string".to_string());
             };
             let transcript = args.get("transcript_path").and_then(Value::as_str);
+            // An audit's agent registers itself when Mnemo hands it the
+            // audit's checkout at launch (plan c0387e12); nothing else may
+            // register one, so this is a refusal, not a failure.
+            if self.is_audit_worker(worker_id).await {
+                return ToolResult::success(audit_agent_started_refusal(worker_id));
+            }
             return match Box::pin(self.agent_started(worker_id, agent_id, transcript)).await {
                 Ok((worker, text)) => ToolResult::success(text)
                     .with_data(serde_json::to_value(&worker).unwrap_or(Value::Null)),
@@ -941,7 +951,11 @@ impl TeamRuntime {
                 Ok(workers) => Ok(self.status_views(&workers, detail).await),
                 Err(err) => Err(err),
             };
-            return team_status_result(result, self.lead_status());
+            return team_status_result(
+                result,
+                self.lead_status(),
+                self.check_runs.activity.compact(),
+            );
         }
         if name == "session_search" {
             return self.session_search(args).await;
@@ -962,12 +976,17 @@ impl TeamRuntime {
         // The same for a worker on a host: the `claude_session` block the
         // lead starts its session with over SSH (plan 5e64ccd5).
         let mut session_block: Option<Value> = None;
+        // What a stop did to the worker's check run (plan f8088ffd step 25).
+        let mut check_run_line: Option<&str> = None;
         let result = match name {
             "team_message" => match args.get("text").and_then(Value::as_str) {
                 Some(text) => self.message(worker_id, text.to_string(), sender).await,
                 None => Err("team_message requires a 'text' string".to_string()),
             },
-            "team_stop" => self.stop(worker_id).await,
+            "team_stop" => self.stop_dropping_checks(worker_id).await.map(|(record, dropped)| {
+                check_run_line = dropped.map(|dropped| dropped.stop_line());
+                record
+            }),
             "team_agent_done" => {
                 let report = args.get("report").and_then(Value::as_str);
                 let failed = args.get("failed").and_then(Value::as_bool).unwrap_or(false);
@@ -1107,6 +1126,9 @@ impl TeamRuntime {
         if let (true, Some(missing)) = (answer.success, stale) {
             answer.output = format!("{}\n{}", answer.output, stale_base_line(missing));
         }
+        if let (true, Some(line)) = (answer.success, check_run_line) {
+            answer.output = format!("{}\n{line}", answer.output);
+        }
         // Resume and route-fix results carry no `warnings` array: the tier
         // change line follows the JSON, as the stale-base line does.
         if answer.success
@@ -1237,6 +1259,14 @@ impl TeamRuntime {
                 if let Some(object) = view.as_object_mut() {
                     if let Some(agent) = &agent {
                         object.insert("agent".to_string(), agent.to_json());
+                        // The record was read before this look priced it.
+                        let total = match (worker.cost_micros, agent.cost.micros) {
+                            (None, None) => None,
+                            (session, agent) => {
+                                Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0)))
+                            }
+                        };
+                        object.insert("cost_micros".to_string(), json!(total));
                     }
                     // Derived, never stored: the record has no such field.
                     if let Some(phase) = agent_watch::agent_phase(worker, agent.as_ref()) {
@@ -1531,7 +1561,7 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
         "pending": worker.pending,
         "findings": findings,
         "checks": checks,
-        "cost_micros": worker.cost_micros,
+        "cost_micros": worker.total_cost_micros(),
         "last_activity_ms": worker.last_activity_ms,
     });
     if let Some(routing) = &worker.routing {
@@ -1579,7 +1609,11 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
 
 /// The `team_status` answer: the worker entries under `result` (an array, as
 /// existing readers expect) with the lead's own state next to it.
-fn team_status_result(result: Result<Vec<Value>, String>, lead: TeamLeadStatus) -> ToolResult {
+fn team_status_result(
+    result: Result<Vec<Value>, String>,
+    lead: TeamLeadStatus,
+    check_activity: Value,
+) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
         Err(err) => return team_tool_error(err),
@@ -1591,6 +1625,7 @@ fn team_status_result(result: Result<Vec<Value>, String>, lead: TeamLeadStatus) 
         "action": "team_status",
         "result": reported,
         "lead": lead,
+        "check_activity": check_activity,
     }))
     .unwrap_or_else(|_| "team_status".to_string());
     ToolResult::success(output).with_data(data)

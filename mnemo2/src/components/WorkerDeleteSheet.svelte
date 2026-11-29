@@ -1,7 +1,7 @@
 <script lang="ts">
   import { LoaderCircle } from "@lucide/svelte";
   import { actions, app } from "../lib/store";
-  import { deletionDiscardsWork, type WorkerDeletionPreview } from "../lib/teamState";
+  import { deletionDiscardsWork, deletionLosesWork, type WorkerDeletionPreview } from "../lib/teamState";
   import type { WorkerDeletionRow } from "../lib/types";
   import Sheet from "./Sheet.svelte";
 
@@ -15,12 +15,7 @@
   const kept = $derived(rows.filter((row) => row.preview && row.preview.blocked !== null));
   /** Deletable previews whose discarded work no other worker already landed. */
   const losing = $derived(
-    deletable.filter(
-      (row) =>
-        row.preview !== null &&
-        deletionDiscardsWork(row.preview) &&
-        row.preview.superseded_by === null,
-    ),
+    deletable.filter((row) => row.preview !== null && deletionLosesWork(row.preview)),
   );
   /** Workers whose deletion failed and can be retried. */
   const failed = $derived(rows.filter((row) => row.error !== null && !row.deleted));
@@ -93,10 +88,7 @@
       <li
         class:kept={state === "kept"}
         class:done={state === "deleted"}
-        data-loss={state === "ready" &&
-          preview !== null &&
-          deletionDiscardsWork(preview) &&
-          preview.superseded_by === null}
+        data-loss={state === "ready" && preview !== null && deletionLosesWork(preview)}
       >
         <strong>{row.name}</strong>
         {#if state === "deleted"}
@@ -128,13 +120,13 @@
   </ul>
   {#if !checking && !deleting && losing.length > 0}
     <p class="loss-warning" role="alert">
-      {losing.length === 1 ? "1 worker has" : `${losing.length} workers have`} work that is not on the lead branch. Merge it first if you need it.
+      {losing.length === 1 ? "1 worker has" : `${losing.length} workers have`} work that is not on the lead branch. Keep them, or merge it first if you need it.
     </p>
   {/if}
   <div class="dialog-actions">
     <button class="button button-quiet" disabled={deleting} onclick={actions.cancelDeleteWorkers}>Cancel</button>
     {#if failed.length > 0}
-      <button class="button button-danger" disabled={checking || deleting} onclick={actions.confirmDeleteWorkers}>
+      <button class="button button-danger" disabled={checking || deleting} onclick={() => actions.confirmDeleteWorkers()}>
         {#if deleting}
           Retrying…
         {:else}
@@ -142,10 +134,19 @@
         {/if}
       </button>
     {:else}
+      {#if losing.length > 0 && deletable.length > losing.length}
+        <button
+          class="button"
+          disabled={checking || deleting}
+          onclick={() => actions.confirmDeleteWorkers({ keepUnmerged: true })}
+        >
+          Delete {deletable.length - losing.length}, keep {losing.length} unmerged
+        </button>
+      {/if}
       <button
         class="button button-danger"
         disabled={checking || deleting || deletable.length === 0}
-        onclick={actions.confirmDeleteWorkers}
+        onclick={() => actions.confirmDeleteWorkers()}
       >
         {#if checking}
           Checking…

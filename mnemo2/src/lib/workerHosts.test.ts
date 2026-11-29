@@ -26,6 +26,17 @@ describe("hostStateLabel", () => {
     expect(hostStateLabel(host({ connected: false }), 1_000 + 125_000)).toBe("away since 2 min ago");
     expect(hostStateLabel(host({ connected: false }), 1_000 + 30_000)).toBe("away since 30 s ago");
   });
+  it.each([
+    ["3 hours", 3 * 3_600_000, "away since 3 h ago"],
+    ["47 hours, still hours", 47 * 3_600_000, "away since 47 h ago"],
+    ["two days", 48 * 3_600_000, "away since 2 d ago"],
+    ["ten days", 10 * 86_400_000 + 3_600_000, "away since 10 d ago"],
+  ])("says away since %s as hours, then days", (_name, age, text) => {
+    expect(hostStateLabel(host({ connected: false }), 1_000 + age)).toBe(text);
+  });
+  it("never prints a negative age when the last seen time is in the future", () => {
+    expect(hostStateLabel(host({ connected: false, last_seen_ms: 90_000 }), 1_000)).toBe("away since 0 s ago");
+  });
   it("says never connected without a last seen time", () => {
     expect(hostStateLabel(host({ connected: false, last_seen_ms: null }), 5_000)).toBe("never connected");
   });

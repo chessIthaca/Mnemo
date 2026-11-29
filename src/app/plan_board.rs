@@ -1939,6 +1939,20 @@ mod tests {
         board.create(draft(title)).expect("create")
     }
 
+    /// Stamp `path`'s modification time explicitly. The close-nudge contract is
+    /// an mtime comparison, and Windows stamps mtimes from a coarse clock (one
+    /// ~15.6 ms tick), so a test that wrote a file "now" and hoped for a
+    /// different stamp needed a fixed sleep. A stamp decides the comparison
+    /// outright, on any volume, with no wait.
+    fn stamp_mtime(path: &Path, when: std::time::SystemTime) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open the file to stamp its mtime");
+        file.set_times(std::fs::FileTimes::new().set_modified(when))
+            .expect("stamp the file's mtime");
+    }
+
     fn research_schema(dir: &Path, proposal_requires_research: bool) {
         let openspec = dir.join("openspec");
         let templates = openspec.join("schemas/custom/templates");
@@ -2925,6 +2939,11 @@ mod tests {
         std::fs::create_dir_all(knowledge.dir().join("spec")).unwrap();
         let path = knowledge.dir().join("spec/importer.md");
         std::fs::write(&path, "# SPEC: Importer\n\nOriginal contract.\n").unwrap();
+        // Stamp the record's file an hour BEFORE the plan exists instead of
+        // sleeping past the filesystem's mtime tick: the nudge compares mtimes,
+        // so an explicit stamp decides it on every volume.
+        let before_the_plan = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        stamp_mtime(&path, before_the_plan);
         let store = Arc::new(MemoryStore::open_in_memory(Arc::new(HashEmbedder::new())).unwrap());
         let mut record = Memory::new(
             MemoryTier::Semantic,
@@ -2939,7 +2958,6 @@ mod tests {
             .with_memory(store)
             .with_knowledge(knowledge);
         board.set_external_lead_attached(true);
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let plan = create(&board, "Importer");
         board.tick(&plan.id, 0, "ok").unwrap();
         board.tick(&plan.id, 1, "ok").unwrap();
@@ -2955,12 +2973,12 @@ mod tests {
         let second = create(&board, "Second importer");
         board.tick(&second.id, 0, "ok").unwrap();
         board.tick(&second.id, 1, "ok").unwrap();
-        // Windows stamps file mtimes from a coarse clock (one ~15.6 ms tick)
-        // while the plan's creation time is precise: a write in the same tick
-        // can carry an mtime just before the plan's. Step past it, as the
-        // first plan's setup does.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The amendment must carry an mtime AFTER the second plan's creation
+        // time. Stamp it explicitly (an hour ahead) rather than sleeping past
+        // the filesystem's coarse mtime tick.
         std::fs::write(&path, "# SPEC: Importer\n\nAmended durable contract.\n").unwrap();
+        let after_the_plan = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        stamp_mtime(&path, after_the_plan);
         let CloseOutcome::Closed {
             knowledge_nudge, ..
         } = board.try_close(&second.id, &ledger).await

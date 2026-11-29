@@ -6,6 +6,7 @@
 
 //! Durable Phase 3 review and merge records plus local Git primitives.
 
+use mnemo::project::git_seam::{Git, Untracked};
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 
@@ -219,11 +220,132 @@ fn lane_test_file(rel: &str) -> bool {
     })
 }
 
+/// How a changed path is classified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// A test file ([`lane_test_file`]).
+    Test,
+    /// A Markdown file that is not a test file.
+    Doc,
+    /// Anything else.
+    Other,
+}
+
+/// One file of a `git diff --numstat base tip`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedPath {
+    /// The path after the change, with `/` separators as Git prints them.
+    pub path: String,
+    /// For a rename or copy, the path before it.
+    pub old_path: Option<String>,
+    /// The classification of `path`.
+    pub kind: ChangeKind,
+    /// Whether Git reports the file as binary (`-` counts).
+    pub binary: bool,
+    /// Added plus deleted lines; 0 for a binary file.
+    pub lines: u64,
+}
+
+impl ChangedPath {
+    /// Whether the change touches Markdown files only: the path, and for a
+    /// rename the old path too, end in `.md` (case-insensitive), and the file
+    /// is not binary.
+    pub fn is_markdown_only(&self) -> bool {
+        let markdown = |path: &str| path.to_ascii_lowercase().ends_with(".md");
+        !self.binary && markdown(&self.path) && self.old_path.as_deref().is_none_or(markdown)
+    }
+}
+
+/// Split a numstat rename path (`a => b` or `dir/{a => b}/x`) into the old and
+/// new path; `None` for a plain path.
+fn split_rename(path: &str) -> Option<(String, String)> {
+    if !path.contains(" => ") {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (path.find('{'), path.rfind('}')) {
+        if open < close {
+            let (prefix, suffix) = (&path[..open], &path[close + 1..]);
+            let (old, new) = path[open + 1..close].split_once(" => ")?;
+            let join = |middle: &str| format!("{prefix}{middle}{suffix}").replace("//", "/");
+            return Some((join(old), join(new)));
+        }
+    }
+    let (old, new) = path.split_once(" => ")?;
+    Some((old.to_string(), new.to_string()))
+}
+
+/// Parse `git diff --numstat` output into the changed paths.
+fn parse_changed_paths(numstat: &str) -> Vec<ChangedPath> {
+    let mut changes = Vec::new();
+    for line in numstat.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut columns = line.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(raw)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            continue;
+        };
+        let (path, old_path) = match split_rename(raw) {
+            Some((old, new)) => (new, Some(old)),
+            None => (raw.to_string(), None),
+        };
+        let lower = path.to_ascii_lowercase();
+        let kind = if lane_test_file(&lower) {
+            ChangeKind::Test
+        } else if lower.ends_with(".md") {
+            ChangeKind::Doc
+        } else {
+            ChangeKind::Other
+        };
+        // `--numstat` prints `-` for binary files.
+        let (binary, lines) = match (added.parse::<u64>(), deleted.parse::<u64>()) {
+            (Ok(added), Ok(deleted)) => (false, added.saturating_add(deleted)),
+            _ => (true, 0),
+        };
+        changes.push(ChangedPath {
+            path,
+            old_path,
+            kind,
+            binary,
+            lines,
+        });
+    }
+    changes
+}
+
+/// The files `git diff --numstat base tip` reports in the repository at
+/// `root`, each classified. Shared by the review lane and the check skips.
+pub async fn changed_paths(
+    git: &dyn Git,
+    root: &Path,
+    base: &str,
+    tip: &str,
+) -> Result<Vec<ChangedPath>, String> {
+    let numstat = git.diff_numstat(root, base, tip).await?;
+    Ok(parse_changed_paths(numstat.trim()))
+}
+
+/// Whether the diff `base..tip` changes Markdown files only: at least one
+/// file, every path (and rename source) ends in `.md`, none is binary. An
+/// empty diff is not documentation-only.
+pub async fn docs_only_change(
+    git: &dyn Git,
+    root: &Path,
+    base: &str,
+    tip: &str,
+) -> Result<bool, String> {
+    let changes = changed_paths(git, root, base, tip).await?;
+    Ok(!changes.is_empty() && changes.iter().all(ChangedPath::is_markdown_only))
+}
+
 /// Decide the review lane for the diff `base..tip` in the repository at
 /// `root`: light when the review risk is not `high` and every changed file
 /// is a test or documentation file, or the diff carries at most 60 changed
 /// lines in total. Binary files are never light.
 pub async fn review_lane(
+    git: &dyn Git,
     root: &Path,
     base: &str,
     tip: &str,
@@ -235,36 +357,25 @@ pub async fn review_lane(
             reason: "high-risk work is never light".to_string(),
         });
     }
-    let numstat = git_value(root, &["diff", "--numstat", base, tip]).await?;
+    let changes = changed_paths(git, root, base, tip).await?;
     let mut files = 0u64;
     let mut test_files = 0u64;
     let mut doc_files = 0u64;
     let mut non_test_files = 0u64;
     let mut binary_files = 0u64;
     let mut changed_lines = 0u64;
-    for line in numstat.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut columns = line.splitn(3, '\t');
-        let (Some(added), Some(deleted), Some(path)) =
-            (columns.next(), columns.next(), columns.next())
-        else {
-            continue;
-        };
+    for change in &changes {
         files += 1;
-        let lower = path.to_ascii_lowercase();
-        if lane_test_file(&lower) {
-            test_files += 1;
-        } else if lower.ends_with(".md") {
-            doc_files += 1;
-        } else {
-            non_test_files += 1;
+        match change.kind {
+            ChangeKind::Test => test_files += 1,
+            ChangeKind::Doc => doc_files += 1,
+            ChangeKind::Other => non_test_files += 1,
         }
-        match (added.parse::<u64>(), deleted.parse::<u64>()) {
-            (Ok(added), Ok(deleted)) => changed_lines += added.saturating_add(deleted),
-            // `--numstat` prints `-` for binary files: they are never light.
-            _ => binary_files += 1,
+        // A binary file is never light.
+        if change.binary {
+            binary_files += 1;
+        } else {
+            changed_lines += change.lines;
         }
     }
     if files == 0 {
@@ -364,8 +475,19 @@ pub fn now_ms() -> u128 {
 
 /// Run Git without a shell in one repository and preserve diagnostics.
 pub async fn git(root: &Path, args: &[&str]) -> Result<Output, String> {
+    git_with_env(root, args, &[]).await
+}
+
+/// [`git`] with extra environment variables for the Git process (a fixed
+/// author and committer, say).
+pub async fn git_with_env(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<Output, String> {
     let mut command = tokio::process::Command::new("git");
     command.args(args).current_dir(root);
+    command.envs(env.iter().copied());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -402,22 +524,60 @@ pub async fn git_value(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// `git <args>` through the seam's passthrough, read like [`git_value`]:
+/// trimmed stdout on success, git's error otherwise.
+pub async fn run_value(git: &dyn Git, root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git.run(root, args).await?;
+    if !output.status.success() {
+        return Err(git_error(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `git merge-base <a> <b>` through the seam, as a value: two commits with no
+/// shared history are an error, like a failed [`git_value`] call.
+pub async fn merge_base_value(git: &dyn Git, root: &Path, a: &str, b: &str) -> Result<String, String> {
+    git.merge_base(root, a, b)
+        .await?
+        .ok_or_else(|| format!("git merge-base {a} {b} failed: the commits share no history"))
+}
+
+/// `git status` entries as porcelain lines, one per entry, for messages that
+/// quote the status.
+pub fn status_text(entries: &[mnemo::project::git_seam::StatusEntry]) -> String {
+    entries
+        .iter()
+        .map(mnemo::project::git_seam::StatusEntry::line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// [`run_value`] without the output.
+pub async fn run_ok(git: &dyn Git, root: &Path, args: &[&str]) -> Result<(), String> {
+    run_value(git, root, args).await.map(|_| ())
+}
+
 /// Hash the checkout's full content tree without touching its real index.
 pub async fn content_tree(checkout: &Path) -> Result<String, String> {
     mnemo::project::git_ops::content_tree(checkout).await
 }
 
 /// Read the exact current commit of a checkout.
-pub async fn tip(root: &Path) -> Result<String, String> {
-    git_value(root, &["rev-parse", "HEAD"]).await
+pub async fn tip(git: &dyn Git, root: &Path) -> Result<String, String> {
+    Ok(git.head(root).await?)
 }
 
 /// Return `(files, additions, deletions)` introduced by a merge commit
 /// relative to its first (lead-branch) parent.
-pub async fn merge_diff_stats(root: &Path, commit: &str) -> Result<(u64, u64, u64), String> {
-    let first_parent = format!("{commit}^1");
-    let numstat = git_value(root, &["diff", "--numstat", &first_parent, commit]).await?;
-    Ok(parse_numstat(&numstat))
+pub async fn merge_diff_stats(
+    git: &dyn Git,
+    root: &Path,
+    commit: &str,
+) -> Result<(u64, u64, u64), String> {
+    let numstat = git
+        .diff_numstat(root, &format!("{commit}^1"), commit)
+        .await?;
+    Ok(parse_numstat(numstat.trim()))
 }
 
 fn parse_numstat(numstat: &str) -> (u64, u64, u64) {
@@ -437,9 +597,8 @@ fn parse_numstat(numstat: &str) -> (u64, u64, u64) {
 }
 
 /// Require a clean checkout. Ignored files do not block integration.
-pub async fn require_clean(root: &Path, label: &str) -> Result<(), String> {
-    let status = git_value(root, &["status", "--porcelain"]).await?;
-    if status.is_empty() {
+pub async fn require_clean(git: &dyn Git, root: &Path, label: &str) -> Result<(), String> {
+    if git.status(root, Untracked::Normal).await?.is_empty() {
         Ok(())
     } else {
         Err(format!("the {label} working tree must be clean"))
@@ -472,8 +631,8 @@ pub(crate) fn is_lead_bookkeeping(path: &str) -> bool {
 /// edits its plan while it works and commits it with its own changes, so a
 /// dirty plan must not block integration. Worker checks stay strict
 /// ([`require_clean`]).
-pub async fn require_clean_lead(root: &Path, label: &str) -> Result<(), String> {
-    for (path, source) in status_entries(root).await? {
+pub async fn require_clean_lead(git: &dyn Git, root: &Path, label: &str) -> Result<(), String> {
+    for (path, source) in status_entries(git, root).await? {
         if is_lead_bookkeeping(&path) && source.as_deref().is_none_or(is_lead_bookkeeping) {
             continue;
         }
@@ -484,36 +643,40 @@ pub async fn require_clean_lead(root: &Path, label: &str) -> Result<(), String> 
 
 /// Every entry of `git status --porcelain -z -uall` as `(path, rename or copy
 /// source)`; the source is `None` for any other change.
-async fn status_entries(root: &Path) -> Result<Vec<(String, Option<String>)>, String> {
-    let args = ["status", "--porcelain", "-z", "-uall"];
-    let output = git(root, &args).await?;
-    if !output.status.success() {
-        return Err(git_error(&args, &output));
+async fn status_entries(
+    git: &dyn Git,
+    root: &Path,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    Ok(git
+        .status(root, Untracked::All)
+        .await?
+        .into_iter()
+        .map(|entry| (entry.path, entry.orig_path))
+        .collect())
+}
+
+/// Every uncommitted path of a checkout (modified, added, deleted or
+/// untracked), in porcelain order, each once. Gitignored paths (`target/`
+/// included) never appear: `git status` leaves them out. A rename lists its
+/// new path.
+pub async fn uncommitted_files(git: &dyn Git, root: &Path) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    for (path, _) in status_entries(git, root).await? {
+        if !files.contains(&path) {
+            files.push(path);
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut entries = stdout.split('\0').filter(|entry| !entry.is_empty());
-    let mut found = Vec::new();
-    while let Some(entry) = entries.next() {
-        let (status, path) = entry.split_at(entry.len().min(3));
-        // A rename or copy is followed by its source path as its own entry.
-        let source = if status.contains(['R', 'C']) {
-            entries.next().map(str::to_string)
-        } else {
-            None
-        };
-        found.push((path.to_string(), source));
-    }
-    Ok(found)
+    Ok(files)
 }
 
 /// The lead checkout's uncommitted paths (modified, added or untracked) under
 /// `.coding/`, leaving out the bookkeeping Mnemo serves from the lead's own
 /// store ([`LEAD_BOOKKEEPING_PREFIXES`]). A rename counts when either side
 /// qualifies. Porcelain order, each path once.
-pub async fn uncommitted_lead_files(root: &Path) -> Result<Vec<String>, String> {
+pub async fn uncommitted_lead_files(git: &dyn Git, root: &Path) -> Result<Vec<String>, String> {
     let counts = |path: &str| path.starts_with(".coding/") && !is_lead_bookkeeping(path);
     let mut files = Vec::new();
-    for (path, source) in status_entries(root).await? {
+    for (path, source) in status_entries(git, root).await? {
         for candidate in std::iter::once(path).chain(source) {
             if counts(&candidate) && !files.contains(&candidate) {
                 files.push(candidate);
@@ -830,6 +993,27 @@ fn derived_finding_id(file: &str, title: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Renames, binaries and non-Markdown files all keep a diff from being
+    /// Markdown-only; plain and case-insensitive `.md` paths are.
+    #[test]
+    fn markdown_only_classification_reads_renames_and_binaries() {
+        let only = |numstat: &str| {
+            let changes = parse_changed_paths(numstat);
+            !changes.is_empty() && changes.iter().all(ChangedPath::is_markdown_only)
+        };
+        assert!(only("1\t2\tREADME.md\n0\t3\tdocs/Notes.MD\n"));
+        assert!(only("0\t0\tdocs/{a.md => b.md}\n"));
+        assert!(!only("0\t0\tdocs/{a.md => b.rs}\n"));
+        assert!(!only("0\t0\tsrc/{a.rs => b.md}\n"));
+        assert!(!only("0\t0\ta.rs => b.md\n"));
+        assert!(!only("-\t-\timg.md\n"));
+        assert!(!only("1\t0\tREADME.md\n1\t0\tsrc/a.rs\n"));
+        assert!(!only(""));
+        let moved = parse_changed_paths("0\t0\t{old => new}/x.md\n");
+        assert_eq!(moved[0].path, "new/x.md");
+        assert_eq!(moved[0].old_path.as_deref(), Some("old/x.md"));
+    }
+
     #[test]
     fn parse_findings_normalizes_aliases_and_defaults() {
         let parsed = parse_findings(&serde_json::json!([{
@@ -1044,6 +1228,10 @@ mod tests {
         assert!(review.lane.is_none());
     }
 
+    /// The evidence wire contract the review gate persists and reads back: the
+    /// six keys and their values, pinned against a literal map. Round-tripping
+    /// through the same serde types is symmetric, so a renamed field
+    /// (`intent` → `intentText`) would only show up here.
     #[test]
     fn review_evidence_round_trips() {
         let review = ReviewRecord {
@@ -1054,7 +1242,18 @@ mod tests {
             lane: Some("light review: test-only change".into()),
         };
         let value = serde_json::to_value(&review).expect("review JSON");
-        assert!(value.get("evidence").is_some());
+        assert_eq!(
+            value.get("evidence").expect("an evidence object"),
+            &serde_json::json!({
+                "unanchored_pass": true,
+                "intent": "the worker implements the scoped brief",
+                "execution": "the change flows through the documented path",
+                "integration": "the module fits the surrounding runtime",
+                "test_quality": "the regression reproduces the defect before the fix",
+                "residual_risk": "no residual risk beyond the reviewed diff",
+            }),
+            "the evidence wire keys and values: a rename loses the assessment"
+        );
         let restored: ReviewRecord =
             serde_json::from_value(value).expect("evidence round-trips");
         assert_eq!(restored, review);
@@ -1181,7 +1380,7 @@ mod tests {
         // still a small change, and the answer says which lane applied.
         let (root, base, tip) =
             lane_repo(&[("src/lib.rs", "pub fn small() {}\n".repeat(60))]).await;
-        let lane = review_lane(root.path(), &base, &tip, "standard")
+        let lane = review_lane(&mnemo::project::git_seam::CliGit, root.path(), &base, &tip, "standard")
             .await
             .expect("decide the lane");
         assert!(lane.light, "{}", lane.reason);
@@ -1197,12 +1396,12 @@ mod tests {
         // The same test-only diff: light at standard risk, never at high.
         let (root, base, tip) =
             lane_repo(&[("src/app.test.ts", "it('works', () => {});\n".to_string())]).await;
-        let standard = review_lane(root.path(), &base, &tip, "standard")
+        let standard = review_lane(&mnemo::project::git_seam::CliGit, root.path(), &base, &tip, "standard")
             .await
             .expect("decide the standard lane");
         assert!(standard.light, "{}", standard.reason);
         assert_eq!(standard.reason, "test-only change");
-        let high = review_lane(root.path(), &base, &tip, "high")
+        let high = review_lane(&mnemo::project::git_seam::CliGit, root.path(), &base, &tip, "high")
             .await
             .expect("decide the high-risk lane");
         assert!(!high.light, "{}", high.reason);

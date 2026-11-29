@@ -31,6 +31,7 @@ use mnemo::remote::repo::{
     FetchBranch, FetchStart, HaveAnswer, HaveRequest, PushBegin, PushChunk, PushEnd, PushStarted,
     RepoTip, TipAnswer, BUNDLE_CHUNK, DEFAULT_NODE_SLOTS,
 };
+use mnemo::project::git_seam::{Git, GitError, Untracked};
 use mnemo::remote::{RemoteError, CODE_LINK_DOWN, CODE_TIMEOUT};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -320,15 +321,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Run one git command in `root` and return its trimmed stdout.
-pub(super) async fn git_value(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| format!("could not run git: {error}"))?;
+/// A git error in the words this module's messages have always used:
+/// `git <args>: <stderr>`.
+fn git_message(error: GitError) -> String {
+    match error {
+        GitError::Failed { args, stderr, .. } => {
+            format!("git {}: {}", args.join(" "), stderr.trim())
+        }
+        GitError::Spawn { message, .. } => format!("could not run git: {message}"),
+        other => other.to_string(),
+    }
+}
+
+/// `git <args>` through the seam's passthrough: trimmed stdout on success,
+/// [`git_message`]'s words otherwise.
+async fn run_value(git: &dyn Git, root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git.run(root, args).await.map_err(git_message)?;
     if !output.status.success() {
         return Err(format!(
             "git {}: {}",
@@ -410,6 +418,51 @@ pub struct RemoteWorkers {
     /// The record that names them is stored only after `prepare_checkout`
     /// returns, so the reconciler must leave them alone until then.
     reservations: StdMutex<HashSet<(String, String)>>,
+    /// A test's pause point inside one reconcile pass (see
+    /// [`ReconcileGate`]).
+    #[cfg(test)]
+    reconcile_gate: StdMutex<Option<ReconcileGate>>,
+    /// How many of the next reconcile checkout listings fail as if the node
+    /// timed out (tests only).
+    #[cfg(test)]
+    checkout_list_faults: std::sync::atomic::AtomicUsize,
+    /// Each reconcile checkout listing a test can measure, with the end of the
+    /// pass that made it (tests only).
+    #[cfg(test)]
+    checkout_list_times: StdMutex<Vec<CheckoutListAttempt>>,
+    /// How long each injected checkout listing failure takes, as a loaded node
+    /// does (tests only).
+    #[cfg(test)]
+    checkout_list_delay: StdMutex<Duration>,
+    /// The host monitor's `(poll, reconcile)` intervals, shortened by a test
+    /// (tests only; `None` keeps the production values).
+    #[cfg(test)]
+    host_timing: StdMutex<Option<(Duration, Duration)>>,
+    /// The team's git (plan 347f4f78).
+    git: Arc<dyn mnemo::project::git_seam::Git>,
+}
+
+/// A test's hold on the next reconcile pass: the pass that takes it signals
+/// `reached` just before it lists a node's checkouts, waits for `proceed`,
+/// and signals `finished` (by dropping the gate) when the pass ends.
+#[cfg(test)]
+pub(crate) struct ReconcileGate {
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) proceed: tokio::sync::oneshot::Receiver<()>,
+    pub(crate) finished: tokio::sync::oneshot::Sender<()>,
+}
+
+/// One reconcile pass's checkout listing as a test sees it: when the pass
+/// listed a node's checkouts and when that pass ended (tests only). The retry
+/// delay runs from the pass's end, so a start-to-start gap would also count
+/// the pass itself.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct CheckoutListAttempt {
+    /// When the pass listed the node's checkouts.
+    started: Instant,
+    /// When the pass ended; `None` while it still runs.
+    ended: Option<Instant>,
 }
 
 impl RemoteWorkers {
@@ -420,6 +473,7 @@ impl RemoteWorkers {
         state_dir: PathBuf,
         records: Arc<Mutex<Vec<WorkerRecord>>>,
         live: Arc<Mutex<HashMap<String, super::LiveWorker>>>,
+        git: Arc<dyn mnemo::project::git_seam::Git>,
     ) -> Self {
         let project = project_key(&workspace_root);
         let suitability = HostSuitability::load(&state_dir);
@@ -439,7 +493,148 @@ impl RemoteWorkers {
             outage_budget: StdMutex::new(mnemo::remote::HUB_OUTAGE_BUDGET),
             seen_orphans: StdMutex::new(HashSet::new()),
             reservations: StdMutex::new(HashSet::new()),
+            #[cfg(test)]
+            reconcile_gate: StdMutex::new(None),
+            #[cfg(test)]
+            checkout_list_faults: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            checkout_list_times: StdMutex::new(Vec::new()),
+            #[cfg(test)]
+            checkout_list_delay: StdMutex::new(Duration::ZERO),
+            #[cfg(test)]
+            host_timing: StdMutex::new(None),
+            git,
         }
+    }
+
+    /// Make the next `count` reconcile checkout listings fail (tests only).
+    #[cfg(test)]
+    pub(crate) fn fail_checkout_lists(&self, count: usize) {
+        self.checkout_list_faults
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make each injected checkout listing failure take `delay`, the way a
+    /// pass on a loaded machine does (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_checkout_list_delay(&self, delay: Duration) {
+        *self
+            .checkout_list_delay
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = delay;
+    }
+
+    /// How long each injected checkout listing failure takes (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_delay(&self) -> Duration {
+        *self
+            .checkout_list_delay
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// How many checkout listings reconcile passes have attempted (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_attempts(&self) -> usize {
+        self.checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
+    /// The delay each reconcile pass left before the next one listed
+    /// checkouts: from the end of the pass to the start of the next listing
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_retry_gaps(&self) -> Vec<Duration> {
+        self.checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .windows(2)
+            .filter_map(|pair| Some(pair[1].started.saturating_duration_since(pair[0].ended?)))
+            .collect()
+    }
+
+    /// How long each reconcile pass that listed checkouts took (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_pass_durations(&self) -> Vec<Duration> {
+        self.checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .filter_map(|attempt| Some(attempt.ended? - attempt.started))
+            .collect()
+    }
+
+    /// Note that the reconcile pass which listed checkouts has ended, so a
+    /// test measures the retry delay from the pass's end (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_pass_ended(&self) {
+        let now = Instant::now();
+        // Every listing of a pass that still runs belongs to that pass: the
+        // monitor never runs two passes at once.
+        for attempt in self
+            .checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter_mut()
+        {
+            attempt.ended.get_or_insert(now);
+        }
+    }
+
+    /// Shorten the host monitor's poll and reconcile intervals; set before
+    /// `attach_hosts` (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_host_timing(&self, poll: Duration, reconcile: Duration) {
+        *self
+            .host_timing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((poll, reconcile));
+    }
+
+    /// The host monitor's intervals a test set, if any (tests only).
+    #[cfg(test)]
+    pub(crate) fn host_timing(&self) -> Option<(Duration, Duration)> {
+        *self
+            .host_timing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Count one reconcile checkout listing; true when a test asked it to
+    /// fail (tests only).
+    #[cfg(test)]
+    pub(crate) fn checkout_list_fault(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.checkout_list_times
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(CheckoutListAttempt {
+                started: Instant::now(),
+                ended: None,
+            });
+        self.checkout_list_faults
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+    }
+
+    /// Hold the next reconcile pass at its checkout listing (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_reconcile_gate(&self, gate: ReconcileGate) {
+        *self
+            .reconcile_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(gate);
+    }
+
+    /// Take the reconcile gate a test set, if any (tests only).
+    #[cfg(test)]
+    pub(crate) fn take_reconcile_gate(&self) -> Option<ReconcileGate> {
+        self.reconcile_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
     }
 
     /// Attach the app's host directory: from here on the team may place
@@ -656,7 +851,10 @@ impl RemoteWorkers {
         let outcome = self
             .push_bundle_bytes(node, sha, &reference, &bundle, &had.tips)
             .await;
-        let _ = git_value(&self.workspace_root, &["update-ref", "-d", &reference]).await;
+        let _ = self
+            .git
+            .delete_ref(&self.workspace_root, &reference, None)
+            .await;
         let _ = std::fs::remove_file(&bundle);
         outcome
     }
@@ -670,14 +868,17 @@ impl RemoteWorkers {
         bundle: &Path,
         excludes: &[String],
     ) -> Result<(), String> {
-        git_value(&self.workspace_root, &["update-ref", reference, sha]).await?;
+        self.git
+            .update_ref(&self.workspace_root, reference, sha, None)
+            .await
+            .map_err(git_message)?;
         let path = bundle.to_string_lossy().into_owned();
         let mut args: Vec<&str> = vec!["bundle", "create", &path, reference];
         let exclusions: Vec<String> = excludes.iter().map(|tip| format!("^{tip}")).collect();
         for exclusion in &exclusions {
             args.push(exclusion.as_str());
         }
-        git_value(&self.workspace_root, &args).await?;
+        run_value(&*self.git, &self.workspace_root, &args).await?;
         let bytes = std::fs::read(bundle)
             .map_err(|error| format!("could not read {}: {error}", bundle.display()))?;
         let size = bytes.len() as u64;
@@ -900,7 +1101,7 @@ impl RemoteWorkers {
         force: bool,
     ) -> Result<ShadowSync, String> {
         let Some(remote) = record.remote.as_ref() else {
-            let tip = crate::mnemo2::phase3::tip(&record.worktree).await?;
+            let tip = crate::mnemo2::phase3::tip(&*self.git, &record.worktree).await?;
             return Ok(ShadowSync {
                 tip,
                 dirty: Vec::new(),
@@ -942,7 +1143,7 @@ impl RemoteWorkers {
             }
             Err(error) => return Err(host_error(&remote.node_name, error)),
         };
-        let shadow_tip = crate::mnemo2::phase3::tip(&record.worktree)
+        let shadow_tip = crate::mnemo2::phase3::tip(&*self.git, &record.worktree)
             .await
             .unwrap_or_default();
         if answer.tip == shadow_tip {
@@ -955,19 +1156,33 @@ impl RemoteWorkers {
             });
         }
         let start = self.fetch_into_shadow(&node, record, remote).await?;
-        let local = git_value(&record.worktree, &["status", "--porcelain"]).await?;
-        if !local.trim().is_empty() {
+        let local = self
+            .git
+            .status(&record.worktree, Untracked::Normal)
+            .await
+            .map_err(git_message)?;
+        if !local.is_empty() {
             return Err(format!(
                 "the hub copy {} of worker '{}' has local changes; Mnemo will not overwrite it",
                 record.worktree.display(),
                 record.id
             ));
         }
-        let branch = git_value(&record.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
-        if branch.trim() != record.branch {
-            git_value(&record.worktree, &["checkout", "-B", &record.branch]).await?;
+        let branch = self
+            .git
+            .current_branch(&record.worktree)
+            .await
+            .map_err(git_message)?;
+        if branch.as_deref() != Some(record.branch.as_str()) {
+            self.git
+                .checkout_reset_branch(&record.worktree, &record.branch, None)
+                .await
+                .map_err(git_message)?;
         }
-        git_value(&record.worktree, &["reset", "--hard", &start.tip]).await?;
+        self.git
+            .reset_hard(&record.worktree, Some(&start.tip))
+            .await
+            .map_err(git_message)?;
         self.remember_sync(&record.id, &start.tip);
         self.note_synced(record, &start.tip).await;
         Ok(ShadowSync {
@@ -1036,10 +1251,12 @@ impl RemoteWorkers {
         let target = format!("+refs/heads/{}:refs/mnemo/remote/{}", record.branch, record.id);
         let fetched = {
             let _fetch = self.fetch_lock.lock().await;
-            let verified = git_value(&self.workspace_root, &["bundle", "verify", &path]).await;
+            let verified =
+                run_value(&*self.git, &self.workspace_root, &["bundle", "verify", &path]).await;
             match verified {
                 Ok(_) => {
-                    git_value(
+                    run_value(
+                        &*self.git,
                         &self.workspace_root,
                         &["fetch", "--no-tags", &path, &target],
                     )
@@ -1057,12 +1274,12 @@ impl RemoteWorkers {
     /// worker's base commit, when the hub has them.
     async fn fetch_haves(&self, record: &WorkerRecord, _remote: &RemoteCheckout) -> Vec<String> {
         let mut haves = Vec::new();
-        if let Ok(tip) = crate::mnemo2::phase3::tip(&record.worktree).await {
+        if let Ok(tip) = crate::mnemo2::phase3::tip(&*self.git, &record.worktree).await {
             if !tip.is_empty() {
                 haves.push(tip);
             }
         }
-        if let Ok(head) = git_value(&self.workspace_root, &["rev-parse", "HEAD"]).await {
+        if let Ok(head) = self.git.head(&self.workspace_root).await {
             if !head.is_empty() && !haves.contains(&head) {
                 haves.push(head);
             }
@@ -1141,8 +1358,9 @@ impl RemoteWorkers {
             .map_err(|error| host_error(&remote.node_name, error))
     }
 
-    /// Hand `remote`'s checkout back to the node's pool.
-    pub async fn release(&self, remote: &RemoteCheckout) {
+    /// Hand `remote`'s checkout back to the node's pool, if it is still on
+    /// `branch`: a pool that changed hands since stays with its new worker.
+    pub async fn release(&self, remote: &RemoteCheckout, branch: &str) {
         let Some(server) = self.server() else {
             return;
         };
@@ -1152,6 +1370,7 @@ impl RemoteWorkers {
                 mnemo::remote::repo::CHECKOUT_RELEASE,
                 json!(CheckoutRelease {
                     checkout: remote.checkout.clone(),
+                    branch: Some(branch.to_string()),
                 }),
                 node_call_timeout(mnemo::remote::repo::CHECKOUT_RELEASE),
             )
@@ -1208,7 +1427,11 @@ impl RemoteWorkers {
     async fn run_qualification(&self, node_id: &str) -> Result<(), String> {
         let commands = super::spawn::load_check_commands(&self.workspace_root);
         let hash = checks_hash(&commands);
-        let base = git_value(&self.workspace_root, &["rev-parse", "HEAD"]).await?;
+        let base = self
+            .git
+            .head(&self.workspace_root)
+            .await
+            .map_err(git_message)?;
         let remote = self
             .prepare_checkout(node_id, QUALIFY_BRANCH, &base, false)
             .await?;
@@ -1217,7 +1440,7 @@ impl RemoteWorkers {
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(node_id.to_string(), remote.checkout.clone());
         let outcome = self.run_checks(&remote, &commands, &base).await;
-        self.release(&remote).await;
+        self.release(&remote, QUALIFY_BRANCH).await;
         match outcome {
             Ok(answer) => {
                 let (any_passed, environmental) = summarize_checks(&answer);
@@ -1591,6 +1814,7 @@ mod tests {
                 state.path().to_path_buf(),
                 records.clone(),
                 live,
+                mnemo::project::git_seam::cli_git(),
             ));
             workers.attach(Arc::new(TestHosts {
                 server: hub.clone(),
@@ -1611,7 +1835,7 @@ mod tests {
         }
 
         async fn base(&self) -> String {
-            git_value(self.root.path(), &["rev-parse", "HEAD"])
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, self.root.path())
                 .await
                 .expect("base commit")
         }
@@ -1626,17 +1850,33 @@ mod tests {
                 .and_then(|remote| remote.synced_tip.clone())
         }
 
-        /// A team runtime over the same project, attached to `hosts`. The
-        /// host is pre-measured so no qualification run starts in a test.
-        async fn team_with(&self, hosts: Arc<dyn HostDirectory>) -> Arc<TeamRuntime> {
+        /// A team runtime over the same project with the host pre-measured
+        /// (so no qualification run starts in a test), not yet attached to a
+        /// hub.
+        async fn measured_team(&self) -> Arc<TeamRuntime> {
             let team = Arc::new(
                 open_test_team(self.root.path(), self._state.path(), self._config.path()).await,
             );
             let commands = super::super::spawn::load_check_commands(self.root.path());
             team.remote
                 .note_check(&self.node_id, &checks_hash(&commands), true, None);
+            team
+        }
+
+        /// A team runtime over the same project, attached to `hosts`. The
+        /// host is pre-measured so no qualification run starts in a test.
+        async fn team_with(&self, hosts: Arc<dyn HostDirectory>) -> Arc<TeamRuntime> {
+            let team = self.measured_team().await;
             team.attach_hosts(hosts);
             team
+        }
+
+        /// The rig's own hub as a host directory.
+        fn own_hosts(&self) -> Arc<dyn HostDirectory> {
+            Arc::new(TestHosts {
+                server: self.hub.clone(),
+                address: self.hub.local_addr().to_string(),
+            })
         }
 
         /// A team runtime attached to the rig's own hub with the host NOT
@@ -1645,20 +1885,13 @@ mod tests {
             let team = Arc::new(
                 open_test_team(self.root.path(), self._state.path(), self._config.path()).await,
             );
-            team.attach_hosts(Arc::new(TestHosts {
-                server: self.hub.clone(),
-                address: self.hub.local_addr().to_string(),
-            }));
+            team.attach_hosts(self.own_hosts());
             team
         }
 
         /// A team runtime attached to the rig's own hub.
         async fn team(&self) -> Arc<TeamRuntime> {
-            self.team_with(Arc::new(TestHosts {
-                server: self.hub.clone(),
-                address: self.hub.local_addr().to_string(),
-            }))
-            .await
+            self.team_with(self.own_hosts()).await
         }
     }
 
@@ -1671,6 +1904,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn old_team_json_loads_without_remote() {
         let root = tempfile::tempdir().expect("root");
         let record = super::super::tests::worker(root.path(), "abcd1234");
@@ -1685,6 +1919,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn environmental_failure_classifies_not_found() {
         assert!(environmental_failure(Some(127), ""));
         assert!(environmental_failure(Some(9009), ""));
@@ -1701,6 +1936,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn requires_windows_detects_powershell() {
         assert!(requires_windows(&["powershell -NoProfile -Command x".into()]));
         assert!(requires_windows(&["pwsh -File build.ps1".into()]));
@@ -1729,6 +1965,7 @@ mod tests {
     /// repository or a busy node; the quick control calls keep the short
     /// timeout, so a dispatch does not hang on one.
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn git_node_calls_use_the_long_timeout() {
         use mnemo::remote::hub::{LONG_TIMEOUT, NODE_STATUS};
         use mnemo::remote::repo::{
@@ -1752,6 +1989,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real-git tier: the gated git check runs it"]
     fn suitability_resets_when_checks_change() {
         let root = tempfile::tempdir().expect("root");
         let state = tempfile::tempdir().expect("state");
@@ -1760,6 +1998,7 @@ mod tests {
             state.path().to_path_buf(),
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            mnemo::project::git_seam::cli_git(),
         );
         let hash = checks_hash(&["cargo test --workspace".to_string()]);
         assert_eq!(workers.qualification("n1", &hash), Qualification::Pending);
@@ -1804,6 +2043,7 @@ mod tests {
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
+            git: mnemo::project::git_seam::cli_git(),
         })
         .await
         .expect("open the test team")
@@ -1824,6 +2064,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_workers_do_not_use_local_slots() {
         let root = tempfile::tempdir().expect("root");
         init_repo(root.path());
@@ -1854,6 +2095,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn offline_past_budget_fails_resumably() {
         let root = tempfile::tempdir().expect("root");
         init_repo(root.path());
@@ -1929,6 +2171,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn remote_session_events_are_demuxed_once_per_node() {
         let rig = Rig::start().await;
         let node = rig.hub.node(&rig.node_id);
@@ -1957,6 +2200,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_moves_the_shadow_branch_to_the_node_tip() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -1973,7 +2217,7 @@ mod tests {
         run_git(&node_checkout, &["config", "user.email", "mnemo2@example.invalid"]);
         run_git(&node_checkout, &["add", "-A"]);
         run_git(&node_checkout, &["commit", "-q", "-m", "remote work"]);
-        let tip = git_value(&node_checkout, &["rev-parse", "HEAD"])
+        let tip = crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
             .await
             .expect("the node tip");
         assert_ne!(tip, base);
@@ -2008,13 +2252,14 @@ mod tests {
         assert_eq!(sync.tip, tip);
         assert!(sync.dirty.is_empty(), "the node tree is clean");
         assert_eq!(
-            crate::mnemo2::phase3::tip(&shadow).await.expect("shadow tip"),
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("shadow tip"),
             tip
         );
         assert_eq!(rig.synced_tip("abcd1234").await, Some(tip));
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_refuses_a_dirty_shadow() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2065,6 +2310,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_offline_names_the_host() {
         let mut rig = Rig::start().await;
         let base = rig.base().await;
@@ -2118,6 +2364,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn sync_shadow_handles_an_unchanged_answer() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2132,7 +2379,7 @@ mod tests {
         run_git(&node_checkout, &["config", "user.email", "mnemo2@example.invalid"]);
         run_git(&node_checkout, &["add", "-A"]);
         run_git(&node_checkout, &["commit", "-q", "-m", "remote work"]);
-        let tip = git_value(&node_checkout, &["rev-parse", "HEAD"])
+        let tip = crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &node_checkout)
             .await
             .expect("the node tip");
 
@@ -2179,7 +2426,7 @@ mod tests {
         assert!(sync.changed);
         assert_eq!(sync.tip, tip);
         assert_eq!(
-            crate::mnemo2::phase3::tip(&shadow).await.expect("shadow tip"),
+            crate::mnemo2::phase3::tip(&mnemo::project::git_seam::CliGit, &shadow).await.expect("shadow tip"),
             tip
         );
         let refetched = std::process::Command::new("git")
@@ -2195,6 +2442,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_releases_only_unreferenced_checkouts() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2209,30 +2457,48 @@ mod tests {
             .await
             .expect("the unreferenced checkout");
         assert_ne!(referenced.checkout, orphan.checkout);
-        let team = rig.team().await;
+        // The record goes in before the hub is attached: attaching starts the
+        // host monitor, whose first reconcile pass must already see the
+        // referenced checkout as referenced.
+        let team = rig.measured_team().await;
         let mut record = super::super::tests::worker(rig.root.path(), "aaaa1111");
         record.remote = Some(referenced.clone());
         team.records.lock().await.push(record);
+        team.attach_hosts(rig.own_hosts());
 
-        team.reconcile_hosts().await;
-
-        let checkouts = checkout_list(&rig).await;
+        // A reconcile pass gives the node's list and release calls the short
+        // control timeout and only logs a timeout, so under load one pass may
+        // leave the orphan for the next. Repeat passes (the monitor does the
+        // same) until the orphan is released, within the suite's long guard.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let checkouts = loop {
+            team.reconcile_hosts().await;
+            let checkouts = checkout_list(&rig).await;
+            let released = checkouts
+                .iter()
+                .find(|info| info.checkout == orphan.checkout)
+                .expect("the pool is kept, detached");
+            if released.branch.is_none() {
+                break checkouts;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the unreferenced checkout is released"
+            );
+        };
         let kept = checkouts
             .iter()
             .find(|info| info.checkout == referenced.checkout)
             .expect("the referenced checkout is kept");
-        assert_eq!(kept.branch.as_deref(), Some("wt/agent-aaaa1111"));
-        let released = checkouts
-            .iter()
-            .find(|info| info.checkout == orphan.checkout)
-            .expect("the pool is kept, detached");
-        assert!(
-            released.branch.is_none(),
-            "the unreferenced checkout is released"
+        assert_eq!(
+            kept.branch.as_deref(),
+            Some("wt/agent-aaaa1111"),
+            "every pass keeps the referenced checkout"
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_keeps_a_checkout_a_dispatch_is_preparing() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2270,6 +2536,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_keeps_a_running_qualification_checkout() {
         let rig = Rig::start().await;
         // A check that takes several seconds, so the qualification is still
@@ -2320,6 +2587,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn reconcile_closes_an_orphan_only_on_the_second_pass() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2356,6 +2624,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn monitor_starts_when_the_hub_appears_after_attach() {
         let rig = Rig::start().await;
         let base = rig.base().await;
@@ -2383,6 +2652,9 @@ mod tests {
             .server
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(rig.hub.clone());
+        // Under load the first pass's listing or release may time out; the
+        // monitor retries an incomplete pass on the next poll tick (not only
+        // after HOST_RECONCILE), so the release lands well inside the guard.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let released = checkout_list(&rig)
@@ -2401,6 +2673,104 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn an_incomplete_reconcile_is_retried_on_the_next_poll() {
+        let rig = Rig::start().await;
+        let base = rig.base().await;
+        let orphan = rig
+            .workers
+            .prepare_checkout(&rig.node_id, "wt/agent-eeee5555", &base, false)
+            .await
+            .expect("the unreferenced checkout");
+        let team = rig.measured_team().await;
+        // The monitor's first pass fails to list the node's checkouts, the way
+        // a listing that times out under load does.
+        team.remote.fail_checkout_lists(1);
+        team.attach_hosts(rig.own_hosts());
+        let guard = Duration::from_secs(120);
+        let deadline = Instant::now() + guard;
+        while team.remote.checkout_list_attempts() < 1 {
+            assert!(Instant::now() < deadline, "the monitor's first pass runs");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The failed pass is retried on a following poll tick, not only after
+        // HOST_RECONCILE. Counting the attempt, not the release, keeps this
+        // independent of how slow the node's git is.
+        let retry_by = Instant::now() + super::super::HOST_RECONCILE / 2;
+        while team.remote.checkout_list_attempts() < 2 {
+            assert!(
+                Instant::now() < retry_by,
+                "an incomplete reconcile is retried well before HOST_RECONCILE"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let deadline = Instant::now() + guard;
+        loop {
+            let released = checkout_list(&rig)
+                .await
+                .iter()
+                .any(|info| info.checkout == orphan.checkout && info.branch.is_none());
+            if released {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the retried pass releases the orphan");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_failing_node_backs_off_to_the_reconcile_interval() {
+        let rig = Rig::start().await;
+        let team = rig.measured_team().await;
+        // Short intervals so the whole backoff fits in a few seconds: the
+        // retry delay doubles from `poll` up to `cap`.
+        let poll = Duration::from_millis(100);
+        let cap = Duration::from_millis(1600);
+        team.remote.set_host_timing(poll, cap);
+        // A node whose checkout listing always fails, like an older node
+        // without `checkout.list`. Each failing pass takes 2 s, as a pass on a
+        // loaded machine does.
+        team.remote.fail_checkout_lists(usize::MAX);
+        team.remote.set_checkout_list_delay(Duration::from_secs(2));
+        team.attach_hosts(rig.own_hosts());
+        // The first pass, then retries after 0.1, 0.2, 0.4, 0.8 s and four
+        // more at the 1.6 s cap.
+        let expected = [100u64, 200, 400, 800, 1600, 1600, 1600, 1600];
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while team.remote.checkout_list_attempts() < expected.len() + 1 {
+            assert!(Instant::now() < deadline, "the monitor keeps retrying");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The delay the monitor waited: from the end of one pass to the next
+        // pass's listing. Counting from listing to listing would also count
+        // the pass, which takes seconds on a loaded machine and says nothing
+        // about the delay.
+        let gaps = team.remote.checkout_list_retry_gaps();
+        let passes = team.remote.checkout_list_pass_durations();
+        assert_eq!(
+            gaps.len(),
+            expected.len(),
+            "one delay after each pass: gaps {gaps:?} after passes {passes:?}"
+        );
+        // Each gap is at least its delay (the monitor waits the delay before
+        // its next tick), with a little slack for timer granularity.
+        for (gap, want) in gaps.iter().zip(expected) {
+            assert!(
+                *gap >= Duration::from_millis(want * 9 / 10),
+                "the retry delay doubles up to the cap: gaps {gaps:?} after passes {passes:?}"
+            );
+        }
+        // Capped, not doubling on: unbounded doubling would leave every one
+        // of the last gaps at 3.2 s or more.
+        assert!(
+            gaps[gaps.len() - 3..].iter().any(|gap| *gap < cap * 2),
+            "the retry delay stops growing at the reconcile interval: gaps {gaps:?} after passes {passes:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn restarted_host_frees_the_slot() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2449,6 +2819,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn a_finished_worker_keeps_its_outcome_when_its_host_restarts() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2509,6 +2880,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn resume_local_refuses_a_worker_still_running_on_its_host() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2541,6 +2913,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn resume_local_with_no_free_local_slot_leaves_the_worker_on_its_host() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2570,6 +2943,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn resume_names_a_host_that_is_no_longer_paired() {
         let rig = Rig::start().await;
         let team = rig.team().await;
@@ -2592,6 +2966,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
     async fn revoking_a_host_fails_only_its_running_workers() {
         let rig = Rig::start().await;
         let team = rig.team().await;

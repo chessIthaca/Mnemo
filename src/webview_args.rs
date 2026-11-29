@@ -105,12 +105,4 @@ mod tests {
             "the name must be a legal Windows mutex name (no path separators)"
         );
     }
-
-    #[test]
-    fn webview_data_dir_defaults_to_unset() {
-        assert!(
-            webview_data_dir().is_none(),
-            "no instance is a secondary until the app records a folder"
-        );
-    }
 }

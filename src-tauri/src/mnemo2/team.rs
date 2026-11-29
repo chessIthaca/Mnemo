@@ -24,6 +24,7 @@ use mnemo::headless::{
 use mnemo::EmbedderGetter;
 use mnemo::RouteKnn;
 use mnemo::memory::classifier::ClassifierSlot;
+use mnemo::project::git_seam::Git;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
@@ -38,6 +39,7 @@ use crate::mnemo2::usage::{ProjectUsage, ProjectUsageView};
 mod agent_log;
 mod agent_watch;
 mod audit;
+mod check_queue;
 mod check_run;
 pub mod claude_node;
 mod control;
@@ -45,11 +47,13 @@ mod deletion;
 mod dispatch;
 mod escalation;
 mod external_lead;
+mod fallback_worktree;
 pub(crate) mod findings_ledger;
 mod guardrails;
 mod integrate;
 mod lead_tools;
 mod merge;
+mod merge_train;
 mod nudge;
 mod persistence;
 mod placement;
@@ -78,9 +82,13 @@ use merge::{
 };
 use persistence::TeamPersistence;
 use pump::{close_worker_session, save_workers_now, save_workers_soon};
+pub(crate) use pump::{dirty_paths_text, finished_dirty_paths};
+#[cfg(test)]
+pub(crate) use pump::DIRTY_READ_DELAY_FOR_TEST;
 use remote::{RemoteWorkers, ShadowSync};
 use worker_session::SharedWorkerSession;
 
+pub use check_run::activity::CheckActivitySnapshot;
 pub use agent_watch::{AgentGateView, AgentGateWorker};
 pub use deletion::{
     CleanupReport, DeletionPhase, DeletionProgress, TeamDeleteOutcome, WorkerDeletion,
@@ -90,6 +98,7 @@ pub use deletion::{
 pub(crate) use guardrails::{audit_prompt, executor_prompt};
 #[cfg(test)]
 pub(crate) use record::{KICKOFF, READ_BACK_KICKOFF};
+pub(crate) use record::{is_audit_subagent_type, AUDIT_SUBAGENT_TYPE};
 pub(crate) use nudge::tool_errors_text;
 pub(crate) use spawn::WorkerSessionSpec;
 pub use external_lead::{
@@ -119,6 +128,68 @@ const HOST_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How often the host monitor reconciles sessions, pools and refs with a node.
 const HOST_RECONCILE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When the host monitor retries a reconcile pass that left a connected
+/// node's checkouts unreconciled.
+///
+/// The first retry comes one poll later; each further incomplete pass doubles
+/// the delay up to the reconcile interval, so a node that keeps failing (an
+/// older node without `checkout.list` fails fast every time) is neither hit
+/// nor logged every poll. A complete pass or a node that (re)connects starts
+/// from one poll again.
+struct ReconcileBackoff {
+    /// The shortest delay (one poll).
+    floor: std::time::Duration,
+    /// The longest delay (the reconcile interval).
+    cap: std::time::Duration,
+    /// The delay after the next incomplete pass.
+    delay: std::time::Duration,
+    /// When the pending retry is due; `None` while the last pass completed.
+    retry_at: Option<std::time::Instant>,
+}
+
+impl ReconcileBackoff {
+    fn new(floor: std::time::Duration, cap: std::time::Duration) -> Self {
+        Self {
+            floor,
+            cap,
+            delay: floor,
+            retry_at: None,
+        }
+    }
+
+    /// Whether a retry waits.
+    fn pending(&self) -> bool {
+        self.retry_at.is_some()
+    }
+
+    /// Whether the waiting retry is due at `now`.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    /// Whether the next pass logs its failures: only while a failure still
+    /// grows the delay, so a node stuck at the cap stays quiet.
+    fn loud(&self) -> bool {
+        self.delay < self.cap
+    }
+
+    /// Start from the shortest delay again (a node connected).
+    fn reset(&mut self) {
+        self.delay = self.floor;
+    }
+
+    /// Note a pass that ended at `ended`.
+    fn after_pass(&mut self, complete: bool, ended: std::time::Instant) {
+        if complete {
+            self.delay = self.floor;
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(ended + self.delay);
+            self.delay = (self.delay * 2).min(self.cap);
+        }
+    }
+}
 
 /// A plan-board signal for the host: the UI refreshes on `Changed`, the lead
 /// is told about a `Notice`.
@@ -225,6 +296,9 @@ pub struct TeamSnapshot {
     /// `running`, `stalled` or `finished`. Serialized onto the worker as
     /// `agent_phase`, never onto the record, so it never reaches team.json.
     pub agent_phases: HashMap<String, &'static str>,
+    /// What the machine's check runs are doing (the Checks view): memory
+    /// only, never part of the ledger.
+    pub check_activity: CheckActivitySnapshot,
 }
 
 /// One worker as the snapshot sends it: the record and its derived phase.
@@ -249,6 +323,7 @@ impl Serialize for TeamSnapshot {
             omitted_transcripts: &'a [String],
             #[serde(skip_serializing_if = "HashMap::is_empty")]
             agents: &'a HashMap<String, serde_json::Value>,
+            check_activity: &'a CheckActivitySnapshot,
         }
         Wire {
             workers: self
@@ -265,6 +340,7 @@ impl Serialize for TeamSnapshot {
             transcript_revs: &self.transcript_revs,
             omitted_transcripts: &self.omitted_transcripts,
             agents: &self.agents,
+            check_activity: &self.check_activity,
         }
         .serialize(serializer)
     }
@@ -314,6 +390,9 @@ pub struct TeamRuntimeOptions {
     pub models: Vec<LeadModel>,
     /// Configured per-model prices used to estimate real worker cost.
     pub pricing: Vec<mnemo::config::PricingEntry>,
+    /// The git every team component runs (plan 347f4f78): production passes
+    /// [`mnemo::project::git_seam::cli_git`]; logic tests pass the fake.
+    pub git: Arc<dyn Git>,
 }
 
 struct LiveWorker {
@@ -436,6 +515,11 @@ pub struct TeamRuntime {
     /// The registered Claude Code agents' transcript readings and their
     /// watcher task.
     agent_watch: agent_watch::AgentWatch,
+    /// The waiting audits whose launch the agent gate auto-approved as the
+    /// read-only audit agent, with when: the WorktreeCreate claim hands an
+    /// audit's checkout only to such a launch, within a few seconds of its
+    /// approval (plan c0387e12). In memory only.
+    audit_launches: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// The two proof commands, behind a seam a test can answer without a
     /// twenty-minute build.
     proofs: std::sync::RwLock<Arc<dyn proving::ProofRunner>>,
@@ -455,6 +539,8 @@ pub struct TeamRuntime {
     external: std::sync::Mutex<ExternalLead>,
     /// Wakes [`TeamRuntime::wait_external_notices`] on a push or a detach.
     external_wake: tokio::sync::Notify,
+    /// The git every team component runs ([`TeamRuntimeOptions::git`]).
+    git: Arc<dyn Git>,
 }
 
 /// Upper bound for concurrently live worker sessions in one project.
@@ -494,7 +580,7 @@ impl TeamRuntime {
                 .and_then(|plan| plan.steps.get(step).map(|board_step| board_step.done))
                 .unwrap_or(false)
         };
-        let candidates: Vec<(String, PathBuf, String)> = self
+        let candidates: Vec<(String, PathBuf, String, bool)> = self
             .records
             .lock()
             .await
@@ -502,23 +588,50 @@ impl TeamRuntime {
             .filter(|worker| mnemo::app::worktrees::is_pool_checkout(&worker.worktree))
             .filter(|worker| {
                 (worker.kind == "audit" && worker.report_delivered)
+                    // A Claude Code audit that failed has ended for good: its
+                    // agent cannot be continued and it never reports.
+                    || (worker.kind == "audit"
+                        && worker.claude_agent.is_some()
+                        && worker.status == WorkerStatus::Failed)
+                    || (worker.kind == "audit"
+                        && worker.audit_violation.is_some()
+                        && matches!(worker.status, WorkerStatus::Failed | WorkerStatus::Stopped))
                     || (matches!(worker.status, WorkerStatus::Stopped | WorkerStatus::Failed)
                         && step_done(worker))
             })
-            .map(|worker| (worker.id.clone(), worker.worktree.clone(), worker.branch.clone()))
+            .map(|worker| {
+                // A failed or stopped audit whose agent broke its read-only
+                // checkout holds nothing worth keeping: the reason stays on
+                // the record, and its changes are discarded with the pool.
+                let discard = worker.kind == "audit"
+                    && worker.audit_violation.is_some()
+                    && matches!(worker.status, WorkerStatus::Failed | WorkerStatus::Stopped);
+                (worker.id.clone(), worker.worktree.clone(), worker.branch.clone(), discard)
+            })
             .collect();
         let mut released = false;
-        for (worker_id, checkout, branch) in candidates {
+        for (worker_id, checkout, branch, discard) in candidates {
             if self.live.lock().await.contains_key(&worker_id) {
                 continue;
             }
-            match mnemo::app::worktrees::release_pool_checkout(
-                self.workspace_root.clone(),
-                checkout.clone(),
-                branch,
-            )
-            .await
-            {
+            let outcome = if discard {
+                mnemo::app::worktrees::discard_and_release_pool_checkout(
+                    &*self.git,
+                    self.workspace_root.clone(),
+                    checkout.clone(),
+                    branch,
+                )
+                .await
+            } else {
+                mnemo::app::worktrees::release_pool_checkout(
+                    &*self.git,
+                    self.workspace_root.clone(),
+                    checkout.clone(),
+                    branch,
+                )
+                .await
+            };
+            match outcome {
                 Ok(()) => {
                     self.update_worker(&worker_id, |worker| worker.worktree = PathBuf::new())
                         .await;
@@ -550,32 +663,47 @@ impl TeamRuntime {
     /// (see `trim_pool_checkouts`), so a trim never deletes them while the
     /// caller holds the merge lock.
     ///
+    /// A free pool that STAYS keeps its warm caches, but its 15-45 GB `target/`
+    /// is size-scanned and trimmed above 20 GiB (plan f8088ffd step 19) on a
+    /// DETACHED blocking task started AFTER the checkout pool lock is released
+    /// — a dispatch or merge must never wait for that scan. The task runs no
+    /// git, and a pool a dispatch grabs first is skipped by its per-pool claim.
+    ///
     /// Takes the checkout pool lock itself, so a caller that holds the merge
     /// lock may call it (merge and trim both lock `merge_lock ->
     /// checkout_pool_lock`); NEVER call it while the checkout pool lock is
     /// already held. Reads the held checkouts after taking the lock and never
     /// fails its caller: a listing or removal problem goes to stderr.
     pub(super) async fn trim_idle_pools(&self) {
-        let _pools = self.checkout_pool_lock.lock().await;
-        let keep = self.persistence.slots.load(Ordering::SeqCst);
-        let held = self.held_checkouts().await;
-        match mnemo::app::worktrees::trim_pool_checkouts(
-            self.workspace_root.clone(),
-            keep as u32,
-            held,
-        )
-        .await
-        {
-            Ok(removed) => {
-                for pool in removed {
-                    eprintln!(
-                        "team: removed idle pool checkout {} above the {keep} slots",
-                        pool.display()
-                    );
+        let held = {
+            let _pools = self.checkout_pool_lock.lock().await;
+            let keep = self.persistence.slots.load(Ordering::SeqCst);
+            let held = self.held_checkouts().await;
+            match mnemo::app::worktrees::trim_pool_checkouts(
+                &*self.git,
+                self.workspace_root.clone(),
+                keep as u32,
+                held.clone(),
+            )
+            .await
+            {
+                Ok(removed) => {
+                    for pool in removed {
+                        eprintln!(
+                            "team: removed idle pool checkout {} above the {keep} slots",
+                            pool.display()
+                        );
+                    }
                 }
+                Err(error) => eprintln!("team: could not trim the idle pool checkouts: {error}"),
             }
-            Err(error) => eprintln!("team: could not trim the idle pool checkouts: {error}"),
-        }
+            held
+        };
+        // The pool lock guard is dropped: the target-cache scan of every free
+        // pool must never run while it (or the merge lock a merge holds while
+        // it calls this) waits on the scan. The task claims each pool and
+        // re-checks it free right before trimming.
+        mnemo::app::worktrees::spawn_pool_target_cache_trim(self.workspace_root.clone(), held);
     }
 
     /// Every checkout held by a record other than `worker_id`.
@@ -620,7 +748,8 @@ impl TeamRuntime {
         // never launched, or has stalled, goes back to Mnemo only once the
         // grace period has passed with no lead attached. Recovery keeps
         // agent workers at work, and the agent watch follows them.
-        let agent_watch = agent_watch::AgentWatch::default();
+        let pricing = Arc::new(std::sync::RwLock::new(options.pricing));
+        let agent_watch = agent_watch::AgentWatch::with_pricing(pricing.clone());
         let held: Vec<(String, PathBuf)> = workers
             .iter()
             .filter(|worker| !worker.worktree.as_os_str().is_empty())
@@ -633,6 +762,7 @@ impl TeamRuntime {
                 .map(|(_, checkout)| checkout.clone())
                 .collect();
             recover_worker(
+                &*options.git,
                 &options.workspace_root,
                 worker,
                 &other_worktrees,
@@ -644,7 +774,7 @@ impl TeamRuntime {
         // the claim marker names the tip to repair it back to (finding
         // restartWhileProving). Safe before anything else runs: no proof is
         // live at open.
-        proving::repair_interrupted_proofs(&options.workspace_root, &workers).await;
+        proving::repair_interrupted_proofs(&*options.git, &options.workspace_root, &workers).await;
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (signals, _) = broadcast::channel(EVENT_BUFFER);
         let routing_log_path = options.routing_log_path.clone().unwrap_or_else(
@@ -674,7 +804,12 @@ impl TeamRuntime {
             options.state_dir.clone(),
             records.clone(),
             live.clone(),
+            options.git.clone(),
         ));
+        // The line of check runs is saved beside the ledger and frozen with it
+        // at shutdown (plan f8088ffd step 22).
+        let check_runs =
+            check_run::CheckRuns::saved_under(&options.state_dir, persistence.closed.clone());
         let runtime = Self {
             engine: std::sync::RwLock::new(Some(options.engine)),
             workspace_root,
@@ -689,7 +824,7 @@ impl TeamRuntime {
             lead_session: Mutex::new(None),
             merge_lock: Arc::new(Mutex::new(())),
             checkout_pool_lock: Mutex::new(()),
-            pricing: Arc::new(std::sync::RwLock::new(options.pricing)),
+            pricing,
             config_dir: config_dir.clone(),
             routing: Arc::new(std::sync::RwLock::new(load_routing_settings(&config_dir))),
             usage_limits: routing::UsageLimits::default(),
@@ -705,8 +840,9 @@ impl TeamRuntime {
             transcript_revs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             board: std::sync::Mutex::new(None),
             proving: proving::Proving::default(),
-            check_runs: check_run::CheckRuns::default(),
+            check_runs,
             agent_watch,
+            audit_launches: std::sync::Mutex::default(),
             proofs: std::sync::RwLock::new(Arc::new(proving::RealProofs::new(config_dir.clone()))),
             mutation_memory: Arc::new(std::sync::Mutex::new(proving::MutationMemory::default())),
             signals,
@@ -714,6 +850,7 @@ impl TeamRuntime {
             hosts: std::sync::RwLock::new(None),
             external: std::sync::Mutex::new(ExternalLead::away_since(unix_ms())),
             external_wake: tokio::sync::Notify::new(),
+            git: options.git,
         };
         runtime.persist().await?;
         // A grace of 0 hands back at once, as before the grace existed; the
@@ -735,7 +872,14 @@ impl TeamRuntime {
         // finish is processed, and once no lead has been attached for the
         // grace period an unlaunched or stalled one is handed back.
         runtime.ensure_agent_watch().await;
+        // The check runs a restart cut off are queued again, in their order.
+        runtime.restore_check_queue().await;
         Ok(runtime)
+    }
+
+    /// The git every team component runs.
+    pub(crate) fn git(&self) -> &Arc<dyn Git> {
+        &self.git
     }
 
     /// Subscribe to every worker event.
@@ -766,6 +910,21 @@ impl TeamRuntime {
         let _ = self.signals.send(BoardSignal::Notice { key, text });
     }
 
+    /// Send a lead notice the way the team's own producers do (checks,
+    /// nudges, plan steps). Tests only.
+    /// Put a launch token back on a worker record, as a gate call that read
+    /// it before the claim spent it still holds it.
+    #[cfg(test)]
+    pub(crate) async fn set_launch_token_for_test(&self, worker_id: &str, token: &str) {
+        self.update_worker(worker_id, |worker| worker.launch_token = Some(token.to_string()))
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_lead_for_test(&self, key: &str, text: &str) {
+        self.notify_lead(key.to_string(), text.to_string());
+    }
+
     /// Attach the app's host directory: from here on a dispatch may place a
     /// Mnemo-model worker on a paired node, and the host monitor runs.
     ///
@@ -779,12 +938,27 @@ impl TeamRuntime {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(hosts.clone());
         self.remote.attach(hosts.clone());
         let team = Arc::downgrade(self);
+        // A test shortens both intervals to watch the retry backoff.
+        #[cfg(test)]
+        let (host_poll, host_reconcile) = self
+            .remote
+            .host_timing()
+            .unwrap_or((HOST_POLL, HOST_RECONCILE));
+        #[cfg(not(test))]
+        let (host_poll, host_reconcile) = (HOST_POLL, HOST_RECONCILE);
         tokio::spawn(async move {
             // The app attaches its directory before the hub's listener exists
             // (the first pairing starts it), so wait for a server rather than
             // giving up.
             let mut links: Option<tokio::sync::watch::Receiver<u64>> = None;
             let mut last_reconcile = std::time::Instant::now();
+            // When a pass that left a connected node's checkouts unreconciled
+            // (a listing or a release failed or timed out) is retried: soon,
+            // not only after HOST_RECONCILE, but backing off while it fails.
+            let mut backoff = ReconcileBackoff::new(host_poll, host_reconcile);
+            // The nodes connected at the previous tick, so a node that
+            // (re)connects has its checkouts reconciled at once.
+            let mut connected: HashSet<String> = HashSet::new();
             loop {
                 // A dropped team ends the monitor, also while it is still
                 // waiting for the hub to appear.
@@ -793,15 +967,18 @@ impl TeamRuntime {
                 }
                 if links.is_none() {
                     let Some(server) = hosts.server() else {
-                        tokio::time::sleep(HOST_POLL).await;
+                        tokio::time::sleep(host_poll).await;
                         continue;
                     };
                     links = Some(server.link_changes());
+                    connected = server.connected().into_iter().collect();
                     let Some(runtime) = team.upgrade() else {
                         return;
                     };
-                    runtime.reconcile_hosts().await;
+                    let loud = backoff.loud();
+                    let complete = runtime.reconcile_pass(true, loud).await;
                     last_reconcile = std::time::Instant::now();
+                    backoff.after_pass(complete, last_reconcile);
                     continue;
                 }
                 let Some(link) = links.as_mut() else {
@@ -813,15 +990,41 @@ impl TeamRuntime {
                             return;
                         }
                     }
-                    _ = tokio::time::sleep(HOST_POLL) => {}
+                    _ = tokio::time::sleep(host_poll) => {}
                 }
                 let Some(runtime) = team.upgrade() else {
                     return;
                 };
                 runtime.poll_hosts().await;
-                if last_reconcile.elapsed() >= HOST_RECONCILE {
-                    runtime.reconcile_hosts().await;
-                    last_reconcile = std::time::Instant::now();
+                // The monitor holds no hub of its own (a replaced hub must be
+                // free to go), so it asks for the current one each tick.
+                let now_connected: HashSet<String> = runtime
+                    .remote
+                    .server()
+                    .map(|server| server.connected().into_iter().collect())
+                    .unwrap_or_default();
+                let newcomer = now_connected.iter().any(|node| !connected.contains(node));
+                connected = now_connected;
+                // A node that (re)connects is reconciled at once, from the
+                // shortest delay again.
+                if newcomer {
+                    backoff.reset();
+                }
+                let now = std::time::Instant::now();
+                let retry_due = backoff.due(now);
+                // While a retry waits, the full pass waits with it, so a
+                // failing node is not hit in between; the full pass then
+                // counts as that retry.
+                let full_due = now.duration_since(last_reconcile) >= host_reconcile
+                    && (!backoff.pending() || retry_due);
+                if full_due || retry_due || newcomer {
+                    let loud = backoff.loud();
+                    let complete = runtime.reconcile_pass(full_due, loud).await;
+                    let ended = std::time::Instant::now();
+                    if full_due {
+                        last_reconcile = ended;
+                    }
+                    backoff.after_pass(complete, ended);
                 }
             }
         });
@@ -1193,12 +1396,43 @@ impl TeamRuntime {
     /// that still works (a non-empty `worktree`) names its checkout, so that
     /// checkout counts as referenced and is kept. A merged or deleted worker
     /// keeps `remote` for history and display but lets its checkout go.
-    async fn reconcile_hosts(&self) {
+    ///
+    /// Answers whether every connected node's checkouts were reconciled: false
+    /// when the node list could not be read or a checkout listing or release
+    /// failed (a timeout under load included), so the monitor retries soon.
+    ///
+    /// The monitor runs [`Self::reconcile_pass`] itself (it chooses the scope
+    /// and the logging); tests run a full, logged pass through this.
+    #[cfg(test)]
+    async fn reconcile_hosts(&self) -> bool {
+        self.reconcile_pass(true, true).await
+    }
+
+    /// One reconcile pass. Answers as [`Self::reconcile_hosts`] does.
+    ///
+    /// Without `sessions` it is the checkout half alone (plus starting due
+    /// qualifications): the monitor's retry of an incomplete pass and its
+    /// pass for a node that just connected. It leaves sessions and refs
+    /// alone: an untracked session is closed only when two full passes,
+    /// HOST_RECONCILE apart, saw it, so a dispatch still spawning one is never
+    /// cut off by a retry a few seconds later.
+    ///
+    /// `loud` logs the checkout failures; the monitor keeps a node that keeps
+    /// failing quiet once its retry delay stops growing.
+    async fn reconcile_pass(&self, sessions: bool, loud: bool) -> bool {
         let Some(server) = self.remote.server() else {
-            return;
+            return false;
         };
         let project = self.remote.project().to_string();
-        let nodes = server.nodes().list().unwrap_or_default();
+        let (nodes, mut complete) = match server.nodes().list() {
+            Ok(nodes) => (nodes, true),
+            Err(error) => {
+                if loud {
+                    eprintln!("team: could not read the paired hosts: {error}");
+                }
+                (Vec::new(), false)
+            }
+        };
         // One lock at a time (see `poll_hosts`): copy the live sessions, drop
         // `live`, then read the records.
         let live_ids: Vec<(String, mnemo::headless::SessionId)> = {
@@ -1218,6 +1452,10 @@ impl TeamRuntime {
                 })
                 .collect()
         };
+        // A test's gate signals through this sender, dropped when the pass
+        // ends, that the held pass is over.
+        #[cfg(test)]
+        let mut finished: Option<tokio::sync::oneshot::Sender<()>> = None;
         let previously_orphaned = self.remote.orphans();
         let mut orphans_now: HashSet<(String, mnemo::headless::SessionId)> = HashSet::new();
         for node_record in nodes
@@ -1225,8 +1463,13 @@ impl TeamRuntime {
             .filter(|node| server.is_connected(&node.node_id))
         {
             let node = server.node(&node_record.node_id);
-            if let Ok(sessions) = node.list_sessions().await {
-                for info in sessions {
+            let listed_sessions = if sessions {
+                node.list_sessions().await.ok()
+            } else {
+                None
+            };
+            if let Some(listed_sessions) = listed_sessions {
+                for info in listed_sessions {
                     let known = live_sessions
                         .iter()
                         .any(|(node_id, session)| node_id == &node_record.node_id && *session == info.session);
@@ -1244,31 +1487,37 @@ impl TeamRuntime {
                     }
                 }
             }
-            // A record that no longer works keeps its `remote` for history and
-            // display but has an empty `worktree` (a merge or a deletion clears
-            // it): only a live record references its checkout, so a finished
-            // remote worker's checkout is released for the next dispatch.
-            let referenced: HashSet<String> = {
-                let records = self.records.lock().await;
-                records
-                    .iter()
-                    .filter(|record| !record.worktree.as_os_str().is_empty())
-                    .filter_map(|record| {
-                        let remote = record.remote.as_ref()?;
-                        (remote.node_id == node_record.node_id).then(|| remote.checkout.clone())
-                    })
-                    .collect()
-            };
             let qualifying = self.remote.qualifying_checkout(&node_record.node_id);
-            let listed = node
-                .call(
+            #[cfg(test)]
+            if let Some(held) = self.remote.take_reconcile_gate() {
+                let _ = held.reached.send(());
+                let _ = held.proceed.await;
+                finished = Some(held.finished);
+            }
+            // A test fails this listing as if the node timed out.
+            #[cfg(test)]
+            let faulted = self.remote.checkout_list_fault();
+            #[cfg(not(test))]
+            let faulted = false;
+            let listed = if faulted {
+                // A test can make the failing answer take real time, as a pass
+                // on a loaded machine does. The delay belongs to the pass, not
+                // to the retry that follows it.
+                #[cfg(test)]
+                tokio::time::sleep(self.remote.checkout_list_delay()).await;
+                Err(mnemo::remote::RemoteError::timeout(
+                    "injected checkout list fault",
+                ))
+            } else {
+                node.call(
                     mnemo::remote::repo::CHECKOUT_LIST,
                     serde_json::json!(mnemo::remote::repo::CheckoutList {
                         project: project.clone(),
                     }),
                     mnemo::remote::hub::CALL_TIMEOUT,
                 )
-                .await;
+                .await
+            };
             match listed {
                 Ok(value) => match serde_json::from_value::<
                     mnemo::remote::repo::CheckoutListAnswer,
@@ -1276,9 +1525,6 @@ impl TeamRuntime {
                 {
                     Ok(answer) => {
                         for info in answer.checkouts {
-                            if referenced.contains(&info.checkout) {
-                                continue;
-                            }
                             if qualifying.as_deref() == Some(info.checkout.as_str()) {
                                 continue;
                             }
@@ -1300,39 +1546,78 @@ impl TeamRuntime {
                             // A dispatch is still preparing this checkout; its
                             // record only names it once `prepare_checkout`
                             // returned.
+                            //
+                            // The reservation is checked first and the records
+                            // are read after it, both after the listing: a
+                            // dispatch reserves its branch before it prepares
+                            // the checkout and drops the reservation only once
+                            // the record names it, so a checkout listed on a
+                            // dispatch's branch is either still reserved here
+                            // or named by a record read below. Records read
+                            // before the listing could predate the dispatch.
                             if self.remote.is_reserved(&node_record.node_id, branch) {
                                 continue;
                             }
+                            if self
+                                .node_checkout_referenced(
+                                    &node_record.node_id,
+                                    &info.checkout,
+                                    branch,
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            // The release names the branch it was listed on, so
+                            // a pool that changed hands since (released by
+                            // someone else and prepared for another worker)
+                            // stays with its new worker.
                             let released = node
                                 .call(
                                     mnemo::remote::repo::CHECKOUT_RELEASE,
                                     serde_json::json!(mnemo::remote::repo::CheckoutRelease {
                                         checkout: info.checkout.clone(),
+                                        branch: Some(branch.to_string()),
                                     }),
                                     mnemo::remote::hub::CALL_TIMEOUT,
                                 )
                                 .await;
                             if let Err(error) = released {
-                                eprintln!(
-                                    "team: could not release checkout {} on host '{}': {error}",
-                                    info.checkout, node_record.name
-                                );
+                                complete = false;
+                                if loud {
+                                    eprintln!(
+                                        "team: could not release checkout {} on host '{}': {error}",
+                                        info.checkout, node_record.name
+                                    );
+                                }
                             }
                         }
                     }
-                    Err(error) => eprintln!(
-                        "team: bad checkout list from host '{}': {error}",
-                        node_record.name
-                    ),
+                    Err(error) => {
+                        complete = false;
+                        if loud {
+                            eprintln!(
+                                "team: bad checkout list from host '{}': {error}",
+                                node_record.name
+                            );
+                        }
+                    }
                 },
-                Err(error) => eprintln!(
-                    "team: could not list checkouts on host '{}': {error}",
-                    node_record.name
-                ),
+                Err(error) => {
+                    complete = false;
+                    if loud {
+                        eprintln!(
+                            "team: could not list checkouts on host '{}': {error}",
+                            node_record.name
+                        );
+                    }
+                }
             }
         }
-        self.remote.replace_orphans(orphans_now);
-        self.drop_stale_remote_refs().await;
+        if sessions {
+            self.remote.replace_orphans(orphans_now);
+            self.drop_stale_remote_refs().await;
+        }
         let commands = spawn::load_check_commands(&self.workspace_root);
         let hash = remote::checks_hash(&commands);
         for node_record in nodes
@@ -1345,18 +1630,42 @@ impl TeamRuntime {
                 self.remote.qualify(&node_record.node_id);
             }
         }
+        #[cfg(test)]
+        drop(finished);
+        // The retry delay runs from here, not from the listing above: a pass
+        // on a loaded machine takes seconds of its own.
+        #[cfg(test)]
+        self.remote.checkout_list_pass_ended();
+        complete
+    }
+
+    /// Whether a live record holds `checkout` (or `branch`) on `node_id`.
+    ///
+    /// A record that no longer works keeps its `remote` for history and
+    /// display but has an empty `worktree` (a merge or a deletion clears it):
+    /// only a live record references its checkout, so a finished remote
+    /// worker's checkout is released for the next dispatch. A live record's
+    /// own branch counts too, so a checkout re-prepared under a new name (a
+    /// resume on the node) is never taken for an orphan before the record
+    /// names it.
+    async fn node_checkout_referenced(&self, node_id: &str, checkout: &str, branch: &str) -> bool {
+        let records = self.records.lock().await;
+        records
+            .iter()
+            .filter(|record| !record.worktree.as_os_str().is_empty())
+            .any(|record| {
+                record.remote.as_ref().is_some_and(|remote| {
+                    remote.node_id == node_id
+                        && (remote.checkout == checkout || record.branch == branch)
+                })
+            })
     }
 
     /// Delete the `refs/mnemo/remote/<id>` refs of workers that no longer
     /// exist.
     async fn drop_stale_remote_refs(&self) {
-        let listing = match remote::git_value(
-            &self.workspace_root,
-            &["for-each-ref", "--format=%(refname)", "refs/mnemo/remote/"],
-        )
-        .await
-        {
-            Ok(text) => text,
+        let listing = match self.git.refs(&self.workspace_root, "refs/mnemo/remote/").await {
+            Ok(refs) => refs,
             Err(_) => return,
         };
         if listing.is_empty() {
@@ -1369,19 +1678,14 @@ impl TeamRuntime {
             .iter()
             .map(|record| record.id.clone())
             .collect();
-        for reference in listing.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        for (reference, _) in &listing {
             let Some(id) = reference.strip_prefix("refs/mnemo/remote/") else {
                 continue;
             };
             if known.contains(id) {
                 continue;
             }
-            if let Err(error) = remote::git_value(
-                &self.workspace_root,
-                &["update-ref", "-d", reference],
-            )
-            .await
-            {
+            if let Err(error) = self.git.delete_ref(&self.workspace_root, reference, None).await {
                 eprintln!("team: could not drop {reference}: {error}");
             }
         }
@@ -1486,6 +1790,7 @@ impl TeamRuntime {
             merge_lock: self.merge_lock.clone(),
             live: self.live.clone(),
             remote: self.remote.clone(),
+            git: self.git.clone(),
         }
     }
 
@@ -1499,7 +1804,7 @@ impl TeamRuntime {
             return Err(proving::proving_error(worker_id));
         }
         if self.check_runs.is_active(worker_id) {
-            return Err(check_run::check_run_error(worker_id));
+            return Err(self.check_runs.busy_error(worker_id));
         }
         Ok(())
     }
@@ -1700,6 +2005,7 @@ impl TeamRuntime {
                 .collect()
         };
         let report = cleanup_workspace(
+            &*self.git,
             &self.workspace_root,
             &state_dir,
             &self.routing_log_path,
@@ -1801,9 +2107,10 @@ impl TeamRuntime {
             revisions.retain(|id, _| transcript_revs.contains_key(id));
             workers
         };
+        let mut workers = workers;
         let mut agents = HashMap::new();
         let mut agent_phases = HashMap::new();
-        for worker in workers.iter().filter(|worker| worker.claude_agent.is_some()) {
+        for worker in workers.iter_mut().filter(|worker| worker.claude_agent.is_some()) {
             let view = if worker.claude_agent_id.is_some() {
                 self.agent_view(worker).await
             } else {
@@ -1811,6 +2118,8 @@ impl TeamRuntime {
             };
             if let Some(view) = &view {
                 agents.insert(worker.id.clone(), view.to_json());
+                // The record was copied before this look priced it.
+                worker.agent_cost_micros = view.cost.micros;
             }
             if let Some(phase) = agent_watch::agent_phase(worker, view.as_ref()) {
                 agent_phases.insert(worker.id.clone(), phase);
@@ -1832,7 +2141,19 @@ impl TeamRuntime {
             omitted_transcripts,
             agents,
             agent_phases,
+            check_activity: self.check_runs.activity.snapshot(),
         }
+    }
+
+    /// What the machine's check runs are doing now (the Checks view).
+    pub fn check_activity(&self) -> CheckActivitySnapshot {
+        self.check_runs.activity.snapshot()
+    }
+
+    /// A signal each time [`TeamRuntime::check_activity`] changes; bursts (a
+    /// command's output) are the receiver's to coalesce.
+    pub fn subscribe_check_activity(&self) -> broadcast::Receiver<()> {
+        self.check_runs.activity.subscribe()
     }
 
     /// Fold one live usage report (lead or worker session) into the durable
@@ -1938,6 +2259,9 @@ impl TeamRuntime {
     pub async fn shutdown(&self) {
         // Void a pending telemetry flush: the final persist is the last write.
         self.persistence.closed.store(true, Ordering::SeqCst);
+        // The saved line of check runs is frozen with the ledger, so the next
+        // start queues these runs again; here they stop.
+        self.check_runs.cancel_all();
         self.agent_watch.stop().await;
         *self.lead_session.lock().await = None;
         let live = {

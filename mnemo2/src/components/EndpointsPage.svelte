@@ -374,7 +374,7 @@
               <div class="models" role="table" aria-label="Models">
                 <div class="m-row m-head" role="row">
                   <span role="columnheader"></span><span role="columnheader">Model id</span><span role="columnheader">Tier</span>
-                  <span role="columnheader" class="num">$ in</span><span role="columnheader" class="num">$ out</span><span role="columnheader" class="num">Context</span>
+                  <span role="columnheader" class="num">$ in</span><span role="columnheader" class="num">$ out</span><span role="columnheader" class="num">Context</span><span role="columnheader" class="num">Output</span>
                 </div>
                 {#each draft.models as model, index (index)}
                   <div class="m-row" role="row">
@@ -386,12 +386,12 @@
                     <input class="num" type="number" min="0" step="any" aria-label={`Input price for ${model.id}`} value={model.price?.input_per_1m ?? ""} onchange={(event) => price(model, "input_per_1m", event)} />
                     <input class="num" type="number" min="0" step="any" aria-label={`Output price for ${model.id}`} value={model.price?.output_per_1m ?? ""} onchange={(event) => price(model, "output_per_1m", event)} />
                     <input class="num" type="number" min="0" step="1" aria-label={`Context for ${model.id}`} bind:value={model.max_context} />
+                    <input class="num" type="number" min="0" step="1" aria-label={`Max output tokens for ${model.id}`} title="Most tokens one reply may use, reasoning included; empty uses the endpoint's value" bind:value={model.max_output_tokens} />
                   </div>
                   {#if expanded === index}
                     <div class="m-advanced">
                       <p class="micro">ADVANCED · {model.id}</p>
                       <div class="grid-adv">
-                        <label class="field"><span>Max output tokens</span><input type="number" min="0" step="1" aria-label={`Max output tokens for ${model.id}`} bind:value={model.max_output_tokens} /></label>
                         <label class="field"><span>Temperature</span><input type="number" min="0" step="any" aria-label={`Temperature for ${model.id}`} bind:value={model.temperature} /></label>
                         <label class="field"><span>Cached price / 1M</span><input type="number" min="0" step="any" aria-label={`Cached price for ${model.id}`} value={model.price?.cached_per_1m ?? ""} onchange={(event) => price(model, "cached_per_1m", event)} /></label>
                         <label class="field"><span>Vision</span>
@@ -561,7 +561,7 @@
   .result.bad { margin: 6px 0 0; color: var(--danger); }
   .empty-note { margin: 0 0 8px; color: var(--muted); font-size: var(--text-body); }
   .models { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-  .m-row { display: grid; align-items: center; grid-template-columns: 26px minmax(0, 1.6fr) minmax(0, 0.8fr) 66px 66px 84px; gap: 6px; padding: 5px 8px; }
+  .m-row { display: grid; align-items: center; grid-template-columns: 26px minmax(0, 1.6fr) minmax(0, 0.8fr) 66px 66px 84px 84px; gap: 6px; padding: 5px 8px; }
   .m-row + .m-row, .m-row + .m-advanced { border-top: 1px solid var(--line); }
   .m-head { background: var(--surface-soft); color: var(--muted); font-size: var(--text-meta); }
   .m-head .num { text-align: right; }

@@ -916,11 +916,11 @@ fn max_completion_tokens_uncapped_when_prompt_small() {
 }
 
 #[test]
-fn max_completion_tokens_capped_at_sane_ceiling() {
-    // A large-context endpoint (1M context) with a huge output budget
-    // (131_072) would send 128K output tokens — wasteful for coding
-    // tasks. The sane ceiling (32K) kicks in even though the R9
-    // context-window cap never triggers (1M − tiny prompt − 1024 ≫ 131_072).
+fn max_completion_tokens_honors_a_configured_cap_above_32k() {
+    // A 1M-context model configured with its vendor output cap (131_072):
+    // the request asks for exactly that. There is no hidden ceiling — the
+    // configured value is the model's limit, and only the remaining context
+    // window may lower it (max_completion_tokens_capped_when_prompt_large).
     let client = OpenAiClient::new(OpenAiClientConfig {
         max_context: Some(1_000_000),
         max_output_tokens: Some(131_072),
@@ -935,8 +935,8 @@ fn max_completion_tokens_capped_at_sane_ceiling() {
         .unwrap();
     assert_eq!(
         body["max_completion_tokens"],
-        serde_json::json!(32_000),
-        "sane ceiling should cap 131_072 → 32_000"
+        serde_json::json!(131_072),
+        "the configured output cap is sent as is"
     );
 }
 

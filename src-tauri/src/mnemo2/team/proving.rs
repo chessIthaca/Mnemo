@@ -1958,9 +1958,7 @@ mod tests {
     /// the findings ledger counts it as the mistake the mutation check guards.
     #[test]
     fn mutant_findings_carry_the_missing_test_category() {
-        crate::mnemo2::test_budget::within_budget_sync(
-            "mutant_findings_carry_the_missing_test_category",
-            move || {
+        crate::mnemo2::test_budget::within_budget_sync("mutant_findings_carry_the_missing_test_category", move || {
                 let mutants: Vec<Mutant> = (0..=MUTANT_CAP)
                     .map(|index| Mutant {
                         file: format!("src/mod{index}.rs"),

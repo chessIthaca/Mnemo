@@ -611,15 +611,17 @@ pub async fn require_clean(git: &dyn Git, root: &Path, label: &str) -> Result<()
 /// OpenSpec current-state specs and archives (`.coding/openspec/`), Laya's
 /// dispatch routing learnings bundle (`.coding/laya/`), and the backlog
 /// (`.coding/backlog.jsonl`, which the Plans tab, the recurring-finding
-/// proposals and the background mutation sweep append to at any time), all
+/// proposals and the background mutation sweep append to at any time, with
+/// the `.coding/backlog.tmp` its store writes before the rename), all
 /// committed with the lead's own work.
-const LEAD_BOOKKEEPING_PREFIXES: [&str; 6] = [
+const LEAD_BOOKKEEPING_PREFIXES: [&str; 7] = [
     ".coding/plans/",
     ".coding/reviews/",
     ".coding/knowledge/",
     ".coding/openspec/",
     ".coding/laya/",
     ".coding/backlog.jsonl",
+    ".coding/backlog.tmp",
 ];
 
 /// Whether `path`, relative to the project root, is one of the lead's own
@@ -1466,6 +1468,13 @@ mod tests {
             require_clean_lead(git.as_git(), root.path(), "lead")
                 .await
                 .expect("a dirty backlog alone is allowed");
+            // A stray temp file of an interrupted backlog write too.
+            assert!(is_lead_bookkeeping(".coding/backlog.tmp"));
+            std::fs::write(root.path().join(".coding").join("backlog.tmp"), "{}\n")
+                .expect("a stray backlog temp file");
+            require_clean_lead(git.as_git(), root.path(), "lead")
+                .await
+                .expect("a stray backlog.tmp is allowed");
             std::fs::write(root.path().join("README.md"), "changed\n").expect("dirty a source file");
             require_clean_lead(git.as_git(), root.path(), "lead")
                 .await

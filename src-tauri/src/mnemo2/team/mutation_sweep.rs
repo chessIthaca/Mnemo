@@ -25,7 +25,7 @@
 //! A sweep with surviving mutants adds ONE backlog item per merged worker,
 //! ending with the marker line `[mutation-sweep:<worker_id>]`; a clean sweep
 //! adds nothing. Either way the lead gets one notice keyed
-//! `mutation-sweep:<worker_id>`. Nothing here ever blocks a merge or records a
+//! `mutation-sweep:<worker_id>:<short merge sha>`. Nothing here ever blocks a merge or records a
 //! finding on a worker: nearby tests can miss a catch a distant test makes, so
 //! the results are only "likely untested".
 
@@ -350,11 +350,51 @@ impl Drop for MutationSweeps {
     }
 }
 
+/// The `[mutation]` table of `.coding/checks.toml`, read the way
+/// [`proof::load_proof_config`] reads it, but keeping the read or parse error
+/// that one hides: a broken file must not look like a switched-off sweep.
+#[derive(Debug, Default, Deserialize)]
+struct SweepTables {
+    #[serde(default)]
+    mutation: Option<MutationCfg>,
+}
+
+/// Whether the project sweeps.
+enum SweepSetting {
+    /// `[mutation]` has a non-empty `sweep` command.
+    On(MutationCfg),
+    /// The file is missing, or it parses with no `sweep` command.
+    Off,
+    /// The file cannot be read or parsed: nothing is decided until it can.
+    Unreadable(String),
+}
+
+/// Read the sweep setting from `<workspace_root>/.coding/checks.toml`.
+fn sweep_setting(workspace_root: &Path) -> SweepSetting {
+    let path = workspace_root.join(".coding").join("checks.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SweepSetting::Off,
+        Err(error) => return SweepSetting::Unreadable(format!("{}: {error}", path.display())),
+    };
+    match toml::from_str::<SweepTables>(&text) {
+        Ok(tables) => match tables
+            .mutation
+            .filter(|cfg| cfg.sweep.as_deref().is_some_and(|sweep| !sweep.trim().is_empty()))
+        {
+            Some(cfg) => SweepSetting::On(cfg),
+            None => SweepSetting::Off,
+        },
+        Err(error) => SweepSetting::Unreadable(format!("{} is not valid TOML: {error}", path.display())),
+    }
+}
+
 /// The `[mutation]` table when it has a non-empty `sweep` command.
 fn sweep_config(workspace_root: &Path) -> Option<MutationCfg> {
-    proof::load_proof_config(workspace_root)
-        .mutation
-        .filter(|cfg| cfg.sweep.as_deref().is_some_and(|sweep| !sweep.trim().is_empty()))
+    match sweep_setting(workspace_root) {
+        SweepSetting::On(cfg) => Some(cfg),
+        SweepSetting::Off | SweepSetting::Unreadable(_) => None,
+    }
 }
 
 /// No check run is running and none waits.
@@ -425,6 +465,9 @@ async fn wait_for_turn(
 /// The one sweep loop: the head entry runs when its turn comes, yields to
 /// every check run, and is reported once it ends.
 async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
+    // The last unreadable-config error logged, so a broken file is logged
+    // once, not at every poll.
+    let mut reported: Option<String> = None;
     loop {
         if shared.is_stopped() {
             return;
@@ -433,20 +476,31 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
             shared.wake.notified().await;
             continue;
         }
-        let Some(cfg) = sweep_config(&env.workspace_root) else {
-            // The sweep was switched off since these merges were queued: no
-            // sweep, no queue, no notices.
-            eprintln!("team: the mutation sweep is off; dropped the queued sweeps");
-            shared.clear();
+        if !sweep_still_on(&shared, &env, &mut reported) {
+            if shared.head().is_some() {
+                // Unreadable: keep the queue and look again after one poll.
+                tokio::select! {
+                    () = tokio::time::sleep(shared.poll()) => {}
+                    () = shared.wake.notified() => {}
+                }
+            }
             continue;
-        };
+        }
         let slots = heavy_slots(&env.config_dir);
         let watched = watched_slots(&env.config_dir);
         let Some(slot) = wait_for_turn(&shared, &env, slots.as_ref(), &watched).await else {
             return;
         };
-        // The wait can be long: the worker may have been queued again with a
-        // newer commit meanwhile, and that commit is the one to sweep.
+        // The wait can be long: the sweep may have been switched off, and the
+        // worker may have been queued again with a newer commit meanwhile.
+        // What holds now is what runs.
+        let cfg = match sweep_setting(&env.workspace_root) {
+            SweepSetting::On(cfg) => cfg,
+            SweepSetting::Off | SweepSetting::Unreadable(_) => {
+                drop(slot);
+                continue;
+            }
+        };
         let Some(entry) = shared.head() else {
             continue;
         };
@@ -501,6 +555,31 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
     }
 }
 
+/// Whether the sweep may go on: `true` when it is on. When it was switched off
+/// the queue is cleared (no sweep, no queue, no notices); when the file cannot
+/// be read or parsed the queue is kept and the error logged once.
+fn sweep_still_on(shared: &Shared, env: &SweepEnv, reported: &mut Option<String>) -> bool {
+    match sweep_setting(&env.workspace_root) {
+        SweepSetting::On(_) => {
+            *reported = None;
+            true
+        }
+        SweepSetting::Off => {
+            *reported = None;
+            eprintln!("team: the mutation sweep is off; dropped the queued sweeps");
+            shared.clear();
+            false
+        }
+        SweepSetting::Unreadable(error) => {
+            if reported.as_deref() != Some(error.as_str()) {
+                eprintln!("team: the mutation sweep waits for a readable checks file: {error}");
+                *reported = Some(error);
+            }
+            false
+        }
+    }
+}
+
 /// Send the lead the one notice of a finished sweep, adding the backlog item
 /// when mutants survived.
 fn report(env: &SweepEnv, entry: &SweepEntry, result: Result<Vec<Mutant>, String>) {
@@ -531,7 +610,7 @@ fn report(env: &SweepEnv, entry: &SweepEntry, result: Result<Vec<Mutant>, String
         Err(reason) => format!("{head}: could not run: {reason}"),
     };
     let _ = env.signals.send(BoardSignal::Notice {
-        key: format!("mutation-sweep:{}", entry.worker_id),
+        key: format!("mutation-sweep:{}:{}", entry.worker_id, short_sha(&entry.commit)),
         text: format!("worker_id={}\n{summary}", entry.worker_id),
     });
 }
@@ -828,6 +907,11 @@ mod tests {
         }
     }
 
+    /// The notice key of a sweep of `entry(worker_id)`.
+    fn notice_key(worker_id: &str) -> String {
+        format!("mutation-sweep:{worker_id}:{}", short_sha(&entry(worker_id).commit))
+    }
+
     fn entry_at(worker_id: &str, commit: &str) -> SweepEntry {
         SweepEntry {
             commit: commit.to_string(),
@@ -1079,9 +1163,9 @@ mod tests {
             // Idle again: the same merge starts again first, then the next.
             bench.env.activity.left_queue("00000002000000000002");
             assert_eq!(next_call(&mut calls).await, "aaa");
-            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+            assert_eq!(bench.notice().await.0, notice_key("aaa"));
             assert_eq!(next_call(&mut calls).await, "bbb");
-            assert_eq!(bench.notice().await.0, "mutation-sweep:bbb");
+            assert_eq!(bench.notice().await.0, notice_key("bbb"));
             until(|| sweeps.queue_for_test().is_empty()).await;
             sweeps.stop();
             bench.tasks.join(Duration::from_secs(2)).await;
@@ -1106,7 +1190,7 @@ mod tests {
             sweeps.enqueue(entry("aaa"));
             assert_eq!(next_call(&mut calls).await, "aaa");
             let (key, text) = bench.notice().await;
-            assert_eq!(key, "mutation-sweep:aaa");
+            assert_eq!(key, notice_key("aaa"));
             assert!(text.contains("2 likely untested, backlog item added"), "{text}");
 
             let items = bench.backlog();
@@ -1125,7 +1209,7 @@ mod tests {
             sweeps.enqueue(entry("aaa"));
             assert_eq!(next_call(&mut calls).await, "aaa");
             let (key, text) = bench.notice().await;
-            assert_eq!(key, "mutation-sweep:aaa");
+            assert_eq!(key, notice_key("aaa"));
             assert!(text.contains("the backlog already has its item"), "{text}");
             assert_eq!(bench.backlog().len(), 1);
             sweeps.stop();
@@ -1144,7 +1228,7 @@ mod tests {
             sweeps.enqueue(entry("aaa"));
             assert_eq!(next_call(&mut calls).await, "aaa");
             let (key, text) = bench.notice().await;
-            assert_eq!(key, "mutation-sweep:aaa");
+            assert_eq!(key, notice_key("aaa"));
             assert!(text.contains(": clean"), "{text}");
             assert!(bench.backlog().is_empty());
             until(|| sweeps.queue_for_test().is_empty()).await;
@@ -1249,9 +1333,9 @@ mod tests {
             // The build is done: the same merge starts again first, then the next.
             drop(build);
             assert_eq!(next_call(&mut calls).await, "aaa");
-            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+            assert_eq!(bench.notice().await.0, notice_key("aaa"));
             assert_eq!(next_call(&mut calls).await, "bbb");
-            assert_eq!(bench.notice().await.0, "mutation-sweep:bbb");
+            assert_eq!(bench.notice().await.0, notice_key("bbb"));
             sweeps.stop();
             bench.tasks.join(Duration::from_secs(2)).await;
         })
@@ -1295,7 +1379,7 @@ mod tests {
             // The worker is merged again while its old merge is swept.
             sweeps.enqueue(entry_at("aaa", "new2222222"));
             answer.send(Ok(Vec::new())).expect("the sweep waits for its answer");
-            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa:old1111");
 
             // The finished sweep took only its own entry: the newer one runs next.
             assert_eq!(next_call(&mut calls).await, "aaa");
@@ -1327,7 +1411,7 @@ mod tests {
             // Shutdown begins, then the sweep finishes.
             closed.store(true, Ordering::SeqCst);
             answer.send(Ok(Vec::new())).expect("the sweep waits for its answer");
-            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+            assert_eq!(bench.notice().await.0, notice_key("aaa"));
             until(|| sweeps.queue_for_test().is_empty()).await;
             assert_eq!(
                 bench.saved_entries(),
@@ -1403,6 +1487,54 @@ mod tests {
             assert_eq!(runner.commits(), vec![entry("aaa").commit, entry("bbb").commit]);
             until(|| team.mutation_sweeps.queue_for_test().is_empty()).await;
             team.shutdown().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_checks_file_keeps_the_queue() {
+        crate::mnemo2::test_budget::within_budget("an_unreadable_checks_file_keeps_the_queue", async move {
+            let bench = bench("[mutation\nsweep = \"broken");
+            let (runner, mut calls) = fake(Vec::new());
+            let sweeps = bench.sweeps(runner);
+            sweeps.enqueue(entry("aaa"));
+            sweeps.enqueue(entry("bbb"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(calls.try_recv().is_err(), "nothing runs on a broken checks file");
+            assert_eq!(bench.saved_queue(), vec!["aaa", "bbb"], "the queue is kept");
+
+            std::fs::write(bench.root.path().join(".coding").join("checks.toml"), SWEEP_TOML)
+                .expect("fix the checks file");
+            assert_eq!(next_call(&mut calls).await, "aaa");
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sweep_switched_off_while_waiting_runs_nothing() {
+        crate::mnemo2::test_budget::within_budget("sweep_switched_off_while_waiting_runs_nothing", async move {
+            let bench = bench(SWEEP_TOML);
+            let (runner, mut calls) = fake(Vec::new());
+            let sweeps = bench.sweeps(runner);
+            bench.env.activity.queued("00000002000000000002");
+            sweeps.enqueue(entry("aaa"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Switched off while the sweep waits for the check run.
+            std::fs::write(bench.root.path().join(".coding").join("checks.toml"), NO_SWEEP_TOML)
+                .expect("switch the sweep off");
+            bench.env.activity.left_queue("00000002000000000002");
+            until(|| sweeps.queue_for_test().is_empty()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(calls.try_recv().is_err(), "nothing ran");
+            assert!(bench.saved_queue().is_empty(), "the queue was cleared");
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
         })
         .await;
     }

@@ -29,6 +29,7 @@ import { scheduleDiffSync } from "./workbench";
 let teamTransport: TeamTransport | null = null;
 let teamUnlisten: (() => void) | null = null;
 let checkUnlisten: (() => void) | null = null;
+let changedUnlisten: (() => void) | null = null;
 let teamToken = 0;
 let teamSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -298,6 +299,9 @@ export async function disconnectTeam(): Promise<void> {
   const unlistenChecks = checkUnlisten;
   checkUnlisten = null;
   unlistenChecks?.();
+  const unlistenChanged = changedUnlisten;
+  changedUnlisten = null;
+  unlistenChanged?.();
   teamTransport = null;
 }
 
@@ -340,6 +344,19 @@ export async function connectTeam(): Promise<void> {
       return;
     }
     checkUnlisten = unlistenChecks;
+    // The host saved the worker ledger: a record changed, maybe one no team
+    // event describes (a Claude Code agent worker has no session pump).
+    const unlistenChanged = transport.onChanged
+      ? await transport.onChanged(() => {
+          if (token !== teamToken) return;
+          scheduleTeamSync();
+        })
+      : null;
+    if (token !== teamToken) {
+      unlistenChanged?.();
+      return;
+    }
+    changedUnlisten = unlistenChanged;
     await syncTeam();
   } catch (error) {
     if (token === teamToken) noteTeamError(error);

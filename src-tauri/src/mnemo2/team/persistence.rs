@@ -83,6 +83,12 @@ pub(super) struct TeamPersistence {
     /// Set once the runtime shuts down, voiding a pending telemetry flush so
     /// the final persist stays the last ledger write.
     pub(super) closed: Arc<AtomicBool>,
+    /// A counter bumped after every ledger save that landed
+    /// ([`save_workers_now_locked`](super::pump::save_workers_now_locked)),
+    /// never after a failed one. The window resyncs its worker list on it:
+    /// a Claude Code agent worker has no pump session, so nothing else tells
+    /// the window that its record changed. Clones share the one channel.
+    pub(super) changed: tokio::sync::watch::Sender<u64>,
     /// Per worker id, the transcript `Arc` last written to (or read from) that
     /// worker's file. Holding the `Arc` is what makes `Arc::ptr_eq` a sound
     /// "unchanged" test: the comparing code always holds it too.
@@ -104,6 +110,7 @@ impl TeamPersistence {
             finished_kept: Arc::new(AtomicUsize::new(DEFAULT_FINISHED_KEPT)),
             flush_scheduled: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
+            changed: tokio::sync::watch::channel(0).0,
             written: Arc::new(Mutex::new(HashMap::new())),
             tasks: mnemo::headless::BackgroundTasks::default(),
         }

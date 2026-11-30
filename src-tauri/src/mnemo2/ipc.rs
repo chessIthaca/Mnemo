@@ -57,6 +57,15 @@ use crate::mnemo2::workbench::{self, DiffSnapshot};
 /// The Tauri event emitted (no payload) whenever the plan board may have changed.
 pub const BOARD_CHANGED_CHANNEL: &str = "mnemo2://board-changed";
 
+/// The Tauri event emitted (no payload) after a worker ledger save landed: a
+/// Claude Code agent worker's record changes without any team event, so the
+/// window resyncs its worker list on this.
+pub const TEAM_CHANGED_CHANNEL: &str = "mnemo2://team-changed";
+
+/// How long the records forwarder pauses after each emit, so a burst of
+/// ledger saves reaches the window as at most about four signals a second.
+const TEAM_CHANGED_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The Tauri event carrying the copies of Laya's learnings waiting for an
 /// answer: the full list, which may be empty when a stale question closes.
 pub const LAYA_LEARNINGS_CHANNEL: &str = "mnemo2://laya-learnings";
@@ -82,6 +91,7 @@ pub struct Mnemo2State {
     forwarder: Mutex<Option<JoinHandle<()>>>,
     team_forwarder: Mutex<Option<JoinHandle<()>>>,
     board_forwarder: Mutex<Option<JoinHandle<()>>>,
+    records_forwarder: Mutex<Option<JoinHandle<()>>>,
     indexing_forwarder: Mutex<Option<JoinHandle<()>>>,
     settings_forwarder: Mutex<Option<JoinHandle<()>>>,
     check_forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -266,6 +276,9 @@ impl Mnemo2State {
             forwarder.abort();
         }
         if let Some(forwarder) = self.board_forwarder.lock().await.take() {
+            forwarder.abort();
+        }
+        if let Some(forwarder) = self.records_forwarder.lock().await.take() {
             forwarder.abort();
         }
         if let Some(forwarder) = self.indexing_forwarder.lock().await.take() {
@@ -599,6 +612,9 @@ pub async fn lead_open(
     if let Some(forwarder) = state.board_forwarder.lock().await.take() {
         forwarder.abort();
     }
+    if let Some(forwarder) = state.records_forwarder.lock().await.take() {
+        forwarder.abort();
+    }
     if let Some(forwarder) = state.indexing_forwarder.lock().await.take() {
         forwarder.abort();
     }
@@ -695,6 +711,17 @@ pub async fn lead_open(
             }
         }
     });
+    let mut record_changes = team.subscribe_records();
+    let records_app = app.clone();
+    let records_forwarder = tauri::async_runtime::spawn(async move {
+        // Until the team drops its ledger (the sender): one signal per burst
+        // of saves, then a pause, so the window is never flooded. A save that
+        // lands during the pause is still signalled right after it.
+        while record_changes.changed().await.is_ok() {
+            let _ = records_app.emit(TEAM_CHANGED_CHANNEL, ());
+            tokio::time::sleep(TEAM_CHANGED_PAUSE).await;
+        }
+    });
     let mut indexing_events = runtime.indexing().subscribe();
     let indexing_app = app.clone();
     let indexing_forwarder = tauri::async_runtime::spawn(async move {
@@ -764,6 +791,7 @@ pub async fn lead_open(
     *state.forwarder.lock().await = Some(forwarder);
     *state.team_forwarder.lock().await = Some(team_forwarder);
     *state.board_forwarder.lock().await = Some(board_forwarder);
+    *state.records_forwarder.lock().await = Some(records_forwarder);
     *state.indexing_forwarder.lock().await = Some(indexing_forwarder);
     *state.settings_forwarder.lock().await = Some(settings_forwarder);
     *state.check_forwarder.lock().await = Some(check_forwarder);

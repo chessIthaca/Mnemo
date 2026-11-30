@@ -914,6 +914,13 @@ impl TeamRuntime {
         self.signals.subscribe()
     }
 
+    /// A counter that moves each time the worker ledger is saved (never for a
+    /// failed save). A Claude Code agent worker changes its record without any
+    /// [`TeamEvent`], so the window resyncs its worker list on this instead.
+    pub fn subscribe_records(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.persistence.changed.subscribe()
+    }
+
     /// The folder the team's ledger, transcripts and archived screenshots
     /// live in.
     pub(crate) fn state_dir(&self) -> &Path {

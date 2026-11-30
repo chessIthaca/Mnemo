@@ -2135,16 +2135,22 @@ pub(super) async fn save_workers_now_locked(
         }
     }
     let usage = usage.lock().await.clone();
-    let persistence = persistence.clone();
     let team = PersistedTeam {
         workers,
         slots: Some(persistence.slots.load(Ordering::SeqCst)),
         finished_kept: Some(persistence.finished_kept.load(Ordering::SeqCst)),
         usage,
     };
-    tokio::task::spawn_blocking(move || persistence.save(&team))
+    let saver = persistence.clone();
+    tokio::task::spawn_blocking(move || saver.save(&team))
         .await
-        .map_err(|err| format!("the team ledger save task failed: {err}"))?
+        .map_err(|err| format!("the team ledger save task failed: {err}"))??;
+    // Only a save that landed tells the window the worker records changed
+    // (it resyncs its list on this): a failed one left the ledger as it was.
+    persistence
+        .changed
+        .send_modify(|count| *count = count.wrapping_add(1));
+    Ok(())
 }
 
 /// Persist the ledger within [`LEDGER_FLUSH_DELAY`] instead of now: for
@@ -2212,6 +2218,58 @@ mod tests {
                 "cwd": cwd,
             }]})),
         }
+    }
+
+    /// Every ledger save that lands bumps the records-changed counter the
+    /// window resyncs on (a Claude Code agent worker has no session pump to
+    /// send an event); a save that fails, or that a closed runtime skips,
+    /// leaves the ledger as it was and bumps nothing.
+    #[tokio::test]
+    async fn ledger_save_signals_records_changed() {
+        crate::mnemo2::test_budget::within_budget("ledger_save_signals_records_changed", async move {
+            let dir = tempfile::tempdir().expect("ledger dir");
+            let persistence = TeamPersistence::new(dir.path());
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let usage = Arc::new(Mutex::new(ProjectUsage::default()));
+            let save_lock = Arc::new(Mutex::new(()));
+            let mut changes = persistence.changed.subscribe();
+            assert!(!changes.has_changed().expect("sender alive"), "nothing saved yet");
+
+            save_workers(&records, &usage, &save_lock, &persistence)
+                .await
+                .expect("a save in a writable state dir");
+            assert!(changes.has_changed().expect("sender alive"), "a landed save signals");
+            assert_eq!(*changes.borrow_and_update(), 1);
+
+            // A second save counts again, even with nothing new in the records.
+            save_workers(&records, &usage, &save_lock, &persistence)
+                .await
+                .expect("a second save");
+            assert_eq!(*changes.borrow_and_update(), 2);
+
+            // A directory where the ledger file belongs makes the replace fail.
+            std::fs::remove_file(&persistence.path).expect("remove the ledger file");
+            std::fs::create_dir(&persistence.path).expect("a directory in the ledger's place");
+            save_workers(&records, &usage, &save_lock, &persistence)
+                .await
+                .expect_err("a save over a directory fails");
+            assert!(
+                !changes.has_changed().expect("sender alive"),
+                "a failed save must not signal"
+            );
+            assert_eq!(*changes.borrow(), 2);
+
+            // Once the runtime has shut down its saves are skipped, not signalled.
+            persistence.closed.store(true, Ordering::SeqCst);
+            save_workers(&records, &usage, &save_lock, &persistence)
+                .await
+                .expect("a skipped save is Ok");
+            assert!(
+                !changes.has_changed().expect("sender alive"),
+                "a skipped save must not signal"
+            );
+        })
+        .await;
     }
 
     /// A node checkout's own path is the checkout however the node spells it;

@@ -1512,7 +1512,9 @@ mod tests {
         // history is cut there; seed the fetch target the same way.
         let second = root.join("second");
         std::fs::create_dir_all(&second).expect("second dir");
-        git(&second, &["init", "-q"]);
+        // A branch other than main: with init.defaultBranch=main the unborn
+        // main is checked out, and git refuses to fetch into it.
+        git(&second, &["init", "-q", "-b", "scratch"]);
         let source_text = source.to_string_lossy().into_owned();
         git(
             &second,

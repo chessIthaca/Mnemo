@@ -80,7 +80,7 @@ regex = "1"
 zeroize = "1"
 
 # OS file watching (codegraph auto-index — keeps the graph fresh on every edit)
-notify = "8"
+notify = "9"
 
 # Token counting
 tiktoken-rs = "0.12"

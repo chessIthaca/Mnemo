@@ -15,6 +15,12 @@
   import PendingPrompt from "./PendingPrompt.svelte";
   import ToolActivity from "./ToolActivity.svelte";
   import ActivityStatus from "./ActivityStatus.svelte";
+  import SettingsDialog from "./SettingsDialog.svelte";
+
+  /** The engine's start gate names this step when no default model is set
+   * (`SetupStep::DefaultModel`); the card then offers the Models page. */
+  const needsDefaultModel = $derived(/missing: a default model/.test($app.leadRuntime.error ?? ""));
+  let modelSettingsOpen = $state(false);
 
   const runningTool = $derived.by(() => {
     const turnStartedAtMs = $app.leadRuntime.turnStartedAtMs;
@@ -207,7 +213,13 @@
           {#if $app.leadRuntime.errorRetrying}
             <p class="notice-detail">The lead is retrying automatically.</p>
           {:else}
+            {#if needsDefaultModel}
+              <p class="notice-detail">Choose a default lead model in Settings → Models, then click Retry.</p>
+            {/if}
             <div class="notice-actions">
+              {#if needsDefaultModel}
+                <button class="button button-primary" onclick={() => (modelSettingsOpen = true)}>Choose lead model</button>
+              {/if}
               <button class="button button-quiet" onclick={() => actions.retryLead()}>Retry</button>
             </div>
           {/if}
@@ -232,6 +244,16 @@
   <footer class="composer-dock"><PendingPrompt /><Composer /></footer>
   {/if}
 </section>
+
+<SettingsDialog
+  open={modelSettingsOpen}
+  initialPage="models"
+  onclose={() => {
+    modelSettingsOpen = false;
+    // Closing after picking a model starts the lead without a second click.
+    if (needsDefaultModel) actions.retryLead();
+  }}
+/>
 
 <style>
   .lead-workspace { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; container-type: inline-size; background: var(--canvas); }

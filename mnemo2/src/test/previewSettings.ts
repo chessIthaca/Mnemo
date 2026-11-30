@@ -87,6 +87,7 @@ function previewSettings(): ModelSettings {
     task_models: {
       summarize: null,
     },
+    default_model: "openrouter/gpt-5.2",
     vision_model: "openrouter/gpt-5.2",
     vision_warning: null,
     embedding: {

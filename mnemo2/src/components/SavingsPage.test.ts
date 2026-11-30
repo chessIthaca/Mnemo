@@ -12,6 +12,7 @@ import SavingsPage from "./SavingsPage.svelte";
 function sampleSettings(): ModelSettings {
   return {
     task_models: { summarize: null },
+    default_model: null,
     vision_model: null,
     vision_warning: null,
     embedding: { selected: "hash", status: "keyword_only", options: [] },

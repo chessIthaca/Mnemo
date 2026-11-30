@@ -472,6 +472,15 @@ impl Setup {
                 }
             }
         }
+        // No default model yet (a fresh install): the first endpoint saved
+        // with a model supplies it, so the lead can start without a trip to
+        // Settings → Models.
+        if default_model.is_none() {
+            if let Some(first) = endpoint.models.first() {
+                default_provider = Some(new_name.clone());
+                default_model = Some(first.id.clone());
+            }
+        }
         crate::config::patch::validate_endpoint_set(
             &built,
             default_provider.as_deref(),
@@ -880,6 +889,26 @@ simple = ["a/m2"]
         dto.models.retain(|m| m.id != "x");
         setup.upsert_endpoint_detail(dto, None).await.unwrap();
         assert_eq!(models(&setup.tiers().unwrap(), "high").as_slice(), ["a/m1"]);
+    }
+
+    /// A fresh install has no default model, so the lead cannot start: the
+    /// first endpoint saved with a model supplies one, and a later save of
+    /// another endpoint leaves that default alone.
+    #[tokio::test]
+    async fn upsert_without_a_default_model_sets_one() {
+        let (dir, setup) = setup_with(BASE);
+        std::fs::write(dir.path().join("config.toml"), "[general]\n").unwrap();
+        let dto = setup.endpoints_detail().unwrap().remove(1); // b
+        setup.upsert_endpoint_detail(dto, None).await.unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.general.general.default_provider.as_deref(), Some("b"));
+        assert_eq!(cfg.general.general.default_model.as_deref(), Some("x"));
+
+        let dto = setup.endpoints_detail().unwrap().remove(0); // a
+        setup.upsert_endpoint_detail(dto, None).await.unwrap();
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(cfg.general.general.default_provider.as_deref(), Some("b"));
+        assert_eq!(cfg.general.general.default_model.as_deref(), Some("x"));
     }
 
     #[tokio::test]

@@ -17,6 +17,11 @@
 //! in a copy the tool owns and returns the mutants no test caught; each
 //! survivor becomes a review finding.
 //!
+//! The **mutation sweep** is the same tool run in the background over a merged
+//! change (`[mutation] sweep`, see [`run_mutation_sweep`]): it runs below normal
+//! CPU priority, takes no slot of its own and tests only the modules the change
+//! touched.
+//!
 //! Both proofs are configured from the project's `.coding/checks.toml`
 //! (`[regression]`, `[regression_js]`, `[mutation]`). `[regression]` falls back
 //! to the cargo command for a cargo workspace. A plan's regression test that is
@@ -139,6 +144,12 @@ pub struct MutationCfg {
     pub command: String,
     /// A file under `{out}` listing the missed mutants, one per line.
     pub missed: String,
+    /// The background sweep command (see [`run_mutation_sweep`]): `{diff}` and
+    /// `{out}` as in `command`, plus `{tests}`, the test selection derived
+    /// from the changed files. Absent means the project runs no sweep. It
+    /// writes the same `missed` file as `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<String>,
 }
 
 /// The optional tables of `.coding/checks.toml`; every other key (`commands`
@@ -428,18 +439,35 @@ enum ShellRun {
 ///
 /// Unix: the shell leads its own process group, so [`TreeKillGuard`] can end
 /// the whole group at once.
-fn shell_command(script: &str) -> tokio::process::Command {
+///
+/// `low_priority` runs the script (and everything it starts, which inherits
+/// the priority) below normal CPU priority, so a background sweep never
+/// competes with the work the user waits for. Windows adds
+/// `BELOW_NORMAL_PRIORITY_CLASS` to the creation flags; Unix runs the shell
+/// under `nice -n 10`, which `exec`s it, so the process group stays the shell's.
+fn shell_command(script: &str, low_priority: bool) -> tokio::process::Command {
     #[cfg(windows)]
     let mut command = {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         let mut command = tokio::process::Command::new("powershell");
         command.args(["-NoProfile", "-Command", script]);
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(if low_priority {
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            CREATE_NO_WINDOW
+        });
         command
     };
     #[cfg(not(windows))]
     let mut command = {
-        let mut command = tokio::process::Command::new("sh");
+        let mut command = if low_priority {
+            let mut command = tokio::process::Command::new("nice");
+            command.args(["-n", "10", "sh"]);
+            command
+        } else {
+            tokio::process::Command::new("sh")
+        };
         command.args(["-c", script]);
         command.process_group(0);
         command
@@ -528,12 +556,15 @@ impl Drop for TreeKillGuard {
 ///
 /// The command's whole process TREE is owned by a [`TreeKillGuard`], so a run
 /// that outlives `limit` — or a proof future dropped mid-run — leaves nothing
-/// behind in the checkout.
+/// behind in the checkout. `low_priority` runs the tree below normal CPU
+/// priority (see [`shell_command`]); every proof but the background sweep
+/// passes `false`.
 async fn run_shell(
     script: &str,
     cwd: &Path,
     limit: Duration,
     slots: Option<&HeavySlots>,
+    low_priority: bool,
 ) -> Result<ShellRun, String> {
     // A test can replace the shell entirely, so no real cargo or npm run is
     // needed to exercise the proof flow.
@@ -549,7 +580,7 @@ async fn run_shell(
         Some(slots) => slots.acquire(|_| {}).await,
         None => SlotGuard::none(),
     };
-    let mut command = shell_command(script);
+    let mut command = shell_command(script, low_priority);
     command
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -1513,7 +1544,7 @@ pub async fn prove_regression(
     };
 
     // 2. The test must pass at the tip, or there is nothing to prove.
-    match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots).await? {
+    match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false).await? {
         ShellRun::TimedOut => {
             return Ok(RedOutcome::Inconclusive {
                 reason: "the regression test did not finish within 20 minutes at the tip"
@@ -1594,7 +1625,7 @@ pub async fn prove_regression(
         // 4. The test must now fail. A non-zero exit is the proof; a passing
         //    run is the finding; a passing run that no longer reports the test
         //    proves nothing either way.
-        match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots).await {
+        match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false).await {
             Err(error) => Err(error),
             Ok(ShellRun::TimedOut) => Ok(RedOutcome::Inconclusive {
                 reason: "the regression test did not finish within 20 minutes without the fix"
@@ -1710,6 +1741,62 @@ fn safe_component(worker_id: &str) -> String {
         .collect()
 }
 
+/// Refuse a checkout that is not exactly `tip` and clean; `what` names the run
+/// in the error.
+async fn require_clean_tip(
+    git: &dyn Git,
+    checkout: &Path,
+    tip: &str,
+    what: &str,
+) -> Result<(), String> {
+    let head = git.head(checkout).await?;
+    if head != tip {
+        return Err(format!(
+            "{what} needs the checkout at the tip {tip}, but it is at {head}"
+        ));
+    }
+    let status = phase3::status_text(&git.status(checkout, Untracked::All).await?);
+    if !status.is_empty() {
+        return Err(format!(
+            "{what} needs a clean checkout: {}",
+            tail(&status, OUTPUT_TAIL)
+        ));
+    }
+    Ok(())
+}
+
+/// Empty and create `out`, the folder one mutation run owns.
+async fn prepare_run_folder(out: &Path) -> Result<(), String> {
+    let prepare = out.to_path_buf();
+    tokio::task::spawn_blocking(move || clear_dir(&prepare))
+        .await
+        .map_err(|error| format!("the run folder could not be prepared: {error}"))?
+}
+
+/// Write `git diff --no-color <base> <tip>` to `<out>/change.diff` and return
+/// that path.
+async fn write_change_diff(
+    git: &dyn Git,
+    checkout: &Path,
+    base: &str,
+    tip: &str,
+    out: &Path,
+) -> Result<PathBuf, String> {
+    let diff_args = ["diff", "--no-color", base, tip];
+    let diff_output = git.run(checkout, &diff_args).await?;
+    if !diff_output.status.success() {
+        return Err(git_error(&diff_args, &diff_output));
+    }
+    let diff_file = out.join("change.diff");
+    let write_file = diff_file.clone();
+    let diff_bytes = diff_output.stdout;
+    tokio::task::spawn_blocking(move || std::fs::write(&write_file, &diff_bytes))
+        .await
+        .map_err(|error| format!("could not write {}: {error}", diff_file.display()))?
+        .map_err(|error| format!("could not write {}: {error}", diff_file.display()))?;
+    Ok(diff_file)
+}
+
 /// Run the project's mutation tool over the change's diff and return the
 /// mutants no test caught.
 ///
@@ -1729,19 +1816,7 @@ pub async fn run_mutation(
 ) -> Result<Vec<Mutant>, String> {
     // 1. The run lasts hours: refuse a checkout that is not exactly the tip, so
     //    a stale or dirty tree is never mutated.
-    let head = git.head(&checkout).await?;
-    if head != tip {
-        return Err(format!(
-            "the mutation run needs the checkout at the tip {tip}, but it is at {head}"
-        ));
-    }
-    let status = phase3::status_text(&git.status(&checkout, Untracked::All).await?);
-    if !status.is_empty() {
-        return Err(format!(
-            "the mutation run needs a clean checkout: {}",
-            tail(&status, OUTPUT_TAIL)
-        ));
-    }
+    require_clean_tip(git, &checkout, &tip, "the mutation run").await?;
 
     // 2. The diff the tool is limited to, in a folder this run owns.
     let out = main_root
@@ -1749,23 +1824,9 @@ pub async fn run_mutation(
         .join("tmp")
         .join("mutation")
         .join(safe_component(&worker_id));
-    let prepare = out.clone();
-    tokio::task::spawn_blocking(move || clear_dir(&prepare))
-        .await
-        .map_err(|error| format!("the run folder could not be prepared: {error}"))??;
+    prepare_run_folder(&out).await?;
     let merge_base = phase3::merge_base_value(git, &checkout, &base, &tip).await?;
-    let diff_args = ["diff", "--no-color", &merge_base, &tip];
-    let diff_output = git.run(&checkout, &diff_args).await?;
-    if !diff_output.status.success() {
-        return Err(git_error(&diff_args, &diff_output));
-    }
-    let diff_file = out.join("change.diff");
-    let write_file = diff_file.clone();
-    let diff_bytes = diff_output.stdout;
-    tokio::task::spawn_blocking(move || std::fs::write(&write_file, &diff_bytes))
-        .await
-        .map_err(|error| format!("could not write {}: {error}", diff_file.display()))?
-        .map_err(|error| format!("could not write {}: {error}", diff_file.display()))?;
+    let diff_file = write_change_diff(git, &checkout, &merge_base, &tip, &out).await?;
 
     // 3. Run the tool in the checkout: it copies the tree by default, so the
     //    checkout itself is never mutated.
@@ -1775,7 +1836,7 @@ pub async fn run_mutation(
         .replace("{diff}", &diff_file.to_string_lossy())
         .replace("{out}", &out_text);
     let missed_file = cfg.missed.replace("{out}", &out_text);
-    let run = run_shell(&script, &checkout, MUTATION_LIMIT, slots).await?;
+    let run = run_shell(&script, &checkout, MUTATION_LIMIT, slots, false).await?;
     let output_tail = match &run {
         ShellRun::Finished { output, .. } => tail(output, OUTPUT_TAIL),
         ShellRun::TimedOut => "the run was killed after 3 hours".to_string(),
@@ -1814,6 +1875,176 @@ pub async fn run_mutation(
         ));
     }
     Ok(parse_missed(&missed))
+}
+
+/// The source roots whose files map to a Rust module path: the app crate
+/// (`mnemo-app`) and the `mnemo` crate. A file under any other root (another
+/// crate's `src/`, `tests/`) has no module path in either, so it selects no
+/// test.
+const MODULE_ROOTS: [&str; 2] = ["src-tauri/src/", "src/"];
+
+/// The test selection a change gets: the module paths of its changed non-test
+/// Rust files, so a mutation sweep runs only the tests nearest the change.
+///
+/// `changed` are repository-relative paths with `/` separators. A non-`.rs`
+/// file and a path [`is_test_path`] accepts select nothing. Every other file
+/// under a module root (`src/`, `src-tauri/src/`) becomes its module path: the
+/// root and `.rs` are dropped, a trailing `/mod` becomes its parent, `/` becomes
+/// `::`. A file under any other root selects nothing.
+///
+/// The result is the distinct module paths, sorted and joined with one space,
+/// so a cargo test filter list can take it as is. It is empty (which a sweep
+/// command reads as the crate's full tests) when the change touches a crate
+/// root (`lib.rs`, `main.rs`) or a path with no module path, and when it
+/// selects nothing at all. A path with a component that is not a plain Rust
+/// identifier (a `#[path]` module, a stray character) also falls back to the
+/// full tests, so nothing a file name carries ever reaches the sweep's shell.
+pub fn mutation_test_selection(changed: &[String]) -> String {
+    let mut modules = std::collections::BTreeSet::new();
+    for path in changed {
+        if !path.ends_with(".rs") || is_test_path(path) {
+            continue;
+        }
+        let Some(inside) = MODULE_ROOTS.iter().find_map(|root| path.strip_prefix(root)) else {
+            continue;
+        };
+        let stem = inside.strip_suffix(".rs").unwrap_or(inside);
+        if stem == "lib" || stem == "main" {
+            return String::new();
+        }
+        // `foo/mod.rs` is module `foo`; a bare `mod.rs` is the root itself.
+        let module = stem.strip_suffix("/mod").unwrap_or(stem);
+        let module = if module == "mod" { "" } else { module };
+        let segments: Vec<&str> = module.split('/').collect();
+        let plain = |segment: &&str| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        };
+        if !segments.iter().all(plain) {
+            return String::new();
+        }
+        modules.insert(segments.join("::"));
+    }
+    modules.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+/// How many surviving mutants a cut-short sweep's message lists.
+const PARTIAL_LINES: usize = 20;
+
+/// A budget as short text for a message: minutes from two minutes up.
+fn describe_limit(limit: Duration) -> String {
+    let seconds = limit.as_secs();
+    if seconds >= 120 {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    }
+}
+
+/// Run the project's background mutation sweep over `base..tip` and return the
+/// mutants no nearby test caught.
+///
+/// The sweep belongs to a merge: `base` is the merge's first parent and `tip`
+/// the merge commit, used as given (no merge-base). `checkout` is the sweep's
+/// own checkout, exactly clean at `tip` when the run starts; `cfg.sweep` runs
+/// there, typically `cargo mutants --in-place`, so a run killed half way (the
+/// time budget, or the caller dropping this future to yield to a check run)
+/// can leave mutated files behind, and the caller prepares the checkout again
+/// before its next sweep. `{tests}` is [`mutation_test_selection`] of the
+/// changed files.
+///
+/// The caller holds the machine's heavy slot, so the command takes none. It
+/// runs below normal CPU priority, and its whole process tree dies with this
+/// future or with `limit`. A run that outlives `limit` returns an error that
+/// starts with "mutation sweep stopped after" and lists the mutants found so
+/// far; a finished run without its missed-mutant file is an error naming it.
+#[expect(clippy::too_many_arguments, reason = "the git seam joins the sweep inputs; a request struct would only rename them")]
+pub async fn run_mutation_sweep(
+    git: &dyn Git,
+    main_root: PathBuf,
+    checkout: PathBuf,
+    base: String,
+    tip: String,
+    cfg: MutationCfg,
+    key: String,
+    limit: Duration,
+) -> Result<Vec<Mutant>, String> {
+    let Some(sweep) = cfg.sweep.as_deref() else {
+        return Err(
+            "the mutation sweep is off: [mutation] in .coding/checks.toml has no `sweep` command"
+                .to_string(),
+        );
+    };
+    // 1. The sweep mutates the checkout in place: refuse one that is not
+    //    exactly the tip, so a stale or dirty tree is never mutated.
+    require_clean_tip(git, &checkout, &tip, "the mutation sweep").await?;
+
+    // 2. The diff the tool is limited to and the tests nearest it, in a folder
+    //    this sweep owns.
+    let out = main_root
+        .join(".coding")
+        .join("tmp")
+        .join("mutation-sweep")
+        .join(safe_component(&key));
+    prepare_run_folder(&out).await?;
+    let diff_file = write_change_diff(git, &checkout, &base, &tip, &out).await?;
+    let changed = git.diff_names(&checkout, &base, &tip).await?;
+    let tests = mutation_test_selection(&changed);
+
+    // 3. Run the command below normal priority, holding no slot of its own.
+    let out_text = out.to_string_lossy().into_owned();
+    let script = sweep
+        .replace("{diff}", &diff_file.to_string_lossy())
+        .replace("{out}", &out_text)
+        .replace("{tests}", &tests);
+    let missed_file = cfg.missed.replace("{out}", &out_text);
+    let run = run_shell(&script, &checkout, limit, None, true).await?;
+
+    // 4. Read the missed mutants. A sweep cut short still reports the ones the
+    //    tool had written down.
+    let read_missed = |file: String| async move {
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(&file))
+            .await
+            .map_err(|error| format!("the missed-mutant file could not be read: {error}"))
+    };
+    match run {
+        ShellRun::Finished { output, .. } => {
+            let missed = read_missed(missed_file.clone()).await?.map_err(|error| {
+                format!(
+                    "the mutation sweep wrote no missed-mutant file at {missed_file}: {error}\n{}",
+                    tail(&output, OUTPUT_TAIL)
+                )
+            })?;
+            Ok(parse_missed(&missed))
+        }
+        ShellRun::TimedOut => {
+            let mut message = format!(
+                "mutation sweep stopped after {}: it was cut short",
+                describe_limit(limit)
+            );
+            let so_far = read_missed(missed_file).await?.unwrap_or_default();
+            let lines: Vec<&str> = so_far
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if !lines.is_empty() {
+                message.push_str(&format!(
+                    "; {} mutant(s) had survived by then:\n{}",
+                    lines.len(),
+                    lines
+                        .iter()
+                        .take(PARTIAL_LINES)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+            Err(message)
+        }
+    }
 }
 
 /// `proof.prove`: the hub asks a node to run the regression red check in one
@@ -3448,7 +3679,7 @@ $rest = $args[1..($args.Length-1)]
             .expect("child script");
             format!("sh '{}' & sleep 60", child.display())
         };
-        let run = run_shell(&script, &root, Duration::from_secs(1), None)
+        let run = run_shell(&script, &root, Duration::from_secs(1), None, false)
             .await
             .expect("run");
         assert!(matches!(run, ShellRun::TimedOut), "the run must time out");
@@ -3475,6 +3706,7 @@ $rest = $args[1..($args.Length-1)]
         let cfg = MutationCfg {
             command: command.to_string(),
             missed: "{out}/mutants.out/missed.txt".to_string(),
+            sweep: None,
         };
         std::fs::write(root.join("scratch.txt"), "work in progress\n").expect("untracked file");
         let error = run_mutation(
@@ -3525,6 +3757,7 @@ $rest = $args[1..($args.Length-1)]
             &config_dir,
             Duration::from_secs(120),
             Some(&probe),
+            false,
         )
         .await
         .expect("the proof command runs");
@@ -3590,6 +3823,7 @@ $rest = $args[1..($args.Length-1)]
             Some(MutationCfg {
                 command: "cargo mutants --in-diff {diff} --output {out}".to_string(),
                 missed: "{out}/mutants.out/missed.txt".to_string(),
+                sweep: None,
             })
         );
     }
@@ -3603,6 +3837,457 @@ $rest = $args[1..($args.Length-1)]
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("cargo");
         std::fs::write(root.join(".coding/checks.toml"), "commands = [oops\n").expect("checks");
         assert_eq!(load_proof_config(root), ProofConfig::default());
+    }
+
+    #[test]
+    fn load_proof_config_reads_an_optional_sweep() {
+        crate::mnemo2::test_budget::within_budget_sync("load_proof_config_reads_an_optional_sweep", move || {
+            let dir = tempfile::tempdir().expect("root");
+            let root = dir.path();
+            std::fs::create_dir_all(root.join(".coding")).expect("coding dir");
+            let checks = |sweep: &str| {
+                format!(
+                    "[mutation]\ncommand = \"cargo mutants --in-diff {{diff}} --output {{out}}\"\nmissed = \"{{out}}/mutants.out/missed.txt\"\n{sweep}"
+                )
+            };
+
+            std::fs::write(
+                root.join(".coding/checks.toml"),
+                checks("sweep = \"cargo mutants --in-place --in-diff {diff} --output {out} -- {tests}\"\n"),
+            )
+            .expect("checks with a sweep");
+            let with = load_proof_config(root).mutation.expect("the mutation table");
+            assert_eq!(
+                with.sweep.as_deref(),
+                Some("cargo mutants --in-place --in-diff {diff} --output {out} -- {tests}")
+            );
+            assert_eq!(with.command, "cargo mutants --in-diff {diff} --output {out}");
+            assert_eq!(with.missed, "{out}/mutants.out/missed.txt");
+
+            std::fs::write(root.join(".coding/checks.toml"), checks("")).expect("checks without");
+            let without = load_proof_config(root).mutation.expect("the mutation table");
+            assert_eq!(without.sweep, None, "no sweep key means no sweep");
+            assert_eq!(without.command, "cargo mutants --in-diff {diff} --output {out}");
+            // The blocking run's wire shape does not change for a project
+            // without a sweep.
+            let wire = serde_json::to_value(&without).expect("encode");
+            assert!(wire.get("sweep").is_none(), "{wire}");
+            let back: MutationCfg = serde_json::from_value(wire).expect("decode");
+            assert_eq!(back, without);
+        })
+    }
+
+    #[test]
+    fn mutation_test_selection_maps_modules() {
+        crate::mnemo2::test_budget::within_budget_sync("mutation_test_selection_maps_modules", move || {
+            let select = |paths: &[&str]| {
+                let changed: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+                mutation_test_selection(&changed)
+            };
+            // `src/` is the mnemo crate, `src-tauri/src/` the app; `mod.rs` is
+            // its folder's module.
+            assert_eq!(
+                select(&["src/agent/dispatch.rs", "src/tool/agent/mod.rs"]),
+                "agent::dispatch tool::agent"
+            );
+            assert_eq!(
+                select(&["src-tauri/src/mnemo2/team/proving.rs"]),
+                "mnemo2::team::proving"
+            );
+            // A crate root runs everything, wherever it sits in the list.
+            assert_eq!(select(&["src/lib.rs"]), "");
+            assert_eq!(select(&["src/agent/dispatch.rs", "src-tauri/src/main.rs"]), "");
+            assert_eq!(select(&["src/mod.rs"]), "");
+            // Nothing Rust and non-test selects nothing, which is also "all".
+            assert_eq!(select(&["docs/FEATURES.md"]), "");
+            assert_eq!(select(&[]), "");
+            // A test file selects nothing of its own; its module's other
+            // files still do.
+            assert_eq!(
+                select(&[
+                    "src-tauri/src/mnemo2/team/tests.rs",
+                    "src-tauri/src/mnemo2/team/proof.rs",
+                    "src/memory/indexer/tests/openspec.rs",
+                    "tests/cli.rs",
+                ]),
+                "mnemo2::team::proof"
+            );
+            assert_eq!(select(&["src-tauri/src/mnemo2/team/tests.rs"]), "");
+            // Another root maps to nothing: its own `lib.rs` is no crate root
+            // of ours.
+            assert_eq!(
+                select(&["src-tauri/mnemo2-app/src/lib.rs", "src/agent/dispatch.rs"]),
+                "agent::dispatch"
+            );
+            // Distinct and sorted, whatever the order of the change.
+            assert_eq!(
+                select(&["src/b.rs", "src/a.rs", "src/b.rs", "src/a/mod.rs"]),
+                "a b"
+            );
+            // A name that is no plain identifier never reaches the shell: the
+            // full tests run instead.
+            assert_eq!(select(&["src/a-b.rs", "src/c.rs"]), "");
+            assert_eq!(select(&["src/a;b.rs"]), "");
+        })
+    }
+
+    /// What [`sweep_repo`] builds.
+    struct SweepRepo {
+        /// Owns every folder below; keep it alive for the test.
+        _dir: tempfile::TempDir,
+        main_root: PathBuf,
+        checkout: PathBuf,
+        base: String,
+        tip: String,
+        fake: std::sync::Arc<crate::mnemo2::git_fake::FakeGit>,
+    }
+
+    /// A fake repository for a sweep: a `base` commit and a `tip` commit that
+    /// changes two source files, a test file and a doc, with the diff the fake
+    /// answers `git diff --no-color` with.
+    fn sweep_repo() -> SweepRepo {
+        let dir = tempfile::tempdir().expect("repos");
+        let main_root = dir.path().join("main");
+        let checkout = dir.path().join("sweep");
+        let fake = crate::mnemo2::git_fake::FakeGit::new();
+        let base = fake.seed(&checkout, "main", "base", &[("README.md", "seed\n")]);
+        let tip = fake.commit_files(
+            &checkout,
+            "change",
+            &[
+                ("src/agent/dispatch.rs", "pub fn a() {}\n"),
+                ("src/tool/agent/mod.rs", "pub fn b() {}\n"),
+                ("src/agent/tests.rs", "// tests\n"),
+                ("docs/NOTES.md", "notes\n"),
+            ],
+        );
+        fake.stub_run(&["diff", "--no-color"], "diff --git a/src/agent/dispatch.rs b/src/agent/dispatch.rs\n");
+        SweepRepo {
+            _dir: dir,
+            main_root,
+            checkout,
+            base,
+            tip,
+            fake,
+        }
+    }
+
+    /// A sweep configuration whose command only shows what it was given.
+    fn sweep_cfg() -> MutationCfg {
+        MutationCfg {
+            command: "blocking {diff}".to_string(),
+            missed: "{out}/mutants.out/missed.txt".to_string(),
+            sweep: Some("sweep --diff {diff} --out {out} --tests {tests}".to_string()),
+        }
+    }
+
+    /// The folder a sweep with `key` owns under `main_root`.
+    fn sweep_out(main_root: &Path, key: &str) -> PathBuf {
+        main_root
+            .join(".coding")
+            .join("tmp")
+            .join("mutation-sweep")
+            .join(key)
+    }
+
+    /// Install a shell seam for a sweep: it records the `(script, cwd)` of
+    /// each run, writes `missed` (when given) as the tool's missed-mutant
+    /// file under `out`, and answers `finished` (`false`: the run timed out).
+    fn install_sweep_seam(
+        out: PathBuf,
+        missed: Option<&'static str>,
+        finished: bool,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<(String, PathBuf)>>> {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |script: &str, cwd: &Path| {
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push((script.to_string(), cwd.to_path_buf()));
+                if let Some(text) = missed {
+                    let folder = out.join("mutants.out");
+                    std::fs::create_dir_all(&folder).expect("tool output folder");
+                    std::fs::write(folder.join("missed.txt"), text).expect("missed file");
+                }
+                if finished {
+                    ShellRun::Finished {
+                        success: false,
+                        output: "cargo mutants: some mutants were missed\n".to_string(),
+                    }
+                } else {
+                    ShellRun::TimedOut
+                }
+            }));
+        });
+        calls
+    }
+
+    #[tokio::test]
+    async fn run_mutation_sweep_refuses_without_a_sweep_command() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_sweep_refuses_without_a_sweep_command", async move {
+            let dir = tempfile::tempdir().expect("root");
+            let cfg = MutationCfg {
+                sweep: None,
+                ..sweep_cfg()
+            };
+            // The refusal comes before any git call: no repository exists.
+            let error = run_mutation_sweep(
+                &CliGit,
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                "base".to_string(),
+                "tip".to_string(),
+                cfg,
+                "worker-1".to_string(),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect_err("a project without a sweep command is refused");
+            assert!(error.contains("sweep"), "{error}");
+            assert!(
+                !dir.path().join(".coding").exists(),
+                "nothing may be prepared for a refused sweep"
+            );
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_mutation_sweep_reports_missed_mutants() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_sweep_reports_missed_mutants", async move {
+            let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+            let out = sweep_out(&main_root, "worker-1");
+            let calls = install_sweep_seam(
+                out.clone(),
+                Some(concat!(
+                    "src/agent/dispatch.rs:12:5: replace + with - in add\n",
+                    "src/tool/agent/mod.rs:3:1: replace b with ()\n",
+                )),
+                true,
+            );
+            let outcome = run_mutation_sweep(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout.clone(),
+                base,
+                tip.clone(),
+                sweep_cfg(),
+                "worker-1".to_string(),
+                Duration::from_secs(90 * 60),
+            )
+            .await;
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            let mutants = outcome.expect("the sweep reports its missed mutants");
+            assert_eq!(
+                mutants,
+                vec![
+                    Mutant {
+                        file: "src/agent/dispatch.rs".to_string(),
+                        line: 12,
+                        text: "replace + with - in add".to_string(),
+                    },
+                    Mutant {
+                        file: "src/tool/agent/mod.rs".to_string(),
+                        line: 3,
+                        text: "replace b with ()".to_string(),
+                    },
+                ]
+            );
+            // {diff}, {out} and {tests} are filled in; the test file and the doc
+            // select nothing, so only the two source modules do.
+            let recorded = calls.lock().unwrap_or_else(|error| error.into_inner()).clone();
+            assert_eq!(
+                recorded,
+                vec![(
+                    format!(
+                        "sweep --diff {} --out {} --tests agent::dispatch tool::agent",
+                        out.join("change.diff").display(),
+                        out.display()
+                    ),
+                    checkout.clone()
+                )],
+                "one run, in the sweep checkout, with the selection substituted"
+            );
+            assert_eq!(
+                std::fs::read_to_string(out.join("change.diff")).expect("the diff the tool reads"),
+                "diff --git a/src/agent/dispatch.rs b/src/agent/dispatch.rs\n"
+            );
+            assert_eq!(fake.status_text(&checkout), "", "the sweep left the checkout clean");
+            assert_eq!(fake.tip(&checkout), tip);
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_mutation_sweep_refuses_a_checkout_that_is_not_the_tip() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_sweep_refuses_a_checkout_that_is_not_the_tip", async move {
+            let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+            let calls = install_sweep_seam(sweep_out(&main_root, "worker-1"), Some(""), true);
+            // Untracked work in the checkout: the sweep would mutate it.
+            std::fs::write(checkout.join("scratch.txt"), "work in progress\n").expect("scratch");
+            let dirty = run_mutation_sweep(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout.clone(),
+                base.clone(),
+                tip.clone(),
+                sweep_cfg(),
+                "worker-1".to_string(),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect_err("a dirty checkout is refused");
+            assert!(dirty.contains("clean"), "{dirty}");
+            std::fs::remove_file(checkout.join("scratch.txt")).expect("remove scratch");
+            // A checkout at another commit than the tip.
+            let stale = run_mutation_sweep(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout.clone(),
+                tip.clone(),
+                base.clone(),
+                sweep_cfg(),
+                "worker-1".to_string(),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect_err("a checkout that is not at the tip is refused");
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            assert!(stale.contains(&base), "{stale}");
+            assert!(
+                calls.lock().unwrap_or_else(|error| error.into_inner()).is_empty(),
+                "the tool must not have run"
+            );
+            assert!(!main_root.exists(), "nothing may be prepared for a refused sweep");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_mutation_sweep_names_a_missing_missed_file() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_sweep_names_a_missing_missed_file", async move {
+            let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+            install_sweep_seam(sweep_out(&main_root, "worker-1"), None, true);
+            let outcome = run_mutation_sweep(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout,
+                base,
+                tip,
+                sweep_cfg(),
+                "worker-1".to_string(),
+                Duration::from_secs(60),
+            )
+            .await;
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            let error = outcome.expect_err("a finished run without its file is an error");
+            assert!(error.contains("missed.txt"), "{error}");
+            assert!(error.contains("some mutants were missed"), "the tool's output: {error}");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_mutation_sweep_stopped_by_its_limit_lists_what_it_found() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_sweep_stopped_by_its_limit_lists_what_it_found", async move {
+            let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+            install_sweep_seam(
+                sweep_out(&main_root, "worker-1"),
+                Some("src/agent/dispatch.rs:12:5: replace + with - in add\n"),
+                false,
+            );
+            let outcome = run_mutation_sweep(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout,
+                base,
+                tip,
+                sweep_cfg(),
+                "worker-1".to_string(),
+                Duration::from_secs(90 * 60),
+            )
+            .await;
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            let error = outcome.expect_err("a run past its limit is an error");
+            assert!(
+                error.starts_with("mutation sweep stopped after 90 min"),
+                "{error}"
+            );
+            assert!(
+                error.contains("src/agent/dispatch.rs:12:5: replace + with - in add"),
+                "the mutants found so far: {error}"
+            );
+        })
+        .await
+    }
+
+    /// The real shell runs the sweep: the command sees the selection, writes
+    /// its missed file and runs below normal priority.
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn run_mutation_sweep_runs_at_low_priority() {
+        let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+        let sweep = if cfg!(windows) {
+            concat!(
+                "New-Item -ItemType Directory -Force '{out}/mutants.out' | Out-Null; ",
+                "Set-Content -Path '{out}/tests.txt' -Value '{tests}'; ",
+                "Set-Content -Path '{out}/priority.txt' -Value (Get-Process -Id $PID).PriorityClass; ",
+                "Set-Content -Path '{out}/mutants.out/missed.txt' -Value @('src/a.rs:3:5: replace x with y', 'src/b.rs:9:1: delete statement')"
+            )
+        } else {
+            concat!(
+                "mkdir -p '{out}/mutants.out' && echo '{tests}' > '{out}/tests.txt' && nice > '{out}/priority.txt' && ",
+                "printf '%s\\n' 'src/a.rs:3:5: replace x with y' 'src/b.rs:9:1: delete statement' > '{out}/mutants.out/missed.txt'"
+            )
+        };
+        let cfg = MutationCfg {
+            sweep: Some(sweep.to_string()),
+            ..sweep_cfg()
+        };
+        let mutants = run_mutation_sweep(
+            fake.as_ref(),
+            main_root.clone(),
+            checkout,
+            base,
+            tip,
+            cfg,
+            "worker-1".to_string(),
+            Duration::from_secs(120),
+        )
+        .await
+        .expect("the sweep runs");
+        assert_eq!(
+            mutants,
+            vec![
+                Mutant {
+                    file: "src/a.rs".to_string(),
+                    line: 3,
+                    text: "replace x with y".to_string(),
+                },
+                Mutant {
+                    file: "src/b.rs".to_string(),
+                    line: 9,
+                    text: "delete statement".to_string(),
+                },
+            ]
+        );
+        let out = sweep_out(&main_root, "worker-1");
+        let read = |name: &str| {
+            std::fs::read_to_string(out.join(name))
+                .expect("the sweep's file")
+                .trim()
+                .to_string()
+        };
+        assert_eq!(read("tests.txt"), "agent::dispatch tool::agent");
+        let priority = read("priority.txt");
+        if cfg!(windows) {
+            assert_eq!(priority, "BelowNormal");
+        } else {
+            let niceness: i32 = priority.parse().expect("nice prints the niceness");
+            assert!(niceness >= 10, "the sweep runs niced, got {niceness}");
+        }
     }
 
     /// The node's proof answers travel as JSON: every outcome and every mutant

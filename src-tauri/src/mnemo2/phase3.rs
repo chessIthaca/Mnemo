@@ -608,15 +608,18 @@ pub async fn require_clean(git: &dyn Git, root: &Path, label: &str) -> Result<()
 /// The bookkeeping the lead keeps in the project: plan files
 /// (`.coding/plans/`), the closing team review reports
 /// (`.coding/reviews/`), memory knowledge records (`.coding/knowledge/`),
-/// OpenSpec current-state specs and archives (`.coding/openspec/`), and Laya's
-/// dispatch routing learnings bundle (`.coding/laya/`), all committed with the
-/// lead's own work.
-const LEAD_BOOKKEEPING_PREFIXES: [&str; 5] = [
+/// OpenSpec current-state specs and archives (`.coding/openspec/`), Laya's
+/// dispatch routing learnings bundle (`.coding/laya/`), and the backlog
+/// (`.coding/backlog.jsonl`, which the Plans tab, the recurring-finding
+/// proposals and the background mutation sweep append to at any time), all
+/// committed with the lead's own work.
+const LEAD_BOOKKEEPING_PREFIXES: [&str; 6] = [
     ".coding/plans/",
     ".coding/reviews/",
     ".coding/knowledge/",
     ".coding/openspec/",
     ".coding/laya/",
+    ".coding/backlog.jsonl",
 ];
 
 /// Whether `path`, relative to the project root, is one of the lead's own
@@ -1446,5 +1449,28 @@ mod tests {
     #[test]
     fn the_learnings_bundle_is_lead_bookkeeping() {
         assert!(is_lead_bookkeeping(".coding/laya/dispatch_routing.jsonl"));
+    }
+
+    /// The backlog is appended to behind the lead's back (the background
+    /// mutation sweep, plan a4cdac51): a dirty backlog alone must never make
+    /// a merge refuse the lead checkout.
+    #[tokio::test]
+    async fn a_dirty_backlog_alone_keeps_the_lead_clean() {
+        crate::mnemo2::test_budget::within_budget("a_dirty_backlog_alone_keeps_the_lead_clean", async move {
+            assert!(is_lead_bookkeeping(".coding/backlog.jsonl"));
+            let git = crate::mnemo2::test_git::TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            git.init(root.path(), "main", &[("README.md", "seed\n"), (".coding/backlog.jsonl", "")]);
+            std::fs::write(root.path().join(".coding").join("backlog.jsonl"), "{\"id\":\"x\"}\n")
+                .expect("dirty the backlog");
+            require_clean_lead(git.as_git(), root.path(), "lead")
+                .await
+                .expect("a dirty backlog alone is allowed");
+            std::fs::write(root.path().join("README.md"), "changed\n").expect("dirty a source file");
+            require_clean_lead(git.as_git(), root.path(), "lead")
+                .await
+                .expect_err("any other change still refuses");
+        })
+        .await;
     }
 }

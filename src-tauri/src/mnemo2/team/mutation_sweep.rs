@@ -256,6 +256,13 @@ impl MutationSweeps {
     /// (a missing or unreadable file is an empty queue), frozen once `closed`
     /// is set.
     pub(super) fn open(state_dir: &Path, closed: Arc<AtomicBool>) -> Self {
+        // A test registers its runner for the state dir before the runtime
+        // opens, so the loop started at open never reaches the real sweep.
+        #[cfg(test)]
+        let (runner, poll): (Arc<dyn SweepRunner>, Duration) = tests::preset_runner(state_dir)
+            .unwrap_or_else(|| (Arc::new(RealSweeps), ACTIVITY_POLL));
+        #[cfg(not(test))]
+        let (runner, poll): (Arc<dyn SweepRunner>, Duration) = (Arc::new(RealSweeps), ACTIVITY_POLL);
         let file = state_dir.join(MUTATION_SWEEP_FILE);
         let queue = match std::fs::read_to_string(&file) {
             Ok(text) => match serde_json::from_str::<SweepFile>(&text) {
@@ -275,8 +282,8 @@ impl MutationSweeps {
                 stopped: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 wake: Notify::new(),
-                runner: StdRwLock::new(Arc::new(RealSweeps)),
-                poll_ms: AtomicU64::new(ACTIVITY_POLL.as_millis() as u64),
+                runner: StdRwLock::new(runner),
+                poll_ms: AtomicU64::new(poll.as_millis() as u64),
             }),
         }
     }
@@ -357,9 +364,16 @@ fn check_runs_idle(activity: &CheckActivity) -> bool {
 }
 
 /// Nothing the sweep must yield to: no check run is running or queued, and no
-/// heavy command waits for a machine slot.
-fn may_sweep(activity: &CheckActivity, slots: Option<&HeavySlots>) -> bool {
-    check_runs_idle(activity) && slots.is_none_or(|slots| slots.waiters() == 0)
+/// heavy command waits for a machine slot in `watched`'s dir.
+fn may_sweep(activity: &CheckActivity, watched: &HeavySlots) -> bool {
+    check_runs_idle(activity) && watched.waiters() == 0
+}
+
+/// The machine's slot dir, for counting the heavy commands that wait there.
+/// Its slot count does not matter, so it works even when the config that
+/// names the count cannot be read.
+fn watched_slots(config_dir: &Path) -> HeavySlots {
+    HeavySlots::with_slots(mnemo::machine_slots::default_dir(config_dir), 1)
 }
 
 /// The machine's heavy slots, as the proofs take them: under the config dir,
@@ -379,12 +393,13 @@ async fn wait_for_turn(
     shared: &Shared,
     env: &SweepEnv,
     slots: Option<&HeavySlots>,
+    watched: &HeavySlots,
 ) -> Option<SlotGuard> {
     loop {
         if shared.is_stopped() {
             return None;
         }
-        if may_sweep(&env.activity, slots) {
+        if may_sweep(&env.activity, watched) {
             let Some(slots) = slots else {
                 return Some(SlotGuard::none());
             };
@@ -414,10 +429,10 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
         if shared.is_stopped() {
             return;
         }
-        let Some(entry) = shared.head() else {
+        if shared.head().is_none() {
             shared.wake.notified().await;
             continue;
-        };
+        }
         let Some(cfg) = sweep_config(&env.workspace_root) else {
             // The sweep was switched off since these merges were queued: no
             // sweep, no queue, no notices.
@@ -426,8 +441,14 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
             continue;
         };
         let slots = heavy_slots(&env.config_dir);
-        let Some(slot) = wait_for_turn(&shared, &env, slots.as_ref()).await else {
+        let watched = watched_slots(&env.config_dir);
+        let Some(slot) = wait_for_turn(&shared, &env, slots.as_ref(), &watched).await else {
             return;
+        };
+        // The wait can be long: the worker may have been queued again with a
+        // newer commit meanwhile, and that commit is the one to sweep.
+        let Some(entry) = shared.head() else {
+            continue;
         };
         let job = SweepJob {
             git: env.git.clone(),
@@ -440,11 +461,16 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
         let runner = shared.runner();
         let outcome = {
             let mut run = runner.sweep(job);
+            // One fixed interval per sweep: a wake (a new entry) never pushes
+            // the next look at the check runs back.
+            let poll = shared.poll();
+            let mut look = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+            look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     result = &mut run => break Some(result),
-                    () = tokio::time::sleep(shared.poll()) => {
-                        if shared.is_stopped() || !may_sweep(&env.activity, slots.as_ref()) {
+                    _ = look.tick() => {
+                        if shared.is_stopped() || !may_sweep(&env.activity, &watched) {
                             break None;
                         }
                     }
@@ -638,6 +664,30 @@ mod tests {
         Hang(Arc<AtomicBool>),
         /// Answers at once.
         Answer(Result<Vec<Mutant>, String>),
+        /// Answers what the test sends, when it sends it.
+        Gate(tokio::sync::oneshot::Receiver<Result<Vec<Mutant>, String>>),
+    }
+
+    /// Runners registered for a state dir before a runtime opens on it, so
+    /// the loop `open` starts never reaches the real sweep.
+    static PRESET_RUNNERS: std::sync::LazyLock<
+        StdMutex<std::collections::HashMap<PathBuf, Arc<dyn SweepRunner>>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// The runner (and a short poll) registered for `state_dir`, taken once.
+    pub(super) fn preset_runner(state_dir: &Path) -> Option<(Arc<dyn SweepRunner>, Duration)> {
+        PRESET_RUNNERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(state_dir)
+            .map(|runner| (runner, Duration::from_millis(20)))
+    }
+
+    fn preset(state_dir: &Path, runner: Arc<dyn SweepRunner>) {
+        PRESET_RUNNERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(state_dir.to_path_buf(), runner);
     }
 
     /// Sets its flag when dropped: the sweep future was dropped.
@@ -654,12 +704,24 @@ mod tests {
     struct FakeSweeps {
         steps: StdMutex<VecDeque<Step>>,
         started: tokio::sync::mpsc::UnboundedSender<String>,
+        /// The commit of every call, in order.
+        commits: StdMutex<Vec<String>>,
+    }
+
+    impl FakeSweeps {
+        fn commits(&self) -> Vec<String> {
+            self.commits.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
     }
 
     #[async_trait]
     impl SweepRunner for FakeSweeps {
         async fn sweep(&self, job: SweepJob) -> Result<Vec<Mutant>, String> {
             let step = self.steps.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            self.commits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(job.commit.clone());
             let _ = self.started.send(job.worker_id.clone());
             match step {
                 Some(Step::Hang(flag)) => {
@@ -667,6 +729,7 @@ mod tests {
                     std::future::pending().await
                 }
                 Some(Step::Answer(result)) => result,
+                Some(Step::Gate(answer)) => answer.await.unwrap_or_else(|_| Ok(Vec::new())),
                 None => Ok(Vec::new()),
             }
         }
@@ -678,6 +741,7 @@ mod tests {
             Arc::new(FakeSweeps {
                 steps: StdMutex::new(steps.into_iter().collect()),
                 started,
+                commits: StdMutex::default(),
             }),
             calls,
         )
@@ -749,14 +813,25 @@ mod tests {
         }
 
         fn saved_queue(&self) -> Vec<String> {
+            self.saved_entries()
+                .into_iter()
+                .map(|entry| entry.worker_id)
+                .collect()
+        }
+
+        fn saved_entries(&self) -> Vec<SweepEntry> {
             let text = std::fs::read_to_string(self.state.path().join(MUTATION_SWEEP_FILE))
                 .expect("the queue file");
             serde_json::from_str::<SweepFile>(&text)
                 .expect("the queue file parses")
                 .queue
-                .into_iter()
-                .map(|entry| entry.worker_id)
-                .collect()
+        }
+    }
+
+    fn entry_at(worker_id: &str, commit: &str) -> SweepEntry {
+        SweepEntry {
+            commit: commit.to_string(),
+            ..entry(worker_id)
         }
     }
 
@@ -804,6 +879,8 @@ mod tests {
         git.create_branch(root.path(), "wt/mnemo");
         std::fs::create_dir_all(root.path().join(".coding")).expect(".coding");
         std::fs::write(root.path().join(".coding").join("checks.toml"), checks).expect("checks.toml");
+        let (runner, _calls) = fake(vec![Step::Hang(Arc::new(AtomicBool::new(false)))]);
+        preset(state.path(), runner);
         let mut worker = super::super::test_worker_record("00000001000000000001");
         worker.worktree = root
             .path()
@@ -845,27 +922,42 @@ mod tests {
             }),
             lane: None,
         });
+        let team = open_team(&git, root.path(), state.path(), config.path(), vec![worker.clone()]).await;
+        let notices = team.subscribe_board();
+        let merged = team.merge(&worker.id).await.expect("merge the worker");
+        assert_eq!(merged.status, WorkerStatus::Merged);
+        (team, merged, notices, vec![root, state, config])
+    }
+
+    /// A team runtime opened on `state` (its ledger saved with `workers`).
+    async fn open_team(
+        git: &TestGit,
+        root: &Path,
+        state: &Path,
+        config: &Path,
+        workers: Vec<WorkerRecord>,
+    ) -> TeamRuntime {
         std::fs::write(
-            config.path().join("config.toml"),
+            config.join("config.toml"),
             "[general]\ndefault_provider = \"test\"\ndefault_model = \"scripted-a\"\n",
         )
         .expect("config.toml");
         std::fs::write(
-            config.path().join("endpoints.toml"),
+            config.join("endpoints.toml"),
             "[[endpoint]]\nname = \"test\"\nkind = \"local\"\nbase_url = \"http://127.0.0.1:9/v1/\"\nmodels = [\"scripted-a\"]\n",
         )
         .expect("endpoints.toml");
-        TeamPersistence::new(state.path())
+        TeamPersistence::new(state)
             .save(&PersistedTeam {
-                workers: vec![worker.clone()],
+                workers,
                 slots: Some(2),
                 finished_kept: None,
                 usage: ProjectUsage::default(),
             })
             .expect("save the team ledger");
         let engine = mnemo::headless::Engine::start(mnemo::headless::EngineOptions {
-            workspace: mnemo::workspace::Workspace::new(root.path()),
-            config_dir: Some(config.path().to_path_buf()),
+            workspace: mnemo::workspace::Workspace::new(root),
+            config_dir: Some(config.to_path_buf()),
             permissions: mnemo::agent::policy::PermissionPolicy::OverridePermissions,
             memory: mnemo::headless::MemoryBackend::Disabled,
             index_codegraph: false,
@@ -874,26 +966,20 @@ mod tests {
         })
         .await
         .expect("start the test engine");
-        let team = TeamRuntime::open(TeamRuntimeOptions {
+        TeamRuntime::open(TeamRuntimeOptions {
             engine: Arc::new(engine),
-            workspace_root: root.path().to_path_buf(),
-            state_dir: state.path().to_path_buf(),
-            config_dir: config.path().to_path_buf(),
+            workspace_root: root.to_path_buf(),
+            state_dir: state.to_path_buf(),
+            config_dir: config.to_path_buf(),
             classifier: None,
-            routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
+            routing_log_path: Some(state.join("dispatch_routing.jsonl")),
             slots: Some(2),
             models: Vec::new(),
             pricing: Vec::new(),
             git: git.handle(),
         })
         .await
-        .expect("open the test team");
-        let (runner, _calls) = fake(vec![Step::Hang(Arc::new(AtomicBool::new(false)))]);
-        team.mutation_sweeps.set_runner_for_test(runner);
-        let notices = team.subscribe_board();
-        let merged = team.merge(&worker.id).await.expect("merge the worker");
-        assert_eq!(merged.status, WorkerStatus::Merged);
-        (team, merged, notices, vec![root, state, config])
+        .expect("open the test team")
     }
 
     #[tokio::test]
@@ -1168,6 +1254,155 @@ mod tests {
             assert_eq!(bench.notice().await.0, "mutation-sweep:bbb");
             sweeps.stop();
             bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn newer_commit_queued_while_waiting_is_swept_instead() {
+        crate::mnemo2::test_budget::within_budget("newer_commit_queued_while_waiting_is_swept_instead", async move {
+            let bench = bench(SWEEP_TOML);
+            let (runner, mut calls) = fake(Vec::new());
+            let sweeps = bench.sweeps(runner.clone());
+            bench.env.activity.queued("00000002000000000002");
+            sweeps.enqueue(entry_at("aaa", "old1111111"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Re-queued with a newer commit while the sweep waits its turn.
+            sweeps.enqueue(entry_at("aaa", "new2222222"));
+            bench.env.activity.left_queue("00000002000000000002");
+            assert_eq!(next_call(&mut calls).await, "aaa");
+            assert_eq!(runner.commits(), vec!["new2222222".to_string()]);
+            until(|| sweeps.queue_for_test().is_empty()).await;
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_commit_requeued_mid_sweep_survives_finish() {
+        crate::mnemo2::test_budget::within_budget("a_newer_commit_requeued_mid_sweep_survives_finish", async move {
+            let mut bench = bench(SWEEP_TOML);
+            let (answer, gate) = tokio::sync::oneshot::channel();
+            let (runner, mut calls) = fake(vec![Step::Gate(gate), Step::Answer(Ok(Vec::new()))]);
+            let sweeps = bench.sweeps(runner.clone());
+            sweeps.enqueue(entry_at("aaa", "old1111111"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+            assert_eq!(next_call(&mut calls).await, "aaa");
+
+            // The worker is merged again while its old merge is swept.
+            sweeps.enqueue(entry_at("aaa", "new2222222"));
+            answer.send(Ok(Vec::new())).expect("the sweep waits for its answer");
+            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+
+            // The finished sweep took only its own entry: the newer one runs next.
+            assert_eq!(next_call(&mut calls).await, "aaa");
+            assert_eq!(
+                runner.commits(),
+                vec!["old1111111".to_string(), "new2222222".to_string()]
+            );
+            until(|| sweeps.queue_for_test().is_empty()).await;
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_freezes_the_queue_file() {
+        crate::mnemo2::test_budget::within_budget("shutdown_freezes_the_queue_file", async move {
+            let mut bench = bench(SWEEP_TOML);
+            let closed = Arc::new(AtomicBool::new(false));
+            let (answer, gate) = tokio::sync::oneshot::channel();
+            let (runner, mut calls) = fake(vec![Step::Gate(gate)]);
+            let sweeps = MutationSweeps::open(bench.state.path(), closed.clone());
+            sweeps.set_runner_for_test(runner);
+            sweeps.set_poll_for_test(Duration::from_millis(20));
+            sweeps.enqueue(entry("aaa"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+            assert_eq!(next_call(&mut calls).await, "aaa");
+
+            // Shutdown begins, then the sweep finishes.
+            closed.store(true, Ordering::SeqCst);
+            answer.send(Ok(Vec::new())).expect("the sweep waits for its answer");
+            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+            until(|| sweeps.queue_for_test().is_empty()).await;
+            assert_eq!(
+                bench.saved_entries(),
+                vec![entry("aaa")],
+                "the frozen file keeps the entry for the next start"
+            );
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn repeated_enqueues_do_not_delay_the_yield() {
+        crate::mnemo2::test_budget::within_budget("repeated_enqueues_do_not_delay_the_yield", async move {
+            let bench = bench(SWEEP_TOML);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let (runner, mut calls) = fake(vec![Step::Hang(dropped.clone())]);
+            let sweeps = Arc::new(bench.sweeps(runner));
+            sweeps.enqueue(entry("aaa"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+            assert_eq!(next_call(&mut calls).await, "aaa");
+
+            // Merges keep arriving faster than the poll while a check run queues.
+            let busy = Arc::new(AtomicBool::new(true));
+            let enqueuer = {
+                let (sweeps, busy) = (sweeps.clone(), busy.clone());
+                tokio::spawn(async move {
+                    while busy.load(Ordering::SeqCst) {
+                        sweeps.enqueue(entry("bbb"));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+            };
+            bench.env.activity.queued("00000002000000000002");
+            tokio::time::timeout(Duration::from_millis(500), until(|| dropped.load(Ordering::SeqCst)))
+                .await
+                .expect("the sweep yields within about one poll despite the wakes");
+            busy.store(false, Ordering::SeqCst);
+            enqueuer.await.expect("the enqueuer ends");
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restart_through_the_runtime_resumes_the_saved_queue() {
+        crate::mnemo2::test_budget::within_budget("restart_through_the_runtime_resumes_the_saved_queue", async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            let config = tempfile::tempdir().expect("config");
+            git.init(root.path(), "main", TEAM_SEED);
+            std::fs::create_dir_all(root.path().join(".coding")).expect(".coding");
+            std::fs::write(root.path().join(".coding").join("checks.toml"), SWEEP_TOML).expect("checks.toml");
+            // What a previous run left queued.
+            std::fs::write(
+                state.path().join(MUTATION_SWEEP_FILE),
+                serde_json::to_string(&SweepFile {
+                    queue: vec![entry("aaa"), entry("bbb")],
+                })
+                .expect("encode the queue"),
+            )
+            .expect("the saved queue");
+            let (runner, mut calls) = fake(Vec::new());
+            preset(state.path(), runner.clone());
+
+            let team = open_team(&git, root.path(), state.path(), config.path(), Vec::new()).await;
+
+            assert_eq!(next_call(&mut calls).await, "aaa");
+            assert_eq!(next_call(&mut calls).await, "bbb");
+            assert_eq!(runner.commits(), vec![entry("aaa").commit, entry("bbb").commit]);
+            until(|| team.mutation_sweeps.queue_for_test().is_empty()).await;
+            team.shutdown().await;
         })
         .await;
     }

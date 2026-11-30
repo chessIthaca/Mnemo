@@ -5558,6 +5558,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Fills a field that was left at 0 for agent workers; no specified requirement changes."
+    },
+    {
+      "id": "a4cdac51",
+      "status": "open",
+      "created_at_ms": 1796070873180,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds post-merge background work and finding categories; it does not change how dispatches are routed, how tiers resolve, how the external lead attaches, or how the plan board ticks and closes plans. merge.rs and team.rs gain one enqueue call and a runtime field only."
     }
   ]
 }

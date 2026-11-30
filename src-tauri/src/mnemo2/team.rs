@@ -774,6 +774,13 @@ impl TeamRuntime {
         // agent workers at work, and the agent watch follows them.
         let pricing = Arc::new(std::sync::RwLock::new(options.pricing));
         let agent_watch = agent_watch::AgentWatch::with_pricing(pricing.clone());
+        // The workers a crash left mid-merge: recovery below either finishes
+        // each of these merges or turns it into a conflict.
+        let merging: Vec<String> = workers
+            .iter()
+            .filter(|worker| worker.status == WorkerStatus::Merging)
+            .map(|worker| worker.id.clone())
+            .collect();
         let held: Vec<(String, PathBuf)> = workers
             .iter()
             .filter(|worker| !worker.worktree.as_os_str().is_empty())
@@ -903,6 +910,21 @@ impl TeamRuntime {
         runtime.ensure_agent_watch().await;
         // The check runs a restart cut off are queued again, in their order.
         runtime.restore_check_queue().await;
+        // A merge a crash interrupted and recovery just finished is swept like
+        // one that went through merge_as: the merge happened, so its changed
+        // lines are swept in the background (audit gap L3). An unreadable
+        // record or a merge that became a conflict queues nothing.
+        let recovered_merges: Vec<WorkerRecord> = {
+            let records = runtime.records.lock().await;
+            merging
+                .iter()
+                .filter_map(|id| records.iter().find(|worker| &worker.id == id).cloned())
+                .filter(|worker| worker.status == WorkerStatus::Merged && worker.merge.is_some())
+                .collect()
+        };
+        for worker in &recovered_merges {
+            runtime.queue_mutation_sweep(worker);
+        }
         // The sweep loop resumes the restored queue; it yields to the check
         // runs just queued again.
         runtime.start_mutation_sweeps();

@@ -1555,4 +1555,137 @@ mod tests {
             assert!(text.ends_with("[mutation-sweep:aaa]"), "{text}");
         });
     }
+
+    // ---- recovery (audit gap L3) ----
+
+    /// A worker whose merge a crash interrupted: its merge commit is on the
+    /// lead branch and its review tip is that commit's second parent, exactly
+    /// where `recover_worker` finds a finished merge. `checks` is the
+    /// workspace's `checks.toml`; the sweep seam hangs, so an entry it queues
+    /// stays queued.
+    async fn recovered_merge_team(
+        checks: &str,
+    ) -> (TestGit, TeamRuntime, String, Vec<tempfile::TempDir>) {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        let config = tempfile::tempdir().expect("config");
+        git.init(root.path(), "main", TEAM_SEED);
+        git.create_branch(root.path(), "wt/mnemo");
+        std::fs::create_dir_all(root.path().join(".coding")).expect(".coding");
+        std::fs::write(root.path().join(".coding").join("checks.toml"), checks).expect("checks.toml");
+        let (runner, _calls) = fake(vec![Step::Hang(Arc::new(AtomicBool::new(false)))]);
+        preset(state.path(), runner);
+        let mut worker = super::super::test_worker_record("00000003000000000003");
+        worker.worktree = root
+            .path()
+            .join(".worktrees")
+            .join(format!("agent-{}", mnemo::app::worktrees::agent_short_id(&worker.id)));
+        provision_agent_worktree(
+            git.as_git(),
+            root.path().to_path_buf(),
+            worker.id.clone(),
+            "wt/mnemo".to_string(),
+        )
+        .await
+        .expect("provision the worker checkout");
+        std::fs::write(worker.worktree.join("recovered.txt"), "recovered\n").expect("worker change");
+        git.commit_paths(&worker.worktree, "worker change", &["recovered.txt"]);
+        let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
+        worker.checks = vec![WorkerCheck {
+            name: "cargo test --workspace".into(),
+            status: "passed".into(),
+            detail: None,
+            tip: tip.clone(),
+        }];
+        worker.review = Some(ReviewRecord {
+            summary: "reviewed".into(),
+            tip,
+            reviewed_at_ms: 1,
+            evidence: Some(ReviewEvidence {
+                unanchored_pass: true,
+                intent: "the worker implements the scoped brief".into(),
+                execution: "the change flows through the documented path".into(),
+                integration: "the module fits the surrounding runtime".into(),
+                test_quality: "the regression reproduces the defect before the fix".into(),
+                residual_risk: "no residual risk beyond the reviewed diff".into(),
+                independent_reviewer_id: None,
+                audit_adjudication: None,
+            }),
+            lane: None,
+        });
+        // The merge landed; the crash came before the record was saved, so the
+        // worker is still `Merging` with no merge record.
+        git.as_git()
+            .merge_no_ff(root.path(), &worker.branch, "merge the worker")
+            .await
+            .expect("merge the worker into the lead");
+        let commit = phase3::tip(git.as_git(), root.path()).await.expect("merge commit");
+        worker.status = WorkerStatus::Merging;
+        let team = open_team(&git, root.path(), state.path(), config.path(), vec![worker]).await;
+        (git, team, commit, vec![root, state, config])
+    }
+
+    /// A merge a crash interrupted and recovery finished at open gets the same
+    /// background sweep a `team_merge` queues (audit gap L3); with no sweep
+    /// command the recovery queues nothing and writes no queue file.
+    #[tokio::test]
+    async fn a_merge_finished_by_recovery_is_queued() {
+        crate::mnemo2::test_budget::within_budget("a_merge_finished_by_recovery_is_queued", async move {
+            let (git, team, commit, dirs) = recovered_merge_team(SWEEP_TOML).await;
+            let worker = team.worker("00000003000000000003").await.expect("the recovered worker");
+            assert_eq!(worker.status, WorkerStatus::Merged, "recovery finished the merge");
+            assert_eq!(
+                worker.merge.as_ref().expect("the merge record").commit,
+                commit,
+                "the record names the merge commit"
+            );
+            let queue = team.mutation_sweeps.queue_for_test();
+            assert_eq!(queue.len(), 1, "exactly one sweep is queued: {queue:?}");
+            assert_eq!(queue[0].worker_id, worker.id);
+            assert_eq!(queue[0].commit, commit, "the sweep covers the recovered merge");
+            let text = std::fs::read_to_string(dirs[1].path().join(MUTATION_SWEEP_FILE))
+                .expect("the recovered merge saved the sweep queue");
+            let saved: serde_json::Value = serde_json::from_str(&text).expect("the queue parses");
+            assert_eq!(saved["queue"].as_array().expect("a queue array").len(), 1, "{text}");
+            team.shutdown().await;
+
+            // A later open finds the same worker already merged: it is not
+            // queued again.
+            let already_merged = TeamPersistence::new(dirs[1].path())
+                .load()
+                .expect("load the saved team")
+                .expect("the saved team")
+                .workers;
+            std::fs::remove_file(dirs[1].path().join(MUTATION_SWEEP_FILE)).expect("drop the queue");
+            let team = open_team(
+                &git,
+                dirs[0].path(),
+                dirs[1].path(),
+                dirs[2].path(),
+                already_merged,
+            )
+            .await;
+            assert!(
+                team.mutation_sweeps.queue_for_test().is_empty(),
+                "a worker already merged before open is not queued again"
+            );
+            assert!(
+                !dirs[1].path().join(MUTATION_SWEEP_FILE).exists(),
+                "no queue file is written"
+            );
+            team.shutdown().await;
+
+            let (_git, team, _commit, dirs) = recovered_merge_team(NO_SWEEP_TOML).await;
+            let worker = team.worker("00000003000000000003").await.expect("the recovered worker");
+            assert_eq!(worker.status, WorkerStatus::Merged, "recovery finished the merge");
+            assert!(team.mutation_sweeps.queue_for_test().is_empty(), "the sweep is off");
+            assert!(
+                !dirs[1].path().join(MUTATION_SWEEP_FILE).exists(),
+                "no queue file is written"
+            );
+            team.shutdown().await;
+        })
+        .await;
+    }
 }

@@ -54,6 +54,7 @@ mod integrate;
 mod lead_tools;
 mod merge;
 mod merge_train;
+mod mutation_sweep;
 mod nudge;
 mod persistence;
 mod placement;
@@ -552,6 +553,10 @@ pub struct TeamRuntime {
     external_wake: tokio::sync::Notify,
     /// The git every team component runs ([`TeamRuntimeOptions::git`]).
     git: Arc<dyn Git>,
+    /// The background mutation sweeps queued by merges and their one loop
+    /// (plan a4cdac51): the queue is saved in the state dir and restored at
+    /// open.
+    mutation_sweeps: mutation_sweep::MutationSweeps,
 }
 
 /// Upper bound for concurrently live worker sessions in one project.
@@ -829,6 +834,10 @@ impl TeamRuntime {
         // at shutdown (plan f8088ffd step 22).
         let check_runs =
             check_run::CheckRuns::saved_under(&options.state_dir, persistence.closed.clone());
+        // The merges a previous run queued for a mutation sweep, read back as
+        // it left them; frozen with the ledger at shutdown.
+        let mutation_sweeps =
+            mutation_sweep::MutationSweeps::open(&options.state_dir, persistence.closed.clone());
         let runtime = Self {
             engine: std::sync::RwLock::new(Some(options.engine)),
             workspace_root,
@@ -870,6 +879,7 @@ impl TeamRuntime {
             external: std::sync::Mutex::new(ExternalLead::away_since(unix_ms())),
             external_wake: tokio::sync::Notify::new(),
             git: options.git,
+            mutation_sweeps,
         };
         runtime.persist().await?;
         // A grace of 0 hands back at once, as before the grace existed; the
@@ -893,6 +903,9 @@ impl TeamRuntime {
         runtime.ensure_agent_watch().await;
         // The check runs a restart cut off are queued again, in their order.
         runtime.restore_check_queue().await;
+        // The sweep loop resumes the restored queue; it yields to the check
+        // runs just queued again.
+        runtime.start_mutation_sweeps();
         // The finished sessions beyond the kept count go (plan a5029cc9),
         // including those recovery just found merged.
         runtime.prune_finished_sessions().await;
@@ -2336,6 +2349,9 @@ impl TeamRuntime {
         // The saved line of check runs is frozen with the ledger, so the next
         // start queues these runs again; here they stop.
         self.check_runs.cancel_all();
+        // A running mutation sweep is dropped (its tree killed) and stays
+        // queued in the frozen file for the next start.
+        self.mutation_sweeps.stop();
         self.agent_watch.stop().await;
         *self.lead_session.lock().await = None;
         let live = {

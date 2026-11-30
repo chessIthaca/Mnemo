@@ -23,6 +23,11 @@
 //! Waiting is polling (every [`POLL_INTERVAL`]) rather than a queue: there is no
 //! fairness to enforce among a handful of interactive builds, and a 500 ms
 //! overshoot on a multi-minute build is noise.
+//!
+//! A waiter also says that it waits: [`HeavySlots::acquire`] keeps a
+//! `wait-<pid>-<n>.wait` marker in the slot dir while it polls, so a
+//! background holder that must never delay a command (the mutation sweep) can
+//! see [`HeavySlots::waiters`] and give its slot back.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -33,6 +38,11 @@ use crate::config::MachineConfig;
 
 /// How long a waiter sleeps between attempts at the slots.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long a wait marker counts as a live waiter after its last refresh. A
+/// waiter refreshes its marker at every poll, so only a marker whose process
+/// died (or hung) ages past this.
+pub const WAIT_MARKER_FRESH: Duration = Duration::from_secs(30);
 
 /// A wait shorter than this is not reported in a command's result (a 1 s
 /// overshoot is noise, a 1 m 20 s wait is the user's answer to "why is this
@@ -213,6 +223,7 @@ impl HeavySlots {
     {
         let started = Instant::now();
         let mut on_wait = Some(on_wait);
+        let mut marker: Option<WaitMarker> = None;
         loop {
             match self.try_take() {
                 SlotAttempt::Taken(mut slot) => {
@@ -235,8 +246,22 @@ impl HeavySlots {
             if let Some(hook) = on_wait.take() {
                 hook(self.slots);
             }
+            // Say that this call waits, and keep saying it at every poll; the
+            // marker goes when this returns or its future is dropped.
+            match marker.as_ref() {
+                Some(marker) => marker.refresh(),
+                None => marker = Some(WaitMarker::new(&self.dir)),
+            }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+
+    /// How many calls are waiting in [`Self::acquire`] for a slot right now,
+    /// on this machine: the wait markers refreshed within the last
+    /// [`WAIT_MARKER_FRESH`]. An older marker (its waiter died) is not counted
+    /// and is removed, best effort. A directory that cannot be read counts 0.
+    pub fn waiters(&self) -> usize {
+        fresh_wait_markers(&self.dir)
     }
 
     /// Open (creating if needed) one slot file for locking.
@@ -248,6 +273,75 @@ impl HeavySlots {
             .read(true)
             .write(true)
             .open(self.dir.join(format!("slot-{index}.lock")))
+    }
+}
+
+/// The marker an [`HeavySlots::acquire`] call keeps while it waits. Writing it
+/// is best effort: a marker that cannot be written only makes the waiter
+/// invisible, never fails the wait. Dropping it removes the file.
+struct WaitMarker {
+    path: PathBuf,
+}
+
+/// The wait markers in `dir` refreshed within [`WAIT_MARKER_FRESH`]; older
+/// ones are removed, best effort. An unreadable dir counts 0.
+fn fresh_wait_markers(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("wait-") && name.ends_with(".wait")) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        // A marker dated in the future (clock skew) is fresh.
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if age <= WAIT_MARKER_FRESH {
+            count += 1;
+        } else {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    count
+}
+
+/// Makes each marker name unique within the process.
+static NEXT_WAIT_MARKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl WaitMarker {
+    /// Create the marker; the dead waiters' stale markers in `dir` go with it.
+    fn new(dir: &Path) -> Self {
+        fresh_wait_markers(dir);
+        let unique = NEXT_WAIT_MARKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let marker = Self {
+            path: dir.join(format!("wait-{}-{unique}.wait", std::process::id())),
+        };
+        marker.refresh();
+        marker
+    }
+
+    /// Set the marker's modification time to now, creating it when missing.
+    /// The time is set explicitly: rewriting an empty file does not move it
+    /// on every filesystem.
+    fn refresh(&self) {
+        let _ = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    }
+}
+
+impl Drop for WaitMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -666,11 +760,88 @@ mod tests {
             drop(held);
         };
         let ((count, guard), ()) = tokio::join!(waiter, release);
+        assert_eq!(slots.waiters(), 0, "the marker goes when the slot is taken");
         assert_eq!(count, 1, "on_wait fires once with the slot count");
         assert!(
             guard.waited() >= Duration::from_millis(500),
             "the reported wait covers the polling, got {:?}",
             guard.waited()
         );
+    }
+
+    /// A call waiting in `acquire` shows as one waiter while it waits, and as
+    /// none once it has the slot or its future was dropped; `try_take` never
+    /// marks itself.
+    #[tokio::test]
+    async fn acquire_marks_itself_waiting_while_busy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let slots = HeavySlots::new(dir.path().to_path_buf(), 1);
+        let held = slots.try_take().guard().expect("free slot");
+        assert!(matches!(slots.try_take(), SlotAttempt::Busy));
+        assert_eq!(slots.waiters(), 0, "try_take writes no marker");
+
+        // A waiter that gets the slot.
+        let path = dir.path().to_path_buf();
+        let waiter = tokio::spawn(async move { HeavySlots::new(path, 1).acquire(|_| {}).await });
+        while slots.waiters() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(slots.waiters(), 1);
+        drop(held);
+        let guard = waiter.await.expect("the waiter returns");
+        assert_eq!(slots.waiters(), 0, "the marker goes when the slot is taken");
+
+        // A waiter whose future is dropped.
+        let path = dir.path().to_path_buf();
+        let waiter = tokio::spawn(async move { HeavySlots::new(path, 1).acquire(|_| {}).await });
+        while slots.waiters() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(slots.waiters(), 0, "the marker goes with the dropped future");
+        drop(guard);
+    }
+
+    /// A marker its waiter stopped refreshing is not a waiter, and it is
+    /// cleared; an unreadable dir counts none.
+    #[test]
+    fn stale_wait_markers_are_ignored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let slots = HeavySlots::new(dir.path().to_path_buf(), 1);
+        let stale = dir.path().join("wait-1-1.wait");
+        std::fs::write(&stale, b"").expect("stale marker");
+        let age = |path: &Path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .expect("open the marker")
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                .expect("age the marker");
+        };
+        age(&stale);
+        std::fs::write(dir.path().join("wait-2-1.wait"), b"").expect("fresh marker");
+        std::fs::write(dir.path().join("slot-0.lock"), b"").expect("a slot file");
+
+        assert_eq!(slots.waiters(), 1, "only the fresh marker counts");
+        assert!(!stale.exists(), "the stale marker is cleared");
+
+        // A new waiter clears the stale markers too.
+        let stale = dir.path().join("wait-3-1.wait");
+        std::fs::write(&stale, b"").expect("stale marker");
+        age(&stale);
+        let marker = WaitMarker::new(dir.path());
+        assert!(!stale.exists(), "a new marker clears the stale ones");
+        assert_eq!(slots.waiters(), 2);
+
+        // A marker refreshed after aging counts again.
+        age(&marker.path);
+        marker.refresh();
+        assert_eq!(slots.waiters(), 2, "a refreshed marker is fresh");
+        assert!(marker.path.exists());
+        drop(marker);
+        assert_eq!(slots.waiters(), 1);
+        let missing = HeavySlots::new(dir.path().join("missing"), 1);
+        assert_eq!(missing.waiters(), 0);
     }
 }

@@ -158,6 +158,23 @@ pub(crate) fn category_counts(rows: &[FindingRow]) -> Vec<(String, usize)> {
 /// stops correcting it review by review and proposes enforcing it instead.
 pub(crate) const RECURRENCE_THRESHOLD: usize = 3;
 
+/// The finding categories a standing check already guards, each with the guard
+/// as the lead reads it. A category here is never proposed for enforcement —
+/// the guard exists — so a recurrence line points the lead at the guard.
+pub(crate) const GUARDED_CATEGORIES: &[(&str, &str)] = &[(
+    "missing-test",
+    "the mutation check (team_mutation_check; Mnemo also sweeps every merge in the background)",
+)];
+
+/// The guard that already catches `category`, or `None` when the category has
+/// no standing guard and may still be proposed for enforcement.
+pub(crate) fn guard_of(category: &str) -> Option<&'static str> {
+    GUARDED_CATEGORIES
+        .iter()
+        .find(|(name, _)| *name == category)
+        .map(|(_, guard)| *guard)
+}
+
 /// The marker line a recurrence proposal's text ends with. A category is
 /// proposed once; the marker is how a later read tells that it was, and how
 /// the item's plan is found from the category.
@@ -241,6 +258,9 @@ fn proposal_text(category: &str, wording: &str, rows: &[FindingRow]) -> String {
 /// [`proposal_marker`]; a live item that already carries the marker means the
 /// category was proposed before, so nothing is added again. Runs on the lead's
 /// workspace root, after the review's own rows are in the ledger.
+///
+/// A category in [`GUARDED_CATEGORIES`] is skipped: a standing guard already
+/// catches it, so there is nothing to propose.
 pub(crate) fn propose_recurring(root: &Path, findings: &[Finding]) -> Result<(), String> {
     let categories = finding_categories(findings);
     if categories.is_empty() {
@@ -250,6 +270,9 @@ pub(crate) fn propose_recurring(root: &Path, findings: &[Finding]) -> Result<(),
     let counts = category_counts(&rows);
     let items = live_items(root);
     for category in categories {
+        if guard_of(&category).is_some() {
+            continue;
+        }
         let count = count_of(&counts, &category);
         if count != RECURRENCE_THRESHOLD {
             continue;
@@ -284,6 +307,8 @@ fn count_of(counts: &[(String, usize)], category: &str) -> usize {
 ///
 /// A category whose proposal exists says so; otherwise the line points the
 /// lead at enforcing it by hand (above the threshold nothing new is proposed).
+/// A guarded category names its [`GUARDED_CATEGORIES`] guard and the check to
+/// run instead.
 pub(crate) fn recurrence_lines(root: &Path, findings: &[Finding]) -> Vec<String> {
     let categories = finding_categories(findings);
     if categories.is_empty() {
@@ -296,6 +321,13 @@ pub(crate) fn recurrence_lines(root: &Path, findings: &[Finding]) -> Vec<String>
     for category in categories {
         let count = count_of(&counts, &category);
         if count < RECURRENCE_THRESHOLD {
+            continue;
+        }
+        if let Some(guard) = guard_of(&category) {
+            lines.push(format!(
+                "Finding category '{category}' has come up in {count} reviews; it is guarded by \
+                 {guard}. Run team_mutation_check on this worker before merging."
+            ));
             continue;
         }
         if already_proposed(&items, &category) {
@@ -518,6 +550,64 @@ mod tests {
                  consider enforcing it (enforce: review)."
                         .to_string()
                 ]
+            );
+        });
+    }
+
+    /// The mutation check's findings ARE 'missing-test', and Mnemo already runs
+    /// that check — so the category is skipped and never proposed.
+    #[test]
+    fn guarded_category_is_not_proposed() {
+        crate::mnemo2::test_budget::within_budget_sync("guarded_category_is_not_proposed", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            for worker in ["worker01", "worker02", "worker03"] {
+                record_review(root.path(), worker, "missing-test", "test");
+            }
+            assert!(
+                backlog_items(root.path()).is_empty(),
+                "the mutation check already guards missing-test, so nothing is proposed"
+            );
+        });
+    }
+
+    /// At the threshold a guarded category gets one line naming its guard and
+    /// the check to run — never the 'consider enforcing it' wording.
+    #[test]
+    fn guarded_category_line_names_its_guard() {
+        crate::mnemo2::test_budget::within_budget_sync("guarded_category_line_names_its_guard", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            let mut findings = Vec::new();
+            for worker in ["worker01", "worker02", "worker03"] {
+                findings = record_review(root.path(), worker, "missing-test", "test");
+            }
+            assert_eq!(
+                recurrence_lines(root.path(), &findings),
+                vec![
+                    "Finding category 'missing-test' has come up in 3 reviews; \
+                 it is guarded by the mutation check (team_mutation_check; Mnemo also sweeps \
+                 every merge in the background). Run team_mutation_check on this worker before \
+                 merging."
+                        .to_string()
+                ]
+            );
+        });
+    }
+
+    /// An unguarded category keeps the behaviour it had: the third distinct
+    /// worker proposes one backlog item.
+    #[test]
+    fn unguarded_category_still_proposes() {
+        crate::mnemo2::test_budget::within_budget_sync("unguarded_category_still_proposes", move || {
+            let root = tempfile::tempdir().expect("workspace");
+            for worker in ["worker01", "worker02", "worker03"] {
+                record_review(root.path(), worker, "vacuous-test", "test");
+            }
+            let items = backlog_items(root.path());
+            assert_eq!(items.len(), 1, "an unguarded category is still proposed");
+            assert!(
+                items[0].text.ends_with(&proposal_marker("vacuous-test")),
+                "the item ends with the category marker: {}",
+                items[0].text
             );
         });
     }

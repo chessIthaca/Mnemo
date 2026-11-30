@@ -386,16 +386,12 @@ impl AnthropicClient {
         // last cacheable block, which here is the varying volatile tail —
         // the documented "varying block" trap.
 
-        /// Absolute ceiling on output tokens regardless of endpoint config.
-        /// Most coding tasks need 2-8K; 32K is generous. Prevents wasteful
-        /// 128K output budgets on large-context endpoints where the R9
-        /// context-window cap never triggers.
-        const SANE_MAX_OUTPUT_TOKENS: usize = 32_000;
         // `max_tokens` is REQUIRED by the Messages API (a 400 otherwise) —
         // use the capability budget, floored at 4096 like the OpenAI path.
         // Cap so input + output never exceeds the model's context window
-        // (same conservative estimate as the OpenAI client). The sane
-        // ceiling caps the budget even when the context-window cap doesn't.
+        // (same conservative estimate as the OpenAI client). The configured
+        // output cap is the model's own limit and is sent as is: a model left
+        // unconfigured gets the kind's default from `Capabilities`.
         let prompt_est = crate::provider::estimate_prompt_tokens(messages, tools);
         // Quantize the remaining context budget to 2048-token buckets to avoid
         // per-turn parameter jitter (e.g. 7472 -> 7464 -> 7446), preventing
@@ -412,7 +408,7 @@ impl AnthropicClient {
             .max_output_tokens
             .max(4096)
             .min(quantized_context_budget)
-            .clamp(1024, SANE_MAX_OUTPUT_TOKENS);
+            .max(1024);
 
         let mut body = serde_json::json!({
             "model": self.config.model,
@@ -2452,11 +2448,11 @@ mod tests {
     }
 
     #[test]
-    fn max_tokens_capped_at_sane_ceiling() {
-        // A large-context endpoint (1M context) with a huge output budget
-        // (131_072) would send 128K output tokens — wasteful for coding
-        // tasks. The sane ceiling (32K) kicks in even though the R9
-        // context-window cap never triggers (1M − tiny prompt − 1024 ≫ 131_072).
+    fn max_tokens_honors_a_configured_cap_above_32k() {
+        // A 1M-context model configured with its vendor output cap (131_072):
+        // the request asks for exactly that. There is no hidden ceiling; only
+        // the remaining context window may lower it
+        // (max_tokens_quantized_when_prompt_large).
         let client = AnthropicClient::new(AnthropicClientConfig {
             base_url: "https://api.anthropic.com/v1/".into(),
             api_key: "sk-test".into(),
@@ -2471,8 +2467,8 @@ mod tests {
         let body = client.build_request_json(&[Message::user_text("hi")], &[], None).unwrap();
         assert_eq!(
             body["max_tokens"],
-            serde_json::json!(32_000),
-            "sane ceiling should cap 131_072 → 32_000"
+            serde_json::json!(131_072),
+            "the configured output cap is sent as is"
         );
     }
 

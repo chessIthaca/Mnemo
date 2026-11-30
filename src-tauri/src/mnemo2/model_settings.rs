@@ -66,6 +66,9 @@ pub const EMBEDDER_EVENT_CHANNEL: &str = "mnemo2://embedder-event";
 /// model-role section the Models and Savings pages edit.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelSettingsWire {
+    /// The default lead model as `"endpoint/model"`, or `null` when none is
+    /// set (the lead cannot start until one is).
+    pub default_model: Option<String>,
     /// The `[models]` slot this page edits (the compaction model).
     pub task_models: TaskModelsWire,
     /// The vision model as `"endpoint/model"`, or `null` (a multimodal
@@ -254,6 +257,7 @@ pub(crate) fn model_settings_read_for(
     let config = Config::load(setup.config_dir()).map_err(|err| err.to_string())?;
     let general = &config.general.general;
     Ok(ModelSettingsWire {
+        default_model: default_model_ref(&config),
         task_models: TaskModelsWire {
             summarize: compact_model_ref(config.general.models.summarize.as_ref()),
         },
@@ -401,8 +405,9 @@ fn embedding_wire(setup: &Setup, config: &Config) -> EmbeddingWire {
     }
 }// ── Save (the `model_settings_save` core) ──────────────────────────────────
 
-/// Apply one page-owned section. `section` is one of `"models"`,
-/// `"vision"`, `"embedding"`, `"optimizer"` or `"budget"`
+/// Apply one page-owned section. `section` is one of `"default"`,
+/// `"models"`, `"vision"`, `"embedding"`, `"optimizer"`, `"budget"` or
+/// `"machine"`
 /// (anything else rejects); `value` is that section's payload. Every
 /// write rides `Setup::patch_settings` — the shared validate → persist
 /// → live-rewire pipeline — so only the named section changes.
@@ -412,6 +417,7 @@ pub(crate) async fn model_settings_apply(
     value: Value,
 ) -> Result<(), String> {
     match section {
+        "default" => apply_default(setup, value).await,
         "models" => apply_models(setup, value).await,
         "vision" => apply_vision(setup, value).await,
         "embedding" => apply_embedding(setup, value).await,
@@ -420,7 +426,7 @@ pub(crate) async fn model_settings_apply(
         "machine" => apply_machine(setup, value).await,
         other => Err(format!(
             "unknown model-settings section '{other}' \
-             (expected models, vision, embedding, optimizer, budget or machine)"
+             (expected default, models, vision, embedding, optimizer, budget or machine)"
         )),
     }
 }
@@ -489,6 +495,45 @@ async fn apply_models(setup: &Setup, value: Value) -> Result<(), String> {
             summarize: slot_dto(patch.summarize, slots.summarize.as_ref())?,
             ..Default::default()
         }),
+        ..Default::default()
+    };
+    setup
+        .patch_settings(dto)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The configured default model as `"endpoint/model"`: `[general]
+/// default_model` at `default_provider`, or at the first endpoint when no
+/// provider is named (the engine's own rule). `None` when no default is set.
+fn default_model_ref(config: &Config) -> Option<String> {
+    let general = &config.general.general;
+    let model = general.default_model.as_deref()?;
+    let endpoint = general
+        .default_provider
+        .as_deref()
+        .or_else(|| config.endpoints.first().map(|e| e.name.as_str()))?;
+    Some(format!("{endpoint}/{model}"))
+}
+
+/// The `"default"` section: the default lead model as `"endpoint/model"`.
+/// The model must be listed by that endpoint. `null` is rejected: the lead
+/// cannot start without a default, so the page only offers to change it.
+async fn apply_default(setup: &Setup, value: Value) -> Result<(), String> {
+    let Value::String(text) = value else {
+        return Err("default model must be 'endpoint/model'".into());
+    };
+    let (endpoint, model) = parse_model_ref(&text)?;
+    let config = Config::load(setup.config_dir()).map_err(|err| err.to_string())?;
+    let Some(host) = config.endpoints.iter().find(|e| e.name == endpoint) else {
+        return Err(format!("no endpoint named '{endpoint}'"));
+    };
+    if !host.has_model(&model) {
+        return Err(format!("endpoint '{endpoint}' does not list the model '{model}'"));
+    }
+    let dto = SettingsSaveDto {
+        default_provider: Some(endpoint),
+        default_model: Some(model),
         ..Default::default()
     };
     setup
@@ -1126,6 +1171,41 @@ simple = ["ep1/exec-model"]
             .await
             .expect_err("not a string");
         assert!(err.contains("vision_model must be"), "{err}");
+    }
+
+    /// A fresh config has no default lead model; the "default" section sets
+    /// one (provider and model together), and only to a model the endpoint
+    /// lists — the page cannot clear it, since the lead needs one to start.
+    #[tokio::test]
+    async fn save_default_model_sets_and_validates() {
+        let (dir, setup) = fixture();
+        assert_eq!(model_settings_read(&setup).expect("read").default_model, None);
+        model_settings_apply(&setup, "default", json!("ep1/other-model"))
+            .await
+            .expect("save");
+        let wire = model_settings_read(&setup).expect("read");
+        assert_eq!(wire.default_model.as_deref(), Some("ep1/other-model"));
+        let config = Config::load(dir.path()).expect("load");
+        assert_eq!(config.general.general.default_provider.as_deref(), Some("ep1"));
+        assert_eq!(config.general.general.default_model.as_deref(), Some("other-model"));
+
+        let err = model_settings_apply(&setup, "default", json!("ep1/not-listed"))
+            .await
+            .expect_err("unlisted model");
+        assert!(err.contains("does not list the model"), "{err}");
+        let err = model_settings_apply(&setup, "default", json!("ep9/x"))
+            .await
+            .expect_err("unknown endpoint");
+        assert!(err.contains("no endpoint named 'ep9'"), "{err}");
+        let err = model_settings_apply(&setup, "default", Value::Null)
+            .await
+            .expect_err("cannot clear");
+        assert!(err.contains("default model must be"), "{err}");
+        assert_eq!(
+            model_settings_read(&setup).expect("read").default_model.as_deref(),
+            Some("ep1/other-model"),
+            "a rejected save keeps the saved default",
+        );
     }
 
     #[tokio::test]

@@ -1586,6 +1586,10 @@ pub(super) fn mutant_id(file: &str, text: &str) -> String {
 /// its content, capped, with one overflow finding listing the rest. The
 /// detail's first line is the tip (finding mutantIds), so a later run's
 /// update and close decisions can tell runs apart.
+///
+/// Every finding carries the `missing-test` category with `test` enforcement:
+/// a line no test catches is exactly that kind of mistake, and the category
+/// lets the findings ledger see that the mutation check already guards it.
 fn mutant_findings(mutants: &[Mutant], tip: &str, fallback: &str) -> Vec<Finding> {
     let mut findings: Vec<Finding> = mutants
         .iter()
@@ -1608,8 +1612,8 @@ fn mutant_findings(mutants: &[Mutant], tip: &str, fallback: &str) -> Vec<Finding
             fix_commit: None,
             evidence: None,
             justification: None,
-            category: None,
-            enforce: None,
+            category: Some("missing-test".to_string()),
+            enforce: Some("test".to_string()),
         })
         .collect();
     if mutants.len() > MUTANT_CAP {
@@ -1634,8 +1638,8 @@ fn mutant_findings(mutants: &[Mutant], tip: &str, fallback: &str) -> Vec<Finding
             fix_commit: None,
             evidence: None,
             justification: None,
-            category: None,
-            enforce: None,
+            category: Some("missing-test".to_string()),
+            enforce: Some("test".to_string()),
         });
     }
     findings
@@ -1946,6 +1950,47 @@ mod tests {
             finding.detail,
             format!("tip {tip}\nthe test does not reproduce the defect"),
             "the finding still records why it is open"
+        );
+    }
+
+    /// Every finding a mutation run opens — the capped ones and the overflow
+    /// marker — carries category `missing-test` with `test` enforcement, so
+    /// the findings ledger counts it as the mistake the mutation check guards.
+    #[test]
+    fn mutant_findings_carry_the_missing_test_category() {
+        crate::mnemo2::test_budget::within_budget_sync("mutant_findings_carry_the_missing_test_category", move || {
+                let mutants: Vec<Mutant> = (0..=MUTANT_CAP)
+                    .map(|index| Mutant {
+                        file: format!("src/mod{index}.rs"),
+                        line: index as u32 + 1,
+                        text: format!("replace `+` with `-` (mutant {index})"),
+                    })
+                    .collect();
+                let findings = mutant_findings(&mutants, "tip1234", "src/lib.rs");
+                assert_eq!(
+                    findings.len(),
+                    MUTANT_CAP + 1,
+                    "the capped findings plus the overflow finding"
+                );
+                assert!(
+                    findings.iter().any(|finding| finding.id == "mutant-more"),
+                    "the run overflows, so the overflow finding is built"
+                );
+                for finding in &findings {
+                    assert_eq!(
+                        finding.category.as_deref(),
+                        Some("missing-test"),
+                        "{} must count as a missing test",
+                        finding.id
+                    );
+                    assert_eq!(
+                        finding.enforce.as_deref(),
+                        Some("test"),
+                        "{} must ask for a test",
+                        finding.id
+                    );
+                }
+            },
         );
     }
 }

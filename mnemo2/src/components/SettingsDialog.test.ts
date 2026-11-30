@@ -480,6 +480,8 @@ describe("SettingsDialog", () => {
     await fireEvent.click(screen.getByRole("checkbox"));
     await fireEvent.click(screen.getByRole("button", { name: /Add 1 selected/ }));
     expect((screen.getByLabelText("Context for fresh") as HTMLInputElement).value).toBe("128000");
+    // The output cap sits beside the context in the row, not behind the details toggle.
+    expect((screen.getByLabelText("Max output tokens for fresh") as HTMLInputElement).value).toBe("8000");
   });
 
   it("shows usage before deleting and needs a second click", async () => {
@@ -530,6 +532,7 @@ describe("SettingsDialog", () => {
     mocks.modelTransport = {
       get: vi.fn(async () => ({
         task_models: { summarize: null },
+        default_model: null,
         vision_model: null,
         vision_warning: null,
         embedding: {
@@ -683,6 +686,7 @@ describe("unsaved edits", () => {
     mocks.modelTransport = {
       get: vi.fn(async () => ({
         task_models: { summarize: null },
+        default_model: null,
         vision_model: null,
         vision_warning: null,
         embedding: {

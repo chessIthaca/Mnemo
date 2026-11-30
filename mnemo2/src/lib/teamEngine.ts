@@ -16,6 +16,13 @@ import type {
 /** The channel emitted by the native team runtime. */
 export const TEAM_EVENT_CHANNEL = "mnemo2://team-event";
 
+/**
+ * The channel (no payload) signalling that the host saved the worker ledger. A
+ * Claude Code agent worker changes its record without any team event, so the
+ * window resyncs its worker list on this.
+ */
+export const TEAM_CHANGED_CHANNEL = "mnemo2://team-changed";
+
 /** The channel carrying what the machine's check runs are doing (the Checks view). */
 export const CHECK_ACTIVITY_CHANNEL = "mnemo2://check-activity";
 
@@ -106,6 +113,12 @@ export interface TeamTransport {
   deleteWorkers(workerIds: string[], discardWork: boolean): Promise<TeamDeleteOutcome>;
   messages(): Promise<TeamMessage[]>;
   onEvent(handler: (event: TeamEvent) => void): Promise<UnlistenFn>;
+  /**
+   * The host saved the worker ledger (no payload): some worker record changed,
+   * maybe one no team event describes (a Claude Code agent worker). Optional so
+   * hosts and mocks predating the channel keep working.
+   */
+  onChanged?(handler: () => void): Promise<UnlistenFn>;
   /**
    * Streamed per-worker deletion progress; optional so hosts and mocks
    * predating the channel keep working (rows then fill in when the
@@ -200,6 +213,8 @@ export function createTauriTeamTransport(
       bindings.listen<TeamEvent>(TEAM_EVENT_CHANNEL, (event) =>
         handler(event.payload),
       ),
+    onChanged: (handler) =>
+      bindings.listen<null>(TEAM_CHANGED_CHANNEL, () => handler()),
     onDeletionEvent: (handler) =>
       bindings.listen<WorkerDeletionProgress>(DELETION_EVENT_CHANNEL, (event) =>
         handler(event.payload),

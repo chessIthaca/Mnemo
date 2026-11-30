@@ -117,6 +117,9 @@ export interface SccacheLine {
 
 /** The full `model_settings_get` response. */
 export interface ModelSettings {
+  /** The default lead model as "endpoint/model"; `null` until one is set
+   * (the lead cannot start without it). */
+  default_model: string | null;
   task_models: TaskModels;
   vision_model: string | null;
   /** Why the vision model yields no image tools (or may not) — shown under the
@@ -129,7 +132,7 @@ export interface ModelSettings {
 }
 
 /** One page-owned section a save writes in isolation. */
-export type ModelSettingsSection = "models" | "vision" | "embedding" | "optimizer" | "budget" | "machine";
+export type ModelSettingsSection = "default" | "models" | "vision" | "embedding" | "optimizer" | "budget" | "machine";
 
 /** A `SetupEvent` payload from `embedding_install`: progress, then done/failed. */
 export interface EmbedderEvent {

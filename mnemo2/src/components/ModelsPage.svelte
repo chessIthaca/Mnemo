@@ -29,6 +29,7 @@
   let host = $state<ModelsHostStatus | null>(null);
   let loadError = $state("");
 
+  let lead = $state({ draft: "", original: "", saving: false, error: "", saved: false });
   let compaction = $state({ draft: emptyCompaction(), original: emptyCompaction(), saving: false, error: "", saved: false });
   let vision = $state({ draft: "", original: "", saving: false, error: "", saved: false });
   /** Why the saved vision model yields no image tools (or may not) — from the snapshot. */
@@ -49,11 +50,16 @@
   }
 
   const options = $derived(modelRefOptions(endpoints));
+  const leadDirty = $derived(lead.draft !== lead.original);
+  /** The saved default, kept selectable even when its endpoint no longer lists it. */
+  const leadOptions = $derived(
+    lead.original !== "" && !options.includes(lead.original) ? [lead.original, ...options] : options,
+  );
   const compactionDirty = $derived(different(compaction.draft, compaction.original));
   const visionDirty = $derived(vision.draft !== vision.original);
   const indexDirty = $derived(index.draft !== index.original);
   const budgetDirty = $derived(different(budget.draft, budget.original));
-  trackUnsaved(() => compactionDirty || visionDirty || indexDirty || budgetDirty);
+  trackUnsaved(() => leadDirty || compactionDirty || visionDirty || indexDirty || budgetDirty);
 
   function different(a: unknown, b: unknown): boolean {
     return JSON.stringify(a) !== JSON.stringify(b);
@@ -71,6 +77,8 @@
       .then((settings) => {
         if (cancelled) return;
         embedder = settings.embedding;
+        lead.draft = settings.default_model ?? "";
+        lead.original = settings.default_model ?? "";
         compaction.draft = { ...settings.task_models };
         compaction.original = { ...settings.task_models };
         vision.draft = settings.vision_model ?? "";
@@ -146,6 +154,13 @@
     }
   }
 
+  async function saveLead(): Promise<void> {
+    if (lead.draft === "") return;
+    await persist(lead, "default", lead.draft, () => {
+      lead.original = lead.draft;
+    });
+  }
+
   async function saveCompaction(): Promise<void> {
     const value: TaskModels = { summarize: compaction.draft.summarize?.trim() || null };
     if (value.summarize !== null && !isValidModelRef(value.summarize)) {
@@ -200,7 +215,7 @@
   /** One section save: error and success states are the section's own. */
   async function persist(
     section: { saving: boolean; error: string; saved: boolean },
-    name: "models" | "vision" | "embedding" | "budget",
+    name: "default" | "models" | "vision" | "embedding" | "budget",
     value: unknown,
     accept: () => void,
   ): Promise<void> {
@@ -227,6 +242,12 @@
       installBusy = false;
       installError = errorText(failure);
     }
+  }
+
+  function discardLead(): void {
+    lead.draft = lead.original;
+    lead.error = "";
+    lead.saved = false;
   }
 
   function discardCompaction(): void {
@@ -270,6 +291,40 @@
     {:else if embedder === null}
       <p class="load-note">Loading…</p>
     {:else}
+      <section class="group" aria-label="Default lead model">
+        <header>
+          <h3>Default lead model</h3>
+          <p class="micro">
+            The model a project's lead starts on until you pick another one in its composer. The lead cannot start without it.
+          </p>
+        </header>
+        {#if leadOptions.length === 0}
+          <p class="section-warning" role="status">Add an endpoint with at least one model first (Settings → Endpoints).</p>
+        {:else}
+          <div class="slot-input">
+            <select aria-label="Default lead model" bind:value={lead.draft}>
+              {#if lead.original === ""}<option value="" disabled>Choose a model…</option>{/if}
+              {#each leadOptions as option (option)}
+                <option value={option}>{option}</option>
+              {/each}
+            </select>
+          </div>
+          {#if lead.original === "" && !leadDirty}
+            <p class="section-warning" role="status">No default lead model is set, so the lead cannot start.</p>
+          {/if}
+        {/if}
+        <div class="section-actions">
+          {#if lead.error}<p class="section-error" role="alert">{lead.error}</p>{/if}
+          {#if lead.saved && !leadDirty}<p class="section-note">Saved. If the lead failed to start, click Retry in the lead chat.</p>{/if}
+          <div class="section-buttons">
+            <button class="button button-quiet" disabled={lead.saving || !leadDirty} onclick={discardLead}>Discard</button>
+            <button class="button button-primary" disabled={lead.saving || !leadDirty || lead.draft === ""} onclick={saveLead}>
+              {lead.saving ? "Saving…" : "Save default model"}
+            </button>
+          </div>
+        </div>
+      </section>
+
       <section class="group" aria-label="Compaction">
         <header>
           <h3>Compaction model</h3>
@@ -453,6 +508,7 @@
   .micro { margin: 0; color: var(--muted); font-size: var(--text-body); line-height: 1.55; }
 
   .slot-input { display: flex; gap: 8px; }
+  .slot-input select { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--ink); font: inherit; font-size: var(--text-body); }
   .slot-input input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); font-size: var(--text-body); }
   .slot-input .button { flex-shrink: 0; min-height: 32px; padding: 5px 10px; }
 

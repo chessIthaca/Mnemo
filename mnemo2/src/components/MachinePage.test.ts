@@ -13,6 +13,7 @@ import MachinePage from "./MachinePage.svelte";
 function sampleSettings(machine?: Partial<ModelSettings["machine"]>): ModelSettings {
   return {
     task_models: { summarize: null },
+    default_model: null,
     vision_model: null,
     vision_warning: null,
     embedding: { selected: "hash", status: "keyword_only", options: [] },

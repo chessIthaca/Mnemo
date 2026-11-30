@@ -3,6 +3,7 @@ import {
   CHECK_ACTIVITY_CHANNEL,
   createTauriTeamTransport,
   DELETION_EVENT_CHANNEL,
+  TEAM_CHANGED_CHANNEL,
   TEAM_EVENT_CHANNEL,
   type TeamTransport,
 } from "./teamEngine";
@@ -33,7 +34,10 @@ const EVIDENCE: TeamReviewEvidence = {
 };
 
 /** Every request/response method; the `listen` methods have their own tests. */
-type CommandMethod = Exclude<keyof TeamTransport, "onEvent" | "onDeletionEvent" | "onCheckActivity">;
+type CommandMethod = Exclude<
+  keyof TeamTransport,
+  "onEvent" | "onChanged" | "onDeletionEvent" | "onCheckActivity"
+>;
 
 interface CommandCase {
   args: unknown[];
@@ -268,5 +272,25 @@ describe("teamEngine events", () => {
 
     expect(seenChannel).toBe(CHECK_ACTIVITY_CHANNEL);
     expect(handler).toHaveBeenCalledWith(activity);
+  });
+
+  it("subscribes to the team-changed channel and signals each saved ledger", async () => {
+    let seenChannel = "";
+    const listen = vi.fn(async (channel: string, handler: (event: unknown) => void) => {
+      seenChannel = channel;
+      handler({ payload: null });
+      return () => {};
+    });
+    const transport = createTauriTeamTransport({
+      invoke: vi.fn(async () => ({})) as never,
+      listen: listen as never,
+    });
+    const handler = vi.fn();
+
+    await transport.onChanged?.(handler);
+
+    expect(TEAM_CHANGED_CHANNEL).toBe("mnemo2://team-changed");
+    expect(seenChannel).toBe(TEAM_CHANGED_CHANNEL);
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 });

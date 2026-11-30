@@ -15,6 +15,7 @@ function sampleSettings(): ModelSettings {
     task_models: {
       summarize: null,
     },
+    default_model: "openrouter/gpt-5.2",
     vision_model: "openrouter/gpt-5.2",
     vision_warning: null,
     embedding: {
@@ -197,6 +198,35 @@ describe("ModelsPage", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Use the default for Vision" }));
     await fireEvent.click(screen.getByRole("button", { name: "Save vision" }));
     await waitFor(() => expect(made.transport.save).toHaveBeenCalledWith("vision", null));
+  });
+
+  it("saves the default lead model chosen from the configured models", async () => {
+    const made = page();
+    const select = (await screen.findByRole("combobox", { name: "Default lead model" })) as HTMLSelectElement;
+    expect(select.value).toBe("openrouter/gpt-5.2");
+    expect([...select.options].map((option) => option.value)).toEqual([
+      "openrouter/glm-4.6-flash",
+      "openrouter/glm-5.3-flash",
+      "openrouter/gpt-5.2",
+      "lmstudio/qwen3-30b-a3b",
+    ]);
+    await fireEvent.change(select, { target: { value: "lmstudio/qwen3-30b-a3b" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save default model" }));
+    await waitFor(() => expect(made.transport.save).toHaveBeenCalledWith("default", "lmstudio/qwen3-30b-a3b"));
+  });
+
+  it("warns when no default lead model is set and offers a choice", async () => {
+    const made = makeTransport();
+    made.settings.default_model = null;
+    render(ModelsPage, { props: { transport: made.transport, endpoints: sampleEndpoints() } });
+    const section = await screen.findByRole("region", { name: "Default lead model" });
+    expect(within(section).getByRole("status").textContent).toContain("the lead cannot start");
+    expect(within(section).getByRole("button", { name: "Save default model" })).toHaveProperty("disabled", true);
+    await fireEvent.change(within(section).getByRole("combobox", { name: "Default lead model" }), {
+      target: { value: "openrouter/gpt-5.2" },
+    });
+    await fireEvent.click(within(section).getByRole("button", { name: "Save default model" }));
+    await waitFor(() => expect(made.transport.save).toHaveBeenCalledWith("default", "openrouter/gpt-5.2"));
   });
 
   it("warns under the Vision field when the saved model cannot serve", async () => {

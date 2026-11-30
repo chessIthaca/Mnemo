@@ -736,17 +736,13 @@ impl OpenAiClient {
             })
             .collect();
 
-        /// Absolute ceiling on output tokens regardless of endpoint config.
-        /// Most coding tasks need 2-8K; 32K is generous. Prevents wasteful
-        /// 128K output budgets on large-context endpoints where the R9
-        /// context-window cap never triggers.
-        const SANE_MAX_OUTPUT_TOKENS: usize = 32_000;
         // Cap max_completion_tokens so input + output never exceeds the
         // model's context window. The prompt estimate is conservative
         // (overestimates), so the cap is safe — it only tightens, never
-        // loosens. Floor at 1024 so we never send a useless 0. The sane
-        // ceiling above caps the budget even when the context-window cap
-        // doesn't (large-context endpoints). prompt_est was already computed
+        // loosens. Floor at 1024 so we never send a useless 0. The configured
+        // output cap is the model's own limit and is sent as is; a model left
+        // unconfigured gets the kind's default from `Capabilities`. prompt_est
+        // was already computed
         // above the message map (it feeds the cache-pressure check).
         // Quantize the remaining context budget to 2048-token buckets to avoid
         // per-turn parameter jitter (e.g. 7472 -> 7464 -> 7446). Continuous
@@ -764,7 +760,7 @@ impl OpenAiClient {
             .max_output_tokens
             .max(4096)
             .min(quantized_context_budget)
-            .clamp(1024, SANE_MAX_OUTPUT_TOKENS);
+            .max(1024);
 
         // Pre-serialized body (perf review L3, 2027-01-09): each message's
         // JSON is produced exactly once — a borrowed raw serializes straight

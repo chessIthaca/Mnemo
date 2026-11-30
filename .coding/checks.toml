@@ -62,3 +62,32 @@ ran = "{name} ... "
 command = "cargo mutants --in-diff {diff} --no-shuffle --jobs 2 --timeout 600 --output {out}"
 # A file under {out} listing the missed mutants, one per line.
 missed = "{out}/mutants.out/missed.txt"
+# Optional: the post-merge background sweep. Mnemo2 queues each successful
+# team_merge and, when nothing else needs the machine, sweeps the merged change
+# (diff <merge>^1..<merge>) in <workspace>/.worktrees/mutation-sweep -- one job,
+# below-normal CPU priority, stopping and requeueing as soon as a check run or a
+# waiting shell command needs the machine. Survivors become one "likely
+# untested" backlog item per merge, never a finding on a worker. Remove this
+# key and the sweep is off.
+#
+# Verified with cargo-mutants 27.1.0 (2026-11-30):
+# * No --jobs: cargo-mutants rejects --jobs together with --in-place (in-place
+#   is inherently serial), so --in-place --jobs 1 is a usage error.
+# * --workspace is required. Without it cargo-mutants only mutates the root
+#   `mnemo` package, and an in-diff that touches src-tauri/ finds no mutants at
+#   all ("No mutants to filter").
+# * src-tauri/ tests need mnemo-app's `mnemo2` feature: its lib test binary has
+#   21 tests without it and 1491 with it. `--features mnemo-app/mnemo2` in the
+#   trailing cargo test args does turn it on for a src-tauri mutant, but it
+#   fails for a root-crate mutant ("the package 'mnemo' does not contain this
+#   feature"), and a bare `--features mnemo2` fails the same way. Instead
+#   --test-workspace=true with --cargo-arg=--lib --cargo-arg=--bins makes every
+#   baseline and mutant run build src-tauri/mnemo2-app too, and cargo's feature
+#   unification then turns the feature on for mnemo-app's lib: the rebuilt
+#   mnemo-app test binary compiles with `feature="mnemo2"` and reports 1491
+#   tests (44 running for `-- mnemo2::team::proof`, 1447 filtered out). The
+#   --lib --bins pair keeps the many integration-test targets out of a sweep.
+# * --timeout 300, not 90: a workspace build relinks several test binaries, so
+#   a 90 s cap would report slow builds as timeouts.
+# * {tests} is the filter for the changed modules; empty means every test.
+sweep = "cargo mutants --in-diff {diff} --workspace --test-workspace=true --in-place --no-shuffle --timeout 300 --output {out} --cargo-arg=--lib --cargo-arg=--bins -- -- {tests}"

@@ -7,6 +7,12 @@ gets GitHub release notes; the installers are built by
 `.github/workflows/build.yml` when a `v*` tag is pushed (release steps:
 `.coding/knowledge/how/2026-11-12-cut-a-mnemo-release-with-the-security-and-depend.md`).
 
+## [Unreleased]
+
+### Added
+
+- Background mutation sweep: after every merge Mnemo2 sweeps the merged change with `cargo mutants` in a low-priority background job that yields to check runs, survives restarts and files what the changed modules' nearby tests do not catch as one "likely untested" backlog item per merge — off unless `.coding/checks.toml` `[mutation]` has a `sweep` command.
+
 ## [2.10.0] — 2026-11-26
 
 Worker hosts, so Mnemo workers (and Claude Code workers) run on a second Windows or Mac computer.

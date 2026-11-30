@@ -54,6 +54,7 @@ mod integrate;
 mod lead_tools;
 mod merge;
 mod merge_train;
+mod mutation_sweep;
 mod nudge;
 mod persistence;
 mod placement;
@@ -552,6 +553,10 @@ pub struct TeamRuntime {
     external_wake: tokio::sync::Notify,
     /// The git every team component runs ([`TeamRuntimeOptions::git`]).
     git: Arc<dyn Git>,
+    /// The background mutation sweeps queued by merges and their one loop
+    /// (plan a4cdac51): the queue is saved in the state dir and restored at
+    /// open.
+    mutation_sweeps: mutation_sweep::MutationSweeps,
 }
 
 /// Upper bound for concurrently live worker sessions in one project.
@@ -769,6 +774,13 @@ impl TeamRuntime {
         // agent workers at work, and the agent watch follows them.
         let pricing = Arc::new(std::sync::RwLock::new(options.pricing));
         let agent_watch = agent_watch::AgentWatch::with_pricing(pricing.clone());
+        // The workers a crash left mid-merge: recovery below either finishes
+        // each of these merges or turns it into a conflict.
+        let merging: Vec<String> = workers
+            .iter()
+            .filter(|worker| worker.status == WorkerStatus::Merging)
+            .map(|worker| worker.id.clone())
+            .collect();
         let held: Vec<(String, PathBuf)> = workers
             .iter()
             .filter(|worker| !worker.worktree.as_os_str().is_empty())
@@ -829,6 +841,10 @@ impl TeamRuntime {
         // at shutdown (plan f8088ffd step 22).
         let check_runs =
             check_run::CheckRuns::saved_under(&options.state_dir, persistence.closed.clone());
+        // The merges a previous run queued for a mutation sweep, read back as
+        // it left them; frozen with the ledger at shutdown.
+        let mutation_sweeps =
+            mutation_sweep::MutationSweeps::open(&options.state_dir, persistence.closed.clone());
         let runtime = Self {
             engine: std::sync::RwLock::new(Some(options.engine)),
             workspace_root,
@@ -870,6 +886,7 @@ impl TeamRuntime {
             external: std::sync::Mutex::new(ExternalLead::away_since(unix_ms())),
             external_wake: tokio::sync::Notify::new(),
             git: options.git,
+            mutation_sweeps,
         };
         runtime.persist().await?;
         // A grace of 0 hands back at once, as before the grace existed; the
@@ -893,6 +910,24 @@ impl TeamRuntime {
         runtime.ensure_agent_watch().await;
         // The check runs a restart cut off are queued again, in their order.
         runtime.restore_check_queue().await;
+        // A merge a crash interrupted and recovery just finished is swept like
+        // one that went through merge_as: the merge happened, so its changed
+        // lines are swept in the background (audit gap L3). An unreadable
+        // record or a merge that became a conflict queues nothing.
+        let recovered_merges: Vec<WorkerRecord> = {
+            let records = runtime.records.lock().await;
+            merging
+                .iter()
+                .filter_map(|id| records.iter().find(|worker| &worker.id == id).cloned())
+                .filter(|worker| worker.status == WorkerStatus::Merged && worker.merge.is_some())
+                .collect()
+        };
+        for worker in &recovered_merges {
+            runtime.queue_mutation_sweep(worker);
+        }
+        // The sweep loop resumes the restored queue; it yields to the check
+        // runs just queued again.
+        runtime.start_mutation_sweeps();
         // The finished sessions beyond the kept count go (plan a5029cc9),
         // including those recovery just found merged.
         runtime.prune_finished_sessions().await;
@@ -912,6 +947,13 @@ impl TeamRuntime {
     /// Subscribe to plan-board signals (UI refreshes and lead notices).
     pub fn subscribe_board(&self) -> broadcast::Receiver<BoardSignal> {
         self.signals.subscribe()
+    }
+
+    /// A counter that moves each time the worker ledger is saved (never for a
+    /// failed save). A Claude Code agent worker changes its record without any
+    /// [`TeamEvent`], so the window resyncs its worker list on this instead.
+    pub fn subscribe_records(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.persistence.changed.subscribe()
     }
 
     /// The folder the team's ledger, transcripts and archived screenshots
@@ -2329,6 +2371,9 @@ impl TeamRuntime {
         // The saved line of check runs is frozen with the ledger, so the next
         // start queues these runs again; here they stop.
         self.check_runs.cancel_all();
+        // A running mutation sweep is dropped (its tree killed) and stays
+        // queued in the frozen file for the next start.
+        self.mutation_sweeps.stop();
         self.agent_watch.stop().await;
         *self.lead_session.lock().await = None;
         let live = {

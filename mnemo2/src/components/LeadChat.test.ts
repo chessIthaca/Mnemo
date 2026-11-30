@@ -147,6 +147,24 @@ describe("LeadChat", () => {
     expect(container.querySelector(".lead-stream")?.lastElementChild?.classList.contains("lead-error")).toBe(true);
   });
 
+  it("offers the Models page when the lead cannot start without a default model", () => {
+    setRuntime({
+      status: "error",
+      error:
+        "could not start the headless engine: not_configured: config at 'C:\\cfg' is not ready to run — missing: a default model (an endpoint with a key if its kind needs one, plus [general] default_model)",
+    });
+    render(LeadChat);
+    expect(screen.getByRole("button", { name: "Choose lead model" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Settings → Models");
+  });
+
+  it("does not offer the Models page for other lead errors", () => {
+    setRuntime({ status: "error", error: "Engine refused the request." });
+    render(LeadChat);
+    expect(screen.queryByRole("button", { name: "Choose lead model" })).toBeNull();
+  });
+
   it("shows automatic provider retries and terminal LLM errors at the conversation tail", async () => {
     setRuntime({ busy: true, status: "ready", error: "HTTP 429 overloaded", errorRetrying: true });
     const { container } = render(LeadChat);

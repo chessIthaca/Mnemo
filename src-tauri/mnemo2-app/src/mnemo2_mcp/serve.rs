@@ -20,8 +20,10 @@
 //! later request waits for it. `tools/list` gets the same 30 s, so it waits at
 //! most `Env::list_wait`: past that it is answered with no tools, and the
 //! bridge sends `notifications/tools/list_changed` once the instance is up.
-//! After a failed start it keeps looking, so a Mnemo2 the user starts by hand
-//! still brings the tools in.
+//! A failed start (a rebuild in progress, the app missing, a project that will
+//! not open) is answered with no tools too, never an error: Claude Code ignores
+//! `list_changed` for a server whose listing failed. The bridge keeps looking,
+//! so a Mnemo2 the user starts by hand still brings the tools in.
 //!
 //! The first tool result of a session may carry a one-time note asking the
 //! user whether Mnemo may run without permission prompts (see `permissions`).
@@ -30,15 +32,15 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mnemo_app::mnemo2::mcp_server::lead_instructions;
 use serde_json::{json, Value};
 
 use crate::http::{self, Response};
 use crate::instance::{
-    canonical, contains, find_instance, projects, registered_conflict, registered_root, resolve,
-    root_body, Env, Instance, Resolution,
+    canonical, contains, find_instance, projects, rebuild_in_progress, registered_conflict,
+    registered_root, resolve, root_body, Env, Instance, Resolution, REBUILDING,
 };
 use crate::permissions::{self, Offer};
 
@@ -185,6 +187,11 @@ fn method_of(msg: &Value) -> &str {
     msg.get("method").and_then(Value::as_str).unwrap_or("")
 }
 
+/// A `tools/list` answer with no tools, for while Mnemo2 is not up yet.
+fn empty_tool_list(id: &Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }).to_string()
+}
+
 fn rpc_error(id: &Value, code: i64, message: &str) -> String {
     json!({
         "jsonrpc": "2.0",
@@ -292,16 +299,22 @@ impl Bridge {
                 (_, None) if !self.is_ready() => return None,
                 // Answer in time even while Mnemo2 starts: Claude Code keeps
                 // no tools for the session after a `tools/list` times out.
+                // A failed start is answered the same way, not with an error:
+                // after a failed `tools/list` Claude Code marks the server's
+                // listing failed and ignores the later `list_changed`, so the
+                // tools would stay missing until the user reloads plugins.
                 ("tools/list", Some(id)) => match self.wait_ready(self.env.list_wait) {
                     Ready::Yes => {}
                     Ready::Pending => {
                         self.stale_list.store(true, Ordering::SeqCst);
-                        let result = json!({ "tools": [] });
-                        return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string());
+                        return Some(empty_tool_list(id));
                     }
                     Ready::Failed(message) => {
                         self.stale_list.store(true, Ordering::SeqCst);
-                        return Some(rpc_error(id, SERVER_ERROR, &message));
+                        eprintln!(
+                            "mnemo2-mcp: no Mnemo tools yet ({message}); they appear once Mnemo2 is up"
+                        );
+                        return Some(empty_tool_list(id));
                     }
                 },
                 _ => {}
@@ -435,6 +448,21 @@ impl Bridge {
         self.resolved.notify_all();
         self.settle();
         result
+    }
+
+    /// Claim a lookup when the last one failed only because a rebuild was
+    /// running and that rebuild has finished. On `true` the caller owns the
+    /// lookup (`resolving` is set) and must run [`Bridge::finish_resolve`].
+    fn claim_start_after_rebuild(&self) -> bool {
+        let mut slot = self.lock_slot();
+        let waiting_on_rebuild = slot.target.is_none()
+            && !slot.resolving
+            && slot.last_error.as_deref() == Some(REBUILDING);
+        if waiting_on_rebuild && !rebuild_in_progress(&self.env.run_dir, SystemTime::now()) {
+            slot.resolving = true;
+            return true;
+        }
+        false
     }
 
     /// Wait up to `limit` for the instance without blocking on a lookup of
@@ -610,10 +638,17 @@ fn watch(bridge: Weak<Bridge>) {
         let Some(bridge) = bridge.upgrade() else {
             return;
         };
-        let ready = bridge.is_ready()
+        let mut ready = bridge.is_ready()
             || find_instance(&bridge.env, &bridge.cwd)
                 .map(|instance| bridge.adopt(instance))
                 .is_some();
+        // A start refused only because a rebuild was running: once the build
+        // is done, start the new Mnemo2 here. Nothing else would — Claude Code
+        // makes no Mnemo call while the session has no Mnemo tools.
+        if !ready && bridge.claim_start_after_rebuild() {
+            let _ = bridge.finish_resolve();
+            ready = bridge.is_ready();
+        }
         if ready {
             bridge.watching.store(false, Ordering::SeqCst);
             bridge.settle();

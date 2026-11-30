@@ -11,12 +11,14 @@
 //! (temp file, then rename) so a restart resumes it.
 //!
 //! One background loop per runtime runs the sweeps, one at a time. A sweep
-//! starts only while Mnemo's check runs are idle (none running, none queued)
-//! and a heavy machine slot is free, and it holds that slot until it ends.
-//! While it runs the loop looks at the check runs every 5 s: the moment one is
-//! running or queued, the sweep's future is dropped, which kills its whole
-//! process tree, the slot goes back, and the entry stays at the head of the
-//! queue to start again from scratch once the check runs are idle. The loop
+//! starts only while Mnemo's check runs are idle (none running, none queued),
+//! no heavy command waits for a machine slot ([`HeavySlots::waiters`]), and a
+//! heavy slot is free; it holds that slot until it ends. While it runs the
+//! loop looks every 5 s: the moment a check run is running or queued, or a
+//! heavy command (a worker's build, say) waits for a slot, the sweep's future
+//! is dropped, which kills its whole process tree, the slot goes back, and the
+//! entry stays at the head of the queue to start again from scratch once
+//! everything is idle. The loop
 //! takes neither the merge lock nor the checkout pool lock, and it works only
 //! in its own checkout, `<workspace>/.worktrees/mutation-sweep`.
 //!
@@ -354,6 +356,12 @@ fn check_runs_idle(activity: &CheckActivity) -> bool {
     snapshot.running.is_none() && snapshot.queue.is_empty()
 }
 
+/// Nothing the sweep must yield to: no check run is running or queued, and no
+/// heavy command waits for a machine slot.
+fn may_sweep(activity: &CheckActivity, slots: Option<&HeavySlots>) -> bool {
+    check_runs_idle(activity) && slots.is_none_or(|slots| slots.waiters() == 0)
+}
+
 /// The machine's heavy slots, as the proofs take them: under the config dir,
 /// with its `[general.machine]` limit. `None` when the config cannot be read
 /// (the sweep then runs unslotted: the limit is an optimisation).
@@ -365,16 +373,19 @@ fn heavy_slots(config_dir: &Path) -> Option<HeavySlots> {
     ))
 }
 
-/// Wait until the check runs are idle and a heavy slot is free; the guard
-/// holds the slot. `None` once the loop is stopped.
-async fn wait_for_turn(shared: &Shared, env: &SweepEnv) -> Option<SlotGuard> {
-    let slots = heavy_slots(&env.config_dir);
+/// Wait until the check runs are idle, no heavy command waits, and a heavy
+/// slot is free; the guard holds the slot. `None` once the loop is stopped.
+async fn wait_for_turn(
+    shared: &Shared,
+    env: &SweepEnv,
+    slots: Option<&HeavySlots>,
+) -> Option<SlotGuard> {
     loop {
         if shared.is_stopped() {
             return None;
         }
-        if check_runs_idle(&env.activity) {
-            let Some(slots) = slots.as_ref() else {
+        if may_sweep(&env.activity, slots) {
+            let Some(slots) = slots else {
                 return Some(SlotGuard::none());
             };
             match slots.try_take() {
@@ -414,7 +425,8 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
             shared.clear();
             continue;
         };
-        let Some(slot) = wait_for_turn(&shared, &env).await else {
+        let slots = heavy_slots(&env.config_dir);
+        let Some(slot) = wait_for_turn(&shared, &env, slots.as_ref()).await else {
             return;
         };
         let job = SweepJob {
@@ -432,7 +444,7 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
                 tokio::select! {
                     result = &mut run => break Some(result),
                     () = tokio::time::sleep(shared.poll()) => {
-                        if shared.is_stopped() || !check_runs_idle(&env.activity) {
+                        if shared.is_stopped() || !may_sweep(&env.activity, slots.as_ref()) {
                             break None;
                         }
                     }
@@ -453,7 +465,7 @@ async fn sweep_loop(shared: Arc<Shared>, env: SweepEnv) {
             // The entry never left the head of the queue: it starts again
             // from scratch once the check runs are idle.
             eprintln!(
-                "team: stopped the mutation sweep of {} for a check run; it starts again later",
+                "team: stopped the mutation sweep of {} for a check run or a waiting heavy command; it starts again later",
                 entry.worker_id
             );
             continue;
@@ -1094,6 +1106,68 @@ mod tests {
             until(|| second.queue_for_test().is_empty()).await;
             second.stop();
             tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_start_while_a_heavy_command_waits() {
+        crate::mnemo2::test_budget::within_budget("sweep_does_not_start_while_a_heavy_command_waits", async move {
+            let bench = bench(SWEEP_TOML);
+            let (runner, mut calls) = fake(Vec::new());
+            let sweeps = bench.sweeps(runner);
+            // A heavy command of another process waits for a slot.
+            let dir = mnemo::machine_slots::default_dir(&bench.env.config_dir);
+            std::fs::create_dir_all(&dir).expect("the slot dir");
+            let marker = dir.join("wait-1-1.wait");
+            std::fs::write(&marker, b"").expect("a wait marker");
+            sweeps.enqueue(entry("aaa"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(calls.try_recv().is_err(), "a sweep started while a heavy command waited");
+
+            std::fs::remove_file(&marker).expect("the waiter is done");
+            assert_eq!(next_call(&mut calls).await, "aaa");
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_heavy_command_stops_the_sweep_and_requeues_it_at_the_head() {
+        crate::mnemo2::test_budget::within_budget("a_waiting_heavy_command_stops_the_sweep_and_requeues_it_at_the_head", async move {
+            let mut bench = bench(SWEEP_TOML);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let (runner, mut calls) = fake(vec![
+                Step::Hang(dropped.clone()),
+                Step::Answer(Ok(Vec::new())),
+                Step::Answer(Ok(Vec::new())),
+            ]);
+            let sweeps = bench.sweeps(runner);
+            sweeps.enqueue(entry("aaa"));
+            sweeps.enqueue(entry("bbb"));
+            sweeps.start(bench.env.clone(), &bench.tasks);
+            assert_eq!(next_call(&mut calls).await, "aaa");
+
+            // A worker's build asks for the machine's only slot, which the
+            // sweep holds: the sweep stops and the build gets the slot.
+            let slots = heavy_slots(&bench.env.config_dir).expect("the bench's slots");
+            let build = slots.acquire(|_| {}).await;
+            assert!(dropped.load(Ordering::SeqCst), "the sweep was dropped");
+            assert_eq!(bench.saved_queue(), vec!["aaa", "bbb"], "the stopped sweep stays at the head");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(calls.try_recv().is_err(), "nothing runs while the build holds the slot");
+
+            // The build is done: the same merge starts again first, then the next.
+            drop(build);
+            assert_eq!(next_call(&mut calls).await, "aaa");
+            assert_eq!(bench.notice().await.0, "mutation-sweep:aaa");
+            assert_eq!(next_call(&mut calls).await, "bbb");
+            assert_eq!(bench.notice().await.0, "mutation-sweep:bbb");
+            sweeps.stop();
+            bench.tasks.join(Duration::from_secs(2)).await;
         })
         .await;
     }

@@ -411,10 +411,15 @@ fn a_missing_mnemo2_app_is_explained_in_the_error() {
         path_var: None,
     };
     env.spawner = Arc::new(move |_| resolve_app(&nowhere).map(|_| None));
-    let (messages, _) = run_lines(&env, &[&initialize(1), &request(2, "tools/list")]);
-    // The handshake still works; the first real request carries the explanation.
+    let (messages, _) = run_lines(
+        &env,
+        &[&initialize(1), &request(2, "tools/list"), &call(3, "team_status", json!({}))],
+    );
+    // The handshake still works and the listing stays healthy (no tools yet);
+    // a tool call carries the explanation.
     assert!(messages[0].get("result").is_some(), "{messages:?}");
-    let message = messages[1]["error"]["message"].as_str().unwrap();
+    assert_eq!(messages[1]["result"], json!({ "tools": [] }), "{messages:?}");
+    let message = messages[2]["error"]["message"].as_str().unwrap();
     assert!(message.contains("isn't running"), "{message}");
     assert!(message.contains("could not be started"), "{message}");
     assert!(message.contains("npm run build:mnemo2:native"), "{message}");
@@ -861,7 +866,7 @@ fn notifications_flow_once_the_instance_is_ready() {
 }
 
 #[test]
-fn requests_queued_behind_a_failed_start_share_its_error_and_the_next_one_retries() {
+fn tools_lists_queued_behind_a_failed_start_share_one_start_and_the_next_one_retries() {
     let sandbox = Sandbox::new();
     sandbox.register(&[&sandbox.project]);
     let starts = Arc::new(AtomicUsize::new(0));
@@ -888,8 +893,7 @@ fn requests_queued_behind_a_failed_start_share_its_error_and_the_next_one_retrie
     messages.sort_by_key(|message| message["id"].as_i64().unwrap());
     assert!(messages[0].get("result").is_some(), "the handshake still succeeded");
     for index in [1, 2] {
-        let message = messages[index]["error"]["message"].as_str().expect("error");
-        assert!(message.contains("could not start the Mnemo2 app"), "{message}");
+        assert_eq!(messages[index]["result"], json!({ "tools": [] }), "{:?}", messages[index]);
     }
 
     // A later request tries again.
@@ -947,8 +951,10 @@ fn a_start_slower_than_list_wait_answers_no_tools_then_announces_them() {
     assert_eq!(refreshed["result"]["tools"][0]["name"], "team_status");
 }
 
-/// A failed start leaves Claude Code without tools; a Mnemo2 the user then
-/// starts by hand is found without a reconnect and the tools announced.
+/// A failed start answers `tools/list` with no tools, not an error: after a
+/// failed listing Claude Code ignores `list_changed` until plugins reload. A
+/// Mnemo2 the user (or a finished rebuild) then starts is found without a
+/// reconnect and the tools announced.
 #[test]
 fn after_a_failed_start_a_mnemo2_started_by_hand_brings_the_tools_in() {
     let sandbox = Sandbox::new();
@@ -960,12 +966,48 @@ fn after_a_failed_start_a_mnemo2_started_by_hand_brings_the_tools_in() {
     process(&bridge, &initialize(1));
     process(&bridge, &request(2, "tools/list"));
     let failed = out.messages().into_iter().find(|message| message["id"] == 2).expect("answer");
-    let message = failed["error"]["message"].as_str().expect("error");
-    assert!(message.contains("could not start the Mnemo2 app"), "{message}");
+    assert!(failed.get("error").is_none(), "a failed start must not fail the listing: {failed:?}");
+    assert_eq!(failed["result"], json!({ "tools": [] }));
 
     let server = mcp_server(&sandbox.project_str());
     attach(&sandbox, &server);
     wait_for_list_changed(&out, Duration::from_secs(3));
+    process(&bridge, &request(3, "tools/list"));
+    let listed = out.messages().into_iter().find(|message| message["id"] == 3).expect("answer");
+    assert_eq!(listed["result"]["tools"][0]["name"], "team_status");
+}
+
+/// A session that starts while `npm run rebuild:mnemo2` runs gets no tools (the
+/// rebuild marker refuses the start), and Claude Code makes no Mnemo call that
+/// would retry it. Once the marker is gone the bridge starts the new build
+/// itself and announces the tools.
+#[test]
+fn a_start_refused_by_a_rebuild_starts_mnemo2_once_the_rebuild_ends() {
+    let sandbox = Sandbox::new();
+    sandbox.register(&[&sandbox.project]);
+    let marker = sandbox.run_dir.join("rebuilding");
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::create_dir_all(&sandbox.run_dir).unwrap();
+    std::fs::write(&marker, json!({ "pid": 1, "started_ms": now_ms }).to_string()).unwrap();
+    let up = Arc::new(AtomicBool::new(false));
+    let keep = Arc::new(Mutex::new(None));
+    let mut env = sandbox.env();
+    env.spawner = slow_start(&sandbox, Duration::from_millis(50), up.clone(), keep.clone());
+    let (bridge, out) = test_bridge(env);
+
+    process(&bridge, &initialize(1));
+    process(&bridge, &request(2, "tools/list"));
+    let answer = out.messages().into_iter().find(|message| message["id"] == 2).expect("answer");
+    assert_eq!(answer["result"], json!({ "tools": [] }), "{answer:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!up.load(Ordering::SeqCst), "no start while the rebuild runs");
+
+    std::fs::remove_file(&marker).unwrap();
+    wait_for_list_changed(&out, Duration::from_secs(3));
+    assert!(up.load(Ordering::SeqCst), "announced before Mnemo2 was up");
     process(&bridge, &request(3, "tools/list"));
     let listed = out.messages().into_iter().find(|message| message["id"] == 3).expect("answer");
     assert_eq!(listed["result"]["tools"][0]["name"], "team_status");

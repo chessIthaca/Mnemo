@@ -15,6 +15,7 @@ import {
 import type { Project } from "../types";
 import { app, withToast } from "./core";
 import { selectWorker } from "./navigation";
+import { syncTeam } from "./team";
 
 /** App-level listeners for Claude Code's open requests and attach/detach events. */
 let externalLeadUnlisten: (() => void)[] = [];
@@ -107,7 +108,7 @@ export async function initOpenWorker(): Promise<void> {
       // this host, and only the real Mnemo2 host emits this event.
       if (!(await probeMnemo2Host())) return;
       const unlisten = await transport.onOpenWorker((request) => {
-        if (token === openWorkerToken) handleOpenWorkerRequest(request);
+        if (token === openWorkerToken) void handleOpenWorkerRequest(request);
       });
       if (token !== openWorkerToken) {
         unlisten();
@@ -129,15 +130,36 @@ export function disconnectOpenWorker(): void {
   openWorkerUnlisten = null;
 }
 
+/** What the request means for the worker records the window holds right now. */
+function openWorkerOutcomeNow(request: OpenWorkerRequest) {
+  const state = get(app);
+  const project = state.projects.find((item) => item.id === state.projectId) ?? null;
+  return openWorkerOutcome(request, state.workers, project);
+}
+
 /**
  * Show the worker Claude Code names: mission control opens on it, exactly like
  * a row click. A request that cannot be honored — another project's root, an
  * unknown worker, no project open — keeps the view and says so in a notice.
+ *
+ * The window's worker records only follow the team runtime's own events, and a
+ * Claude Code agent worker registers, works and hands back without one, so its
+ * row can be missing from a list that is merely behind. An unknown id is
+ * therefore reloaded from the host once before the request is called a miss;
+ * only "missing" is worth the round trip — another project's worker or a
+ * closed project says what it says without it.
  */
-function handleOpenWorkerRequest(request: OpenWorkerRequest): void {
-  const state = get(app);
-  const project = state.projects.find((item) => item.id === state.projectId) ?? null;
-  const outcome = openWorkerOutcome(request, state.workers, project);
+async function handleOpenWorkerRequest(request: OpenWorkerRequest): Promise<void> {
+  let outcome = openWorkerOutcomeNow(request);
+  if (outcome.kind === "missing") {
+    try {
+      await syncTeam();
+    } catch {
+      // syncTeam reports its own failure; the notice below still explains the
+      // request.
+    }
+    outcome = openWorkerOutcomeNow(request);
+  }
   if (outcome.kind === "select") {
     selectWorker(outcome.workerId);
     return;

@@ -364,6 +364,9 @@ impl TeamRuntime {
         // unreported one keeps running (plan aa4903ac).
         self.close_audits_of(worker_id, false).await;
         self.after_merge(&worker).await;
+        // The background mutation sweep of this merge, when configured: only
+        // queued here, never waited for (plan a4cdac51).
+        self.queue_mutation_sweep(&worker);
         self.signal_board_changed();
         // The finished sessions beyond the kept count go (plan a5029cc9);
         // every lock is released here, and a failure is only logged.

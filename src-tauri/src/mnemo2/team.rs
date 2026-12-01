@@ -90,6 +90,7 @@ use remote::{RemoteWorkers, ShadowSync};
 use worker_session::SharedWorkerSession;
 
 pub use check_run::activity::CheckActivitySnapshot;
+pub(crate) use agent_log::IMAGE_REF_PREFIX as AGENT_IMAGE_PREFIX;
 pub use agent_watch::{AgentGateView, AgentGateWorker};
 pub use deletion::{
     CleanupReport, DeletionPhase, DeletionProgress, TeamDeleteOutcome, WorkerDeletion,
@@ -2303,6 +2304,21 @@ impl TeamRuntime {
             .find(|worker| worker.id == worker_id)
             .cloned()
             .ok_or_else(|| format!("unknown worker '{worker_id}'"))
+    }
+
+    /// An image an agent worker received in a tool result, as a `data:` URL:
+    /// `reference` is the `agent-image:<tool_use_id>/<n>` its converted
+    /// transcript carries. Read-only; an error for a worker without a
+    /// registered agent or a reference its transcript does not hold.
+    pub async fn agent_image(&self, worker_id: &str, reference: &str) -> Result<String, String> {
+        let worker = self.worker(worker_id).await?;
+        let watch = self.agent_watch.clone();
+        let reference = reference.to_string();
+        tokio::task::spawn_blocking(move || {
+            agent_log::worker_agent_image(&watch, &worker, &reference)
+        })
+        .await
+        .map_err(|err| format!("agent image read failed: {err}"))?
     }
 
     /// Worker-to-lead messages received through `message_parent`.

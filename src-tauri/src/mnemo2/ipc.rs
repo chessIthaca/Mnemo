@@ -1529,6 +1529,14 @@ pub async fn workbench_tool_image(
     worker_id: Option<String>,
     path: String,
 ) -> Result<String, String> {
+    // An agent worker's image lives in its Claude Code transcript, not in a
+    // file: route the reference there before any file path handling.
+    if path.starts_with(crate::mnemo2::team::AGENT_IMAGE_PREFIX) {
+        let Some(id) = worker_id else {
+            return Err("an agent image reference needs an agent worker".to_string());
+        };
+        return current_team(&state).await?.agent_image(&id, &path).await;
+    }
     let runtime = current(&state).await?;
     let checkout = match worker_id {
         Some(id) => {

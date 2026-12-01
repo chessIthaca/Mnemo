@@ -136,7 +136,7 @@ export type WorkerPhase = "starting" | "thinking" | "writing" | "tool" | "waitin
  * "finished" for the moment between the agent ending and Mnemo finishing the
  * worker.
  */
-export type WorkerAgentPhase = "awaiting_launch" | "running" | "stalled" | "finished";
+export type WorkerAgentPhase = "awaiting_launch" | "running" | "stalled" | "finished" | "waiting_on_lead";
 
 /** The live activity of one running worker: its phase, and how long it has been going on. */
 export interface WorkerActivity {
@@ -196,8 +196,7 @@ export function workerStatusText(
 /**
  * The status line Mission Control shows for a Claude Code agent worker: its
  * agent phase in place of the plain worker status, or null when the ordinary
- * status text shows instead. A finished agent keeps the worker's own status —
- * Mnemo is completing it — and a worker without a phase is not an agent worker.
+ * status text shows instead (a worker without a phase is not an agent worker).
  */
 export function workerAgentPhaseText(phase: WorkerAgentPhase | null | undefined): string | null {
   switch (phase) {
@@ -207,6 +206,10 @@ export function workerAgentPhaseText(phase: WorkerAgentPhase | null | undefined)
       return "Claude Code agent running";
     case "stalled":
       return "Claude Code agent silent for 10+ min";
+    case "finished":
+      return "Claude Code agent finished its turn";
+    case "waiting_on_lead":
+      return "Waiting on the lead's answer";
     default:
       return null;
   }

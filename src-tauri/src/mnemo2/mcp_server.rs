@@ -947,6 +947,7 @@ impl Shared {
                     "model_short": model_short,
                     "tier": worker.tier,
                     "status": worker.status,
+                    "agent_phase": snapshot.agent_phases.get(&worker.id).copied(),
                     "needs_you": worker.waiting_on_user(),
                     "elapsed_ms": worker.elapsed_ms,
                     "last_activity_ms": worker.last_activity_ms,
@@ -2921,6 +2922,9 @@ mod tests {
             "last activity {last_activity_ms} predates creation {created_at_ms}"
         );
         assert!(entry["needs_you"].is_boolean());
+        // The agent phase is always present; null for a worker that is not a
+        // Claude Code agent worker.
+        assert!(entry.get("agent_phase").is_some_and(|phase| phase.is_null()));
         assert_eq!(summary["open_plans"], 0);
         assert!(summary["running"].is_number());
         assert!(summary["waiting"].is_number());

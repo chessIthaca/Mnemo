@@ -503,8 +503,8 @@ describe("inboxFromWire", () => {
 });
 
 describe("agentPhaseFrom", () => {
-  it("keeps the four known phases", () => {
-    for (const phase of ["awaiting_launch", "running", "stalled", "finished"]) {
+  it("keeps the five known phases", () => {
+    for (const phase of ["awaiting_launch", "running", "stalled", "finished", "waiting_on_lead"]) {
       expect(agentPhaseFrom(phase)).toBe(phase);
     }
   });

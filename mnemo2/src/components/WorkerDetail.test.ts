@@ -323,7 +323,10 @@ describe("WorkerDetail agent phase", () => {
     expect(statusPill(container)?.textContent?.trim()).toBe("Claude Code agent silent for 10+ min");
 
     await rerender({ worker: { ...base, agentPhase: "finished" } });
-    expect(statusPill(container)?.textContent?.trim()).toBe("Working");
+    expect(statusPill(container)?.textContent?.trim()).toBe("Claude Code agent finished its turn");
+
+    await rerender({ worker: { ...base, agentPhase: "waiting_on_lead" } });
+    expect(statusPill(container)?.textContent?.trim()).toBe("Waiting on the lead's answer");
   });
 
   it("keeps the plain status pill for a worker that is not a Claude Code agent worker", () => {

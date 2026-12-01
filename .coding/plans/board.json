@@ -5569,6 +5569,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Adds post-merge background work and finding categories; it does not change how dispatches are routed, how tiers resolve, how the external lead attaches, or how the plan board ticks and closes plans. merge.rs and team.rs gain one enqueue call and a runtime field only."
+    },
+    {
+      "id": "b304f4a4",
+      "status": "closed",
+      "created_at_ms": 1796079924800,
+      "closed_at_ms": 1796081346720,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b304f4a4-20261130-232906.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only adds a UI refresh signal for saved worker records and a resync before an open request reports a missing worker. Dispatch routing, tiers, the external lead protocol and worker briefs do not change; no wire format agents or the helper use changes."
     }
   ]
 }

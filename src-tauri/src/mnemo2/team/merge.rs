@@ -29,7 +29,7 @@ use super::deletion::{
 };
 use super::external_lead::EXTERNAL_LEAD_MEMORY_REMINDER;
 use super::nudge::nudge_ignored_row;
-use super::record::{unfinished_agent_error, validate_worker_id, WorkerRecord, WorkerStatus};
+use super::record::{validate_worker_id, WorkerRecord, WorkerStatus};
 use super::routing::{logs_label, logs_routing, outcome_row};
 use super::{now_key, project_relative, unix_ms, TeamRuntime};
 
@@ -359,6 +359,8 @@ impl TeamRuntime {
         if let Some(audit_id) = linked_audit.as_deref() {
             self.finish_ended_audit_agent(audit_id).await;
         }
+        // A resumed agent is followed before the merge gates (plan e9cc916d).
+        self.resume_agent_run_if_active(worker_id).await;
         let worker = self.merge_locked(worker_id, by_lead).await?;
         // A reported audit of the merged worker has nothing left to do; an
         // unreported one keeps running (plan aa4903ac).
@@ -381,7 +383,7 @@ impl TeamRuntime {
         // state, so this refusal comes before every other gate. A still-running
         // audit (or a differently-named lead branch) must not mask the reason.
         let worker = self.worker(worker_id).await?;
-        if let Some(error) = unfinished_agent_error(&worker) {
+        if let Some(error) = self.unfinished_agent_refusal(&worker) {
             return Err(error);
         }
         if worker.kind == "audit" {

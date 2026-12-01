@@ -508,6 +508,7 @@ impl TeamRuntime {
             claude_agent_id: None,
             claude_agent_transcript: None,
             claude_agent_run_floor: None,
+            claude_agent_closed_at: None,
             handed_back: None,
             launch_token: None,
             claude_session: None,

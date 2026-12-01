@@ -31,7 +31,7 @@ use super::nudge::{claim_nudge, deliver_nudge, pending_fix_downshift, route_fix_
 use super::persistence::TeamPersistence;
 use super::pump::save_workers;
 use super::record::{
-    agent_worker_refusal, append_inbox, unfinished_agent_error, ChangeSource, InboxEntry,
+    agent_worker_refusal, append_inbox, ChangeSource, InboxEntry,
     InboxKind, MessageSender, WorkerCheck, WorkerRecord, WorkerStatus,
 };
 use super::routing::NUDGE_LADDER;
@@ -216,6 +216,9 @@ impl TeamRuntime {
         if let Some(audit_id) = used_audit.as_deref() {
             self.finish_ended_audit_agent(audit_id).await;
         }
+        // A Completed agent worker whose agent already writes again goes back
+        // to work first, so it is refused instead of reviewed (plan e9cc916d).
+        self.resume_agent_run_if_active(worker_id).await;
         let reviewed = self
             .review_locked(worker_id, summary, findings, evidence)
             .await?;
@@ -240,7 +243,7 @@ impl TeamRuntime {
             return Err("the review summary is empty".to_string());
         }
         let worker = self.worker(worker_id).await?;
-        if let Some(error) = unfinished_agent_error(&worker) {
+        if let Some(error) = self.unfinished_agent_refusal(&worker) {
             return Err(error);
         }
         if worker.kind == "audit" {
@@ -439,12 +442,15 @@ impl TeamRuntime {
         status: String,
         detail: Option<String>,
     ) -> Result<WorkerRecord, String> {
+        // A resumed agent is followed before the check is recorded
+        // (plan e9cc916d); the resume takes the merge lock itself.
+        self.resume_agent_run_if_active(worker_id).await;
         let _guard = self.merge_lock.lock().await;
         if name.trim().is_empty() || !matches!(status.as_str(), "passed" | "failed") {
             return Err("a check needs a name and a passed/failed outcome".to_string());
         }
         let worker = self.worker(worker_id).await?;
-        if let Some(error) = unfinished_agent_error(&worker) {
+        if let Some(error) = self.unfinished_agent_refusal(&worker) {
             return Err(error);
         }
         if matches!(worker.status, WorkerStatus::Merged | WorkerStatus::Merging) {
@@ -955,7 +961,7 @@ impl TeamRuntime {
         worker: &WorkerRecord,
         finding_id: &str,
     ) -> Result<WorkerRecord, String> {
-        if let Some(error) = unfinished_agent_error(worker) {
+        if let Some(error) = self.unfinished_agent_refusal(worker) {
             return Err(error);
         }
         match worker.status {
@@ -982,6 +988,7 @@ impl TeamRuntime {
         let run_floor = self.agent_watch.note_run_start(worker, now_key());
         self.update_worker(&worker.id, |worker| {
             worker.claude_agent_run_floor = run_floor;
+            worker.claude_agent_closed_at = None;
             worker.status = WorkerStatus::Fixing;
             worker.fixer_finding_id = Some(finding_id.to_string());
             worker.checks.clear();

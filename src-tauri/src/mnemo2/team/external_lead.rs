@@ -1181,6 +1181,13 @@ impl TeamRuntime {
     ) -> Result<WorkerRecord, String> {
         let worker_id = previous.id.as_str();
         self.disarm_audit_launch(worker_id);
+        // Where the closed run ends in the agent's transcript: an assistant
+        // record past it means the lead continued the agent (plan e9cc916d).
+        let closed_at = if after_auto {
+            None
+        } else {
+            self.agent_watch.close_point(previous)
+        };
         // Serialize the whole mutation/write/rollback section. Other savers
         // take this guard before cloning records, so none can observe or
         // persist the transient Completed state.
@@ -1211,6 +1218,7 @@ impl TeamRuntime {
             worker.pending = None;
             worker.compacting = false;
             worker.report = Some(report);
+            worker.claude_agent_closed_at = closed_at;
             // A finished fix round closes, as a Mnemo worker's does when its
             // fix turn ends.
             worker.fixer_finding_id = None;
@@ -1238,6 +1246,7 @@ impl TeamRuntime {
                 worker.fixer_finding_id = previous.fixer_finding_id.clone();
                 worker.report_delivered = previous.report_delivered;
                 worker.audit_violation = previous.audit_violation.clone();
+                worker.claude_agent_closed_at = previous.claude_agent_closed_at;
             }
             return Err(error);
         }
@@ -1281,6 +1290,16 @@ impl TeamRuntime {
             format!(
                 "{} could not finish its turn{step}: the Claude Code agent failed.{report}\nTo try again, dispatch the step again (a fresh worker id), or team_stop this worker to clear it.",
                 worker.name
+            )
+        } else if with_report && agent_watch::waits_on_lead(worker) {
+            // A read-back agent's question turn (plan e9cc916d decision 8):
+            // the lead answers it, there is nothing to review yet.
+            let report = worker.report.as_deref().unwrap_or(NO_FINAL_MESSAGE);
+            let id = &worker.id;
+            format!(
+                "{} finished its read-back turn{step}. {id} asked its read-back questions (below). Answer them: team_message {id}, then SendMessage to its agent.\nIts Claude Code agent's last message:\n{}",
+                worker.name,
+                agent_watch::clip_report(report)
             )
         } else if with_report {
             let report = worker.report.as_deref().unwrap_or(NO_FINAL_MESSAGE);

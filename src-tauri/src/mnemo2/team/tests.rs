@@ -22468,7 +22468,7 @@ async fn team_progress_lands_in_the_log_and_notifies() {
 }
 
 #[test]
-fn the_agent_prompt_uses_no_mnemo_tools_and_no_cd_rule() {
+fn the_agent_prompt_names_the_read_tools_and_no_cd_rule() {
     crate::mnemo2::test_budget::within_budget_sync("the_agent_prompt_uses_no_mnemo_tools_and_no_cd_rule", move || {
         let mut record = worker(std::path::Path::new("D:/proj"), "agentWatch06");
         record.claude_agent = Some("opus".into());
@@ -22481,7 +22481,16 @@ fn the_agent_prompt_uses_no_mnemo_tools_and_no_cd_rule() {
             )),
             "{prompt}"
         );
-        assert!(prompt.contains("- Do not use Mnemo's team_* or plan_* tools."), "{prompt}");
+        assert!(
+            prompt.contains("ToolSearch query \"select:mcp__plugin_mnemo_mnemo__memory_search,mcp__plugin_mnemo_mnemo__search,mcp__plugin_mnemo_mnemo__search_read,mcp__plugin_mnemo_mnemo__graph_context,mcp__plugin_mnemo_mnemo__graph_impact\""),
+            "{prompt}"
+        );
+        assert!(prompt.contains("memory_search (pass worker_id \"agentWatch06\")"), "{prompt}");
+        assert!(
+            prompt.contains("- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing tool."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Do not use Mnemo's team_* or plan_* tools."), "{prompt}");
         assert!(prompt.contains("- Run shell commands in the foreground."), "{prompt}");
         // The live run (plan 4d920eec step 6) showed the agent still prefixing
         // every command with a cd into the folder it already ran in.
@@ -22495,6 +22504,45 @@ fn the_agent_prompt_uses_no_mnemo_tools_and_no_cd_rule() {
         }
         assert!(!prompt.contains(&worktree), "the prompt names no folder: {prompt}");
     });
+}
+
+#[test]
+fn the_audit_agent_prompt_names_the_read_tools_and_forbids_writing_ones() {
+    crate::mnemo2::test_budget::within_budget_sync("the_audit_agent_prompt_names_the_read_tools_and_forbids_writing_ones", move || {
+        let mut record = worker(std::path::Path::new("D:/proj"), "auditRead01");
+        record.claude_agent = Some("opus".into());
+        let prompt = super::record::audit_agent_prompt(&record);
+        assert!(
+            prompt.contains("ToolSearch query \"select:mcp__plugin_mnemo_mnemo__memory_search,mcp__plugin_mnemo_mnemo__search,mcp__plugin_mnemo_mnemo__search_read,mcp__plugin_mnemo_mnemo__graph_context,mcp__plugin_mnemo_mnemo__graph_impact\""),
+            "{prompt}"
+        );
+        assert!(prompt.contains("memory_search (pass worker_id \"auditRead01\")"), "{prompt}");
+        assert!(prompt.contains("- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing tool"), "{prompt}");
+        assert!(prompt.contains("- You are read-only: change no file"), "{prompt}");
+        assert!(!prompt.contains("Do not use Mnemo's team_* or plan_* tools."), "{prompt}");
+    });
+}
+
+#[test]
+fn the_audit_agent_definition_lists_the_read_tools_and_no_writing_tool() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mnemo2/plugin/agents/mnemo-audit.md");
+    let text = std::fs::read_to_string(&file).expect("mnemo-audit.md");
+    let tools = text
+        .lines()
+        .find_map(|line| line.strip_prefix("tools:"))
+        .expect("a tools line");
+    let listed: Vec<&str> = tools.split(',').map(str::trim).collect();
+    for name in crate::mnemo2::mcp_server::READ_ONLY_TOOLS {
+        let full = format!("mcp__plugin_mnemo_mnemo__{name}");
+        assert!(listed.contains(&full.as_str()), "{full} in {listed:?}");
+    }
+    for tool in &listed {
+        let allowed = ["Read", "Grep", "Glob"].contains(tool)
+            || crate::mnemo2::mcp_server::READ_ONLY_TOOLS
+                .iter()
+                .any(|name| *tool == format!("mcp__plugin_mnemo_mnemo__{name}"));
+        assert!(allowed, "{tool} is not a read tool");
+    }
 }
 
 // --- Audit fixes for the agent watch (plan ca7f2177, step 1) ----------------

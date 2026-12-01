@@ -6,6 +6,8 @@ export type SummaryWorker = {
   model_short: string
   tier: string | null
   status: string
+  /** A Claude Code agent worker's agent phase, else null or absent (newer hosts only). */
+  agent_phase?: string | null
   needs_you: boolean
   elapsed_ms: number
   /** Epoch ms of the worker's last activity (newer hosts only). */

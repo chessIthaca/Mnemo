@@ -1260,10 +1260,19 @@ impl TeamRuntime {
         Box::pin(async move {
             let mut views = Vec::with_capacity(workers.len());
             for worker in workers {
+                // A Completed agent worker whose agent writes again is moved
+                // back to work before it is reported (plan e9cc916d).
+                let resumed = if self.resume_agent_run_if_active(&worker.id).await {
+                    self.worker(&worker.id).await.ok()
+                } else {
+                    None
+                };
+                let worker = resumed.as_ref().unwrap_or(worker);
                 let mut view = worker_status_view(worker, detail);
                 let agent = self.agent_view(worker).await;
                 if let Some(object) = view.as_object_mut() {
                     if let Some(agent) = &agent {
+                        // `waiting_on_background` rides in the agent object.
                         object.insert("agent".to_string(), agent.to_json());
                         // The record was read before this look priced it.
                         let total = match (worker.cost_micros, agent.cost.micros) {

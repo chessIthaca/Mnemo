@@ -466,6 +466,14 @@ pub struct WorkerRecord {
     /// counting the whole transcript (plan 3a8c46ab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_run_floor: Option<u64>,
+    /// The transcript's length in bytes when Mnemo closed the agent's last run
+    /// (an auto-finish or `team_agent_done`): an assistant record ending past
+    /// it means the lead continued the same agent (SendMessage), so a
+    /// Completed worker goes back to work (plan e9cc916d). Cleared when the
+    /// worker works again, by a registration of another agent and by a
+    /// hand-back. Persisted, so a resume is still seen after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent_closed_at: Option<u64>,
     /// What Mnemo took away when it handed this agent worker back to its own
     /// models (plan ee73bd2f decision 3): set by the hand-back, cleared once
     /// a Mnemo session starts on the worker or it runs as an agent again.
@@ -748,16 +756,44 @@ pub(super) fn agent_resume_refusal(worker: &WorkerRecord) -> Option<String> {
 /// The refusal checks, review and merge give while a Claude Code agent
 /// worker is still Working or Interrupted. Unlike session-driving tools,
 /// these operations become valid as soon as Mnemo finishes it (its agent
-/// ended) or `team_agent_done` marks the run.
-pub(super) fn unfinished_agent_error(worker: &WorkerRecord) -> Option<String> {
+/// ended) or `team_agent_done` marks the run. `waiting_on_background` says
+/// the worker's agent is known to wait on a background command it started,
+/// which the refusal then names.
+pub(super) fn unfinished_agent_error(
+    worker: &WorkerRecord,
+    waiting_on_background: bool,
+) -> Option<String> {
     (worker.claude_agent.is_some()
         && matches!(worker.status, WorkerStatus::Working | WorkerStatus::Interrupted))
     .then(|| {
-        format!(
-            "{} runs as a Claude Code agent that has not finished: wait for the agent to end; Mnemo then finishes the worker",
-            worker.id
-        )
+        if waiting_on_background {
+            format!(
+                "{} runs as a Claude Code agent that has not finished: its agent is waiting on a background command it started; Mnemo finishes the worker when the agent ends",
+                worker.id
+            )
+        } else {
+            format!(
+                "{} runs as a Claude Code agent that has not finished: wait for the agent to end; Mnemo then finishes the worker",
+                worker.id
+            )
+        }
     })
+}
+
+/// Put an agent worker back to work for a new run whose transcript floor is
+/// `run_floor`: Working, or Fixing while a fix round is open, with nothing
+/// pending and no error, and no closed run to resume any more. Shared by
+/// `team_message`, a re-registration and the watcher's resume.
+pub(super) fn agent_back_to_work(worker: &mut WorkerRecord, run_floor: Option<u64>) {
+    worker.claude_agent_run_floor = run_floor;
+    worker.claude_agent_closed_at = None;
+    worker.status = if worker.fixer_finding_id.is_some() {
+        WorkerStatus::Fixing
+    } else {
+        WorkerStatus::Working
+    };
+    worker.pending = None;
+    worker.error = None;
 }
 
 /// The model a worker's session actually runs on: the lead's chosen spec, else

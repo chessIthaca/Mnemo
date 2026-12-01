@@ -153,12 +153,13 @@ impl TeamRuntime {
             // watcher pass may see it working without the new run's floor
             // and take the previous run's finish for this one. The floor is
             // kept on the record, so it also survives a Mnemo restart.
-            run_floor = self.agent_watch.note_run_start(record, now_key());
+            // A run Mnemo closed starts its successor at the close point, so a
+            // turn the agent already wrote after the close (the lead's
+            // SendMessage came first) counts for the new run (plan e9cc916d).
+            // A transcript replaced after the close floors at its length now.
+            run_floor = self.agent_watch.note_next_run_start(record, now_key());
         }
         self.update_worker(&record.id, |worker| {
-            if idle {
-                worker.claude_agent_run_floor = run_floor;
-            }
             append_inbox(
                 worker,
                 InboxEntry {
@@ -169,13 +170,7 @@ impl TeamRuntime {
                 },
             );
             if idle {
-                worker.status = if worker.fixer_finding_id.is_some() {
-                    WorkerStatus::Fixing
-                } else {
-                    WorkerStatus::Working
-                };
-                worker.pending = None;
-                worker.error = None;
+                super::record::agent_back_to_work(worker, run_floor);
             }
         })
         .await;

@@ -4,8 +4,9 @@
 
 //! The Memory tab's command surface: the project's knowledge records and
 //! memories as one newest-first list, a text search over them, one record's
-//! full Markdown (the knowledge FILE's body when the row derives from one),
-//! its backlinks, and the Diagnostics card (embedder status + model, stored
+//! full Markdown (the knowledge FILE's body when the row derives from one, the
+//! requirement's own Markdown from its `spec.md` for an OpenSpec row), its
+//! backlinks, and the Diagnostics card (embedder status + model, stored
 //! vector fingerprints, per-tier counts, the derived index's bookkeeping and a
 //! recall test).
 //!
@@ -50,6 +51,7 @@ use mnemo::memory::knowledge::{parse_file, KnowledgeStatus, KNOWLEDGE_DIR_NAME};
 use mnemo::memory::{
     Memory, MemoryClass, MemoryFilter, MemoryRecordType, MemoryStoreTrait, MemoryTier,
 };
+use mnemo::openspec::Spec;
 
 use crate::mnemo2::ipc::Mnemo2State;
 
@@ -674,8 +676,52 @@ fn data_note(data: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The first line the pane shows when a requirement's spec file no longer
+/// carries it (renamed or removed since the row was indexed).
+const OPENSPEC_STALE_NOTE: &str =
+    "_The spec file no longer has this requirement; showing the indexed copy._";
+
+/// One OpenSpec requirement as the spec file writes it, or `None` when the
+/// file is missing, unparseable, or no longer carries that requirement.
+///
+/// `state_dir` is the project's `.coding` folder — the parent of the knowledge
+/// root the row's `path` points beside — so the spec lives at
+/// `<state_dir>/openspec/specs/<capability>/spec.md`. The requirement is
+/// matched by its exact name and rendered with its own Markdown, which is what
+/// makes the pane show the heading, the SHALL text and the WHEN/THEN scenarios
+/// instead of the budgeted digest.
+async fn openspec_markdown(
+    state_dir: &Path,
+    capability: &str,
+    requirement: &str,
+) -> Option<String> {
+    let dir = state_dir.to_path_buf();
+    let capability = capability.to_string();
+    let requirement = requirement.to_string();
+    // Reading a file is blocking I/O: keep it off the async runtime, like the
+    // knowledge-file read above.
+    tokio::task::spawn_blocking(move || {
+        let path = dir
+            .join("openspec")
+            .join("specs")
+            .join(&capability)
+            .join("spec.md");
+        let text = std::fs::read_to_string(path).ok()?;
+        let spec = Spec::parse(&text).ok()?;
+        let requirement = spec.requirement(&requirement)?;
+        Some(format!(
+            "**Capability:** `{capability}` — requirement from its current spec\n\n{}",
+            requirement.render().trim_end()
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// One record in full: the knowledge file's Markdown when the row derives from
-/// a file, else the memory's own digest, plus its links and backlinks.
+/// a file, the requirement's own Markdown from its spec file for an OpenSpec
+/// row, else the memory's own digest, plus its links and backlinks.
 async fn read_record(
     store: &dyn MemoryStoreTrait,
     knowledge_dir: Option<&Path>,
@@ -714,6 +760,19 @@ async fn read_record(
                 file_evidence = record.evidence.clone();
                 links = record.links.into_iter().map(|link| link.target).collect();
             }
+        }
+    }
+    if let Some((capability, requirement, _)) = openspec_requirement(&memory) {
+        // The spec file is the truth for a requirement row, the same way the
+        // knowledge file is for a knowledge row. Every fallback (no knowledge
+        // root, missing or unparseable spec, requirement gone since indexing)
+        // keeps the read succeeding: the digest stays, with one line saying
+        // why. `path` below still points at the whole spec file.
+        if let Some(state_dir) = knowledge_dir.and_then(Path::parent) {
+            markdown = match openspec_markdown(state_dir, capability, requirement).await {
+                Some(rendered) => rendered,
+                None => format!("{OPENSPEC_STALE_NOTE}\n\n{}", memory.content),
+            };
         }
     }
     let backlinks = backlinks_of(store, id).await?;
@@ -1290,6 +1349,154 @@ See [[spec/2026-01-01-typed-records]].",
         assert_eq!(
             detail.path.as_deref(),
             Some(".coding/openspec/specs/alpha/spec.md")
+        );
+    }
+
+    /// A project folder holding `.coding/knowledge` and one capability's spec
+    /// file, answering the knowledge dir `read_record` is handed.
+    fn project_with_spec(dir: &TempDir, capability: &str, spec: &str) -> std::path::PathBuf {
+        let coding = dir.path().join(".coding");
+        let knowledge = coding.join(KNOWLEDGE_DIR_NAME);
+        std::fs::create_dir_all(&knowledge).expect("knowledge dir");
+        let spec_dir = coding.join("openspec").join("specs").join(capability);
+        std::fs::create_dir_all(&spec_dir).expect("spec dir");
+        std::fs::write(spec_dir.join("spec.md"), spec).expect("write spec");
+        knowledge
+    }
+
+    /// One indexed requirement row of capability `cap`, shaped as
+    /// `memory/indexer/openspec.rs` writes it.
+    fn cap_requirement_row<'a>(name: &str, content: &'a str) -> Seed<'a> {
+        Seed::new(MemoryTier::Semantic, "SPEC: cap/Workers are followed", content, 100).data(
+            serde_json::json!({
+                "kind": "openspec",
+                "capability": "cap",
+                "requirement": name,
+                "path": ".coding/openspec/specs/cap/spec.md",
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_openspec_record_reads_its_requirement_from_the_spec_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let spec = [
+            "# Cap",
+            "## Purpose",
+            "Do the work.",
+            "## Requirements",
+            "### Requirement: Workers are followed",
+            "The system SHALL follow a worker across turn ends.",
+            "",
+            "#### Scenario: The transcript grows",
+            "- **WHEN** the worker's transcript grows",
+            "- **THEN** Mnemo follows it",
+            "",
+            "### Requirement: Another one",
+            "The system SHALL do something else entirely.",
+            "",
+        ]
+        .join("\n");
+        let knowledge = project_with_spec(&dir, "cap", &spec);
+        let digest = [
+            "Capability: cap",
+            "Requirement: Workers are followed",
+            "path .coding/openspec/specs/cap/spec.md",
+        ]
+        .join("\n");
+        let (_store_dir, store) = seeded(&[cap_requirement_row("Workers are followed", &digest)])
+            .await;
+        let id = store
+            .list_filtered(&MemoryFilter::new())
+            .await
+            .expect("find the row")
+            .first()
+            .map(|memory| memory.id.clone())
+            .expect("row exists");
+
+        let detail = read_record(store.as_ref(), Some(&knowledge), &id)
+            .await
+            .expect("read");
+        assert!(
+            detail.markdown.contains("### Requirement: Workers are followed"),
+            "the spec's own heading, not the digest: {}",
+            detail.markdown
+        );
+        assert!(
+            detail
+                .markdown
+                .contains("The system SHALL follow a worker across turn ends."),
+            "the SHALL text: {}",
+            detail.markdown
+        );
+        assert!(
+            detail.markdown.contains("#### Scenario: The transcript grows"),
+            "the scenario heading: {}",
+            detail.markdown
+        );
+        assert!(
+            detail.markdown.contains("- **WHEN** the worker's transcript grows")
+                && detail.markdown.contains("- **THEN** Mnemo follows it"),
+            "the WHEN/THEN bullets: {}",
+            detail.markdown
+        );
+        assert!(
+            detail.markdown.contains("**Capability:** `cap`"),
+            "the pane names the capability: {}",
+            detail.markdown
+        );
+        assert!(
+            !detail.markdown.contains("Another one")
+                && !detail.markdown.contains("Capability: cap\nRequirement:"),
+            "only this row's requirement, not its sibling or the indexed digest: {}",
+            detail.markdown
+        );
+        assert_eq!(
+            detail.path.as_deref(),
+            Some(".coding/openspec/specs/cap/spec.md"),
+            "the link still opens the whole spec file"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_openspec_record_falls_back_to_its_digest_when_the_requirement_is_gone() {
+        let dir = TempDir::new().expect("temp dir");
+        // The spec was edited since indexing: only a sibling requirement is left.
+        let spec = [
+            "# Cap",
+            "## Purpose",
+            "Do the work.",
+            "## Requirements",
+            "### Requirement: Another one",
+            "The system SHALL do something else entirely.",
+            "",
+        ]
+        .join("\n");
+        let knowledge = project_with_spec(&dir, "cap", &spec);
+        let digest = [
+            "Capability: cap",
+            "Requirement: Workers are followed",
+            "Scenario: The transcript grows",
+            "path .coding/openspec/specs/cap/spec.md",
+        ]
+        .join("\n");
+        let (_store_dir, store) = seeded(&[cap_requirement_row("Workers are followed", &digest)])
+            .await;
+        let id = store
+            .list_filtered(&MemoryFilter::new())
+            .await
+            .expect("find the row")
+            .first()
+            .map(|memory| memory.id.clone())
+            .expect("row exists");
+
+        let detail = read_record(store.as_ref(), Some(&knowledge), &id)
+            .await
+            .expect("a stale requirement never fails the read");
+        assert_eq!(
+            detail.markdown,
+            format!("{OPENSPEC_STALE_NOTE}\n\n{digest}"),
+            "the indexed copy behind one line saying why"
         );
     }
 

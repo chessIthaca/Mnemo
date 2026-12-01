@@ -569,6 +569,28 @@ pub(super) fn kickoff_message(record: &WorkerRecord) -> &'static str {
     }
 }
 
+/// How the mnemo plugin's tools are named in a Claude Code session.
+const MNEMO_TOOL_PREFIX: &str = "mcp__plugin_mnemo_mnemo__";
+
+/// The read tools an agent loads first (plan 4a17b387): the ToolSearch select
+/// query naming the five full tool names.
+fn read_tools_select_query() -> String {
+    let names: Vec<String> = ["memory_search", "search", "search_read", "graph_context", "graph_impact"]
+        .iter()
+        .map(|name| format!("{MNEMO_TOOL_PREFIX}{name}"))
+        .collect();
+    format!("select:{}", names.join(","))
+}
+
+/// The prompt line that points an agent at Mnemo's read tools (D4).
+fn agent_read_tools_line(record: &WorkerRecord) -> String {
+    format!(
+        "Use Mnemo's read tools before Grep and wide reads: memory_search (pass worker_id \"{id}\") for earlier decisions, bugs and how-tos; search, search_read and graph_context/graph_impact for code. Load them first with ToolSearch query \"{query}\".",
+        id = record.id,
+        query = read_tools_select_query(),
+    )
+}
+
 /// The full self-contained task text for a Claude Code agent: the same
 /// kickoff and the same pinned plan/step/brief a Mnemo worker receives,
 /// plus the rules that matter outside Mnemo — the prepared worktree and
@@ -580,8 +602,8 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
         .opening_prompt
         .clone()
         .unwrap_or_else(|| record.brief.clone());
-    // An agent uses no Mnemo tools (plan 4d920eec decision 6): the plan in
-    // its prompt is what it works from, and the lead passes on any change.
+    // An agent uses only Mnemo's read tools (plan 4a17b387): the plan in its
+    // prompt is what it works from, and the lead passes on any change.
     let pinned = pinned.replace(PLAN_READ_TOOL_GUIDANCE, "");
     let kickoff = if record.read_back {
         AGENT_READ_BACK_KICKOFF
@@ -589,10 +611,11 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
         AGENT_KICKOFF
     };
     format!(
-        "{kickoff}\n\nYour task:\n\n{pinned}\n\nThis step runs as a Claude Code agent:\n- You run in your own checkout of this project on branch {branch}; commit your work there.\n- Your shell already starts in that checkout: run each command as it is, without a cd into the checkout first.\n- Run shell commands in the foreground. Start one in the background only when it will run longer than about two minutes.\n- Never push, never use git stash, never merge, never switch branches.\n- Where the task tells you to message the lead, end your turn with that message instead; the lead answers and continues you.\n- Do not use Mnemo's team_* or plan_* tools.\n- Verify with the narrowest tests that cover your change (the touched crate's tests, or the tests the task names). Mnemo runs the full checks in .coding/checks.toml on your final commit.\n- End with a report of the commit hash, the tests you ran and their results, and anything left open.",
+        "{kickoff}\n\nYour task:\n\n{pinned}\n\nThis step runs as a Claude Code agent:\n- You run in your own checkout of this project on branch {branch}; commit your work there.\n- Your shell already starts in that checkout: run each command as it is, without a cd into the checkout first.\n- Run shell commands in the foreground. Start one in the background only when it will run longer than about two minutes.\n- Never push, never use git stash, never merge, never switch branches.\n- Where the task tells you to message the lead, end your turn with that message instead; the lead answers and continues you.\n- {read_tools}\n- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing tool.\n- Verify with the narrowest tests that cover your change (the touched crate's tests, or the tests the task names). Mnemo runs the full checks in .coding/checks.toml on your final commit.\n- End with a report of the commit hash, the tests you ran and their results, and anything left open.",
         kickoff = kickoff,
         pinned = pinned,
         branch = record.branch,
+        read_tools = agent_read_tools_line(record),
     )
 }
 
@@ -619,9 +642,10 @@ pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
         "in your final message, which ends your turn",
     );
     format!(
-        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- {read_tools}\n- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing tool; the read tools change no file, so they keep you read-only.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
         branch = record.branch,
         checkout = record.worktree.display(),
+        read_tools = agent_read_tools_line(record),
     )
 }
 

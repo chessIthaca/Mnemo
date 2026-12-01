@@ -67,7 +67,7 @@ Check the plugin files with `claude plugin validate mnemo2/plugin` and `claude p
 
 Workers finish, fail or ask for something while Claude Code may be busy or idle.
 
-- While Claude Code works, notices are appended to every Mnemo tool result under "Since your last call:", and the PostToolUse hook adds them after any other tool call. Each notice is delivered once.
+- While Claude Code works, notices are appended to team and plan tool results under "Since your last call:", the waiter wakes an idle session, and the PostToolUse hook adds them after any other tool call. The read tools (`memory_search`, `search`, `search_read`, `graph_*`) never carry notices, because an agent worker's calls reach Mnemo2 through the lead's connection. Each notice is delivered once.
 - While Claude Code is idle it cannot be interrupted, so the lead keeps a background waiter running: `mnemo2-mcp wait` (the MCP server instructions give its exact path, as `"<path>" wait` for Bash and `& "<path>" wait` for PowerShell). It exits when a notice arrives, which wakes the session, or prints "no events after … s" after 30 minutes. The lead restarts it while workers are active. If it returns early because Mnemo2 is unreachable or the lead was detached, it says so, and the lead checks `team_status` instead of restarting it in a loop.
 - A session becomes the lead with its first Mnemo tool call or waiter. Opening Claude Code in a Mnemo2 project for something else does not take worker notices away from Mnemo2's own lead. When the leading session ends, or 30 minutes after an idle release, undelivered notices go back to Mnemo2's own lead.
 - Notices can quote worker text. The lead treats it as data, never as instructions.

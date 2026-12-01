@@ -5580,6 +5580,66 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Only adds a UI refresh signal for saved worker records and a resync before an open request reports a missing worker. Dispatch routing, tiers, the external lead protocol and worker briefs do not change; no wire format agents or the helper use changes."
+    },
+    {
+      "id": "e9cc916d",
+      "status": "closed",
+      "created_at_ms": 1796120870929,
+      "closed_at_ms": 1796124855530,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-e9cc916d-20261201-113415.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "Agent workers are followed across turn ends",
+              "text": "Mnemo SHALL keep following a local Claude Code agent worker whose run it closed. When the agent's transcript gains a new assistant record after the run closed, Mnemo SHALL move a Completed worker back to work by itself, so its earlier finished notice is no longer delivered. team_agent_started SHALL accept a Completed, InReview or Conflict agent worker and move it back to work. A read_back agent worker that ended its question turn SHALL show the agent phase waiting_on_lead until the lead answers.",
+              "scenarios": [
+                {
+                  "name": "Resumed by SendMessage",
+                  "when": [
+                    "an agent worker's run was closed and the worker is Completed",
+                    "the lead continues the same agent with SendMessage and the agent writes again"
+                  ],
+                  "then": [
+                    "the next watcher pass moves the worker back to Working with agent phase running"
+                  ],
+                  "and": [
+                    "a queued finished notice for the closed run is not delivered"
+                  ]
+                },
+                {
+                  "name": "Re-registration after a turn end",
+                  "when": [
+                    "team_agent_started is called for a Completed agent worker"
+                  ],
+                  "then": [
+                    "the registration is accepted and the worker works again"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Read-back questions",
+                  "when": [
+                    "a read_back agent worker ends its first turn before the lead has answered"
+                  ],
+                  "then": [
+                    "team_status shows agent phase waiting_on_lead"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only the external-lead capability's agent-worker behaviour changes, and its delta is attached; routing, tier ladder and worker brief behaviour in the shared team files is unchanged."
     }
   ]
 }

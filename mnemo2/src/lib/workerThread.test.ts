@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TeamEvent, TeamWorkerRecord } from "./teamState";
+import { toolImagePaths } from "./toolImages";
 import type { WorkerThreadEntry } from "./types";
 import {
   applyModelSwitch,
@@ -92,6 +93,41 @@ describe("worker thread", () => {
       "harness:[harness note] continue from where you left off.",
       "worker:Done: parser committed.",
     ]);
+  });
+
+  it("carries an agent worker's image references into its tool entries", () => {
+    const image = (url: string) => ({ type: "image_url", image_url: { url } });
+    const thread = workerThreadFromRecord(record([
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "t9", name: "Read", arguments: '{"file_path":"shot.png"}' },
+          { id: "t10", name: "mcp__x__screenshot", arguments: "{}" },
+          { id: "t11", name: "mcp__x__screenshot", arguments: "{}" },
+        ],
+      },
+      { role: "tool", tool_call_id: "t9", name: "Read", content: [{ type: "text", text: "" }, image("agent-image:t9/0")] },
+      {
+        role: "tool",
+        tool_call_id: "t10",
+        name: "mcp__x__screenshot",
+        content: [{ type: "text", text: "Took a screenshot." }, image("agent-image:t10/0"), image("data:image/png;base64,AAAA")],
+      },
+      {
+        role: "tool",
+        tool_call_id: "t11",
+        name: "mcp__x__screenshot",
+        tool_is_error: true,
+        content: [{ type: "text", text: "boom" }, image("agent-image:t11/0")],
+      },
+    ]));
+    const tools = thread.filter((entry) => entry.kind === "tool");
+    const paths = tools.map((entry) =>
+      entry.kind === "tool" ? toolImagePaths(entry.toolName, entry.arguments, entry.result) : [],
+    );
+    expect(paths).toEqual([["agent-image:t9/0"], ["agent-image:t10/0"], []]);
+    expect(tools[1].kind === "tool" && tools[1].result?.output).toBe("Took a screenshot.");
   });
 
   it("shows inbox reports before the first turn without a dispatched brief bubble", () => {

@@ -302,13 +302,12 @@ describe("WorkerRow", () => {
     expect(label?.getAttribute("data-agent-phase")).toBe("stalled");
   });
 
-  it("keeps the plain status text once the agent finished", () => {
+  it("labels a finished agent from its phase", () => {
     const finished: Worker = { ...worker(), status: "working", agentPhase: "finished" };
     const { container } = render(WorkerRow, { worker: finished, onSelect: vi.fn() });
     const label = container.querySelector<HTMLElement>(".status-label");
-    expect(label?.textContent).toBe("Working");
+    expect(label?.textContent).toBe("Claude Code agent finished its turn");
     expect(label?.getAttribute("data-agent-phase")).toBe("finished");
-    expect(label?.hasAttribute("title")).toBe(false);
   });
 
   it("renders a worker with no agent phase exactly as before", () => {

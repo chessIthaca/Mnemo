@@ -1,6 +1,6 @@
 import { toolSummary } from "./toolSummary";
 import type { TeamEvent } from "./teamState";
-import type { WorkerActivity, WorkerPhase, WorkerStatus } from "./types";
+import type { WorkerActivity, WorkerAgentPhase, WorkerPhase, WorkerStatus } from "./types";
 
 /**
  * Move the activity record into `phase`, keeping the turn anchor and the phase
@@ -101,6 +101,20 @@ export function applyWorkerEvent(
     default:
       return activity;
   }
+}
+
+/**
+ * The live activity of one worker record: an agent worker (a non-null agent
+ * phase) never streams Mnemo session events, so it gets no synthetic activity
+ * and its label is the phase text; every other worker folds its status in.
+ */
+export function workerActivityFor(
+  activity: WorkerActivity | null,
+  status: WorkerStatus,
+  agentPhase: WorkerAgentPhase | null,
+  nowMs: number,
+): WorkerActivity | null {
+  return agentPhase ? null : applyWorkerStatus(activity, status, nowMs);
 }
 
 /**

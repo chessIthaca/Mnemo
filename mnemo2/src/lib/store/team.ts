@@ -9,9 +9,10 @@ import {
   STREAM_ONLY_EVENTS,
   type WorkerLive,
 } from "../workerThread";
-import { applyWorkerEvent, applyWorkerStatus } from "../workerActivity";
+import { applyWorkerEvent, workerActivityFor } from "../workerActivity";
 import { notifySound, workerTransitionSound } from "../sounds";
 import {
+  agentPhaseFrom,
   checkActivityFrom,
   projectUsageFrom,
   restoreTranscripts,
@@ -58,7 +59,14 @@ function workerFromRecord(
   const status = record.status as WorkerStatus;
   // Fold the status snapshot into the live activity: needs_you waits on the
   // human, dispatching has not streamed yet, and non-running statuses clear.
-  const activity = applyWorkerStatus(workerActivity.get(record.id) ?? null, status, Date.now());
+  // An agent worker never streams Mnemo session events: its label is its agent
+  // phase, so it gets no synthetic activity.
+  const activity = workerActivityFor(
+    workerActivity.get(record.id) ?? null,
+    status,
+    agentPhaseFrom(record.agent_phase),
+    Date.now(),
+  );
   if (activity) workerActivity.set(record.id, activity);
   else workerActivity.delete(record.id);
   return buildWorker(record, index, messages, status, activity);

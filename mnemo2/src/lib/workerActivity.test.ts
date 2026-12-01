@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TeamEvent } from "./teamState";
-import type { WorkerActivity } from "./types";
-import { applyWorkerEvent, applyWorkerStatus, workerPhaseLabel } from "./workerActivity";
+import { workerAgentPhaseText, type WorkerActivity } from "./types";
+import { applyWorkerEvent, applyWorkerStatus, workerActivityFor, workerPhaseLabel } from "./workerActivity";
 
 const NOW = 1_787_400_000_000;
 
@@ -199,5 +199,22 @@ describe("workerPhaseLabel", () => {
     expect(workerPhaseLabel(shell)).toBe("Running tests…");
     const bash = activity("tool", { toolName: "Bash", toolArgs: JSON.stringify({ command: "cargo test --workspace" }) });
     expect(workerPhaseLabel(bash)).toBe("Running tests…");
+  });
+});
+describe("agent worker labels", () => {
+  it("an agent worker never shows Starting", () => {
+    const next = workerActivityFor(null, "working", "running", NOW);
+    expect(next).toBeNull();
+    expect(workerAgentPhaseText("running")).toBe("Claude Code agent running");
+    // A non-agent worker is unchanged.
+    expect(workerActivityFor(null, "working", null, NOW)?.phase).toBe("starting");
+  });
+
+  it("waiting_on_lead has its own label", () => {
+    expect(workerAgentPhaseText("waiting_on_lead")).toBe("Waiting on the lead's answer");
+  });
+
+  it("finished agent phase has a label", () => {
+    expect(workerAgentPhaseText("finished")).toBe("Claude Code agent finished its turn");
   });
 });

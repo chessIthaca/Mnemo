@@ -28,8 +28,13 @@ export function parseSummary(stdout: string): Summary | null {
   }
 }
 
+/** An agent worker whose agent asked and waits for the lead: blocked, not busy. */
+function isWaitingOnLead(worker: SummaryWorker): boolean {
+  return worker.agent_phase === 'waiting_on_lead'
+}
+
 export function isActive(worker: SummaryWorker): boolean {
-  return ACTIVE.has(worker.status)
+  return ACTIVE.has(worker.status) && !isWaitingOnLead(worker)
 }
 
 /** When a worker was last active: the host's time, else when this session first saw it idle. */
@@ -49,10 +54,11 @@ function lastActivity(worker: SummaryWorker, now: number): number {
 export function shownWorkers(value: Summary | null, now: number): SummaryWorker[] {
   if (!value) return []
   const active = value.workers.filter(isActive)
-  const blocked = value.workers.filter(worker => worker.status === BLOCKED)
+  const blocked = value.workers.filter(worker => worker.status === BLOCKED || isWaitingOnLead(worker))
   const recent = value.workers.filter(worker =>
     !isActive(worker)
     && worker.status !== BLOCKED
+    && !isWaitingOnLead(worker)
     && worker.needs_you
     && now - lastActivity(worker, now) <= RECENT_MS,
   )
@@ -84,7 +90,7 @@ export function elapsed(ms: number): string {
 export function bandMarkdown(workers: SummaryWorker[]): string {
   const rows = workers.slice(0, MAX_ROWS).map(worker => {
     const glyph = isActive(worker) ? '▶' : '◆'
-    const status = worker.status.replace(/_/g, ' ')
+    const status = (worker.agent_phase || worker.status).replace(/_/g, ' ')
     const model = worker.model_short || worker.model || '?'
     return `- ${glyph} [${worker.name}](${LINK}${encodeURIComponent(worker.id)}) · ${model} · ${status} ${elapsed(worker.elapsed_ms)}`
   })

@@ -693,7 +693,7 @@ export function workerKindFrom(value: string | null | undefined): WorkerKind {
  * always has.
  */
 export function agentPhaseFrom(value: string | null | undefined): WorkerAgentPhase | null {
-  return value === "awaiting_launch" || value === "running" || value === "stalled" || value === "finished"
+  return value === "awaiting_launch" || value === "running" || value === "stalled" || value === "finished" || value === "waiting_on_lead"
     ? value
     : null;
 }

@@ -5561,10 +5561,10 @@
     },
     {
       "id": "a4cdac51",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796070873180,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796090456711,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a4cdac51-20261201-020056.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},

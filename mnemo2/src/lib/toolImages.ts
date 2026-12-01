@@ -148,6 +148,11 @@ export function dataUrlToBlob(dataUrl: string): Blob {
 
 /** The last segment of a tool image path, shown as the image's name. */
 export function imageName(path: string): string {
+  // An agent image reference names its 0-based index: show it as "image <n+1>".
+  if (path.startsWith(AGENT_IMAGE_PREFIX)) {
+    const match = /\/(\d+)$/.exec(path);
+    if (match !== null) return `image ${Number(match[1]) + 1}`;
+  }
   const segments = path.split(/[\\/]/);
   return segments[segments.length - 1] || path;
 }

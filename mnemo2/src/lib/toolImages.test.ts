@@ -78,6 +78,12 @@ describe("tool image paths", () => {
     expect(imageName(".coding/browser/screenshots/shot.png")).toBe("shot.png");
     expect(imageName("C:\\shots\\shot.png")).toBe("shot.png");
   });
+
+  it("names an agent image reference by its 1-based position", () => {
+    expect(imageName("agent-image:t9/0")).toBe("image 1");
+    expect(imageName("agent-image:t10/2")).toBe("image 3");
+    expect(imageName("shots/0")).toBe("0");
+  });
 });
 
 describe("the tool image transport", () => {

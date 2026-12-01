@@ -117,7 +117,7 @@ describe("memory transport", () => {
     });
 
     await transport!.search("typed records", 10);
-    expect(invoke).toHaveBeenLastCalledWith("memory_search", { query: "typed records", limit: 10 });
+    expect(invoke).toHaveBeenLastCalledWith("memory_search", { query: "typed records", limit: 10, kind: null });
 
     await transport!.read("row-1");
     expect(invoke).toHaveBeenLastCalledWith("memory_read", { id: "row-1" });
@@ -141,6 +141,7 @@ describe("memory formatting", () => {
     expect(KIND_CHIPS.map((chip) => chip.value)).toEqual([
       "all",
       "spec",
+      "openspec",
       "decision",
       "bug",
       "how",
@@ -150,6 +151,7 @@ describe("memory formatting", () => {
 
   it("labels typed records the way the badges read", () => {
     expect(kindLabel("spec")).toBe("SPEC");
+    expect(kindLabel("openspec")).toBe("OPENSPEC");
     expect(kindLabel("decision")).toBe("DECISION");
     expect(kindLabel("how")).toBe("HOW");
     expect(kindLabel("none")).toBe("NOTE");

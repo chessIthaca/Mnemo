@@ -232,7 +232,7 @@
       return;
     }
     try {
-      hits = await transport.search(text, SEARCH_LIMIT);
+      hits = await transport.search(text, SEARCH_LIMIT, kind);
       searchError = "";
     } catch (failure) {
       searchError = errorMessage(failure);
@@ -404,7 +404,11 @@
             </div>
           {:else if listed.length === 0}
             <p class="list-empty">
-              {listIsSearch ? "No record matches that text." : "No record matches this filter."}
+              {listIsSearch
+                ? "No record matches that text."
+                : kind === "openspec"
+                  ? "No OpenSpec requirements are indexed yet."
+                  : "No record matches this filter."}
             </p>
           {/if}
           <ul class="record-list">
@@ -697,6 +701,7 @@
   .record-top { display: flex; align-items: center; gap: 6px; }
   .badge { padding: 1px 6px; border-radius: 5px; background: var(--surface-soft); color: var(--ink-soft); font-size: var(--text-meta); font-weight: 660; letter-spacing: 0.05em; }
   .badge[data-kind="spec"] { background: var(--accent-soft); color: var(--accent-strong); }
+  .badge[data-kind="openspec"] { background: var(--accent-soft); color: var(--accent-strong); }
   .badge[data-kind="decision"] { background: var(--badge-decision-bg); color: var(--badge-decision-ink); }
   .badge[data-kind="bug"] { background: var(--badge-bug-bg); color: var(--badge-bug-ink); }
   .badge[data-kind="how"] { background: var(--warning-soft); color: var(--badge-how-ink); }

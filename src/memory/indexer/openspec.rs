@@ -85,5 +85,11 @@ fn requirement_record(
         key: format!("openspec:{capability}/{}", requirement.name),
         title: truncate_title(&format!("SPEC: {capability}/{}", requirement.name)),
         content: budgeted_digest(&gist, &pointer, budget),
+        data: Some(serde_json::json!({
+            "kind": "openspec",
+            "capability": capability,
+            "requirement": requirement.name,
+            "path": format!(".coding/openspec/specs/{capability}/spec.md"),
+        })),
     }
 }

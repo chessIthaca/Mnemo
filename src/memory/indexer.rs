@@ -84,6 +84,10 @@ struct SourceRecord {
     title: String,
     /// The budgeted digest content (fits its typed budget by construction).
     content: String,
+    /// Derived metadata the source itself carries (OpenSpec requirements:
+    /// kind / capability / requirement / path). Knowledge rows take theirs from
+    /// the corpus-wide meta map instead and leave this `None`.
+    data: Option<serde_json::Value>,
 }
 
 /// Index all derived sources of the project: `.coding/plans/*.md`,
@@ -199,7 +203,10 @@ pub async fn index_derived(
                         store,
                         &memory_id,
                         source,
-                        metas.get(&source.key).map(|m| &m.data),
+                        metas
+                            .get(&source.key)
+                            .map(|m| &m.data)
+                            .or(source.data.as_ref()),
                         metas
                             .get(&source.key)
                             .and_then(|m| m.superseded_by.as_deref()),
@@ -207,6 +214,12 @@ pub async fn index_derived(
                     .await?;
                     memory_id
                 };
+                // The in-place update leaves `data` alone: re-assert the
+                // metadata a source carries itself (an existing OpenSpec row
+                // without the marker gets it here).
+                if let Some(data) = &source.data {
+                    store.set_derived_metadata(&id, None, data).await?;
+                }
                 store.index_state_upsert(&source.key, &hash, &id).await?;
                 report.indexed += 1;
             }
@@ -218,7 +231,7 @@ pub async fn index_derived(
                     store,
                     &memory_id,
                     source,
-                    meta.map(|m| &m.data),
+                    meta.map(|m| &m.data).or(source.data.as_ref()),
                     meta.and_then(|m| m.superseded_by.as_deref()),
                 )
                 .await?;
@@ -346,6 +359,7 @@ async fn row_matches_source(
                 && row.title == source.title
                 && row.content == source.content
                 && row.record_type == MemoryRecordType::from_title(&source.title)
+                && source.data.as_ref().is_none_or(|data| row.data == *data)
         }
         None => false,
     })

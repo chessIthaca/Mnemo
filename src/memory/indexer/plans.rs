@@ -75,5 +75,6 @@ fn plan_record(stem: &str, text: &str, config: &MemorySearchConfig) -> SourceRec
         key: format!("plan:{stem}"),
         title: truncate_title(&format!("PLAN: {title}")),
         content: budgeted_digest(&gist, &pointer, budget),
+        data: None,
     }
 }

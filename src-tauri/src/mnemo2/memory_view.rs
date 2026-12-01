@@ -83,6 +83,15 @@ pub const PREVIEW_CHARS: usize = 180;
 /// cheaper than three round-trips per page.
 pub const OTHER_SCAN_LIMIT: usize = 600;
 
+/// How many `SPEC:` rows the "openspec" chip scans before filtering on the
+/// OpenSpec marker. The Spec class holds the hand-written knowledge records too
+/// (hundreds), so the cap is wider than [`OTHER_SCAN_LIMIT`].
+pub const OPENSPEC_SCAN_LIMIT: usize = 2000;
+
+/// How many candidates a chip-filtered search asks the recall for before it
+/// keeps the chip's group, so the page still fills.
+pub const GROUP_SEARCH_WIDE_LIMIT: usize = 400;
+
 /// The tab's filter chips: one typed-record class, the "other" group, or
 /// everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +103,9 @@ enum KindGroup {
     /// Every record WITHOUT one of the four knowledge types (plan / review /
     /// plain memory).
     Other,
+    /// Only the requirements indexed from `.coding/openspec/specs` — rows whose
+    /// `data.kind` is `openspec` (a hand-written `SPEC:` record is not one).
+    OpenSpec,
 }
 
 impl KindGroup {
@@ -101,20 +113,25 @@ impl KindGroup {
     fn record_type(self) -> Option<MemoryRecordType> {
         match self {
             KindGroup::One(record_type) => Some(record_type),
+            // OpenSpec rows are all `SPEC:` rows: the SQL narrows to those and
+            // the marker filter does the rest.
+            KindGroup::OpenSpec => Some(MemoryRecordType::Spec),
             KindGroup::All | KindGroup::Other => None,
         }
     }
 
     /// Whether a row belongs to this group — only needed where the SQL filter
-    /// cannot say it (the "other" group spans three types).
-    fn matches(self, record_type: MemoryRecordType) -> bool {
+    /// cannot say it (the "other" group spans three types, "openspec" is a
+    /// data marker).
+    fn matches(self, memory: &Memory) -> bool {
         match self {
             KindGroup::All => true,
-            KindGroup::One(wanted) => record_type == wanted,
+            KindGroup::One(wanted) => memory.record_type == wanted,
             KindGroup::Other => matches!(
-                record_type,
+                memory.record_type,
                 MemoryRecordType::Plan | MemoryRecordType::Review | MemoryRecordType::None
             ),
+            KindGroup::OpenSpec => openspec_requirement(memory).is_some(),
         }
     }
 }
@@ -156,11 +173,11 @@ impl MemoryRow {
     fn from_memory(memory: &Memory) -> Self {
         Self {
             id: memory.id.clone(),
-            title: memory.title.clone(),
-            kind: memory.record_type.as_str().to_string(),
+            title: display_title(memory),
+            kind: kind_token(memory),
             tier: memory.tier.as_str().to_string(),
             preview: preview_of(&memory.content),
-            path: knowledge_rel(memory).map(|rel| knowledge_path(&rel)),
+            path: row_path(memory),
             created_at: memory.created_at,
             last_accessed_at: memory.last_accessed_at,
             access_count: memory.access_count,
@@ -375,11 +392,14 @@ fn parse_kind(kind: Option<&str>) -> Result<KindGroup, String> {
     if kind == "other" {
         return Ok(KindGroup::Other);
     }
+    if kind == "openspec" {
+        return Ok(KindGroup::OpenSpec);
+    }
     MemoryRecordType::from_str_opt(kind)
         .map(KindGroup::One)
         .ok_or_else(|| {
             format!(
-                "unknown record type `{kind}`; expected spec, decision, bug, how, plan, review, none, other or all"
+                "unknown record type `{kind}`; expected spec, decision, bug, how, plan, review, none, openspec, other or all"
             )
         })
 }
@@ -419,6 +439,44 @@ fn knowledge_rel(memory: &Memory) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The OpenSpec marker a derived requirement row carries (`capability`,
+/// `requirement`, `path`), or `None` for any other row.
+fn openspec_requirement(memory: &Memory) -> Option<(&str, &str, &str)> {
+    let data = memory.data.as_object()?;
+    if data.get("kind").and_then(|kind| kind.as_str()) != Some("openspec") {
+        return None;
+    }
+    let field = |key: &str| data.get(key).and_then(|value| value.as_str());
+    Some((field("capability")?, field("requirement")?, field("path")?))
+}
+
+/// The typed-record token the badge shows: `openspec` for a requirement row,
+/// else the record type.
+fn kind_token(memory: &Memory) -> String {
+    if openspec_requirement(memory).is_some() {
+        "openspec".to_string()
+    } else {
+        memory.record_type.as_str().to_string()
+    }
+}
+
+/// The title the tab shows: `<capability> / <requirement>` for a requirement
+/// row, else the stored title.
+fn display_title(memory: &Memory) -> String {
+    match openspec_requirement(memory) {
+        Some((capability, requirement, _)) => format!("{capability} / {requirement}"),
+        None => memory.title.clone(),
+    }
+}
+
+/// The repo path a row links to: its knowledge file, or the spec file of an
+/// OpenSpec requirement.
+fn row_path(memory: &Memory) -> Option<String> {
+    openspec_requirement(memory)
+        .map(|(_, _, path)| path.to_string())
+        .or_else(|| knowledge_rel(memory).map(|rel| knowledge_path(&rel)))
+}
+
 /// The repo-relative path of a knowledge file (`rel` is relative to the
 /// knowledge root).
 fn knowledge_path(rel: &str) -> String {
@@ -437,6 +495,7 @@ async fn list_page(
     let wanted = offset + limit + 1;
     let scan = match group {
         KindGroup::Other => OTHER_SCAN_LIMIT.max(wanted),
+        KindGroup::OpenSpec => OPENSPEC_SCAN_LIMIT.max(wanted),
         KindGroup::All | KindGroup::One(_) => wanted,
     };
     let mut filter = MemoryFilter::new().limit(scan);
@@ -457,10 +516,20 @@ async fn list_page(
         query_started.elapsed().as_millis()
     );
     let scan_truncated = scanned.len() >= scan;
-    let kept: Vec<Memory> = scanned
+    let mut kept: Vec<Memory> = scanned
         .into_iter()
-        .filter(|memory| group.matches(memory.record_type))
+        .filter(|memory| group.matches(memory))
         .collect();
+    if group == KindGroup::OpenSpec {
+        // A spec is found by its capability, not by when it was indexed.
+        kept.sort_by(|a, b| {
+            let key = |memory: &Memory| {
+                openspec_requirement(memory)
+                    .map(|(capability, requirement, _)| (capability.to_string(), requirement.to_string()))
+            };
+            key(a).cmp(&key(b))
+        });
+    }
     let has_more = kept.len() > offset + limit || (scan_truncated && kept.len() == offset + limit);
     let rows = kept
         .iter()
@@ -480,10 +549,20 @@ async fn search_hits(
     store: &dyn MemoryStoreTrait,
     query: &str,
     limit: usize,
+    group: KindGroup,
 ) -> Result<Vec<MemoryHit>, String> {
     // `MemoryFilter::new()` — the same knowledge-first default the list uses
     // (no working-tier captures, no superseded or quarantined history).
-    let filter = MemoryFilter::new().limit(limit);
+    let mut filter = MemoryFilter::new().limit(limit);
+    if group != KindGroup::All {
+        // A chip narrows the search to its group. Ask for a wider candidate
+        // list, then keep the group, so the page still fills; the record type
+        // is narrowed in SQL where the group is one type.
+        filter = MemoryFilter::new().limit(limit.max(GROUP_SEARCH_WIDE_LIMIT));
+        if let Some(record_type) = group.record_type() {
+            filter = filter.record_type(record_type);
+        }
+    }
     let mut scored = store
         .recall_peek(query, &filter)
         .await
@@ -491,6 +570,8 @@ async fn search_hits(
     scored.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(scored
         .into_iter()
+        .filter(|hit| group.matches(&hit.memory))
+        .take(limit)
         .map(|hit| MemoryHit {
             row: MemoryRow::from_memory(&hit.memory),
             score: hit.score,
@@ -610,6 +691,7 @@ async fn read_record(
             )
         })?;
     let rel = knowledge_rel(&memory);
+    let spec_path = openspec_requirement(&memory).map(|(_, _, path)| path.to_string());
     let mut markdown = memory.content.clone();
     let mut created = None;
     let mut status = None;
@@ -637,11 +719,11 @@ async fn read_record(
     let backlinks = backlinks_of(store, id).await?;
     Ok(MemoryDetail {
         id: memory.id.clone(),
-        title: memory.title.clone(),
-        kind: memory.record_type.as_str().to_string(),
+        title: display_title(&memory),
+        kind: kind_token(&memory),
         tier: memory.tier.as_str().to_string(),
         markdown,
-        path: rel.as_deref().map(knowledge_path),
+        path: spec_path.or_else(|| rel.as_deref().map(knowledge_path)),
         created,
         status,
         superseded_by: memory.superseded_by.clone(),
@@ -691,16 +773,19 @@ pub async fn memory_search(
     state: State<'_, Mnemo2State>,
     query: String,
     limit: Option<usize>,
+    kind: Option<String>,
 ) -> Result<Vec<MemoryHit>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
+    let group = parse_kind(kind.as_deref())?;
     let store = store(&state).await?;
     search_hits(
         store.as_ref(),
         query,
         clamped(limit, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT),
+        group,
     )
     .await
 }
@@ -1090,10 +1175,128 @@ See [[spec/2026-01-01-typed-records]].",
         assert!(error.contains("no record with id `nope`"), "{error}");
     }
 
+    /// A requirement row as the indexer writes it, a hand-written knowledge
+    /// SPEC, and a plan that mentions the same words.
+    async fn openspec_corpus() -> (TempDir, Arc<MemoryStore>) {
+        let requirement = |capability: &str, name: &str| {
+            serde_json::json!({
+                "kind": "openspec",
+                "capability": capability,
+                "requirement": name,
+                "path": format!(".coding/openspec/specs/{capability}/spec.md"),
+            })
+        };
+        seeded(&[
+            Seed::new(
+                MemoryTier::Semantic,
+                "SPEC: zeta/Workers are followed",
+                "Capability: zeta\nRequirement: Workers are followed across turn ends",
+                300,
+            )
+            .data(requirement("zeta", "Workers are followed")),
+            Seed::new(
+                MemoryTier::Semantic,
+                "SPEC: alpha/Workers report",
+                "Capability: alpha\nRequirement: Workers report across turn ends",
+                100,
+            )
+            .data(requirement("alpha", "Workers report")),
+            Seed::new(
+                MemoryTier::Semantic,
+                "SPEC: alpha/Another",
+                "Capability: alpha\nRequirement: Another one about turn ends",
+                200,
+            )
+            .data(requirement("alpha", "Another")),
+            Seed::new(
+                MemoryTier::Semantic,
+                "SPEC: hand written knowledge about workers",
+                "workers are followed across turn ends, written by hand",
+                400,
+            )
+            .data(serde_json::json!({"kind": "knowledge", "rel_path": "spec/x.md"})),
+            Seed::new(
+                MemoryTier::Semantic,
+                "PLAN: follow workers across turn ends",
+                "plan: workers are followed across turn ends",
+                500,
+            ),
+        ])
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_openspec_chip_lists_only_openspec_requirements() {
+        let (_dir, store) = openspec_corpus().await;
+        let page = list_page(store.as_ref(), KindGroup::OpenSpec, None, 0, 10)
+            .await
+            .expect("list openspec");
+        let titles: Vec<&str> = page.rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["alpha / Another", "alpha / Workers report", "zeta / Workers are followed"],
+            "only marked rows, sorted by capability then requirement"
+        );
+        assert!(page.rows.iter().all(|row| row.kind == "openspec"));
+        assert_eq!(
+            page.rows[0].path.as_deref(),
+            Some(".coding/openspec/specs/alpha/spec.md")
+        );
+        assert!(!page.has_more);
+
+        let specs = list_page(store.as_ref(), KindGroup::One(MemoryRecordType::Spec), None, 0, 10)
+            .await
+            .expect("list specs");
+        assert_eq!(specs.rows.len(), 4, "the Spec chip keeps showing every spec");
+    }
+
+    #[tokio::test]
+    async fn search_with_a_chip_keeps_to_that_group() {
+        let (_dir, store) = openspec_corpus().await;
+        let query = "workers are followed across turn ends";
+        let all = search_hits(store.as_ref(), query, 10, KindGroup::All)
+            .await
+            .expect("search all");
+        assert!(
+            all.iter().any(|hit| hit.row.kind == "plan")
+                && all.iter().any(|hit| hit.row.kind == "openspec"),
+            "All keeps today's mixed ranking: {:?}",
+            all.iter().map(|hit| hit.row.title.as_str()).collect::<Vec<_>>()
+        );
+        let only = search_hits(store.as_ref(), query, 10, KindGroup::OpenSpec)
+            .await
+            .expect("search openspec");
+        assert!(!only.is_empty());
+        assert!(
+            only.iter().all(|hit| hit.row.kind == "openspec"),
+            "{:?}",
+            only.iter().map(|hit| hit.row.title.as_str()).collect::<Vec<_>>()
+        );
+        assert!(only.iter().any(|hit| hit.row.title == "zeta / Workers are followed"));
+    }
+
+    #[tokio::test]
+    async fn read_shows_the_spec_file_path_of_an_openspec_requirement() {
+        let (_dir, store) = openspec_corpus().await;
+        let id = list_page(store.as_ref(), KindGroup::OpenSpec, None, 0, 1)
+            .await
+            .expect("list")
+            .rows[0]
+            .id
+            .clone();
+        let detail = read_record(store.as_ref(), None, &id).await.expect("read");
+        assert_eq!(detail.kind, "openspec");
+        assert_eq!(detail.title, "alpha / Another");
+        assert_eq!(
+            detail.path.as_deref(),
+            Some(".coding/openspec/specs/alpha/spec.md")
+        );
+    }
+
     #[tokio::test]
     async fn search_ranks_the_matching_record_first() {
         let (_dir, store) = corpus().await;
-        let hits = search_hits(store.as_ref(), "cargo test --workspace", 10)
+        let hits = search_hits(store.as_ref(), "cargo test --workspace", 10, KindGroup::All)
             .await
             .expect("search");
         assert!(!hits.is_empty(), "the query matches one record");
@@ -1160,6 +1363,10 @@ See [[spec/2026-01-01-typed-records]].",
         assert_eq!(parse_kind(Some(" ")).expect("all"), KindGroup::All);
         assert_eq!(parse_kind(Some("all")).expect("all"), KindGroup::All);
         assert_eq!(parse_kind(Some("other")).expect("other"), KindGroup::Other);
+        assert_eq!(
+            parse_kind(Some("openspec")).expect("openspec"),
+            KindGroup::OpenSpec
+        );
         assert_eq!(
             parse_kind(Some("spec")).expect("spec"),
             KindGroup::One(MemoryRecordType::Spec)

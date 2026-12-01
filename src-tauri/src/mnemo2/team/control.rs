@@ -156,10 +156,8 @@ impl TeamRuntime {
             // A run Mnemo closed starts its successor at the close point, so a
             // turn the agent already wrote after the close (the lead's
             // SendMessage came first) counts for the new run (plan e9cc916d).
-            run_floor = match record.claude_agent_closed_at {
-                Some(at) => self.agent_watch.note_run_start_at(record, now_key(), at),
-                None => self.agent_watch.note_run_start(record, now_key()),
-            };
+            // A transcript replaced after the close floors at its length now.
+            run_floor = self.agent_watch.note_next_run_start(record, now_key());
         }
         self.update_worker(&record.id, |worker| {
             append_inbox(

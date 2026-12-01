@@ -23035,6 +23035,37 @@ async fn unfinished_agent_error_names_a_background_wait() {
 }
 
 #[tokio::test]
+async fn non_assistant_growth_does_not_let_the_old_finish_flag_end_a_continued_run() {
+    crate::mnemo2::test_budget::within_budget("non_assistant_growth_does_not_let_the_old_finish_flag_end_a_continued_run", async move {
+        let (fixture, _projects, transcript) = auto_finished_agent("agentResume11").await;
+        let team = &fixture.team;
+        assert_eq!(finished_notices(team, "agentResume11").len(), 1);
+        // Claude Code's own lines after the turn end, no assistant record.
+        append_agent_jsonl(&transcript, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_h1\",\"content\":\"ok\"}]}}\n");
+        append_agent_jsonl(&transcript, "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"<system-reminder>x</system-reminder>\"}}\n");
+        // The lead continues it, but its SendMessage never reaches the agent;
+        // the old meta flag still says finished.
+        continue_agent(team, "agentResume11").await;
+        std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+        let mut notices = team.subscribe_board();
+        // Silent past the stall window.
+        age_transcript(&transcript, 11 * 60);
+        team.agent_watch.backdate_run_start_for_test("agentResume11", 11 * 60_000);
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentResume11").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Working, "the old finish flag ended the continued run");
+        assert_eq!(worker.turns, 1);
+        assert!(finished_notices(team, "agentResume11").is_empty());
+        assert_eq!(count_notices(&mut notices, "has written nothing").len(), 1);
+        let agent = status_agent(team, "agentResume11").await;
+        assert_eq!(agent["stalled"], true, "{agent}");
+        assert_eq!(agent["finished"], false, "{agent}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn re_registering_a_resumed_agent_keeps_its_run_floor() {
     crate::mnemo2::test_budget::within_budget("re_registering_a_resumed_agent_keeps_its_run_floor", async move {
         let (fixture, _projects, transcript) = auto_finished_agent("agentResume08").await;
@@ -23105,8 +23136,16 @@ async fn a_replaced_transcript_does_not_resume_a_closed_run() {
         append_agent_line(&transcript, "Still someone else.");
         team.agent_watch_tick().await;
         assert_eq!(team.worker("agentResume10").await.expect("worker").status, WorkerStatus::Completed);
-        // The lead can still continue it explicitly.
+        // The lead can still continue it explicitly; the stale close point is
+        // not its floor, the file's length now is.
         continue_agent(team, "agentResume10").await;
+        let length = std::fs::metadata(&transcript).expect("transcript").len();
+        assert_eq!(team.worker("agentResume10").await.expect("worker").claude_agent_run_floor, Some(length));
+        std::fs::write(transcript.with_extension("meta.json"), "{\"finished\":true}").expect("meta");
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentResume10").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Working, "the continued run is not finished");
+        assert_eq!(worker.turns, 1);
         team.shutdown().await;
     })
     .await;

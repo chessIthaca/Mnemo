@@ -410,6 +410,28 @@ impl AgentWatch {
         })
     }
 
+    /// Whether the auto-resume of `worker`'s closed run is blocked because
+    /// its transcript was replaced or shrank after the close: its close point
+    /// then says nothing about the file, so a new run floors at the file's
+    /// length instead.
+    pub(super) fn resume_blocked(&self, worker: &WorkerRecord) -> bool {
+        worker.claude_agent_closed_at.is_some()
+            && self.lock().states.get(&worker.id).is_some_and(|observed| {
+                Some(observed.agent_id.as_str()) == worker.claude_agent_id.as_deref()
+                    && observed.resume_blocked_at == worker.claude_agent_closed_at
+            })
+    }
+
+    /// The run floor for a new run of `worker`'s registered agent: its close
+    /// point (`claude_agent_closed_at`) while that still describes the file,
+    /// else the transcript's length now ([`Self::note_run_start`]).
+    pub(super) fn note_next_run_start(&self, worker: &WorkerRecord, now: u128) -> Option<u64> {
+        match worker.claude_agent_closed_at {
+            Some(at) if !self.resume_blocked(worker) => self.note_run_start_at(worker, now, at),
+            _ => self.note_run_start(worker, now),
+        }
+    }
+
     /// Whether a "writing again" notice is due for `worker` now: once per
     /// (worker, turns). Marks it sent.
     fn take_writing_notice(&self, worker: &WorkerRecord) -> bool {
@@ -478,6 +500,8 @@ impl AgentWatch {
         }
         observed.run_floor = Some(len);
         observed.run_start_ms = now;
+        // A new run: a block on the previous run's resume no longer applies.
+        observed.resume_blocked_at = None;
         observed.stall_noticed = false;
         // The new run starts with the first line past the new floor.
         observed.started_ms = None;
@@ -491,6 +515,15 @@ impl AgentWatch {
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
+        }
+    }
+
+    /// Move a worker's run start `by_ms` into the past, as if the run had
+    /// started that long ago. Tests only.
+    #[cfg(test)]
+    pub(super) fn backdate_run_start_for_test(&self, worker_id: &str, by_ms: u128) {
+        if let Some(observed) = self.lock().states.get_mut(worker_id) {
+            observed.run_start_ms = observed.run_start_ms.saturating_sub(by_ms);
         }
     }
 
@@ -848,6 +881,16 @@ impl Observed {
             .any(|(_, at)| self.run_floor.is_none_or(|floor| *at > floor))
     }
 
+    /// Whether the agent wrote in the current run: an assistant record ends
+    /// past the run floor. Claude Code's own lines after a turn end (tool
+    /// results, meta entries) are no sign of a new run. Without a floor the
+    /// whole transcript is the run.
+    fn grown(&self) -> bool {
+        self.run_floor.is_none_or(|floor| {
+            self.last_assistant_end.is_some_and(|end| end > floor)
+        })
+    }
+
     /// Whether the agent handed its report back in the current run: after
     /// the transcript length the run started at, if a continuation started it.
     fn handed_back(&self) -> bool {
@@ -1014,7 +1057,7 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
     // flags an agent finished while it only waits on its own background
     // work, so the flag alone ends a run only once the transcript grew in
     // this run and then stayed silent for the stall window.
-    let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
+    let grown = observed.grown();
     // An agent that waits on a background command it started writes nothing
     // while it waits, and Claude Code flags it finished all the same: those
     // commands hold the silence fallback and the stall notice back, up to
@@ -1541,7 +1584,12 @@ async fn look_worker(
             // A continued run counts once its transcript grew past where
             // the run started, even if no pass saw it unfinished.
             let new_run = observed.handled_turns != Some(worker.turns);
-            let grown = observed.run_floor.is_none_or(|floor| observed.offset > floor);
+            // A remote worker's host reports only the transcript's size.
+            let grown = if worker.remote.is_some() {
+                observed.run_floor.is_none_or(|floor| observed.offset > floor)
+            } else {
+                observed.grown()
+            };
             if new_run && grown {
                 observed.handled_turns = Some(worker.turns);
                 // A remote worker's transcript path is the host's, never
@@ -2429,10 +2477,7 @@ impl TeamRuntime {
                 }
                 // The new run starts where Mnemo closed the previous one, so
                 // what the agent wrote since counts for it.
-                let floor = match record.claude_agent_closed_at {
-                    Some(at) => self.agent_watch.note_run_start_at(record, now, at),
-                    None => self.agent_watch.note_run_start(record, now),
-                };
+                let floor = self.agent_watch.note_next_run_start(record, now);
                 agent_back_to_work(record, floor);
             } else {
                 record.claude_agent_transcript = transcript.clone();

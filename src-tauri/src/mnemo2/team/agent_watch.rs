@@ -191,6 +191,13 @@ pub(super) struct Observed {
     /// The worker turn count a "writing again during review" notice went out
     /// for: one per (worker, turns).
     writing_noticed: Option<u32>,
+    /// A read found the file replaced or shrunk since the last look; the
+    /// next look takes it.
+    replaced: bool,
+    /// The close point (`claude_agent_closed_at`) of a closed run whose
+    /// transcript was replaced or shrank after it closed: what the agent
+    /// wrote no longer tells a resume, so that run is never auto-resumed.
+    resume_blocked_at: Option<u64>,
 }
 
 /// An agent run Mnemo finished itself, as the completed record shows it:
@@ -398,6 +405,7 @@ impl AgentWatch {
         };
         self.lock().states.get(&worker.id).is_some_and(|observed| {
             observed.agent_id == agent_id
+                && observed.resume_blocked_at != Some(closed_at)
                 && observed.last_assistant_end.is_some_and(|end| end > closed_at)
         })
     }
@@ -899,6 +907,7 @@ pub(super) fn read_new(observed: &mut Observed, path: &Path, length: u64) {
             .is_some_and(|(len, hash)| fingerprint(&mut file, len) != Some(hash));
     if replaced {
         observed.reset_reading();
+        observed.replaced = true;
     }
     if length > observed.offset {
         if file.seek(SeekFrom::Start(observed.offset)).is_err() {
@@ -983,6 +992,13 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
             read_new(observed, path, meta.len());
         }
         meta_done = meta_finished(path);
+    }
+    // A transcript replaced or shrunk after its run closed says nothing
+    // about a resume of that run any more.
+    if std::mem::take(&mut observed.replaced) {
+        if let Some(at) = worker.claude_agent_closed_at {
+            observed.resume_blocked_at = Some(at);
+        }
     }
     // With a transcript, its last write (or the current run's start, when
     // later); without one, the record's last activity, which survives a
@@ -2391,7 +2407,10 @@ impl TeamRuntime {
                     }
                 }
             }
-            let same_agent = continued && record.claude_agent_id.as_deref() == Some(agent_id);
+            // The agent already registered, registered again (also after a
+            // resume put the worker back to work): its run floor, close point
+            // and reading state stay.
+            let same_agent = record.claude_agent_id.as_deref() == Some(agent_id);
             record.claude_agent_id = Some(agent_id.to_string());
             if record.kind == "audit" {
                 // An audit's launch prompt is spent with its first claim, in
@@ -2400,7 +2419,11 @@ impl TeamRuntime {
                 record.launch_token = None;
             }
             let now = phase3::now_ms();
-            if same_agent {
+            if same_agent && !continued {
+                if transcript.is_some() {
+                    record.claude_agent_transcript = transcript.clone();
+                }
+            } else if same_agent {
                 if transcript.is_some() {
                     record.claude_agent_transcript = transcript.clone();
                 }

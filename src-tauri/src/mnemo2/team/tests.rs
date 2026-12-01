@@ -23034,6 +23034,84 @@ async fn unfinished_agent_error_names_a_background_wait() {
     .await;
 }
 
+#[tokio::test]
+async fn re_registering_a_resumed_agent_keeps_its_run_floor() {
+    crate::mnemo2::test_budget::within_budget("re_registering_a_resumed_agent_keeps_its_run_floor", async move {
+        let (fixture, _projects, transcript) = auto_finished_agent("agentResume08").await;
+        let team = &fixture.team;
+        assert_eq!(finished_notices(team, "agentResume08").len(), 1);
+        let closed_at = team.worker("agentResume08").await.expect("worker").claude_agent_closed_at;
+        assert!(closed_at.is_some());
+        // Resumed by SendMessage and followed by a watcher pass.
+        append_agent_line(&transcript, "Working on the answer.");
+        team.agent_watch_tick().await;
+        assert_eq!(team.worker("agentResume08").await.expect("worker").status, WorkerStatus::Working);
+        // The lead then registers the same agent again.
+        let again = start_agent(team, "agentResume08", serde_json::json!({})).await;
+        assert!(again.success, "{}", again.output);
+        let worker = team.worker("agentResume08").await.expect("worker");
+        assert_eq!(worker.claude_agent_run_floor, closed_at, "the run floor stays");
+        // The first run's hand-back and meta flag do not finish the resumed run.
+        team.agent_watch_tick().await;
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentResume08").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Working);
+        assert_eq!(worker.turns, 1);
+        assert!(finished_notices(team, "agentResume08").is_empty());
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn team_message_after_a_resumed_turn_floors_at_the_close_point() {
+    crate::mnemo2::test_budget::within_budget("team_message_after_a_resumed_turn_floors_at_the_close_point", async move {
+        let (fixture, _projects, transcript) = auto_finished_agent("agentResume09").await;
+        let team = &fixture.team;
+        assert_eq!(finished_notices(team, "agentResume09").len(), 1);
+        let closed_at = team.worker("agentResume09").await.expect("worker").claude_agent_closed_at;
+        // The agent ran a whole new turn after the close, before any pass.
+        append_agent_line(&transcript, "Answered and fixed.");
+        append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Answered and fixed."));
+        continue_agent(team, "agentResume09").await;
+        assert_eq!(team.worker("agentResume09").await.expect("worker").claude_agent_run_floor, closed_at);
+        team.agent_watch_tick().await;
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentResume09").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Completed);
+        assert_eq!(worker.turns, 2);
+        assert_eq!(worker.report.as_deref(), Some("Answered and fixed."));
+        assert_eq!(finished_notices(team, "agentResume09").len(), 1);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_replaced_transcript_does_not_resume_a_closed_run() {
+    crate::mnemo2::test_budget::within_budget("a_replaced_transcript_does_not_resume_a_closed_run", async move {
+        let (fixture, _projects, transcript) = auto_finished_agent("agentResume10").await;
+        let team = &fixture.team;
+        let closed_at = team.worker("agentResume10").await.expect("worker").claude_agent_closed_at.expect("close point");
+        // Another file, longer than the close point, with an assistant record
+        // past it.
+        let mut text = String::from("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"another prompt\"}}\n");
+        while (text.len() as u64) <= closed_at {
+            text.push_str("{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"<system-reminder>filler</system-reminder>\"}}\n");
+        }
+        text.push_str("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Someone else.\"}]}}\n");
+        write_agent_transcript(&transcript, &text);
+        team.agent_watch_tick().await;
+        append_agent_line(&transcript, "Still someone else.");
+        team.agent_watch_tick().await;
+        assert_eq!(team.worker("agentResume10").await.expect("worker").status, WorkerStatus::Completed);
+        // The lead can still continue it explicitly.
+        continue_agent(team, "agentResume10").await;
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// Sets the projects folder every agent watch on this test thread uses,
 /// `TeamRuntime::open`'s included, and clears it when dropped.
 struct ThreadProjectsRoot;

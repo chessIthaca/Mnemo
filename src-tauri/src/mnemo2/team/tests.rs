@@ -22525,24 +22525,26 @@ fn the_audit_agent_prompt_names_the_read_tools_and_forbids_writing_ones() {
 
 #[test]
 fn the_audit_agent_definition_lists_the_read_tools_and_no_writing_tool() {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mnemo2/plugin/agents/mnemo-audit.md");
-    let text = std::fs::read_to_string(&file).expect("mnemo-audit.md");
-    let tools = text
-        .lines()
-        .find_map(|line| line.strip_prefix("tools:"))
-        .expect("a tools line");
-    let listed: Vec<&str> = tools.split(',').map(str::trim).collect();
-    for name in crate::mnemo2::mcp_server::READ_ONLY_TOOLS {
-        let full = format!("mcp__plugin_mnemo_mnemo__{name}");
-        assert!(listed.contains(&full.as_str()), "{full} in {listed:?}");
-    }
-    for tool in &listed {
-        let allowed = ["Read", "Grep", "Glob", "ToolSearch"].contains(tool)
-            || crate::mnemo2::mcp_server::READ_ONLY_TOOLS
-                .iter()
-                .any(|name| *tool == format!("mcp__plugin_mnemo_mnemo__{name}"));
-        assert!(allowed, "{tool} is not a read tool");
-    }
+    crate::mnemo2::test_budget::within_budget_sync("the_audit_agent_definition_lists_the_read_tools_and_no_writing_tool", move || {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mnemo2/plugin/agents/mnemo-audit.md");
+        let text = std::fs::read_to_string(&file).expect("mnemo-audit.md");
+        let tools = text
+            .lines()
+            .find_map(|line| line.strip_prefix("tools:"))
+            .expect("a tools line");
+        let listed: Vec<&str> = tools.split(',').map(str::trim).collect();
+        for name in crate::mnemo2::mcp_server::READ_ONLY_TOOLS {
+            let full = format!("mcp__plugin_mnemo_mnemo__{name}");
+            assert!(listed.contains(&full.as_str()), "{full} in {listed:?}");
+        }
+        for tool in &listed {
+            let allowed = ["Read", "Grep", "Glob", "ToolSearch"].contains(tool)
+                || crate::mnemo2::mcp_server::READ_ONLY_TOOLS
+                    .iter()
+                    .any(|name| *tool == format!("mcp__plugin_mnemo_mnemo__{name}"));
+            assert!(allowed, "{tool} is not a read tool");
+        }
+    });
 }
 
 // --- Audit fixes for the agent watch (plan ca7f2177, step 1) ----------------

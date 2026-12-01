@@ -724,8 +724,9 @@ mod tests {
     use std::collections::VecDeque;
 
     use mnemo::app::worktrees::provision_agent_worktree;
+    use mnemo::project::git_seam::MergeOutcome;
 
-    use crate::mnemo2::phase3::{self, ReviewEvidence, ReviewRecord};
+    use crate::mnemo2::phase3::{self, MergeRecord, ReviewEvidence, ReviewRecord};
     use crate::mnemo2::test_git::{TestGit, TEAM_SEED};
     use crate::mnemo2::usage::ProjectUsage;
 
@@ -1682,6 +1683,174 @@ mod tests {
             assert!(team.mutation_sweeps.queue_for_test().is_empty(), "the sweep is off");
             assert!(
                 !dirs[1].path().join(MUTATION_SWEEP_FILE).exists(),
+                "no queue file is written"
+            );
+            team.shutdown().await;
+        })
+        .await;
+    }
+
+    // ---- a recovery that is not a finished merge (sweep of e8ff3361) ----
+
+    /// Id of the worker [`recovered_conflict_team`] leaves mid-recovery.
+    const CONFLICT_WORKER: &str = "00000004000000000004";
+
+    /// A worker a crash left mid-merge, where recovery cannot verify a finished
+    /// merge: the lead and the worker both changed `README.md`, so the merge
+    /// stopped on that path, and an untracked file leaves the lead with more
+    /// than conflict entries. Recovery therefore retains the interruption as a
+    /// `Conflict`. `stale_merge` restores a merge record an earlier merge left
+    /// on the record; the checks file enables the sweep, whose seam hangs, so
+    /// an entry it queues stays queued.
+    async fn recovered_conflict_team(
+        stale_merge: bool,
+    ) -> (TestGit, TeamRuntime, Vec<tempfile::TempDir>) {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        let config = tempfile::tempdir().expect("config");
+        git.init(root.path(), "main", TEAM_SEED);
+        git.create_branch(root.path(), "wt/mnemo");
+        std::fs::create_dir_all(root.path().join(".coding")).expect(".coding");
+        std::fs::write(root.path().join(".coding").join("checks.toml"), SWEEP_TOML)
+            .expect("checks.toml");
+        let (runner, _calls) = fake(vec![Step::Hang(Arc::new(AtomicBool::new(false)))]);
+        preset(state.path(), runner);
+        let mut worker = super::super::test_worker_record(CONFLICT_WORKER);
+        worker.worktree = root
+            .path()
+            .join(".worktrees")
+            .join(format!("agent-{}", mnemo::app::worktrees::agent_short_id(&worker.id)));
+        provision_agent_worktree(
+            git.as_git(),
+            root.path().to_path_buf(),
+            worker.id.clone(),
+            "wt/mnemo".to_string(),
+        )
+        .await
+        .expect("provision the worker checkout");
+        // The worker and the lead change the same file: the merge stops on it.
+        std::fs::write(worker.worktree.join("README.md"), "worker\n").expect("worker change");
+        git.commit_paths(&worker.worktree, "worker change", &["README.md"]);
+        let tip = phase3::tip(git.as_git(), &worker.worktree).await.expect("worker tip");
+        worker.checks = vec![WorkerCheck {
+            name: "cargo test --workspace".into(),
+            status: "passed".into(),
+            detail: None,
+            tip: tip.clone(),
+        }];
+        worker.review = Some(ReviewRecord {
+            summary: "reviewed".into(),
+            tip,
+            reviewed_at_ms: 1,
+            evidence: None,
+            lane: None,
+        });
+        std::fs::write(root.path().join("README.md"), "lead\n").expect("lead change");
+        git.commit_paths(root.path(), "lead change", &["README.md"]);
+        let outcome = git
+            .as_git()
+            .merge_no_ff(root.path(), &worker.branch, "merge the worker")
+            .await
+            .expect("the merge attempt");
+        assert!(
+            matches!(outcome, MergeOutcome::Conflict { .. }),
+            "the lead and the worker both changed README.md: {outcome:?}"
+        );
+        // An untracked file means the lead is not in a conflict-only state, so
+        // recovery keeps the merge for the lead instead of aborting it.
+        std::fs::write(root.path().join("notes.txt"), "unrelated\n").expect("unrelated change");
+        worker.status = WorkerStatus::Merging;
+        if stale_merge {
+            worker.merge = Some(MergeRecord {
+                commit: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+                worker_tip: worker.review.as_ref().expect("the review").tip.clone(),
+                branch: worker.branch.clone(),
+                target: "wt/mnemo".to_string(),
+                checks: vec!["cargo test --workspace".to_string()],
+                review_summary: "reviewed".to_string(),
+                review_risk: Some("standard".to_string()),
+                review_evidence: None,
+                files: 1,
+                additions: 1,
+                deletions: 0,
+                worker_model: None,
+                worker_tokens: 0,
+                cost_micros: None,
+                merged_at_ms: 1,
+                revert_commit: None,
+            });
+        }
+        let team = open_team(&git, root.path(), state.path(), config.path(), vec![worker]).await;
+        (git, team, vec![root, state, config])
+    }
+
+    /// A recovery that does not end in a finished merge queues no sweep: the
+    /// guard needs both a `Merged` status and a merge record, so a worker left
+    /// in `Conflict` is not swept even when an earlier merge left a record on
+    /// it, and a `Merged` worker without a record has no commit to sweep.
+    #[tokio::test]
+    async fn a_recovered_merge_without_a_merge_record_is_not_queued() {
+        crate::mnemo2::test_budget::within_budget("a_recovered_merge_without_a_merge_record_is_not_queued", async move {
+            // The interrupted merge stopped on a conflict and kept no record.
+            let (_git, team, dirs) = recovered_conflict_team(false).await;
+            let worker = team.worker(CONFLICT_WORKER).await.expect("the recovered worker");
+            assert_eq!(worker.status, WorkerStatus::Conflict, "the merge did not complete");
+            assert!(worker.merge.is_none(), "the aborted conflict keeps no merge record");
+            let queue = team.mutation_sweeps.queue_for_test();
+            assert!(queue.is_empty(), "a conflict is not a swept merge: {queue:?}");
+            assert!(
+                !dirs[1].path().join(MUTATION_SWEEP_FILE).exists(),
+                "no queue file is written"
+            );
+            team.shutdown().await;
+
+            // A merge record an earlier merge left behind does not make the
+            // retained conflict a swept merge.
+            let (_git, team, dirs) = recovered_conflict_team(true).await;
+            let worker = team.worker(CONFLICT_WORKER).await.expect("the recovered worker");
+            assert_eq!(worker.status, WorkerStatus::Conflict, "the merge did not complete");
+            assert!(
+                worker.error.as_deref().is_some_and(|error| error.contains("is retained because")),
+                "recovery kept the interrupted merge: {:?}",
+                worker.error
+            );
+            assert!(worker.merge.is_some(), "recovery kept the record it found");
+            let queue = team.mutation_sweeps.queue_for_test();
+            assert!(queue.is_empty(), "not a completed merge, so not queued: {queue:?}");
+            assert!(
+                !dirs[1].path().join(MUTATION_SWEEP_FILE).exists(),
+                "no queue file is written"
+            );
+            team.shutdown().await;
+
+            // A worker already `Merged` with no merge record has no commit to
+            // sweep either.
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            let config = tempfile::tempdir().expect("config");
+            git.init(root.path(), "main", TEAM_SEED);
+            git.create_branch(root.path(), "wt/mnemo");
+            std::fs::create_dir_all(root.path().join(".coding")).expect(".coding");
+            std::fs::write(root.path().join(".coding").join("checks.toml"), SWEEP_TOML)
+                .expect("checks.toml");
+            let (runner, _calls) = fake(vec![Step::Hang(Arc::new(AtomicBool::new(false)))]);
+            preset(state.path(), runner);
+            let mut merged = super::super::test_worker_record("00000005000000000005");
+            merged.status = WorkerStatus::Merged;
+            merged.worktree = root
+                .path()
+                .join(".worktrees")
+                .join(format!("agent-{}", mnemo::app::worktrees::agent_short_id(&merged.id)));
+            let team = open_team(&git, root.path(), state.path(), config.path(), vec![merged]).await;
+            let worker = team.worker("00000005000000000005").await.expect("the merged worker");
+            assert_eq!(worker.status, WorkerStatus::Merged, "the record keeps its status");
+            assert!(worker.merge.is_none(), "the record carries no merge");
+            let queue = team.mutation_sweeps.queue_for_test();
+            assert!(queue.is_empty(), "a merge with no record is not swept: {queue:?}");
+            assert!(
+                !state.path().join(MUTATION_SWEEP_FILE).exists(),
                 "no queue file is written"
             );
             team.shutdown().await;

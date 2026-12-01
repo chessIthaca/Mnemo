@@ -156,9 +156,6 @@ impl TeamRuntime {
             run_floor = self.agent_watch.note_run_start(record, now_key());
         }
         self.update_worker(&record.id, |worker| {
-            if idle {
-                worker.claude_agent_run_floor = run_floor;
-            }
             append_inbox(
                 worker,
                 InboxEntry {
@@ -169,13 +166,7 @@ impl TeamRuntime {
                 },
             );
             if idle {
-                worker.status = if worker.fixer_finding_id.is_some() {
-                    WorkerStatus::Fixing
-                } else {
-                    WorkerStatus::Working
-                };
-                worker.pending = None;
-                worker.error = None;
+                super::record::agent_back_to_work(worker, run_floor);
             }
         })
         .await;

@@ -53,8 +53,8 @@ use super::claude_node::{ClaudeWatch, ClaudeWatchAnswer, CLAUDE_WATCH};
 use super::dispatch::BoxFuture;
 use super::pump::save_workers;
 use super::record::{
-    append_inbox, fresh_launch_token, HandedBack, InboxEntry, InboxKind, MessageSender,
-    WorkerRecord, WorkerStatus,
+    agent_back_to_work, append_inbox, fresh_launch_token, unfinished_agent_error, HandedBack,
+    InboxEntry, InboxKind, MessageSender, WorkerRecord, WorkerStatus,
 };
 use super::remote::RemoteWorkers;
 use super::{BoardSignal, TeamRuntime};
@@ -87,6 +87,9 @@ pub(super) struct AgentView {
     pub(super) cost: AgentCost,
     pub(super) finished: bool,
     pub(super) stalled: bool,
+    /// The agent waits on a background command it started that has not
+    /// reported back (within [`BACKGROUND_CAP_MS`]).
+    pub(super) waiting_on_background: bool,
 }
 
 impl AgentView {
@@ -106,6 +109,7 @@ impl AgentView {
             "cost_note": self.cost.note(),
             "finished": self.finished,
             "stalled": self.stalled,
+            "waiting_on_background": self.waiting_on_background,
         })
     }
 }
@@ -180,6 +184,13 @@ pub(super) struct Observed {
     /// Claude Code flags a waiting agent finished, so these hold the silence
     /// fallback back, for up to [`BACKGROUND_CAP_MS`].
     pending_background: Vec<(String, u64)>,
+    /// The byte offset just past the last assistant record read: the agent's
+    /// last word. Past the record's `claude_agent_closed_at` it means the lead
+    /// continued the agent after Mnemo closed its run (plan e9cc916d).
+    last_assistant_end: Option<u64>,
+    /// The worker turn count a "writing again during review" notice went out
+    /// for: one per (worker, turns).
+    writing_noticed: Option<u32>,
 }
 
 /// An agent run Mnemo finished itself, as the completed record shows it:
@@ -349,6 +360,63 @@ impl AgentWatch {
         self.lock().auto_finished.remove(worker_id);
     }
 
+    /// Where an agent run that closes now ends in its transcript (plan
+    /// e9cc916d): the larger of what the watch has read of the agent's
+    /// transcript and the file's length, so nothing the agent wrote before the
+    /// close is later taken for a resumed run. `None` without a registered
+    /// agent or anything known about its transcript.
+    pub(super) fn close_point(&self, worker: &WorkerRecord) -> Option<u64> {
+        let agent_id = worker.claude_agent_id.as_deref()?;
+        let read = self
+            .lock()
+            .states
+            .get(&worker.id)
+            .filter(|observed| observed.agent_id == agent_id && observed.path.is_some())
+            .map(|observed| observed.offset);
+        let file = if worker.remote.is_some() {
+            None
+        } else {
+            worker
+                .claude_agent_transcript
+                .as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+        };
+        match (read, file) {
+            (Some(read), Some(file)) => Some(read.max(file)),
+            (read, file) => read.or(file),
+        }
+    }
+
+    /// Whether the agent of a worker whose run Mnemo closed wrote an assistant
+    /// record past the close point, as the last look read it.
+    fn wrote_after_close(&self, worker: &WorkerRecord) -> bool {
+        let (Some(agent_id), Some(closed_at)) =
+            (worker.claude_agent_id.as_deref(), worker.claude_agent_closed_at)
+        else {
+            return false;
+        };
+        self.lock().states.get(&worker.id).is_some_and(|observed| {
+            observed.agent_id == agent_id
+                && observed.last_assistant_end.is_some_and(|end| end > closed_at)
+        })
+    }
+
+    /// Whether a "writing again" notice is due for `worker` now: once per
+    /// (worker, turns). Marks it sent.
+    fn take_writing_notice(&self, worker: &WorkerRecord) -> bool {
+        let mut inner = self.lock();
+        let Some(observed) = inner.states.get_mut(&worker.id) else {
+            return false;
+        };
+        if observed.writing_noticed == Some(worker.turns) {
+            return false;
+        }
+        observed.writing_noticed = Some(worker.turns);
+        true
+    }
+
+
     /// Look at a finish again on the next pass: finishing it failed, or no
     /// runtime could take it.
     fn retry_finish(&self, run: &FinishedRun) {
@@ -365,7 +433,7 @@ impl AgentWatch {
     /// for the caller to keep on the record, so a restart does not reopen the
     /// previous run; `None` when the worker has no registered agent.
     pub(super) fn note_run_start(&self, worker: &WorkerRecord, now: u128) -> Option<u64> {
-        let agent_id = worker.claude_agent_id.clone()?;
+        worker.claude_agent_id.as_ref()?;
         // A remote worker's transcript lives on its host: the floor is the
         // length the host last reported, never a hub path's.
         let local_len = || {
@@ -380,6 +448,20 @@ impl AgentWatch {
         } else {
             local_len()
         };
+        self.note_run_start_at(worker, now, len)
+    }
+
+    /// [`Self::note_run_start`] with the floor given: a resumed run of the same
+    /// agent starts where Mnemo closed the previous one
+    /// (`claude_agent_closed_at`), so what the agent wrote since counts for it.
+    /// The reading state is kept when it is the same agent's.
+    pub(super) fn note_run_start_at(
+        &self,
+        worker: &WorkerRecord,
+        now: u128,
+        len: u64,
+    ) -> Option<u64> {
+        let agent_id = worker.claude_agent_id.clone()?;
         let mut inner = self.lock();
         let observed = inner.states.entry(worker.id.clone()).or_default();
         if observed.agent_id != agent_id {
@@ -627,6 +709,7 @@ fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
         return;
     }
     observed.last_role = Some(Role::Assistant);
+    observed.last_assistant_end = Some(end);
     observed.last_tool_use = message
         .get("content")
         .and_then(Value::as_array)
@@ -746,6 +829,7 @@ impl Observed {
         self.fingerprint = None;
         self.handback_at = None;
         self.pending_background.clear();
+        self.last_assistant_end = None;
     }
 
     /// Whether a background command the current run started has not reported
@@ -939,6 +1023,7 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
             cost: watch.cost_of(&usage_by_model),
             finished,
             stalled,
+            waiting_on_background: waiting,
         },
         found,
     })
@@ -1007,6 +1092,7 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
             },
             finished,
             stalled,
+            waiting_on_background: false,
         },
         found: None,
     }
@@ -1066,10 +1152,10 @@ impl TeamRuntime {
             inner.task = Some(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(WATCH_INTERVAL).await;
-                    let (keep, finished, _stalled) =
+                    let (keep, finished, _stalled, resumed) =
                         tick(&records, &signals, &watch, &remote).await;
                     match limits.team() {
-                        Some(team) => team.after_agent_watch(&finished).await,
+                        Some(team) => team.after_agent_watch(&finished, &resumed).await,
                         None => {
                             for run in &finished {
                                 watch.retry_finish(run);
@@ -1104,7 +1190,7 @@ impl TeamRuntime {
         if self.agent_watch.lock().probe.is_none() {
             return;
         }
-        let (_, finished, _) =
+        let (_, finished, _, _) =
             tick(&self.records, &self.signals, &self.agent_watch, &self.remote).await;
         if let Some(probe) = self.agent_watch.lock().probe.as_mut() {
             probe.extend(finished);
@@ -1122,17 +1208,22 @@ impl TeamRuntime {
     /// finish the runs that ended and run the hand-back check, as the watcher
     /// task does each minute. The end-to-end test drives the watch with it.
     pub async fn watch_agents_now(&self) {
-        let (_, finished, _) =
+        let (_, finished, _, resumed) =
             tick(&self.records, &self.signals, &self.agent_watch, &self.remote).await;
-        self.after_agent_watch(&finished).await;
+        self.after_agent_watch(&finished, &resumed).await;
     }
 
     /// What a watcher pass leaves to the runtime: finish the runs that
     /// ended, and, while no Claude Code lead is attached, run the hand-back
     /// check ([`TeamRuntime::hand_back_agent_workers`]): it hands back only
     /// once the lead has been away for the grace period (plan ee73bd2f
-    /// decision 1), so a stall alone hands nothing back.
-    async fn after_agent_watch(&self, finished: &[FinishedRun]) {
+    /// decision 1), so a stall alone hands nothing back. A Completed worker
+    /// whose agent the pass saw writing again (`resumed`) goes back to work
+    /// first ([`TeamRuntime::resume_agent_run_if_active`]).
+    async fn after_agent_watch(&self, finished: &[FinishedRun], resumed: &[String]) {
+        for worker_id in resumed {
+            self.resume_agent_run_if_active(worker_id).await;
+        }
         // A session the pass found for a remote worker is saved, so a restart
         // keeps following it (no lock is held here).
         if self.agent_watch.take_discovered() {
@@ -1195,6 +1286,88 @@ impl TeamRuntime {
             self.finish_agent_run(&run).await;
         }
     }
+
+    /// Follow an agent worker the lead continued after Mnemo closed its run
+    /// (plan e9cc916d decision 1): when `worker_id` is a local, non-audit agent
+    /// worker in Completed whose agent wrote an assistant record past
+    /// `claude_agent_closed_at`, move it back to Working (Fixing while a fix
+    /// round is open) with the close point as its run floor, as `team_message`
+    /// does for an idle worker but without an inbox entry. Re-checked under
+    /// the merge lock (same agent, still Completed, same turn count), so an
+    /// auto-finish in flight is never undone. Returns whether it moved the
+    /// worker. The caller holds no lock.
+    pub(super) async fn resume_agent_run_if_active(&self, worker_id: &str) -> bool {
+        let Ok(seen) = self.worker(worker_id).await else {
+            return false;
+        };
+        if !follows_closed_run(&seen) || seen.status != WorkerStatus::Completed {
+            return false;
+        }
+        if self.agent_view(&seen).await.is_none() || !self.agent_watch.wrote_after_close(&seen) {
+            return false;
+        }
+        let guard = self.merge_lock.lock().await;
+        let moved = {
+            let mut records = self.records.lock().await;
+            match records.iter_mut().find(|record| record.id == worker_id) {
+                Some(record)
+                    if follows_closed_run(record)
+                        && record.status == WorkerStatus::Completed
+                        && record.claude_agent_id == seen.claude_agent_id
+                        && record.turns == seen.turns
+                        && record.claude_agent_closed_at == seen.claude_agent_closed_at =>
+                {
+                    let floor = record.claude_agent_closed_at;
+                    if let Some(at) = floor {
+                        self.agent_watch.note_run_start_at(record, phase3::now_ms(), at);
+                    }
+                    agent_back_to_work(record, floor);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !moved {
+            return false;
+        }
+        if let Err(error) = self.persist().await {
+            eprintln!("team: could not save {worker_id} after its Claude Code agent resumed: {error}");
+        }
+        drop(guard);
+        let _ = self.signals.send(BoardSignal::Changed);
+        self.ensure_agent_watch().await;
+        true
+    }
+
+    /// The refusal checks, review and merge give an agent worker whose agent
+    /// has not finished ([`unfinished_agent_error`]), naming a background
+    /// command the agent waits on when a look at its transcript finds one.
+    pub(super) fn unfinished_agent_refusal(&self, worker: &WorkerRecord) -> Option<String> {
+        let refusal = unfinished_agent_error(worker, false)?;
+        let waiting = look(&self.agent_watch, worker, phase3::now_ms())
+            .is_some_and(|looked| looked.view.waiting_on_background);
+        if waiting {
+            unfinished_agent_error(worker, true)
+        } else {
+            Some(refusal)
+        }
+    }
+}
+
+/// A local, non-audit agent worker whose run Mnemo closed and that is not back
+/// at work: its agent may still be continued with SendMessage, so the watcher
+/// keeps reading its transcript (plan e9cc916d decisions 4-5). Only Completed
+/// ones resume; InReview and Conflict ones get a notice instead.
+fn follows_closed_run(worker: &WorkerRecord) -> bool {
+    worker.claude_agent.is_some()
+        && worker.claude_agent_id.is_some()
+        && worker.claude_agent_closed_at.is_some()
+        && worker.remote.is_none()
+        && worker.kind != "audit"
+        && matches!(
+            worker.status,
+            WorkerStatus::Completed | WorkerStatus::InReview | WorkerStatus::Conflict
+        )
 }
 
 /// A registered agent worker whose agent still owes the lead something.
@@ -1203,14 +1376,16 @@ fn watched(worker: &WorkerRecord) -> bool {
         && worker.claude_agent_id.is_some()
         && matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing))
         || (runs_as_agent(worker) && worker.remote.is_some())
+        || follows_closed_run(worker)
 }
 
 /// An agent worker at work, its agent registered or still awaited: the
 /// watcher keeps running for it, so the hand-back check also reaches a
 /// worker whose agent was never launched.
 fn keeps_watch(worker: &WorkerRecord) -> bool {
-    worker.claude_agent.is_some()
-        && matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing)
+    (worker.claude_agent.is_some()
+        && matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing))
+        || follows_closed_run(worker)
 }
 
 async fn refresh(
@@ -1245,13 +1420,14 @@ async fn refresh(
 
 /// One pass: look at every watched worker, send the notices that are due.
 /// Returns whether the watcher should keep running, the agent runs that
-/// ended, for the runtime to finish, and whether any agent is stalled.
+/// ended, for the runtime to finish, whether any agent is stalled, and the
+/// Completed workers whose agent writes again, for the runtime to resume.
 async fn tick(
     records: &Arc<Mutex<Vec<WorkerRecord>>>,
     signals: &broadcast::Sender<BoardSignal>,
     watch: &AgentWatch,
     remote: &Arc<RemoteWorkers>,
-) -> (bool, Vec<FinishedRun>, bool) {
+) -> (bool, Vec<FinishedRun>, bool, Vec<String>) {
     // Boxed: the link calls make a large future, and the run-start probe
     // awaits a pass deep inside the resume and message paths.
     Box::pin(watch_remote(records, signals, watch, remote)).await;
@@ -1270,19 +1446,42 @@ async fn tick(
         let mut inner = watch.lock();
         let again = records.try_lock().map(|r| r.iter().any(keeps_watch)).unwrap_or(true);
         if again {
-            return (true, Vec::new(), false);
+            return (true, Vec::new(), false, Vec::new());
         }
         inner.task = None;
-        return (false, Vec::new(), false);
+        return (false, Vec::new(), false, Vec::new());
     }
     let mut finished = Vec::new();
     let mut any_stalled = false;
+    let mut resumed = Vec::new();
     for worker in workers {
+        if follows_closed_run(&worker) {
+            // A closed run is only looked at for a resumed agent: it is never
+            // finished or stalled here.
+            if refresh(records, watch, &worker).await.is_some() && watch.wrote_after_close(&worker) {
+                if worker.status == WorkerStatus::Completed {
+                    resumed.push(worker.id.clone());
+                } else if watch.take_writing_notice(&worker) {
+                    let status = serde_json::to_value(worker.status)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let _ = signals.send(BoardSignal::Notice {
+                        key: format!("agent-writing:{}:{}", worker.id, worker.turns),
+                        text: format!(
+                            "worker_id={id}\n{id}'s Claude Code agent is writing again while it is {status}; team_message it to continue the run, or stop the agent.",
+                            id = worker.id
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
         let (run, stalled) = look_worker(records, signals, watch, &worker).await;
         finished.extend(run);
         any_stalled |= stalled;
     }
-    (true, finished, any_stalled)
+    (true, finished, any_stalled, resumed)
 }
 
 /// One watched worker's share of a pass ([`tick`]): read its agent's
@@ -1550,10 +1749,16 @@ pub(super) fn waits_for_local_agent(worker: &WorkerRecord) -> bool {
 /// launched, then `running`, `stalled` or `finished` from the agent's
 /// transcript while the worker still works. `None` for a worker that is not
 /// an agent worker, or one that no longer works.
+///
+/// A read-back agent worker whose question turn closed and whose lead has not
+/// answered yet is `waiting_on_lead` (plan e9cc916d decision 8).
 pub(super) fn agent_phase(worker: &WorkerRecord, view: Option<&AgentView>) -> Option<&'static str> {
     worker.claude_agent.as_ref()?;
     if waits_for_agent(worker) {
         return Some("awaiting_launch");
+    }
+    if waits_on_lead(worker) {
+        return Some("waiting_on_lead");
     }
     if worker.claude_agent_id.is_none()
         || !matches!(worker.status, WorkerStatus::Working | WorkerStatus::Fixing)
@@ -1568,6 +1773,22 @@ pub(super) fn agent_phase(worker: &WorkerRecord, view: Option<&AgentView>) -> Op
     } else {
         "running"
     })
+}
+
+/// A read-back agent worker whose run that just closed was its question turn
+/// (its first), before the lead or the user answered: no inbox entry comes
+/// from anyone but Mnemo (the rule `nudge::message_can_show_drift` uses).
+pub(super) fn waits_on_lead(worker: &WorkerRecord) -> bool {
+    worker.claude_agent.is_some()
+        && worker.claude_agent_id.is_some()
+        && worker.kind != "audit"
+        && worker.read_back
+        && worker.status == WorkerStatus::Completed
+        && worker.turns == 1
+        && worker
+            .inbox
+            .iter()
+            .all(|entry| entry.sender == MessageSender::Mnemo)
 }
 
 /// Why an agent worker was handed back to Mnemo.
@@ -1610,6 +1831,7 @@ pub(super) fn hand_back(worker: &mut WorkerRecord, at_ms: u64) {
     worker.claude_agent_id = None;
     worker.claude_agent_transcript = None;
     worker.claude_agent_run_floor = None;
+    worker.claude_agent_closed_at = None;
     worker.compacting = false;
     worker.status = WorkerStatus::Interrupted;
     worker.error = Some(HANDED_BACK_REASON.to_string());
@@ -2061,6 +2283,17 @@ fn reclaimable(worker: &WorkerRecord) -> bool {
         && worker.status == WorkerStatus::Interrupted
 }
 
+/// An agent worker whose run Mnemo closed that `team_agent_started` continues
+/// (plan e9cc916d decision 7): Completed, InReview or Conflict, never an audit.
+fn continuable(worker: &WorkerRecord) -> bool {
+    worker.claude_agent.is_some()
+        && worker.kind != "audit"
+        && matches!(
+            worker.status,
+            WorkerStatus::Completed | WorkerStatus::InReview | WorkerStatus::Conflict
+        )
+}
+
 /// The agent workers `team_agent_started` and `team_progress` accept.
 fn agent_worker_in_work(worker: &WorkerRecord, tool: &str) -> Result<(), String> {
     if worker.claude_agent.is_none() {
@@ -2117,7 +2350,9 @@ impl TeamRuntime {
         // Under the merge lock, so no resume starts a Mnemo session on it
         // meanwhile; no other caller of this holds that lock for such a
         // worker (they register a worker that awaits its agent).
-        let reclaim_guard = if reclaimable(&worker) {
+        // A worker whose run Mnemo closed is continued the same way (plan
+        // e9cc916d decision 7): the lead resumed its agent, or launched another.
+        let reclaim_guard = if reclaimable(&worker) || continuable(&worker) {
             Some(self.merge_lock.lock().await)
         } else {
             agent_worker_in_work(&worker, "team_agent_started")?;
@@ -2131,24 +2366,32 @@ impl TeamRuntime {
         let search = find_transcript(&self.agent_watch, agent_id, transcript_path);
         let transcript = search.path;
         let mut restored = false;
-        {
+        let mut continued = false;
+        // `same_agent`: the same agent continued, so its transcript and
+        // reading state stay.
+        let (followed, same_agent) = {
             let mut records = self.records.lock().await;
             let Some(record) = records.iter_mut().find(|record| record.id == worker_id) else {
                 return Err(format!("unknown worker '{worker_id}'"));
             };
             if reclaim_guard.is_some() {
-                // Re-checked under the lock: a Mnemo session may have started.
-                if !reclaimable(record) {
-                    agent_worker_in_work(record, "team_agent_started")?;
-                }
-                if let Some(handed) = record.handed_back.take() {
-                    record.claude_agent = Some(handed.claude_agent);
-                    record.claude_agent_effort = handed.claude_agent_effort;
-                    record.status = handed.status;
-                    record.error = None;
-                    restored = true;
+                if continuable(record) {
+                    continued = true;
+                } else {
+                    // Re-checked under the lock: a Mnemo session may have started.
+                    if !reclaimable(record) {
+                        agent_worker_in_work(record, "team_agent_started")?;
+                    }
+                    if let Some(handed) = record.handed_back.take() {
+                        record.claude_agent = Some(handed.claude_agent);
+                        record.claude_agent_effort = handed.claude_agent_effort;
+                        record.status = handed.status;
+                        record.error = None;
+                        restored = true;
+                    }
                 }
             }
+            let same_agent = continued && record.claude_agent_id.as_deref() == Some(agent_id);
             record.claude_agent_id = Some(agent_id.to_string());
             if record.kind == "audit" {
                 // An audit's launch prompt is spent with its first claim, in
@@ -2156,15 +2399,36 @@ impl TeamRuntime {
                 // live once the agent is registered (plan 5e5ca83b).
                 record.launch_token = None;
             }
-            record.claude_agent_transcript = transcript.clone();
-            // A new agent has a new transcript: no run floor yet.
-            record.claude_agent_run_floor = None;
+            let now = phase3::now_ms();
+            if same_agent {
+                if transcript.is_some() {
+                    record.claude_agent_transcript = transcript.clone();
+                }
+                // The new run starts where Mnemo closed the previous one, so
+                // what the agent wrote since counts for it.
+                let floor = match record.claude_agent_closed_at {
+                    Some(at) => self.agent_watch.note_run_start_at(record, now, at),
+                    None => self.agent_watch.note_run_start(record, now),
+                };
+                agent_back_to_work(record, floor);
+            } else {
+                record.claude_agent_transcript = transcript.clone();
+                // A new agent has a new transcript: no run floor yet.
+                record.claude_agent_run_floor = None;
+                record.claude_agent_closed_at = None;
+                if continued {
+                    agent_back_to_work(record, None);
+                }
+            }
             // The launch is activity: an agent whose transcript never shows
             // up stalls ten minutes from now, also across a restart.
-            record.touch(phase3::now_ms());
+            record.touch(now);
+            (record.claude_agent_transcript.clone(), same_agent)
+        };
+        if !same_agent {
+            // A new registration reads its transcript from the start.
+            self.agent_watch.forget(worker_id);
         }
-        // A new registration reads its transcript from the start.
-        self.agent_watch.forget(worker_id);
         save_workers(
             &self.records,
             &self.usage,
@@ -2182,17 +2446,19 @@ impl TeamRuntime {
             format!(
                 "Restored {worker_id} as a Claude Code agent worker and registered agent {agent_id}"
             )
+        } else if continued {
+            format!("Continued {worker_id} with agent {agent_id}")
         } else {
             format!("Registered Claude Code agent {agent_id} for {worker_id}")
         };
-        let text = match &transcript {
+        let text = match &followed {
             Some(path) => format!("{ignored}{registered}; Mnemo follows its transcript {path}."),
             None => format!(
                 "{ignored}{registered}; its transcript was not found yet, so Mnemo keeps looking for it under ~/.claude/projects."
             ),
         };
         drop(reclaim_guard);
-        if restored {
+        if restored || continued {
             let _ = self.signals.send(BoardSignal::Changed);
         }
         let worker = self.worker(worker_id).await?;
@@ -2219,22 +2485,27 @@ impl TeamRuntime {
     ) -> Result<(WorkerRecord, String), String> {
         let mut restored = false;
         let mut replaced = false;
+        let mut continued = false;
         let node = {
             let mut records = self.records.lock().await;
             let Some(record) = records.iter_mut().find(|record| record.id == worker_id) else {
                 return Err(format!("unknown worker '{worker_id}'"));
             };
             if reclaim_guard.is_some() {
-                // Re-checked under the lock: a Mnemo session may have started.
-                if !reclaimable(record) {
-                    agent_worker_in_work(record, "team_agent_started")?;
-                }
-                if let Some(handed) = record.handed_back.take() {
-                    record.claude_agent = Some(handed.claude_agent);
-                    record.claude_agent_effort = handed.claude_agent_effort;
-                    record.status = handed.status;
-                    record.error = None;
-                    restored = true;
+                if continuable(record) {
+                    continued = true;
+                } else {
+                    // Re-checked under the lock: a Mnemo session may have started.
+                    if !reclaimable(record) {
+                        agent_worker_in_work(record, "team_agent_started")?;
+                    }
+                    if let Some(handed) = record.handed_back.take() {
+                        record.claude_agent = Some(handed.claude_agent);
+                        record.claude_agent_effort = handed.claude_agent_effort;
+                        record.status = handed.status;
+                        record.error = None;
+                        restored = true;
+                    }
                 }
             }
             if record
@@ -2246,10 +2517,22 @@ impl TeamRuntime {
                 record.claude_agent_id = None;
                 record.claude_agent_transcript = None;
                 record.claude_agent_run_floor = None;
+                record.claude_agent_closed_at = None;
                 replaced = true;
             }
+            let now = phase3::now_ms();
+            if continued {
+                // Continued after Mnemo closed its run (plan e9cc916d decision
+                // 7): the same session's new run starts at the close point.
+                let floor = match (replaced, record.claude_agent_closed_at) {
+                    (true, _) => None,
+                    (false, Some(at)) => self.agent_watch.note_run_start_at(record, now, at),
+                    (false, None) => self.agent_watch.note_run_start(record, now),
+                };
+                agent_back_to_work(record, floor);
+            }
             record.claude_session = Some(session.to_string());
-            record.touch(phase3::now_ms());
+            record.touch(now);
             record
                 .remote
                 .as_ref()
@@ -2271,13 +2554,17 @@ impl TeamRuntime {
             format!(
                 "Restored {worker_id} as a Claude Code agent worker and registered session {session}; Mnemo follows its transcript on host {node}."
             )
+        } else if continued {
+            format!(
+                "Continued {worker_id} with session {session}; Mnemo follows its transcript on host {node}."
+            )
         } else {
             format!(
                 "Registered Claude Code session {session} for {worker_id}; Mnemo follows its transcript on host {node}."
             )
         };
         drop(reclaim_guard);
-        if restored {
+        if restored || continued {
             let _ = self.signals.send(BoardSignal::Changed);
         }
         let worker = self.worker(worker_id).await?;

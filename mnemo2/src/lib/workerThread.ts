@@ -1,5 +1,6 @@
 import { shortModelLabel } from "./cost";
 import { messageText, normalizeToolResult } from "./leadState";
+import { AGENT_IMAGE_PREFIX } from "./toolImages";
 import type { TeamEvent, TeamMessage, TeamWorkerRecord } from "./teamState";
 import type {
   LeadEntry,
@@ -41,6 +42,23 @@ function messageParentText(argumentsText: string): string | null {
     // Arguments still streaming or malformed: not a finished report yet.
   }
   return null;
+}
+
+/**
+ * The `agent-image:` references a converted agent transcript's tool message
+ * carries in place of the images its tool result held, in order.
+ */
+export function agentImageRefs(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  const refs: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const record = block as { type?: unknown; image_url?: unknown };
+    if (record.type !== "image_url" || !record.image_url || typeof record.image_url !== "object") continue;
+    const url = (record.image_url as { url?: unknown }).url;
+    if (typeof url === "string" && url.startsWith(AGENT_IMAGE_PREFIX)) refs.push(url);
+  }
+  return refs;
 }
 
 function authorOf(role: string, body: string): "lead" | "worker" | "harness" {
@@ -105,10 +123,10 @@ export function workerThreadFromRecord(
     const at = tools.get(callId);
     const entry = at === undefined ? undefined : entries[at];
     if (entry?.kind === "tool") {
-      entries[at!] = {
-        ...entry,
-        result: normalizeToolResult(messageText(message.content), message.tool_is_error !== true),
-      };
+      const result = normalizeToolResult(messageText(message.content), message.tool_is_error !== true);
+      const images = agentImageRefs(message.content);
+      if (images.length > 0) result.data = { images };
+      entries[at!] = { ...entry, result };
     }
   });
   // Reports kept only in the live inbox (the transcript is saved per turn).

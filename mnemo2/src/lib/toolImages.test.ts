@@ -57,6 +57,23 @@ describe("tool image paths", () => {
     );
   });
 
+  it("returns an agent worker's image references for any tool", () => {
+    const result = {
+      success: true,
+      output: "Took a screenshot.",
+      data: { images: ["agent-image:t9/0", "agent-image:t9/1", "agent-image:t9/0", "shots/a.png", 7] },
+    };
+    expect(toolImagePaths("Read", '{"file_path":"shot.png"}', result)).toEqual([
+      "agent-image:t9/0",
+      "agent-image:t9/1",
+    ]);
+    expect(toolImagePaths("mcp__x__screenshot", "{}", result)).toEqual([
+      "agent-image:t9/0",
+      "agent-image:t9/1",
+    ]);
+    expect(toolImagePaths("Read", "{}", { ...result, success: false })).toEqual([]);
+  });
+
   it("names an image by its last path segment", () => {
     expect(imageName(".coding/browser/screenshots/shot.png")).toBe("shot.png");
     expect(imageName("C:\\shots\\shot.png")).toBe("shot.png");

@@ -14,7 +14,9 @@
 //! to text, tool calls (`tool_use` with its input) and tool results. Thinking
 //! blocks, other record types and malformed lines are skipped. A tool result
 //! longer than [`RESULT_CAP`] characters is cut, so one huge output cannot
-//! swamp the window. The file is found only through
+//! swamp the window. An image block in a tool result (a Read of a PNG, a
+//! screenshot tool) becomes an `agent-image:<tool_use_id>/<n>` reference that
+//! [`worker_agent_image`] serves on demand. The file is found only through
 //! [`find_transcript`], which confines it to `~/.claude/projects`.
 
 use std::collections::HashMap;
@@ -23,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mnemo::headless::Transcript;
-use mnemo::provider::{Message, ToolCall};
+use mnemo::provider::{ContentPart, ImageUrl, Message, MessageContent, ToolCall};
 use serde_json::Value;
 
 use super::agent_watch::{find_transcript, AgentWatch};
@@ -104,6 +106,19 @@ pub(super) fn convert(jsonl: &str) -> Vec<Message> {
                             let name = names.get(id).cloned().unwrap_or_default();
                             let text = clip(&result_text(block.get("content")));
                             let mut message = Message::tool_result(id, name, text);
+                            // Images travel as references the host serves on
+                            // demand, never as base64 in every snapshot.
+                            let images = image_blocks(block.get("content")).len();
+                            if images > 0 {
+                                let text = message.content.as_text();
+                                let mut parts = vec![ContentPart::Text { text }];
+                                parts.extend((0..images).map(|n| ContentPart::ImageUrl {
+                                    image_url: ImageUrl {
+                                        url: image_reference(id, n),
+                                    },
+                                }));
+                                message.content = MessageContent::Parts(parts);
+                            }
                             message.tool_is_error =
                                 block.get("is_error").and_then(Value::as_bool) == Some(true);
                             messages.push(message);
@@ -274,6 +289,136 @@ fn read_tail(path: &Path, len: u64) -> Option<String> {
     Some(text)
 }
 
+/// What a reference to one image of an agent's tool result starts with:
+/// `agent-image:<tool_use_id>/<n>`, `n` counting the result's image blocks
+/// from 0. The converted transcript carries these instead of the image data.
+pub(crate) const IMAGE_REF_PREFIX: &str = "agent-image:";
+
+/// The image types an agent image may be served as.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+fn image_reference(tool_use_id: &str, index: usize) -> String {
+    format!("{IMAGE_REF_PREFIX}{tool_use_id}/{index}")
+}
+
+/// The tool use id and image index an `agent-image:` reference names, or
+/// `None` when it is malformed.
+pub(super) fn parse_image_reference(reference: &str) -> Option<(String, usize)> {
+    let (id, index) = reference.strip_prefix(IMAGE_REF_PREFIX)?.rsplit_once('/')?;
+    if id.is_empty() || id.contains('/') || index.is_empty() {
+        return None;
+    }
+    if !index.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((id.to_string(), index.parse().ok()?))
+}
+
+/// The image blocks of a tool result's `content`, in order.
+fn image_blocks(content: Option<&Value>) -> Vec<&Value> {
+    match content {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The `n`-th image of the tool result `tool_use_id` if this line holds that
+/// result: its `data:` URL, or why it cannot be served. `None` when the line
+/// holds no such result.
+fn image_in_line(line: &str, tool_use_id: &str, index: usize) -> Option<Result<String, String>> {
+    // Cheap skip: most lines never mention the id.
+    if !line.contains(tool_use_id) {
+        return None;
+    }
+    let record = serde_json::from_str::<Value>(line.trim_end_matches('\r')).ok()?;
+    let block = record
+        .get("message")?
+        .get("content")?
+        .as_array()?
+        .iter()
+        .find(|block| {
+            block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && block.get("tool_use_id").and_then(Value::as_str) == Some(tool_use_id)
+        })?;
+    let Some(image) = image_blocks(block.get("content")).get(index).copied() else {
+        return Some(Err(format!(
+            "tool result '{tool_use_id}' has no image {index}"
+        )));
+    };
+    let source = image.get("source");
+    if source.and_then(|s| s.get("type")).and_then(Value::as_str) != Some("base64") {
+        return Some(Err(format!("image {index} of '{tool_use_id}' is not base64 data")));
+    }
+    let media_type = source
+        .and_then(|s| s.get("media_type"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !IMAGE_TYPES.contains(&media_type) {
+        return Some(Err(format!(
+            "image {index} of '{tool_use_id}' has unsupported type '{media_type}'"
+        )));
+    }
+    let data = source
+        .and_then(|s| s.get("data"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+    if data.is_empty() || !data.chars().all(base64) {
+        return Some(Err(format!("image {index} of '{tool_use_id}' is not base64 data")));
+    }
+    Some(Ok(format!("data:{media_type};base64,{data}")))
+}
+
+fn no_result(tool_use_id: &str) -> String {
+    format!("no tool result '{tool_use_id}' in the agent's transcript")
+}
+
+/// The `data:` URL of the `index`-th image block (from 0) of the tool result
+/// `tool_use_id` in Claude Code JSONL. An error for an unknown id or index, a
+/// source that is not base64 data, or a type other than PNG, JPEG, GIF or
+/// WebP.
+pub(super) fn agent_image(jsonl: &str, tool_use_id: &str, index: usize) -> Result<String, String> {
+    if tool_use_id.is_empty() {
+        return Err(no_result(tool_use_id));
+    }
+    jsonl
+        .lines()
+        .find_map(|line| image_in_line(line, tool_use_id, index))
+        .unwrap_or_else(|| Err(no_result(tool_use_id)))
+}
+
+/// [`agent_image`] of a transcript file, read raw and in full: an image may
+/// sit before the tail [`agent_transcript`] converts.
+fn agent_image_of(path: &Path, tool_use_id: &str, index: usize) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("could not read the agent's transcript: {err}"))?;
+    agent_image(&String::from_utf8_lossy(&bytes), tool_use_id, index)
+}
+
+/// The image an `agent-image:` reference names in a registered agent
+/// worker's transcript, as a `data:` URL. The transcript is found as
+/// [`agent_transcript`] finds it, confined to `~/.claude/projects`.
+pub(super) fn worker_agent_image(
+    watch: &AgentWatch,
+    worker: &WorkerRecord,
+    reference: &str,
+) -> Result<String, String> {
+    let (tool_use_id, index) = parse_image_reference(reference)
+        .ok_or_else(|| format!("malformed agent image reference '{reference}'"))?;
+    let agent_id = worker
+        .claude_agent_id
+        .as_deref()
+        .ok_or_else(|| format!("worker '{}' has no registered agent", worker.id))?;
+    let found = find_transcript(watch, agent_id, worker.claude_agent_transcript.as_deref());
+    let path = found
+        .path
+        .ok_or_else(|| format!("no transcript found for worker '{}'", worker.id))?;
+    agent_image_of(Path::new(&path), &tool_use_id, index)
+}
+
 /// A registered agent worker's transcript as worker messages: `None` for a
 /// worker without a registered agent, a transcript not found yet, or one
 /// that holds nothing to show.
@@ -389,6 +534,109 @@ not json at all
             let record: Value = serde_json::from_str(plain).expect("a record");
             assert_eq!(background_start_id(&record), None);
             assert!(background_ended_ids(&record).is_empty());
+        });
+    }
+
+    /// A Read of a PNG, then an MCP screenshot with text beside two images.
+    const IMAGES: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Read","input":{"file_path":"shot.png"}},{"type":"tool_use","id":"t10","name":"mcp__x__screenshot","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t10","content":[{"type":"text","text":"Took a screenshot."},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/4AAQ"}},{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}},{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"PHN2Zz4="}}]}]}}
+"#;
+
+    fn image_urls(message: &Message) -> Vec<String> {
+        match &message.content {
+            mnemo::provider::MessageContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    mnemo::provider::ContentPart::ImageUrl { image_url } => {
+                        Some(image_url.url.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            mnemo::provider::MessageContent::Text(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_image_blocks_become_image_references() {
+        crate::mnemo2::test_budget::within_budget_sync("agent_image_blocks_become_image_references", move || {
+            let messages = convert(IMAGES);
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[1].role, Role::Tool);
+            assert_eq!(messages[1].name.as_deref(), Some("Read"));
+            assert_eq!(image_urls(&messages[1]), vec!["agent-image:t9/0".to_string()]);
+            assert_eq!(messages[1].content.as_text(), "");
+            assert_eq!(messages[2].content.as_text(), "Took a screenshot.");
+            assert_eq!(
+                image_urls(&messages[2]),
+                vec![
+                    "agent-image:t10/0".to_string(),
+                    "agent-image:t10/1".to_string(),
+                    "agent-image:t10/2".to_string(),
+                ]
+            );
+            // No base64 travels in the converted transcript.
+            let json = serde_json::to_string(&messages).expect("serializes");
+            assert!(!json.contains("iVBORw0KGgo"));
+            assert!(!json.contains("/9j/4AAQ"));
+            // A result without an image keeps its plain text form.
+            let plain = convert(FIXTURE);
+            assert!(matches!(plain[2].content, mnemo::provider::MessageContent::Text(_)));
+        });
+    }
+
+    #[test]
+    fn agent_image_returns_the_data_url_of_the_nth_image() {
+        crate::mnemo2::test_budget::within_budget_sync("agent_image_returns_the_data_url_of_the_nth_image", move || {
+            assert_eq!(
+                agent_image(IMAGES, "t9", 0).as_deref(),
+                Ok("data:image/png;base64,iVBORw0KGgo=")
+            );
+            assert_eq!(
+                agent_image(IMAGES, "t10", 0).as_deref(),
+                Ok("data:image/jpeg;base64,/9j/4AAQ")
+            );
+            // A reference parses into the same lookup.
+            assert_eq!(
+                parse_image_reference("agent-image:t10/0"),
+                Some(("t10".to_string(), 0))
+            );
+            // The file reader finds the same image, CRLF lines included.
+            let dir = std::env::temp_dir().join(format!("agentimage-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.jsonl");
+            std::fs::write(&path, IMAGES.replace('\n', "\r\n")).unwrap();
+            assert_eq!(
+                agent_image_of(&path, "t10", 0).as_deref(),
+                Ok("data:image/jpeg;base64,/9j/4AAQ")
+            );
+            assert!(agent_image_of(&path, "t11", 0).is_err());
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    #[test]
+    fn agent_image_rejects_unknown_or_malformed_references() {
+        crate::mnemo2::test_budget::within_budget_sync("agent_image_rejects_unknown_or_malformed_references", move || {
+            assert!(agent_image(IMAGES, "nope", 0).is_err());
+            assert!(agent_image(IMAGES, "t9", 1).is_err());
+            // Not base64, and a media type outside png/jpeg/gif/webp.
+            assert!(agent_image(IMAGES, "t10", 1).is_err());
+            assert!(agent_image(IMAGES, "t10", 2).is_err());
+            assert!(agent_image(IMAGES, "", 0).is_err());
+            for bad in [
+                "agent-image:",
+                "agent-image:t9",
+                "agent-image:/0",
+                "agent-image:t9/",
+                "agent-image:t9/x",
+                "agent-image:t9/-1",
+                "agent-image:t9/0/1",
+                "shots/a.png",
+            ] {
+                assert_eq!(parse_image_reference(bad), None, "{bad}");
+            }
         });
     }
 

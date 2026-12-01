@@ -4,7 +4,8 @@
  * Two halves: `toolImagePaths` reads the paths a completed tool call reported
  * out of its arguments and result, and
  * `createToolImageTransport` fetches one as a `data:` URL from the host —
- * through the lead's project root, or a worker's checkout.
+ * through the lead's project root, a worker's checkout, or an agent worker's
+ * transcript.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -14,6 +15,13 @@ import type { LeadToolResult } from "./types";
 /** The screenshot path a browser tool's output text reports, when it has no structured path. */
 const SCREENSHOT_IN_OUTPUT = /\.coding\/browser\/screenshots\/[\w.-]+\.png/;
 
+/**
+ * What a reference to an image an agent worker's tool result held starts
+ * with: `agent-image:<tool_use_id>/<n>` (`agent_log.rs`). The host serves it
+ * from the agent's transcript, whatever tool produced it.
+ */
+export const AGENT_IMAGE_PREFIX = "agent-image:";
+
 /** The distinct paths a completed tool call produced or looked at, in order. */
 export function toolImagePaths(
   toolName: string,
@@ -21,6 +29,8 @@ export function toolImagePaths(
   result: LeadToolResult | null,
 ): string[] {
   if (result === null || !result.success) return [];
+  const agentImages = agentImagePaths(result.data);
+  if (agentImages.length > 0) return agentImages;
   if (toolName.startsWith("image_")) {
     const parsed = parseArguments(argumentsJson);
     if (parsed === null) return [];
@@ -38,6 +48,18 @@ export function toolImagePaths(
     return match === null ? [] : [match[0]];
   }
   return [];
+}
+
+/** The agent image references a result's `data.images` carries, for any tool. */
+function agentImagePaths(data: unknown): string[] {
+  if (data === null || typeof data !== "object") return [];
+  const images = (data as { images?: unknown }).images;
+  if (!Array.isArray(images)) return [];
+  return unique(
+    images.filter(
+      (value): value is string => typeof value === "string" && value.startsWith(AGENT_IMAGE_PREFIX),
+    ),
+  );
 }
 
 /** One JSON object of tool arguments, or null when the stream left it unreadable. */

@@ -22469,7 +22469,7 @@ async fn team_progress_lands_in_the_log_and_notifies() {
 
 #[test]
 fn the_agent_prompt_names_the_read_tools_and_no_cd_rule() {
-    crate::mnemo2::test_budget::within_budget_sync("the_agent_prompt_uses_no_mnemo_tools_and_no_cd_rule", move || {
+    crate::mnemo2::test_budget::within_budget_sync("the_agent_prompt_names_the_read_tools_and_no_cd_rule", move || {
         let mut record = worker(std::path::Path::new("D:/proj"), "agentWatch06");
         record.claude_agent = Some("opus".into());
         let prompt = super::record::agent_prompt(&record);
@@ -22537,7 +22537,7 @@ fn the_audit_agent_definition_lists_the_read_tools_and_no_writing_tool() {
         assert!(listed.contains(&full.as_str()), "{full} in {listed:?}");
     }
     for tool in &listed {
-        let allowed = ["Read", "Grep", "Glob"].contains(tool)
+        let allowed = ["Read", "Grep", "Glob", "ToolSearch"].contains(tool)
             || crate::mnemo2::mcp_server::READ_ONLY_TOOLS
                 .iter()
                 .any(|name| *tool == format!("mcp__plugin_mnemo_mnemo__{name}"));

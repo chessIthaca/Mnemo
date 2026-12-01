@@ -22,8 +22,11 @@
 //!
 //! The first `/mcp` `tools/call` (or `/lead/wait`) for a project attaches an
 //! external lead to its team (see [`TeamRuntime::attach_external_lead`]); from
-//! then on worker notices queue for it and ride the next tool result under
-//! "Since your last call:". Merely opening Claude Code in a project
+//! then on worker notices queue for it and ride the next team or plan tool
+//! result under "Since your last call:" (or reach it by the waiter and hooks).
+//! The read tools (`memory_search`, `search`, `search_read`, `graph_*`) never
+//! carry or drain them: an agent worker's calls arrive on the lead's own
+//! connection. Merely opening Claude Code in a project
 //! (`initialize`, `tools/list`, `ping`) or reading `/lead/notices` never
 //! attaches, so it cannot take worker notices from the in-app lead.
 //!
@@ -1543,10 +1546,10 @@ impl Shared {
                     .and_then(Value::as_str)
                     .is_some_and(reads_like_defect_fix)
             });
-        let worker_search = args
-            .get("worker_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty());
+        let worker_search = match args.get("worker_id").and_then(Value::as_str) {
+            Some(id) if !id.trim().is_empty() => target.team.worker(id.trim()).await.is_ok(),
+            _ => false,
+        };
         let bug_search = name == "memory_search"
             && args.get("record_type").and_then(Value::as_str) == Some("bug");
         let plan_create_refusal = if name == "plan_create" {
@@ -3758,10 +3761,20 @@ mod tests {
     #[tokio::test]
     async fn memory_search_with_worker_id_does_not_open_the_recall_gate() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let team = fixture.team().await;
+        let worker = team
+            .dispatch_with_id(
+                "A worker that searches".into(),
+                Some("test/scripted-a".into()),
+                Some("gateWork01".into()),
+                None,
+            )
+            .await
+            .expect("dispatch");
         let searched = fixture
             .call(
                 "memory_search",
-                json!({"query": "external memory gate", "worker_id": "abcd1234"}),
+                json!({"query": "external memory gate", "worker_id": worker.id}),
             )
             .await;
         ok_text(&searched);
@@ -3769,6 +3782,18 @@ mod tests {
             .call("plan_create", plan_args("External memory gate"))
             .await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
+        // An unknown worker id counts as the lead's own search.
+        let searched = fixture
+            .call(
+                "memory_search",
+                json!({"query": "external memory gate", "worker_id": "ghost0001"}),
+            )
+            .await;
+        ok_text(&searched);
+        let created = fixture
+            .call("plan_create", plan_args("Unknown id gate"))
+            .await;
+        assert!(ok_text(&created).contains("Created plan"));
         let searched = fixture
             .call("memory_search", json!({"query": "external memory gate"}))
             .await;

@@ -209,7 +209,7 @@ Mnemo2 sends lead notices that start with "[TeamManager notice — not the human
 
 They reach you three ways:
 
-1. Appended to the result of every Mnemo tool call, under "Since your last call:".
+1. Appended to the result of a team or plan tool call, under "Since your last call:". The read tools (memory_search, search, search_read, graph_*) never carry them.
 2. By the PostToolUse hook after any other tool call, as extra context. Each notice is delivered once.
 3. While you are idle, by the background waiter.
 

@@ -66,6 +66,11 @@ const MUTATION_LIMIT: Duration = Duration::from_secs(3 * 60 * 60);
 /// How much of a command's output a proof reports.
 const OUTPUT_TAIL: usize = 1500;
 
+/// What the mutation tool prints when the diff holds no mutable code (only
+/// test modules or docs): it writes no missed-mutant file, and that run is
+/// clean rather than broken.
+const NO_MUTANTS_MARKERS: [&str; 2] = ["No mutants to filter", "No mutants found"];
+
 /// The `[regression]` command a cargo project gets without a config table: the
 /// workspace suite filtered to one test by name.
 const CARGO_REGRESSION_COMMAND: &str = "cargo test --workspace -- {name}";
@@ -1797,12 +1802,22 @@ async fn write_change_diff(
     Ok(diff_file)
 }
 
+/// Whether the tool's `output` says its diff held nothing it could mutate, so
+/// no missed-mutant file was written and the run is clean.
+fn reports_no_mutants(output: &str) -> bool {
+    NO_MUTANTS_MARKERS
+        .iter()
+        .any(|marker| output.contains(marker))
+}
+
 /// Run the project's mutation tool over the change's diff and return the
 /// mutants no test caught.
 ///
 /// The tool works in the checkout, but on its own copy of the tree: the
 /// checkout must be exactly clean at `tip` when the run is over, or the run is
-/// an error.
+/// an error. A finished run that wrote no missed-mutant file because its diff
+/// had nothing to mutate (see [`NO_MUTANTS_MARKERS`]) caught nothing, so it is
+/// clean with no mutants.
 #[expect(clippy::too_many_arguments, reason = "the git seam joins the mutation inputs; a request struct would only rename them")]
 pub async fn run_mutation(
     git: &dyn Git,
@@ -1844,14 +1859,21 @@ pub async fn run_mutation(
 
     // 4. Read the missed mutants.
     let missed = match &run {
-        ShellRun::Finished { .. } => {
+        ShellRun::Finished { output, .. } => {
             let read_file = missed_file.clone();
             let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_file))
                 .await
                 .map_err(|error| format!("the missed-mutant file could not be read: {error}"))?;
-            read.map_err(|error| {
-                format!("the mutation run wrote no missed-mutant file at {missed_file}: {error}\n{output_tail}")
-            })?
+            match read {
+                Ok(text) => text,
+                // Nothing to mutate, so nothing was written down: a clean run.
+                Err(_) if reports_no_mutants(output) => String::new(),
+                Err(error) => {
+                    return Err(format!(
+                        "the mutation run wrote no missed-mutant file at {missed_file}: {error}\n{output_tail}"
+                    ))
+                }
+            }
         }
         ShellRun::TimedOut => {
             return Err(format!(
@@ -1959,7 +1981,9 @@ fn describe_limit(limit: Duration) -> String {
 /// runs below normal CPU priority, and its whole process tree dies with this
 /// future or with `limit`. A run that outlives `limit` returns an error that
 /// starts with "mutation sweep stopped after" and lists the mutants found so
-/// far; a finished run without its missed-mutant file is an error naming it.
+/// far; a finished run without its missed-mutant file is an error naming it,
+/// unless the tool reported there was nothing to mutate (see
+/// [`NO_MUTANTS_MARKERS`]), which is a clean sweep with no mutants.
 #[expect(clippy::too_many_arguments, reason = "the git seam joins the sweep inputs; a request struct would only rename them")]
 pub async fn run_mutation_sweep(
     git: &dyn Git,
@@ -2011,12 +2035,18 @@ pub async fn run_mutation_sweep(
     };
     match run {
         ShellRun::Finished { output, .. } => {
-            let missed = read_missed(missed_file.clone()).await?.map_err(|error| {
-                format!(
-                    "the mutation sweep wrote no missed-mutant file at {missed_file}: {error}\n{}",
-                    tail(&output, OUTPUT_TAIL)
-                )
-            })?;
+            let read = read_missed(missed_file.clone()).await?;
+            let missed = match read {
+                Ok(text) => text,
+                // Nothing to mutate, so nothing was written down: a clean run.
+                Err(_) if reports_no_mutants(&output) => String::new(),
+                Err(error) => {
+                    return Err(format!(
+                        "the mutation sweep wrote no missed-mutant file at {missed_file}: {error}\n{}",
+                        tail(&output, OUTPUT_TAIL)
+                    ))
+                }
+            };
             Ok(parse_missed(&missed))
         }
         ShellRun::TimedOut => {
@@ -3998,6 +4028,18 @@ $rest = $args[1..($args.Length-1)]
         missed: Option<&'static str>,
         finished: bool,
     ) -> std::sync::Arc<std::sync::Mutex<Vec<(String, PathBuf)>>> {
+        install_sweep_seam_output(out, missed, finished, "cargo mutants: some mutants were missed\n")
+    }
+
+    /// [`install_sweep_seam`] with the finished run's own output: the seam
+    /// style [`run_mutation_sweep_names_a_missing_missed_file`] uses, for a
+    /// tool that prints one of [`NO_MUTANTS_MARKERS`].
+    fn install_sweep_seam_output(
+        out: PathBuf,
+        missed: Option<&'static str>,
+        finished: bool,
+        output: &'static str,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<(String, PathBuf)>>> {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorder = calls.clone();
         SHELL_SEAM.with(|cell| {
@@ -4014,7 +4056,7 @@ $rest = $args[1..($args.Length-1)]
                 if finished {
                     ShellRun::Finished {
                         success: false,
-                        output: "cargo mutants: some mutants were missed\n".to_string(),
+                        output: output.to_string(),
                     }
                 } else {
                     ShellRun::TimedOut
@@ -4185,6 +4227,66 @@ $rest = $args[1..($args.Length-1)]
             let error = outcome.expect_err("a finished run without its file is an error");
             assert!(error.contains("missed.txt"), "{error}");
             assert!(error.contains("some mutants were missed"), "the tool's output: {error}");
+        })
+        .await
+    }
+
+    /// A finished sweep whose diff has nothing to mutate writes no missed
+    /// file: that is a clean sweep with no mutants, not a broken run.
+    #[tokio::test]
+    async fn run_mutation_sweep_with_no_mutants_is_clean() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_sweep_with_no_mutants_is_clean", async move {
+            let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+            install_sweep_seam_output(
+                sweep_out(&main_root, "worker-1"),
+                None,
+                true,
+                "INFO No mutants to filter\n",
+            );
+            let mutants = run_mutation_sweep(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout,
+                base,
+                tip,
+                sweep_cfg(),
+                "worker-1".to_string(),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("a diff with no mutable code is a clean sweep");
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            assert!(mutants.is_empty(), "a clean sweep found none: {mutants:?}");
+        })
+        .await
+    }
+
+    /// The blocking run has the same clean outcome: a diff of tests and docs
+    /// alone must not fail a worker's mutation check.
+    #[tokio::test]
+    async fn run_mutation_with_no_mutants_is_clean() {
+        crate::mnemo2::test_budget::within_budget("run_mutation_with_no_mutants_is_clean", async move {
+            let SweepRepo { _dir, main_root, checkout, base, tip, fake } = sweep_repo();
+            install_sweep_seam_output(
+                main_root.join(".coding/tmp/mutation/worker-1"),
+                None,
+                true,
+                "INFO No mutants to filter\n",
+            );
+            let mutants = run_mutation(
+                fake.as_ref(),
+                main_root.clone(),
+                checkout,
+                base,
+                tip,
+                sweep_cfg(),
+                "worker-1".to_string(),
+                None,
+            )
+            .await
+            .expect("a diff with no mutable code is a clean run");
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            assert!(mutants.is_empty(), "a clean run found none: {mutants:?}");
         })
         .await
     }

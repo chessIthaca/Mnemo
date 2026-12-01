@@ -96,3 +96,51 @@ async fn index_derived_indexes_a_spec_saved_with_a_byte_order_mark() {
     assert_eq!(memory.record_type, MemoryRecordType::Spec);
     assert!(memory.content.contains("Scenario: Routing off"));
 }
+
+#[tokio::test]
+async fn openspec_requirements_carry_their_capability_and_path() {
+    const SPEC: &str = "# Dispatch routing\n\n## Purpose\nHow dispatch chooses a worker.\n\n## Requirements\n\n### Requirement: Model changes are training labels\nThe system SHALL append a reroute row for every model change.\n\n#### Scenario: Routing off\n- **WHEN** the routing switch is off\n- **THEN** one reroute row is appended\n";
+    let dir = tempdir().unwrap();
+    let spec_dir = dir.path().join(".coding/openspec/specs/dispatch-routing");
+    std::fs::create_dir_all(&spec_dir).unwrap();
+    std::fs::write(spec_dir.join("spec.md"), SPEC).unwrap();
+    let store = make_store();
+    let run = || async {
+        index_derived(
+            store.as_ref(),
+            &plans_dir(dir.path()),
+            &backlog_path(dir.path()),
+            &noop_progress,
+        )
+        .await
+        .unwrap()
+    };
+    let expected = serde_json::json!({
+        "kind": "openspec",
+        "capability": "dispatch-routing",
+        "requirement": "Model changes are training labels",
+        "path": ".coding/openspec/specs/dispatch-routing/spec.md",
+    });
+    let id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        b"openspec:dispatch-routing/Model changes are training labels",
+    )
+    .to_string();
+
+    assert_eq!(run().await.indexed, 1);
+    assert_eq!(store.get_memory(&id).await.unwrap().unwrap().data, expected);
+
+    // A re-index of the unchanged spec keeps the marker and rewrites nothing.
+    let again = run().await;
+    assert_eq!((again.indexed, again.skipped), (0, 1));
+    assert_eq!(store.get_memory(&id).await.unwrap().unwrap().data, expected);
+
+    // An existing row without the marker (indexed by an older build) gets it.
+    store
+        .set_derived_metadata(&id, None, &serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert_ne!(store.get_memory(&id).await.unwrap().unwrap().data, expected);
+    assert_eq!(run().await.indexed, 1);
+    assert_eq!(store.get_memory(&id).await.unwrap().unwrap().data, expected);
+}

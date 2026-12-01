@@ -80,6 +80,7 @@ fn review_record(stem: &str, text: &str, config: &MemorySearchConfig) -> SourceR
         key: format!("review:{stem}"),
         title: truncate_title(&format!("REVIEW: {stem}")),
         content: budgeted_digest(&gist, &pointer, budget),
+        data: None,
     }
 }
 

@@ -277,6 +277,10 @@ pub struct LayaClassifier {
     /// `laya-serve` expects. Held privately on purpose: never printed, logged
     /// or copied into an error message.
     api_key: Option<String>,
+    /// The top-level `model` string a hosted Jev requires (it answers 422
+    /// without one). `None` leaves the request body untouched, which is what
+    /// a local `laya-serve` expects.
+    model: Option<String>,
 }
 
 impl LayaClassifier {
@@ -308,6 +312,7 @@ impl LayaClassifier {
             endpoint: endpoint.into().trim().trim_end_matches('/').to_string(),
             status,
             api_key: None,
+            model: None,
         })
     }
 
@@ -323,6 +328,15 @@ impl LayaClassifier {
         self.api_key = key
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty());
+        self
+    }
+
+    /// Send `model` as the top-level `"model"` field (hosted Jev requires
+    /// it). A blank name becomes `None`: the body is then unchanged.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty());
         self
     }
 
@@ -426,7 +440,14 @@ impl LayaClassifier {
     /// byte-for-byte what it was.
     fn systemone_request_builder(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
         let url = format!("{}{}", self.endpoint, LAYA_SYSTEMONE_PATH);
-        let request = self.client.post(&url).json(body);
+        let request = match (&self.model, body.as_object()) {
+            (Some(model), Some(map)) => {
+                let mut map = map.clone();
+                map.insert("model".into(), serde_json::Value::String(model.clone()));
+                self.client.post(&url).json(&map)
+            }
+            _ => self.client.post(&url).json(body),
+        };
         match &self.api_key {
             Some(key) => request.bearer_auth(key),
             None => request,
@@ -1009,6 +1030,51 @@ mod tests {
 
         let request = server.recorded().expect("recorded request");
         assert_eq!(request.authorization, None);
+    }
+
+    #[tokio::test]
+    async fn laya_sends_model_when_set() {
+        let server = StubServer::start(200, CHOICE_ANSWER_BODY).await;
+        let (classifier, _status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+        let classifier = classifier.with_model(Some("jev-latest".to_string()));
+
+        classifier
+            .classify("billed twice, refund please", &billing_choice())
+            .await
+            .expect("a choice answer");
+
+        let body = server.recorded().expect("recorded request").body;
+        assert_eq!(body["model"], "jev-latest");
+        assert!(body.get("state").is_some() && body.get("questions").is_some());
+    }
+
+    #[tokio::test]
+    async fn laya_omits_model_without_it() {
+        let server = StubServer::start(200, CHOICE_ANSWER_BODY).await;
+        let (classifier, _status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+
+        classifier
+            .classify("billed twice, refund please", &billing_choice())
+            .await
+            .expect("a choice answer");
+
+        let body = server.recorded().expect("recorded request").body;
+        assert!(body.get("model").is_none());
+    }
+
+    #[tokio::test]
+    async fn with_model_blank_is_none() {
+        let server = StubServer::start(200, CHOICE_ANSWER_BODY).await;
+        let (classifier, _status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+        let classifier = classifier.with_model(Some("   ".to_string()));
+        assert_eq!(classifier.model, None);
+
+        classifier
+            .classify("billed twice, refund please", &billing_choice())
+            .await
+            .expect("a choice answer");
+        let body = server.recorded().expect("recorded request").body;
+        assert!(body.get("model").is_none());
     }
 
     // ---- The compound (multi-question) ask --------------------------------

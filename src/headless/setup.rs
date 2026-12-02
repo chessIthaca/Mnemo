@@ -1145,7 +1145,13 @@ impl Setup {
             .map(str::to_string)
         {
             if let Some(live) = live {
-                self.attach_hosted(live, &url);
+                let model = config
+                    .general
+                    .general
+                    .laya
+                    .hosted_model_or_default()
+                    .to_string();
+                self.attach_hosted(live, &url, &model);
             }
             let _ = tx.send(SetupEvent::Done { step });
             return Ok(EventReceiver { rx });
@@ -1258,17 +1264,14 @@ impl Setup {
         // Hosted mode (`enabled` + `hosted_url`): the hosted client fills the
         // slot, and the checkpoint gate and the sidecar are skipped — no
         // port, so the caller keeps no manager.
-        let hosted = live
-            .config
-            .lock()
-            .await
-            .general
-            .general
-            .laya
-            .hosted_target()
-            .map(str::to_string);
-        if let Some(url) = hosted {
-            self.attach_hosted(live, &url);
+        let hosted = {
+            let config = live.config.lock().await;
+            let laya = &config.general.general.laya;
+            laya.hosted_target()
+                .map(|url| (url.to_string(), laya.hosted_model_or_default().to_string()))
+        };
+        if let Some((url, model)) = hosted {
+            self.attach_hosted(live, &url, &model);
             return None;
         }
         let checkpoint = crate::host::laya::english_checkpoint();
@@ -2191,6 +2194,10 @@ impl Setup {
     pub async fn test_laya_hosted(&self, url: &str, api_key: Option<Secret>) -> Result<(), String> {
         let url = crate::config::LayaConfig::normalize_hosted_url(url)?
             .ok_or_else(|| crate::config::general::HOSTED_URL_SCHEME_ERROR.to_string())?;
+        let model = self
+            .load_config()
+            .map(|c| c.general.general.laya.hosted_model_or_default().to_string())
+            .unwrap_or_else(|_| crate::config::general::DEFAULT_HOSTED_MODEL.to_string());
         let key = match api_key.filter(|k| !k.expose().trim().is_empty()) {
             Some(key) => Some(key.expose().to_string()),
             None => self.laya_hosted_key(),
@@ -2198,7 +2205,8 @@ impl Setup {
         let status = Arc::new(std::sync::RwLock::new(ClassifierStatus::Disabled));
         let client = crate::memory::classifier::LayaClassifier::new(url, status)
             .map_err(|_| "the HTTP client could not be built".to_string())?
-            .with_api_key(key);
+            .with_api_key(key)
+            .with_model(Some(model));
         client.probe().await
     }
 
@@ -2209,14 +2217,16 @@ impl Setup {
     /// No checkpoint, no `laya-serve`, no port — and this Setup's manager
     /// forgets the slot, so no liveness monitor can re-point it at a local
     /// sidecar.
-    fn attach_hosted(&self, live: &LiveHandles, url: &str) {
+    fn attach_hosted(&self, live: &LiveHandles, url: &str, model: &str) {
         self.laya.detach();
         let key = self.laya_hosted_key();
         let classifier = match crate::memory::classifier::LayaClassifier::new(
             url,
             Arc::clone(&self.classifier_status),
         ) {
-            Ok(client) => Some(Arc::new(client.with_api_key(key))
+            Ok(client) => Some(Arc::new(
+                client.with_api_key(key).with_model(Some(model.to_string())),
+            )
                 as Arc<dyn crate::memory::classifier::Classifier>),
             Err(_) => {
                 eprintln!("error: building the hosted Laya client failed");

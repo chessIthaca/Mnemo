@@ -324,6 +324,31 @@ pub struct LayaConfig {
         deserialize_with = "deserialize_hosted_url"
     )]
     pub hosted_url: Option<String>,
+    /// The `model` name sent to a hosted Jev (it answers 422 without one).
+    /// `None` means [`DEFAULT_HOSTED_MODEL`]. Trimmed on load, blank = `None`;
+    /// omitted from the saved config while unset. Hosted mode only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_hosted_model"
+    )]
+    pub hosted_model: Option<String>,
+}
+
+/// The model name sent to a hosted Jev when `hosted_model` is unset.
+pub const DEFAULT_HOSTED_MODEL: &str = "jev-latest";
+
+/// `deserialize_with` for [`LayaConfig::hosted_model`]: trimmed, blank = `None`.
+fn deserialize_hosted_model<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty()))
 }
 
 /// The message a hosted classifier URL that is not http(s) is rejected with.
@@ -384,6 +409,13 @@ impl LayaConfig {
             && !self.routing
             && !self.reflex
             && self.hosted_url.is_none()
+            && self.hosted_model.is_none()
+    }
+
+    /// The model name for a hosted Jev: the configured one, else
+    /// [`DEFAULT_HOSTED_MODEL`].
+    pub fn hosted_model_or_default(&self) -> &str {
+        self.hosted_model.as_deref().unwrap_or(DEFAULT_HOSTED_MODEL)
     }
 
     /// Validate and normalize a hosted classifier URL from a settings save:
@@ -1703,6 +1735,37 @@ enabled = true
         assert!(back.auto_type_memories);
         let untouched = toml::to_string(&LayaConfig::default()).unwrap();
         assert!(!untouched.contains("auto_type"));
+    }
+
+    #[test]
+    fn hosted_model_round_trips_and_defaults() {
+        let unset: LayaConfig = toml::from_str(
+            "enabled = true
+",
+        )
+        .unwrap();
+        assert_eq!(unset.hosted_model, None);
+        assert_eq!(unset.hosted_model_or_default(), "jev-latest");
+        assert!(!toml::to_string(&unset).unwrap().contains("hosted_model"));
+
+        let blank: LayaConfig = toml::from_str(
+            "enabled = true
+hosted_model = \"  \"
+",
+        )
+        .unwrap();
+        assert_eq!(blank.hosted_model, None);
+
+        let set: LayaConfig = toml::from_str(
+            "enabled = true
+hosted_model = \" jev-2 \"
+",
+        )
+        .unwrap();
+        assert_eq!(set.hosted_model.as_deref(), Some("jev-2"));
+        let text = toml::to_string(&set).unwrap();
+        let back: LayaConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.hosted_model_or_default(), "jev-2");
     }
 
     #[test]

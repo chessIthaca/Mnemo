@@ -54,13 +54,16 @@ use mnemo_app::mnemo2::route_eval::{self, EvalCase};
 
 /// The tool's usage line and the flag explanations.
 const USAGE: &str = "usage: mnemo2_route_eval [--laya-url URL] [--history] [--first-prompt | --proven]
-         [--api-key-env NAME] [--json]
+         [--api-key-env NAME] [--model NAME] [--json]
 \
 \n\
   --laya-url URL   the running Laya's base URL (default: the hosted classifier\n\
                    saved in Settings, with its saved key; required otherwise,\n\
                    as the managed sidecar binds a dynamic loopback port)\n\
-  --history        also classify step texts mined from .coding/plans/*.md and\n\
+  --model NAME     the `model` field sent to the classifier (default: the
+\n                   hosted model saved in Settings, jev-latest; none with
+\n                   an explicit --laya-url)
+\n  --history        also classify step texts mined from .coding/plans/*.md and\n\
                    .coding/reviews/team-*.md plus the dispatch log's labelled\n\
                    outcomes\n\
   --first-prompt   classify plain-language first-prompt twins of the hand set\n\
@@ -80,6 +83,8 @@ const USAGE: &str = "usage: mnemo2_route_eval [--laya-url URL] [--history] [--fi
 struct Flags {
     /// The running Laya's base URL.
     laya_url: Option<String>,
+    /// The `model` name to send, if any.
+    model: Option<String>,
     /// Mine the history corpus and the dispatch log's outcome cases.
     history: bool,
     /// Twin the hand set into first-prompt form.
@@ -110,6 +115,7 @@ async fn main() -> ExitCode {
 fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
     let mut flags = Flags {
         laya_url: None,
+        model: None,
         history: false,
         first_prompt: false,
         proven: false,
@@ -123,6 +129,15 @@ fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
             "--laya-url" => {
                 let url = args.next().ok_or_else(|| format!("--laya-url needs a URL\n{USAGE}"))?;
                 flags.laya_url = Some(url);
+            }
+            "--model" => {
+                let name = args.next().ok_or_else(|| {
+                    format!(
+                        "--model needs a name
+{USAGE}"
+                    )
+                })?;
+                flags.model = Some(name);
             }
             "--api-key-env" => {
                 let name = args
@@ -184,10 +199,10 @@ fn api_key_from_env(name: Option<&str>) -> Result<Option<String>, String> {
 fn resolve_classifier_target(
     flags: &Flags,
     config_dir: &Path,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(String, Option<String>, Option<String>), String> {
     let env_key = api_key_from_env(flags.api_key_env.as_deref())?;
     if let Some(url) = &flags.laya_url {
-        return Ok((url.clone(), env_key));
+        return Ok((url.clone(), env_key, flags.model.clone()));
     }
     let config = Config::load(config_dir).map_err(|_| {
         format!(
@@ -207,7 +222,17 @@ fn resolve_classifier_target(
             .get(config::keys::LAYA_HOSTED_KEY)
             .map(str::to_string)
     });
-    Ok((url.to_string(), key))
+    let model = flags.model.clone().or_else(|| {
+        Some(
+            config
+                .general
+                .general
+                .laya
+                .hosted_model_or_default()
+                .to_string(),
+        )
+    });
+    Ok((url.to_string(), key, model))
 }
 
 /// Assemble the corpus the flags ask for: the hand set, optionally twinned and
@@ -319,14 +344,18 @@ async fn run() -> Result<(), String> {
             "--proven cannot be combined with --history or --first-prompt\n{USAGE}"
         ));
     }
-    let (url, api_key) = resolve_classifier_target(&flags, &config::resolve_config_dir(None))?;
+    let (url, api_key, model) =
+        resolve_classifier_target(&flags, &config::resolve_config_dir(None))?;
     if flags.laya_url.is_none() {
         // stderr, so a `--json` report on stdout stays pure JSON. The URL only:
         // the key never reaches the output.
-        eprintln!("using the hosted classifier at {url} (key from Settings)");
+        eprintln!(
+            "using the hosted classifier at {url}, model {} (key from Settings)",
+            model.as_deref().unwrap_or("none")
+        );
     }
     if flags.proven {
-        return run_proven(&url, flags.json, api_key).await;
+        return run_proven(&url, flags.json, api_key, model).await;
     }
     let cases = corpus(&flags)?;
     if cases.is_empty() {
@@ -337,7 +366,8 @@ async fn run() -> Result<(), String> {
     let status = Arc::new(RwLock::new(ClassifierStatus::default()));
     let classifier = LayaClassifier::with_timeout(&url, status, Duration::from_secs(30))
         .map_err(|error| format!("cannot build the Laya client for {url}: {error}"))?
-        .with_api_key(api_key);
+        .with_api_key(api_key)
+        .with_model(model);
 
     let four_offered = OfferedLabels {
         trivial: true,
@@ -468,7 +498,12 @@ fn print_proven(report: &route_eval::ProvenReport, model_id: &str, min_rows: usi
 /// embedder over the real routing log, so its vectors are the ones dispatch
 /// computes. `api_key` is the hosted endpoint's bearer key, if the flag asked
 /// for one.
-async fn run_proven(url: &str, json: bool, api_key: Option<String>) -> Result<(), String> {
+async fn run_proven(
+    url: &str,
+    json: bool,
+    api_key: Option<String>,
+    model: Option<String>,
+) -> Result<(), String> {
     let cases = route_eval::proven_cases(&read_log_rows());
     if cases.is_empty() {
         return Err(
@@ -506,7 +541,8 @@ async fn run_proven(url: &str, json: bool, api_key: Option<String>) -> Result<()
     };
     let classifier = LayaClassifier::with_timeout(url, classifier_status, Duration::from_secs(30))
         .map_err(|error| format!("cannot build the Laya client for {url}: {error}"))?
-        .with_api_key(api_key);
+        .with_api_key(api_key)
+        .with_model(model);
     if !json {
         println!(
             "scoring {} proven cases, one at a time, against {url}",
@@ -534,6 +570,7 @@ mod tests {
     fn flags(laya_url: Option<&str>, api_key_env: Option<&str>) -> Flags {
         Flags {
             laya_url: laya_url.map(str::to_string),
+            model: None,
             history: false,
             first_prompt: false,
             proven: true,
@@ -565,19 +602,27 @@ mod tests {
 
         assert_eq!(
             resolve_classifier_target(&flags(None, None), dir.path()),
-            Ok(("https://jev.example.com".to_string(), Some("k-saved".to_string())))
+            Ok((
+                "https://jev.example.com".to_string(),
+                Some("k-saved".to_string()),
+                Some("jev-latest".to_string())
+            ))
         );
         // An explicit --laya-url still wins, without the saved key.
         assert_eq!(
             resolve_classifier_target(&flags(Some("http://127.0.0.1:9"), None), dir.path()),
-            Ok(("http://127.0.0.1:9".to_string(), None))
+            Ok(("http://127.0.0.1:9".to_string(), None, None))
         );
         // --api-key-env overrides the saved key.
         let var = "MNEMO2_ROUTE_EVAL_TEST_KEY_D8810C85";
         std::env::set_var(var, "k-env");
         assert_eq!(
             resolve_classifier_target(&flags(None, Some(var)), dir.path()),
-            Ok(("https://jev.example.com".to_string(), Some("k-env".to_string())))
+            Ok((
+                "https://jev.example.com".to_string(),
+                Some("k-env".to_string()),
+                Some("jev-latest".to_string())
+            ))
         );
         std::env::remove_var(var);
 

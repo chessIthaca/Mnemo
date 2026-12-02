@@ -31,6 +31,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde_json::json;
 use tauri::State;
 
+use mnemo::config::Config;
 use mnemo::headless::Setup;
 use mnemo::laya::{english_checkpoint, LayaManager};
 use mnemo::memory::classifier::{Classifier, ClassifierStatus};
@@ -65,10 +66,13 @@ enum Readiness {
 /// Map the live classifier status to the check's move: a serving or
 /// fine-tuning sidecar (it keeps serving the current checkpoint) runs now,
 /// a starting/installing/downloading one is worth waiting for, and anything
-/// else is down.
-fn readiness(status: &ClassifierStatus) -> Readiness {
+/// else is down. A HOSTED classifier (`hosted`) parks on `Starting` until its
+/// first call — nothing else will move it — so it runs now: the check's own
+/// classify calls drive its status.
+fn readiness(status: &ClassifierStatus, hosted: bool) -> Readiness {
     match status {
         ClassifierStatus::Ready | ClassifierStatus::FineTuning { .. } => Readiness::Ready,
+        ClassifierStatus::Starting if hosted => Readiness::Ready,
         ClassifierStatus::Starting
         | ClassifierStatus::Installing
         | ClassifierStatus::Downloading { .. } => Readiness::Wait,
@@ -79,8 +83,13 @@ fn readiness(status: &ClassifierStatus) -> Readiness {
 /// Laya's side of the check's fingerprint: the English checkpoint id, then
 /// `|`, then that checkpoint's fine-tune marker modified time in whole
 /// seconds — a re-install or fine-tune re-runs the check. A missing marker
-/// or an unreadable time stamps `0`.
-pub fn checkpoint_stamp(manager: &LayaManager) -> String {
+/// or an unreadable time stamps `0`. In hosted mode (`hosted_url`) the stamp
+/// is `hosted|<url>` instead, so pointing Laya at another service re-runs
+/// the check.
+pub fn checkpoint_stamp(manager: &LayaManager, hosted_url: Option<&str>) -> String {
+    if let Some(url) = hosted_url {
+        return format!("hosted|{url}");
+    }
     let id = english_checkpoint().id;
     let modified = std::fs::metadata(manager.finetune_marker_path(id))
         .and_then(|file| file.modified())
@@ -88,6 +97,15 @@ pub fn checkpoint_stamp(manager: &LayaManager) -> String {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |elapsed| elapsed.as_secs());
     format!("{id}|{modified}")
+}
+
+/// The hosted classifier's URL when the saved config is in hosted mode
+/// (`[general.laya]` enabled with a `hosted_url`); `None` = the managed
+/// sidecar (or Laya off, or an unreadable config).
+fn hosted_url(setup: &Setup) -> Option<String> {
+    Config::load(setup.config_dir())
+        .ok()
+        .and_then(|config| config.general.general.laya.hosted_target().map(str::to_string))
 }
 
 /// One check's inputs, moved into its task.
@@ -130,14 +148,17 @@ pub fn spawn_laya_check(check: LayaCheck, force: bool) -> Result<(), String> {
         .read()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
-    if let Readiness::Down = readiness(&status) {
+    let hosted = hosted_url(&check.setup);
+    if let Readiness::Down = readiness(&status, hosted.is_some()) {
         if force {
             return Err("Laya is not running: turn it on first".to_string());
         }
         return Ok(());
     }
-    let fingerprint =
-        route_eval::eval_fingerprint(&checkpoint_stamp(check.setup.laya_manager()));
+    let fingerprint = route_eval::eval_fingerprint(&checkpoint_stamp(
+        check.setup.laya_manager(),
+        hosted.as_deref(),
+    ));
     if !force
         && !route_eval::needs_check(
             route_eval::load_eval_record_at(&check.record_path).as_ref(),
@@ -167,6 +188,7 @@ async fn run_task(check: LayaCheck, fingerprint: String) {
         tracker,
         record_path,
     } = check;
+    let hosted = hosted_url(&setup).is_some();
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     loop {
         let readiness_now = {
@@ -175,7 +197,7 @@ async fn run_task(check: LayaCheck, fingerprint: String) {
                 .status_arc()
                 .read()
                 .unwrap_or_else(|poison| poison.into_inner());
-            readiness(&status)
+            readiness(&status, hosted)
         };
         match readiness_now {
             Readiness::Ready => break,
@@ -475,27 +497,65 @@ mod tests {
         );
     }
 
+    fn readiness_managed(status: &ClassifierStatus) -> Readiness {
+        readiness(status, false)
+    }
+
+    #[test]
+    fn a_hosted_classifier_runs_without_waiting_on_starting() {
+        // attach_hosted parks Starting until the first call; the check's own
+        // calls drive it, so it must not wait the 180 s out.
+        assert_eq!(readiness(&ClassifierStatus::Starting, true), Readiness::Ready);
+        assert_eq!(readiness(&ClassifierStatus::Ready, true), Readiness::Ready);
+        assert_eq!(readiness(&ClassifierStatus::Failed, true), Readiness::Down);
+        assert_eq!(readiness(&ClassifierStatus::Disabled, true), Readiness::Down);
+    }
+
+    #[test]
+    fn the_stamp_follows_the_hosted_url() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let setup = Setup::open(Some(dir.path().to_path_buf())).expect("setup");
+        let manager = setup.laya_manager();
+        let managed = checkpoint_stamp(manager, None);
+        let one = checkpoint_stamp(manager, Some("https://a.example.com"));
+        let two = checkpoint_stamp(manager, Some("https://b.example.com"));
+        assert_ne!(managed, one, "switching to hosted re-runs the check");
+        assert_ne!(one, two, "a new hosted service re-runs the check");
+        assert_ne!(
+            route_eval::eval_fingerprint(&one),
+            route_eval::eval_fingerprint(&two)
+        );
+        // The saved config decides which stamp the check uses.
+        assert_eq!(hosted_url(&setup), None);
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[general.laya]\nenabled = true\nhosted_url = \"https://a.example.com\"\n",
+        )
+        .expect("config.toml");
+        assert_eq!(hosted_url(&setup).as_deref(), Some("https://a.example.com"));
+    }
+
     #[test]
     fn readiness_maps_every_status() {
-        assert_eq!(readiness(&ClassifierStatus::Ready), Readiness::Ready);
+        assert_eq!(readiness_managed(&ClassifierStatus::Ready), Readiness::Ready);
         assert_eq!(
-            readiness(&ClassifierStatus::FineTuning {
+            readiness_managed(&ClassifierStatus::FineTuning {
                 label: "laya-en-v1".to_string()
             }),
             Readiness::Ready,
             "a fine-tuning sidecar keeps serving"
         );
-        assert_eq!(readiness(&ClassifierStatus::Starting), Readiness::Wait);
-        assert_eq!(readiness(&ClassifierStatus::Installing), Readiness::Wait);
+        assert_eq!(readiness_managed(&ClassifierStatus::Starting), Readiness::Wait);
+        assert_eq!(readiness_managed(&ClassifierStatus::Installing), Readiness::Wait);
         assert_eq!(
-            readiness(&ClassifierStatus::Downloading {
+            readiness_managed(&ClassifierStatus::Downloading {
                 label: "runtime".to_string(),
                 progress: 0.4
             }),
             Readiness::Wait
         );
-        assert_eq!(readiness(&ClassifierStatus::Disabled), Readiness::Down);
-        assert_eq!(readiness(&ClassifierStatus::Failed), Readiness::Down);
+        assert_eq!(readiness_managed(&ClassifierStatus::Disabled), Readiness::Down);
+        assert_eq!(readiness_managed(&ClassifierStatus::Failed), Readiness::Down);
     }
 
     /// A standalone `Setup` on a temp config dir (its manager reads
@@ -565,7 +625,7 @@ mod tests {
             .status_arc()
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = ClassifierStatus::Ready;
-        let fingerprint = route_eval::eval_fingerprint(&checkpoint_stamp(manager));
+        let fingerprint = route_eval::eval_fingerprint(&checkpoint_stamp(manager, None));
         route_eval::save_eval_record_at(
             &record_path,
             &EvalRecord {

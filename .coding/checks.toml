@@ -59,12 +59,12 @@ ran = "{name} ... "
 
 [mutation]
 # {diff} = a unified diff file of the change, {out} = an output folder.
-# --in-place reuses the worker checkout's warm target/ instead of copying the
-# tree to a temp folder and cold-building it (with --jobs 2 that was two full
-# workspace builds per run). It is safe because Mnemo only runs the check while
-# the worker is idle, refuses a checkout that is not clean at its tip, and
-# cargo-mutants restores every file. --in-place is serial, so no --jobs.
-command = "cargo mutants --in-diff {diff} --in-place --no-shuffle --timeout 600 --output {out}"
+# Not --in-place: a run killed half way (2026-12-02, knnOverlayS1) leaves the
+# applied mutant in the worker's checkout, and the check fails the worker. The
+# default copy keeps the checkout untouched. --jobs 1 builds one copy instead
+# of two, and --jobserver-tasks 16 caps every build and test at 16 of the 48
+# threads so the machine stays usable.
+command = "cargo mutants --in-diff {diff} --no-shuffle --jobs 1 --jobserver-tasks 16 --timeout 600 --output {out}"
 # A file under {out} listing the missed mutants, one per line.
 missed = "{out}/mutants.out/missed.txt"
 # Optional: the post-merge background sweep. Mnemo2 queues each successful

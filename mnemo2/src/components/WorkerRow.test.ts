@@ -218,50 +218,49 @@ describe("WorkerRow", () => {
     expect(getComputedStyle(sharedLabel).textOverflow).not.toBe("ellipsis");
   });
 
-  it("shows the dispatch routing chip and the live nudge chip", () => {
+  it("shows the routing hint chip and no nudge chip", () => {
     const routed: Worker = {
       ...worker(),
       tier: "routine",
       routing: {
-        laya_tier: "routine",
+        hint_tier: "routine",
         confidence: 0.62,
         cleared: true,
         lead_tier: null,
-        routed_by: "laya",
+        routed_by: "knn",
         ran_tier: "routine",
         nudged: "high",
       },
     };
     const { container } = render(WorkerRow, { worker: routed, onSelect: vi.fn() });
-    expect(screen.getByText("Laya: routine 0.62")).toBeTruthy();
-    expect(screen.getByText("Laya suggests high — stuck")).toBeTruthy();
-    expect(container.querySelectorAll(".route-chip")).toHaveLength(2);
-    // The chips sit on their own line under the name; the name line keeps the model.
+    expect(screen.getByText("Hint: routine 0.62")).toBeTruthy();
+    expect(screen.queryByText(/suggests/)).toBeNull();
+    expect(container.querySelectorAll(".route-chip")).toHaveLength(1);
+    // The chip sits on its own line under the name; the name line keeps the model.
     expect(container.querySelector(".worker-name .route-chip")).toBeNull();
     expect(container.querySelector(".worker-route .route-chip")).not.toBeNull();
     expect(container.querySelector(".worker-name .model-badge")?.textContent).toContain("kimi-k3.1-pro");
   });
 
-  it("clears the nudge chip once the worker finished, keeping the routing chip", () => {
+  it("shows the lead's tier when the hint did not clear", () => {
     const routed: Worker = {
       ...worker(),
       status: "merged",
       tier: "routine",
       routing: {
-        laya_tier: "routine",
+        hint_tier: "high",
         confidence: 0.62,
-        cleared: true,
-        lead_tier: null,
-        routed_by: "laya",
+        cleared: false,
+        lead_tier: "routine",
+        routed_by: "lead",
         ran_tier: "routine",
-        nudged: "high",
+        nudged: null,
       },
     };
     const { container } = render(WorkerRow, { worker: routed, onSelect: vi.fn() });
-    expect(screen.queryByText(/Laya suggests/)).toBeNull();
-    expect(screen.getByText("Laya: routine 0.62")).toBeTruthy();
+    expect(screen.getByText("lead chose routine")).toBeTruthy();
     expect(container.querySelectorAll(".route-chip")).toHaveLength(1);
-    // The routing chip moved off the name line; the model stayed on it.
+    // The chip moved off the name line; the model stayed on it.
     expect(container.querySelector(".worker-name .route-chip")).toBeNull();
     expect(container.querySelector(".worker-route .route-chip")).not.toBeNull();
     expect(container.querySelector(".worker-name .model-badge")?.textContent).toContain("kimi-k3.1-pro");

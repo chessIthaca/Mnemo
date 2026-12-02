@@ -6,7 +6,7 @@
   import { workerPhaseLabel } from "../lib/workerActivity";
   import { hostAway, hostBadgeTitle } from "../lib/workerHost";
   import { workerAgentPhaseText, workerStatusText, type Worker } from "../lib/types";
-  import { nudgeChipText, routingChipText } from "../lib/workerRouting";
+  import { routingChipText } from "../lib/workerRouting";
   import { agentRunning, formatCompactTokens, formatCostMicros } from "../lib/agentUsage";
   import ActivityStatus from "./ActivityStatus.svelte";
   import AgentRunTime from "./AgentRunTime.svelte";
@@ -30,8 +30,6 @@
   const taskSummary = $derived(briefSummary(worker.task));
   /** The dispatch decision chip, when the dispatch recorded one. */
   const routingChip = $derived(routingChipText(worker.routing));
-  /** The live nudge chip: it clears on a tier change or when the run ends. */
-  const nudgeChip = $derived(nudgeChipText(worker.routing, worker.tier, worker.status));
   /** The Claude Code agent phase, while the worker waits on or runs one. */
   const agentPhaseText = $derived(workerAgentPhaseText(worker.agentPhase));
   /** The other computer this worker runs on; null when it runs on this one. */
@@ -52,9 +50,7 @@
   <span class="avatar" style="--hue: {worker.hue}">{worker.initials}</span>
   <span class="worker-copy">
     <span class="worker-name"><strong>{worker.name}</strong>{#if worker.needsYou}<AlertCircle size={11} />{/if}{#if worker.kind === "audit"}<span class="row-badge" data-kind="audit">Audit</span>{/if}{#if worker.reviewRisk === "high"}<span class="row-badge" data-risk="high">High risk</span>{/if}{#if host}<span class="row-badge host-badge" class:away={awaySeconds !== null} title={hostBadgeTitle(worker)}>{host.name}{#if awaySeconds !== null && host.offlineSinceMs !== null}{" · away "}<ElapsedTime startedAtMs={host.offlineSinceMs} prefix="" title={hostBadgeTitle(worker)} />{/if}</span>{/if}<ModelBadge model={worker.model} /></span>
-    {#if routingChip || nudgeChip}
-      <span class="worker-route">{#if routingChip}<span class="route-chip" data-kind="routing">{routingChip}</span>{/if}{#if nudgeChip}<span class="route-chip" data-kind="nudge">{nudgeChip}</span>{/if}</span>
-    {/if}
+    {#if routingChip}<span class="worker-route"><span class="route-chip" data-kind="routing">{routingChip}</span></span>{/if}
     {#if planLabel}<span class="worker-plan">{planLabel}</span>{/if}
     <span class="worker-task" title={taskSummary}>{taskSummary}</span>
     {#if !compact}<span class="worker-progress"><span style={`width: ${worker.progress}%`}></span></span>{/if}
@@ -116,9 +112,8 @@
   .status-label[data-status="working"], .status-label[data-status="fixing"] { background: var(--running-bg); color: var(--running-ink); }
   .worker-row :global(.row-chevron) { flex: 0 0 auto; color: var(--line-strong); }
   .route-chip { flex: 0 0 auto; padding: 2px 5px; border-radius: 5px; background: var(--surface-soft); color: var(--ink-soft); font-size: var(--text-meta); font-weight: 650; white-space: nowrap; }
-  .route-chip[data-kind="nudge"] { background: var(--warning-soft); color: var(--warning); }
-  /* The routing and nudge chips keep a small line of their own under the name, so
-     the model badge on the name line never has to shrink away behind them. */
+  /* The routing chip keeps a small line of its own under the name, so the model
+     badge on the name line never has to shrink away behind it. */
   .worker-route { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
   .worker-row.compact .worker-meta small, .worker-row.compact .worker-live { display: none; }
   @media (max-width: 1100px) { .worker-meta small, .worker-live { display: none; } }

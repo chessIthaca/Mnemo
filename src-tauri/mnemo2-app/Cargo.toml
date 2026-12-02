@@ -77,6 +77,10 @@ path = "examples/mnemo2_route_eval.rs"
 name = "mnemo2_memory_eval"
 path = "examples/mnemo2_memory_eval.rs"
 
+[[example]]
+name = "mnemo2_route_labels"
+path = "examples/mnemo2_route_labels.rs"
+
 # The process-level end-to-end suites, timed 2026-11-27 on a quiet machine with
 # a warm build by `cargo test -p mnemo2-app [--features slow-e2e] --test <name>`:
 # remote_agent_e2e 65 s, remote_team_e2e 23 s, mcp_cli_e2e 60 s, node_e2e 2 s.

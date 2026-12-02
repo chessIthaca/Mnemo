@@ -311,6 +311,39 @@ pub struct LayaConfig {
     /// Omitted from the saved config while false.
     #[serde(default, skip_serializing_if = "laya_flag_off")]
     pub reflex: bool,
+    /// The base URL of a HOSTED Jev-compatible classifier (TypeSafe's Jev),
+    /// e.g. `https://jev.example.com`. While [`enabled`](Self::enabled) and
+    /// set, every classifier call goes to this service (with the
+    /// `laya-hosted` bearer key from `keys.toml`) and the local `laya-serve`
+    /// is never installed or started. `None` (the default) is the managed
+    /// sidecar, unchanged. Normalized on load: trimmed, a trailing `/`
+    /// stripped, blank = `None`. Omitted from the saved config while unset.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_hosted_url"
+    )]
+    pub hosted_url: Option<String>,
+}
+
+/// The message a hosted classifier URL that is not http(s) is rejected with.
+pub const HOSTED_URL_SCHEME_ERROR: &str = "the hosted URL must start with http:// or https://";
+
+/// Normalize a hosted classifier URL the way `[general.laya] hosted_url`
+/// stores it: trimmed, trailing `/` stripped, blank = `None`.
+fn trim_hosted_url(raw: &str) -> Option<String> {
+    let url = raw.trim().trim_end_matches('/').trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+/// `deserialize_with` for [`LayaConfig::hosted_url`]: the stored value is
+/// normalized ([`trim_hosted_url`]) so a hand-edited `"  "` reads as unset.
+fn deserialize_hosted_url<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw.as_deref().and_then(trim_hosted_url))
 }
 
 /// `skip_serializing_if` guard for the Laya-gated boolean opt-ins
@@ -334,6 +367,35 @@ impl LayaConfig {
             && !self.steer_tool_choice
             && !self.routing
             && !self.reflex
+            && self.hosted_url.is_none()
+    }
+
+    /// Validate and normalize a hosted classifier URL from a settings save:
+    /// blank = `Ok(None)` (managed mode), an `http://` or `https://` URL with
+    /// a host = `Ok(Some(normalized))`, anything else is rejected with
+    /// [`HOSTED_URL_SCHEME_ERROR`].
+    pub fn normalize_hosted_url(raw: &str) -> std::result::Result<Option<String>, String> {
+        let Some(url) = trim_hosted_url(raw) else {
+            return Ok(None);
+        };
+        let lower = url.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"));
+        match rest {
+            Some(host) if !host.is_empty() && !host.starts_with('/') => Ok(Some(url)),
+            _ => Err(HOSTED_URL_SCHEME_ERROR.to_string()),
+        }
+    }
+
+    /// The hosted classifier URL when hosted mode is on: `enabled` AND a
+    /// `hosted_url` is set. `None` means the managed sidecar (or Laya off).
+    pub fn hosted_target(&self) -> Option<&str> {
+        if self.enabled {
+            self.hosted_url.as_deref()
+        } else {
+            None
+        }
     }
 }
 
@@ -1614,6 +1676,60 @@ enabled = true
         assert!(back.auto_type_memories);
         let untouched = toml::to_string(&LayaConfig::default()).unwrap();
         assert!(!untouched.contains("auto_type"));
+    }
+
+    #[test]
+    fn hosted_url_round_trips_and_blank_is_none() {
+        // A section touched only by the hosted URL is still saved, and the
+        // URL reads back normalized (trimmed, no trailing slash).
+        let only_url = LayaConfig {
+            hosted_url: Some("https://jev.example.com".into()),
+            ..Default::default()
+        };
+        assert!(!only_url.is_default(), "the hosted URL alone counts as touched");
+        let cfg: GeneralConfig = toml::from_str(
+            r#"
+[general.laya]
+enabled = true
+hosted_url = "  https://jev.example.com/  "
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.general.laya.hosted_url.as_deref(),
+            Some("https://jev.example.com")
+        );
+        assert_eq!(cfg.general.laya.hosted_target(), Some("https://jev.example.com"));
+        let text = toml::to_string(&cfg).unwrap();
+        let back: GeneralConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.general.laya, cfg.general.laya);
+
+        // Blank = unset, and unset leaves no key in the saved text.
+        let blank: LayaConfig = toml::from_str("enabled = true\nhosted_url = \"  / \"\n").unwrap();
+        assert_eq!(blank.hosted_url, None);
+        assert_eq!(blank.hosted_target(), None);
+        assert!(!toml::to_string(&blank).unwrap().contains("hosted_url"));
+
+        // Disabled = no hosted target, even with a URL saved.
+        let off = LayaConfig {
+            hosted_url: Some("https://jev.example.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(off.hosted_target(), None);
+
+        // The save-side validator.
+        assert_eq!(LayaConfig::normalize_hosted_url("  "), Ok(None));
+        assert_eq!(
+            LayaConfig::normalize_hosted_url(" http://127.0.0.1:9/ "),
+            Ok(Some("http://127.0.0.1:9".into()))
+        );
+        for bad in ["jev.example.com", "ftp://x", "https://", "https:///path"] {
+            assert_eq!(
+                LayaConfig::normalize_hosted_url(bad),
+                Err(HOSTED_URL_SCHEME_ERROR.to_string()),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

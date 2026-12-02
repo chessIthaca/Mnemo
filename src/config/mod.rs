@@ -382,12 +382,16 @@ impl Config {
             // memory would wipe them on every save. Merge: preserve on-disk
             // `mcp-*` entries (the OAuth namespace) that memory lacks;
             // everything else comes from memory (user edits win, deletions
-            // still stick for endpoint keys).
+            // still stick for endpoint keys). The hosted Laya key is kept the
+            // same way: it is not an endpoint key, and its own write path
+            // (`Setup::set_laya_hosted_key`) writes keys.toml directly.
             let mut keys = self.keys.clone();
             let keys_path = config_dir.join("keys.toml");
             if let Ok(disk) = KeyStore::load_or_default(&keys_path) {
                 for (name, value) in disk.iter() {
-                    if name.starts_with("mcp-") && keys.get(name).is_none() {
+                    let preserved =
+                        name.starts_with("mcp-") || name == keys::LAYA_HOSTED_KEY;
+                    if preserved && keys.get(name).is_none() {
                         keys.insert(name.to_string(), value.to_string());
                     }
                 }
@@ -1424,6 +1428,23 @@ api_key = "sk-super-secret"
             Some("{\"access_token\":\"tok\"}"),
             "OAuth tokens survive a save_all that doesn't know about them"
         );
+    }
+
+    #[test]
+    fn save_all_preserves_the_hosted_laya_key_on_disk() {
+        // The hosted Laya key is not an endpoint key: an endpoint save
+        // rebuilds the in-memory store from the endpoint list, so a
+        // save_all whose memory lacks it must keep the on-disk entry.
+        let dir = tempdir().unwrap();
+        let keys_path = dir.path().join("keys.toml");
+        let mut disk = KeyStore::default();
+        disk.insert(keys::LAYA_HOSTED_KEY.to_string(), "k1".to_string());
+        disk.save(&keys_path).unwrap();
+
+        Config::default().save_all(dir.path()).unwrap();
+
+        let reloaded = KeyStore::load_or_default(&keys_path).unwrap();
+        assert_eq!(reloaded.get(keys::LAYA_HOSTED_KEY), Some("k1"));
     }
 
     #[test]

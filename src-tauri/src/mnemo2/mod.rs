@@ -754,6 +754,8 @@ pub fn run() {
             laya_settings::laya_setup,
             laya_settings::laya_disable,
             laya_settings::save_laya_settings,
+            laya_settings::save_laya_hosted,
+            laya_settings::laya_test_hosted,
             laya_settings::tiers_top_control_status,
             laya_settings::save_tiers_top_control,
             specs_settings::specs_status,

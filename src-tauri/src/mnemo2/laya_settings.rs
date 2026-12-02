@@ -68,7 +68,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use mnemo::config::general::LayaConfig;
 use mnemo::config::settings_dto::SettingsSaveDto;
 use mnemo::config::Config;
-use mnemo::headless::{EventReceiver, RecvError, Setup, SetupEvent};
+use mnemo::headless::{EventReceiver, RecvError, Secret, Setup, SetupEvent};
 use mnemo::laya::{LayaManager, english_checkpoint};
 use mnemo::memory::classifier::ClassifierStatus;
 use mnemo::RouteKnn;
@@ -143,6 +143,29 @@ pub struct LayaStatusWire {
     pub status: &'static str,
     /// The four opt-in flags.
     pub flags: LayaFlagsWire,
+    /// Where Laya runs: `"managed"` (the local `laya-serve` sidecar) or
+    /// `"hosted"` (a Jev-compatible service at [`hosted_url`](Self::hosted_url)).
+    /// The saved choice: `"hosted"` whenever a hosted URL is saved, even while
+    /// the master toggle is off. A hosted backend reports `installed: true` —
+    /// there is nothing to install.
+    pub backend: &'static str,
+    /// The saved hosted service URL (`[general.laya] hosted_url`).
+    pub hosted_url: Option<String>,
+    /// Whether a hosted bearer key is saved — never the key itself, which is
+    /// write-only over IPC.
+    pub hosted_key_set: bool,
+}
+
+/// The `laya_test_hosted` result: `ok` once the hosted service answered a
+/// small test question; otherwise `error` is a short reason (`"401
+/// Unauthorized"`, `"connection failed"`, `"no answer in the response"`)
+/// that never echoes the key.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayaHostedTestWire {
+    /// The service answered the test question.
+    pub ok: bool,
+    /// Why it did not, when it did not.
+    pub error: Option<String>,
 }
 
 /// The `flags` payload of `save_laya_settings` — the four opt-in flags,
@@ -180,7 +203,9 @@ pub(crate) fn laya_status_read(setup: &Setup, in_flight: bool) -> Result<LayaSta
     let config = Config::load(setup.config_dir()).map_err(|err| err.to_string())?;
     let laya = &config.general.general.laya;
     let manager = setup.laya_manager();
-    let installed = manager.is_checkpoint_installed(english_checkpoint().id);
+    let hosted = laya.hosted_url.is_some();
+    // A hosted service needs no local install.
+    let installed = hosted || manager.is_checkpoint_installed(english_checkpoint().id);
     let live = manager
         .status_arc()
         .read()
@@ -196,7 +221,93 @@ pub(crate) fn laya_status_read(setup: &Setup, in_flight: bool) -> Result<LayaSta
             failure_triage_knn: laya.failure_triage_knn,
             steer_tool_choice: laya.steer_tool_choice,
         },
+        backend: if hosted { "hosted" } else { "managed" },
+        hosted_url: laya.hosted_url.clone(),
+        hosted_key_set: setup.has_laya_hosted_key(),
     })
+}
+
+/// What a `save_laya_hosted` changed — what the live apply
+/// ([`apply_laya_backend`]) needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostedSave {
+    /// Hosted mode (`enabled` + a hosted URL) was on before the save.
+    pub was_hosted: bool,
+    /// Hosted mode is on after it.
+    pub is_hosted: bool,
+    /// The URL or the key changed.
+    pub changed: bool,
+}
+
+/// The `save_laya_hosted` core: validate the URL, write or remove the key
+/// (`Some(non-blank)` writes, `Some(blank)` removes, `None` keeps), then save
+/// `[general.laya] hosted_url` through the sanctioned settings patch (`url`
+/// `None` or blank clears it — managed mode). The key goes straight into
+/// `keys.toml` and is never returned, logged or put in an error.
+pub(crate) async fn save_laya_hosted_core(
+    setup: &Setup,
+    url: Option<String>,
+    api_key: Option<String>,
+) -> Result<HostedSave, String> {
+    let url = match url.as_deref() {
+        Some(raw) => LayaConfig::normalize_hosted_url(raw)?,
+        None => None,
+    };
+    let before = Config::load(setup.config_dir())
+        .map_err(|err| err.to_string())?
+        .general
+        .general
+        .laya;
+    let key_changed = api_key.is_some();
+    if let Some(key) = api_key {
+        // A blank key removes the saved one (the kernel treats blank as None).
+        setup
+            .set_laya_hosted_key(Some(Secret::new(key)))
+            .map_err(|err| err.to_string())?;
+    }
+    let patch = SettingsSaveDto {
+        laya_hosted_url: Some(url.clone().unwrap_or_default()),
+        ..SettingsSaveDto::default()
+    };
+    setup.patch_settings(patch).await.map_err(|err| err.to_string())?;
+    let mut after = before.clone();
+    after.hosted_url = url;
+    Ok(HostedSave {
+        was_hosted: before.hosted_target().is_some(),
+        is_hosted: after.hosted_target().is_some(),
+        changed: key_changed || before.hosted_url != after.hosted_url,
+    })
+}
+
+/// The live apply after a hosted save on an open lead (context decision 3 of
+/// plan d8810c85): nothing when the save touched neither hosted mode's
+/// URL/key nor the mode itself. Switching to (or re-keying) hosted stops
+/// every managed sidecar this session holds, then re-attaches — the hosted
+/// client fills the lead's slot. Switching back to managed re-runs the normal
+/// attach, and a sidecar it starts is handed to the lead's runtime like the
+/// attach-time one.
+pub(crate) async fn apply_laya_backend(
+    setup: &Setup,
+    save: HostedSave,
+    managers: &[Arc<LayaManager>],
+    runtime: Option<&LeadRuntime>,
+) {
+    // A mode switch always changes the URL, so `changed` covers it.
+    if !save.changed || !(save.was_hosted || save.is_hosted) {
+        return;
+    }
+    if save.is_hosted {
+        for manager in managers {
+            manager.provide_classifier_slot(None);
+            manager.stop();
+        }
+    }
+    let port = setup.reattach_laya().await;
+    if port.is_some() {
+        if let Some(runtime) = runtime {
+            runtime.set_laya_manager(Arc::clone(setup.laya_manager()));
+        }
+    }
 }
 
 /// Map the live classifier state to the page's coarse status word.
@@ -518,6 +629,70 @@ pub async fn save_laya_settings(
     let (setup, runtime) = settings_setup(&state).await?;
     save_laya_settings_core(&setup, flags).await?;
     settings_refresh(runtime).await
+}
+
+/// Save where Laya runs (plan d8810c85): `url` Some(non-blank) points Laya
+/// at a hosted Jev-compatible service (http/https only); `url` None or blank
+/// clears it — back to the managed sidecar. `api_key` Some(non-blank) saves
+/// the bearer key in `keys.toml`, None keeps it, Some(blank) removes it. The
+/// key is write-only: no command returns it. With an open lead the change is
+/// applied live ([`apply_laya_backend`]).
+#[tauri::command]
+pub async fn save_laya_hosted(
+    state: State<'_, Mnemo2State>,
+    url: Option<String>,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    let (setup, runtime) = settings_setup(&state).await?;
+    let save = save_laya_hosted_core(&setup, url, api_key).await?;
+    if let Some(rt) = runtime.as_deref() {
+        let mut managers: Vec<Arc<LayaManager>> = Vec::new();
+        if save.is_hosted {
+            if let Some(manager) = rt.laya_manager() {
+                managers.push(manager);
+            }
+            if let Some(manager) = HELD_SETUP_MANAGER
+                .lock()
+                .expect("laya hold lock poisoned")
+                .take()
+            {
+                managers.push(manager);
+            }
+        }
+        apply_laya_backend(&setup, save, &managers, Some(rt)).await;
+    }
+    settings_refresh(runtime).await
+}
+
+/// Test a hosted Jev-compatible classifier: ONE small question to `url`
+/// (10 s timeout) with `api_key`, or the saved key when none is given.
+/// Saves nothing. The error text is a short reason and never the key.
+#[tauri::command]
+pub async fn laya_test_hosted(
+    state: State<'_, Mnemo2State>,
+    url: String,
+    api_key: Option<String>,
+) -> Result<LayaHostedTestWire, String> {
+    let (setup, _) = settings_setup(&state).await?;
+    Ok(laya_test_hosted_core(&setup, &url, api_key).await)
+}
+
+/// The `laya_test_hosted` core, Tauri-free for the tests.
+pub(crate) async fn laya_test_hosted_core(
+    setup: &Setup,
+    url: &str,
+    api_key: Option<String>,
+) -> LayaHostedTestWire {
+    match setup.test_laya_hosted(url, api_key.map(Secret::new)).await {
+        Ok(()) => LayaHostedTestWire {
+            ok: true,
+            error: None,
+        },
+        Err(error) => LayaHostedTestWire {
+            ok: false,
+            error: Some(error),
+        },
+    }
 }
 
 // The Settings > Tiers top control (plan 87932c46, design §7.1)
@@ -1317,6 +1492,182 @@ simple = ["ep1/exec-model"]
             .await
             .expect("disable with a manager");
         assert!(!manager.stop(), "nothing was running");
+    }
+
+    /// A one-shot `127.0.0.1:0` stub: answers the first request with
+    /// `status` + `body` and records its `Authorization` header.
+    async fn hosted_stub(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<Mutex<Option<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let seen = Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.expect("read head");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head_end = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(buf.len(), |p| p + 4);
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + length {
+                let n = socket.read(&mut chunk).await.expect("read body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let auth = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            *recorded.lock().expect("stub lock") = Some(auth);
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn save_laya_hosted_never_returns_key() {
+        let (dir, setup) = fixture();
+        let key = "k-secret-hosted-1";
+
+        // A non-http URL is refused before anything is written.
+        let err = save_laya_hosted_core(&setup, Some("jev.example.com".into()), Some(key.into()))
+            .await
+            .expect_err("no scheme");
+        assert_eq!(err, "the hosted URL must start with http:// or https://");
+        assert!(!laya_status_read(&setup, false).expect("read").hosted_key_set);
+
+        let save = save_laya_hosted_core(
+            &setup,
+            Some(" https://jev.example.com/ ".into()),
+            Some(key.into()),
+        )
+        .await
+        .expect("save");
+        assert_eq!(
+            save,
+            HostedSave {
+                was_hosted: false,
+                is_hosted: true,
+                changed: true
+            }
+        );
+        let wire = laya_status_read(&setup, false).expect("read");
+        assert_eq!(wire.backend, "hosted");
+        assert_eq!(wire.hosted_url.as_deref(), Some("https://jev.example.com"));
+        assert!(wire.hosted_key_set);
+        assert!(wire.installed, "a hosted backend has nothing to install");
+        let json = serde_json::to_string(&wire).expect("json");
+        assert!(!json.contains(key), "the status wire never carries the key: {json}");
+        assert!(!format!("{wire:?}").contains(key));
+        // The key is in keys.toml, nowhere in config.toml.
+        let config_text =
+            std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
+        assert!(!config_text.contains(key));
+        assert!(config_text.contains("hosted_url"));
+        // Unrelated sections survive the patch.
+        let config = Config::load(dir.path()).expect("reload");
+        assert!(config.general.general.laya.auto_type_memories);
+        assert_eq!(config.general.context.summarize_at_fill_rate, 0.5);
+
+        // None keeps the key; the same URL is no change.
+        let save = save_laya_hosted_core(&setup, Some("https://jev.example.com".into()), None)
+            .await
+            .expect("keep");
+        assert!(!save.changed);
+        assert!(laya_status_read(&setup, false).expect("read").hosted_key_set);
+
+        // A blank key removes it.
+        save_laya_hosted_core(&setup, Some("https://jev.example.com".into()), Some("  ".into()))
+            .await
+            .expect("remove");
+        assert!(!laya_status_read(&setup, false).expect("read").hosted_key_set);
+
+        // No URL = managed mode again.
+        let save = save_laya_hosted_core(&setup, None, None).await.expect("clear");
+        assert_eq!(
+            save,
+            HostedSave {
+                was_hosted: true,
+                is_hosted: false,
+                changed: true
+            }
+        );
+        let wire = laya_status_read(&setup, false).expect("read");
+        assert_eq!(wire.backend, "managed");
+        assert_eq!(wire.hosted_url, None);
+        assert!(!wire.installed, "managed mode reads the checkpoint again");
+    }
+
+    #[tokio::test]
+    async fn laya_test_hosted_reports_unauthorized() {
+        let (_dir, setup) = fixture();
+        let key = "k-secret-hosted-2";
+        let (url, seen) = hosted_stub(401, r#"{"error":"unauthorized"}"#).await;
+        let wire = laya_test_hosted_core(&setup, &url, Some(key.into())).await;
+        assert!(!wire.ok);
+        let error = wire.error.clone().expect("a reason");
+        assert!(error.contains("401"), "{error}");
+        assert!(!error.contains(key), "{error}");
+        assert!(!serde_json::to_string(&wire).expect("json").contains(key));
+        assert_eq!(
+            seen.lock().expect("stub lock").as_deref(),
+            Some(format!("Bearer {key}").as_str())
+        );
+
+        // No key given: the saved one is used.
+        setup
+            .set_laya_hosted_key(Some(Secret::new("k-saved")))
+            .expect("save key");
+        let (url, seen) = hosted_stub(
+            200,
+            r#"{"answers":{"question":{"choice":"check","confidence":0.9}}}"#,
+        )
+        .await;
+        let wire = laya_test_hosted_core(&setup, &url, None).await;
+        assert!(wire.ok, "{:?}", wire.error);
+        assert_eq!(seen.lock().expect("stub lock").as_deref(), Some("Bearer k-saved"));
+
+        // A bad URL is a reason, not a request.
+        let wire = laya_test_hosted_core(&setup, "ftp://x", None).await;
+        assert!(!wire.ok);
+        assert_eq!(
+            wire.error.as_deref(),
+            Some("the hosted URL must start with http:// or https://")
+        );
     }
 
     #[tokio::test]

@@ -1074,6 +1074,11 @@ impl Setup {
     ///   shared status on `Disabled`, and return a receiver carrying
     ///   the single terminal `Done`.
     ///
+    /// In HOSTED mode (`[general.laya] hosted_url` set) an enable only
+    /// persists + live-applies the flag and attaches the hosted client to a
+    /// live engine ([`Setup::attach_laya`]'s hosted leg): no uv, no venv, no
+    /// checkpoint download, no sidecar. The receiver carries one `Done`.
+    ///
     /// A second enable while one runs fails fast with
     /// `"setup_in_flight"` (the same guard the GUI's Download button
     /// uses) — the flip still persists + live-applies first
@@ -1127,6 +1132,21 @@ impl Setup {
                 .classifier_status
                 .write()
                 .expect("classifier status lock poisoned") = ClassifierStatus::Disabled;
+            let _ = tx.send(SetupEvent::Done { step });
+            return Ok(EventReceiver { rx });
+        }
+        // Hosted mode: nothing to download or start. Attach the hosted
+        // client to a live engine (a standalone Setup only persists).
+        if let Some(url) = config
+            .general
+            .general
+            .laya
+            .hosted_target()
+            .map(str::to_string)
+        {
+            if let Some(live) = live {
+                self.attach_hosted(live, &url);
+            }
             let _ = tx.send(SetupEvent::Done { step });
             return Ok(EventReceiver { rx });
         }
@@ -1227,8 +1247,30 @@ impl Setup {
     /// engine starts (the install-only philosophy of
     /// [`Setup::classifier_setup`]'s standalone arm). The gate leg
     /// (marker/venv file stats) is offline and instant.
+    ///
+    /// HOSTED mode (`enabled` + `[general.laya] hosted_url`) comes first and
+    /// skips all of the above: the slot gets a client for the hosted
+    /// Jev-compatible service with the saved `laya-hosted` bearer key, the
+    /// status parks on `Starting`, nothing is installed or spawned, and the
+    /// return is `None` (no port — the caller keeps no manager).
     pub async fn attach_laya(&self) -> Option<u16> {
         let live = self.live.as_ref()?;
+        // Hosted mode (`enabled` + `hosted_url`): the hosted client fills the
+        // slot, and the checkpoint gate and the sidecar are skipped — no
+        // port, so the caller keeps no manager.
+        let hosted = live
+            .config
+            .lock()
+            .await
+            .general
+            .general
+            .laya
+            .hosted_target()
+            .map(str::to_string);
+        if let Some(url) = hosted {
+            self.attach_hosted(live, &url);
+            return None;
+        }
         let checkpoint = crate::host::laya::english_checkpoint();
         let installed = self.laya.is_checkpoint_installed(checkpoint.id);
         let (attach, enabled) = {
@@ -2068,6 +2110,144 @@ impl Setup {
     pub fn has_api_key(&self, endpoint_name: &str) -> bool {
         self.key_source
             .has_key(&self.config_dir.join("keys.toml"), endpoint_name)
+    }
+
+    /// Store (`Some`) or remove (`None`) the hosted Laya classifier's bearer
+    /// key — `keys.toml`'s fixed [`LAYA_HOSTED_KEY`] entry, written the same
+    /// way [`Setup::set_api_key`] writes endpoint keys (atomic write +
+    /// user-only permissions). WRITE-ONLY like every key: there is no getter,
+    /// only [`Setup::has_laya_hosted_key`]. A blank secret removes the key.
+    /// `Env`/`InMemory` sources refuse (host-managed).
+    ///
+    /// [`LAYA_HOSTED_KEY`]: crate::config::keys::LAYA_HOSTED_KEY
+    pub fn set_laya_hosted_key(&self, secret: Option<Secret>) -> Result<(), EngineError> {
+        let secret = secret.filter(|s| !s.expose().trim().is_empty());
+        match &self.key_source {
+            KeySource::File => {
+                let keys_path = self.config_dir.join("keys.toml");
+                let mut store = crate::config::keys::KeyStore::load_or_default(&keys_path)
+                    .map_err(|e| EngineError::start_failed(e.to_string()))?;
+                let name = crate::config::keys::LAYA_HOSTED_KEY;
+                match secret {
+                    Some(secret) => store.insert(name.to_string(), secret.expose().trim().to_string()),
+                    None => {
+                        if !store.remove(name) {
+                            // Nothing stored: no write, no file created.
+                            return Ok(());
+                        }
+                    }
+                }
+                store
+                    .save(&keys_path)
+                    .map_err(|e| EngineError::start_failed(e.to_string()))?;
+                Ok(())
+            }
+            _ => Err(EngineError::start_failed(
+                "set_laya_hosted_key requires the File key source — Env and InMemory sources \
+                 are host-managed (inject keys at construction)",
+            )),
+        }
+    }
+
+    /// Whether a hosted Laya classifier key is available — never the value.
+    pub fn has_laya_hosted_key(&self) -> bool {
+        self.has_api_key(crate::config::keys::LAYA_HOSTED_KEY)
+    }
+
+    /// The hosted Laya key itself — crate-internal on purpose: it moves only
+    /// into the classifier client ([`LayaClassifier::with_api_key`]), never
+    /// onto a wire, a log line or an error.
+    ///
+    /// [`LayaClassifier::with_api_key`]: crate::memory::classifier::LayaClassifier::with_api_key
+    fn laya_hosted_key(&self) -> Option<String> {
+        let name = crate::config::keys::LAYA_HOSTED_KEY;
+        match &self.key_source {
+            KeySource::File => {
+                crate::config::keys::KeyStore::load_or_default(&self.config_dir.join("keys.toml"))
+                    .ok()
+                    .and_then(|store| store.get(name).map(str::to_string))
+            }
+            KeySource::Env(var) => std::env::var(var).ok(),
+            KeySource::InMemory(map) => map.get(name).cloned(),
+        }
+    }
+
+    /// The Settings connection test for a hosted Jev-compatible classifier:
+    /// ONE small `choice` question to `url` (10 s timeout) with `api_key`, or
+    /// the saved [`LAYA_HOSTED_KEY`] when none (or a blank one) is given.
+    /// `Ok(())` once an answer parsed; otherwise a short reason —
+    /// `"401 Unauthorized"`, `"timed out"`, `"connection failed"`, `"no
+    /// answer in the response"`, or the URL validation message. The reason
+    /// never carries the key. Touches no config and no live state.
+    ///
+    /// [`LAYA_HOSTED_KEY`]: crate::config::keys::LAYA_HOSTED_KEY
+    pub async fn test_laya_hosted(&self, url: &str, api_key: Option<Secret>) -> Result<(), String> {
+        let url = crate::config::LayaConfig::normalize_hosted_url(url)?
+            .ok_or_else(|| crate::config::general::HOSTED_URL_SCHEME_ERROR.to_string())?;
+        let key = match api_key.filter(|k| !k.expose().trim().is_empty()) {
+            Some(key) => Some(key.expose().to_string()),
+            None => self.laya_hosted_key(),
+        };
+        let status = Arc::new(std::sync::RwLock::new(ClassifierStatus::Disabled));
+        let client = crate::memory::classifier::LayaClassifier::new(url, status)
+            .map_err(|_| "the HTTP client could not be built".to_string())?
+            .with_api_key(key);
+        client.probe().await
+    }
+
+    /// Fill the live classifier slot with a client for the HOSTED
+    /// Jev-compatible service at `url`, carrying the saved bearer key (none
+    /// saved = no `Authorization` header). The status parks on `Starting`;
+    /// the classifier itself flips it to `Ready`/`Failed` on its first call.
+    /// No checkpoint, no `laya-serve`, no port — and this Setup's manager
+    /// forgets the slot, so no liveness monitor can re-point it at a local
+    /// sidecar.
+    fn attach_hosted(&self, live: &LiveHandles, url: &str) {
+        self.laya.provide_classifier_slot(None);
+        let key = self.laya_hosted_key();
+        let classifier = match crate::memory::classifier::LayaClassifier::new(
+            url,
+            Arc::clone(&self.classifier_status),
+        ) {
+            Ok(client) => Some(Arc::new(client.with_api_key(key))
+                as Arc<dyn crate::memory::classifier::Classifier>),
+            Err(_) => {
+                eprintln!("error: building the hosted Laya client failed");
+                None
+            }
+        };
+        *self
+            .classifier_status
+            .write()
+            .expect("classifier status lock poisoned") = if classifier.is_some() {
+            ClassifierStatus::Starting
+        } else {
+            ClassifierStatus::Failed
+        };
+        if let Some(slot) = &live.classifier_slot {
+            *slot.write().expect("classifier slot lock poisoned") = classifier;
+        }
+        eprintln!("info: the Laya classifier uses the hosted service at {url}");
+    }
+
+    /// Re-run the attach after the classifier BACKEND changed on a live
+    /// engine (a hosted URL or key saved, or cleared back to the managed
+    /// sidecar): clear the live slot and park `Disabled`, then
+    /// [`Setup::attach_laya`] against the LIVE config — hosted mode fills the
+    /// slot with the hosted client (returns `None`), managed mode runs the
+    /// normal attach (returns its port; the caller keeps this Setup's
+    /// manager, as at engine start). The caller stops any managed sidecar
+    /// it holds before switching to hosted. A standalone Setup no-ops.
+    pub async fn reattach_laya(&self) -> Option<u16> {
+        let live = self.live.as_ref()?;
+        if let Some(slot) = &live.classifier_slot {
+            *slot.write().expect("classifier slot lock poisoned") = None;
+        }
+        *self
+            .classifier_status
+            .write()
+            .expect("classifier status lock poisoned") = ClassifierStatus::Disabled;
+        self.attach_laya().await
     }
 
     /// Fetch the live model list for an endpoint (§5.8 :536) — the
@@ -3507,5 +3687,282 @@ mod tests {
             setup.attach_laya().await.is_none(),
             "a standalone Setup attaches nothing"
         );
+    }
+
+    /// A one-shot `127.0.0.1:0` HTTP stub for the hosted classifier: answers
+    /// the first request with `status` + `body` and records that request's
+    /// `Authorization` header (`Some("")` when it carried none).
+    async fn hosted_stub(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Option<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.expect("read head");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head_end = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(buf.len(), |p| p + 4);
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + length {
+                let n = socket.read(&mut chunk).await.expect("read body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let auth = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            *recorded.lock().expect("stub lock") = Some(auth);
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn set_hosted_laya_in_config(dir: &Path, enabled: bool, url: &str) {
+        let path = dir.join("config.toml");
+        let mut text = std::fs::read_to_string(&path).expect("fixture config.toml");
+        text.push_str(&format!(
+            "\n[general.laya]\nenabled = {enabled}\nhosted_url = \"{url}\"\n"
+        ));
+        std::fs::write(&path, text).expect("writing config.toml");
+    }
+
+    async fn start_engine(root: &Path, cfg: &Path) -> Engine {
+        Engine::start(EngineOptions {
+            workspace: Workspace::new(root),
+            config_dir: Some(cfg.to_path_buf()),
+            permissions: PermissionPolicy::OverridePermissions,
+            memory: MemoryBackend::Sqlite { path: None },
+            index_codegraph: false,
+            require_git: false,
+            auto_install_embedder: false,
+        })
+        .await
+        .expect("a ready config starts")
+    }
+
+    /// Nothing of the managed runtime exists under `<config_dir>/laya`: no
+    /// uv, no venv `laya-serve`, no shared-service descriptor.
+    fn assert_no_managed_runtime(setup: &Setup) {
+        let manager = setup.laya_manager();
+        assert!(!manager.uv_path().exists(), "uv was never downloaded");
+        assert!(!manager.laya_serve_path().exists(), "no laya-serve installed");
+        assert!(!manager.service_dir().exists(), "no laya-serve was started");
+        assert!(!manager.is_checkpoint_installed("english"));
+    }
+
+    #[tokio::test]
+    async fn attach_laya_hosted_fills_slot_without_sidecar() {
+        let (url, seen) = hosted_stub(
+            200,
+            r#"{"answers":{"question":{"choice":"trivial","confidence":0.9}}}"#,
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        write_ready_config(cfg.path());
+        set_hosted_laya_in_config(cfg.path(), true, &url);
+        let standalone = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
+        standalone
+            .set_laya_hosted_key(Some(Secret::new("k1")))
+            .expect("save the key");
+        assert!(standalone.has_laya_hosted_key());
+        let engine = start_engine(root.path(), cfg.path()).await;
+        let setup = Setup::open(Some(cfg.path().to_path_buf()))
+            .expect("open")
+            .for_engine(&engine);
+
+        assert_eq!(setup.attach_laya().await, None, "hosted mode has no port");
+        assert_eq!(
+            *setup.classifier_status.read().expect("status lock"),
+            ClassifierStatus::Starting
+        );
+        let classifier = setup
+            .classifier_slot()
+            .expect("engine-backed")
+            .read()
+            .expect("slot lock")
+            .clone()
+            .expect("the hosted client fills the slot");
+        let question = crate::memory::classifier::Question::Choice {
+            instructions: "How hard is this task?".into(),
+            criteria: std::collections::BTreeMap::from([
+                ("trivial".to_string(), "a one-line fix".to_string()),
+                ("high".to_string(), "a redesign".to_string()),
+            ]),
+        };
+        let answer = classifier.classify("fix a typo", &question).await;
+        assert!(answer.is_some(), "the stub's answer parses");
+        assert_eq!(
+            seen.lock().expect("stub lock").as_deref(),
+            Some("Bearer k1"),
+            "the call reached the hosted stub with the saved key"
+        );
+        assert_eq!(
+            *setup.classifier_status.read().expect("status lock"),
+            ClassifierStatus::Ready
+        );
+        assert_no_managed_runtime(&setup);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn attach_laya_hosted_without_a_key_still_attaches() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        write_ready_config(cfg.path());
+        set_hosted_laya_in_config(cfg.path(), true, "http://127.0.0.1:9");
+        let engine = start_engine(root.path(), cfg.path()).await;
+        let setup = Setup::open(Some(cfg.path().to_path_buf()))
+            .expect("open")
+            .for_engine(&engine);
+        assert!(!setup.has_laya_hosted_key());
+        assert_eq!(setup.attach_laya().await, None);
+        assert!(setup
+            .classifier_slot()
+            .expect("engine-backed")
+            .read()
+            .expect("slot lock")
+            .is_some());
+        assert_no_managed_runtime(&setup);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn classifier_setup_hosted_does_not_download() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        write_ready_config(cfg.path());
+        set_hosted_laya_in_config(cfg.path(), false, "http://127.0.0.1:9");
+        let engine = start_engine(root.path(), cfg.path()).await;
+        let setup = Setup::open(Some(cfg.path().to_path_buf()))
+            .expect("open")
+            .for_engine(&engine);
+
+        let mut events = setup.classifier_setup(true).await.expect("enable");
+        let first = events.recv().await.expect("one event");
+        assert!(
+            matches!(first, SetupEvent::Done { step: SetupStep::LayaRuntime }),
+            "hosted mode completes at once: {first:?}"
+        );
+        // No pipeline claimed the per-manager setup guard.
+        assert!(setup.laya.begin_setup(), "no download pipeline ran");
+        let saved = Config::load(cfg.path()).expect("load");
+        assert!(saved.general.general.laya.enabled, "the flag persisted");
+        assert_eq!(
+            saved.general.general.laya.hosted_url.as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+        assert!(
+            setup
+                .classifier_slot()
+                .expect("engine-backed")
+                .read()
+                .expect("slot lock")
+                .is_some(),
+            "the hosted client is attached to the live engine"
+        );
+        assert_no_managed_runtime(&setup);
+
+        // A standalone Setup only persists.
+        let standalone = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
+        let mut events = standalone.classifier_setup(true).await.expect("enable");
+        assert!(matches!(
+            events.recv().await.expect("one event"),
+            SetupEvent::Done { .. }
+        ));
+        assert!(standalone.laya.begin_setup(), "no download pipeline ran");
+        assert_no_managed_runtime(&standalone);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn reattach_laya_switches_from_hosted_back_to_managed() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        write_ready_config(cfg.path());
+        set_hosted_laya_in_config(cfg.path(), true, "http://127.0.0.1:9");
+        let engine = start_engine(root.path(), cfg.path()).await;
+        let setup = Setup::open(Some(cfg.path().to_path_buf()))
+            .expect("open")
+            .for_engine(&engine);
+        assert_eq!(setup.attach_laya().await, None);
+        let slot = setup.classifier_slot().expect("engine-backed");
+        assert!(slot.read().expect("slot lock").is_some());
+
+        // Clearing the URL through the settings patch reaches the live config;
+        // the re-attach then runs the managed gate, which (nothing installed)
+        // leaves the slot empty instead of keeping the hosted client.
+        setup
+            .patch_settings(SettingsSaveDto {
+                laya_hosted_url: Some(String::new()),
+                ..SettingsSaveDto::default()
+            })
+            .await
+            .expect("patch");
+        assert_eq!(
+            engine.brain().config.lock().await.general.general.laya.hosted_url,
+            None
+        );
+        assert_eq!(setup.reattach_laya().await, None);
+        assert!(slot.read().expect("slot lock").is_none(), "no stale hosted client");
+        assert_eq!(
+            *setup.classifier_status.read().expect("status lock"),
+            ClassifierStatus::Disabled
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn laya_hosted_key_is_write_only_and_blank_removes_it() {
+        let cfg = tempfile::tempdir().unwrap();
+        write_ready_config(cfg.path());
+        let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
+        setup
+            .set_laya_hosted_key(Some(Secret::new(" k1 ")))
+            .expect("save");
+        assert!(setup.has_laya_hosted_key());
+        assert_eq!(setup.laya_hosted_key().as_deref(), Some("k1"), "trimmed");
+        setup
+            .set_laya_hosted_key(Some(Secret::new("  ")))
+            .expect("blank removes");
+        assert!(!setup.has_laya_hosted_key());
+        setup.set_laya_hosted_key(None).expect("removing nothing is fine");
     }
 }

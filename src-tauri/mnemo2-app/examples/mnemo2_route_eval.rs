@@ -22,9 +22,12 @@
 //!
 //! `--json` prints the same numbers as JSON instead of the human tables.
 //!
-//! `--laya-url` is required: the managed sidecar binds a dynamically chosen
-//! loopback port and persists nothing, so a separate process cannot discover
-//! it. `--api-key-env TYPESAFE_API_KEY` adds a bearer key for a hosted Jev
+//! `--laya-url` names the classifier to score. Without it, the tool uses the
+//! hosted Jev-compatible classifier saved in Settings (`[general.laya]
+//! hosted_url` plus the `laya-hosted` key in keys.toml) and prints only its
+//! URL; with no hosted classifier saved the flag is required, since the managed
+//! sidecar binds a dynamically chosen loopback port and persists nothing, so a
+//! separate process cannot discover it. `--api-key-env TYPESAFE_API_KEY` adds a bearer key for a hosted Jev
 //! endpoint (TypeSafe's Jev serves the same `/v1/systemone` shape as
 //! `laya-serve`, but wants an `Authorization` header), read from the named
 //! environment variable — the key itself never reaches a command line, the
@@ -50,12 +53,13 @@ use mnemo_app::mnemo2::dispatch_routing::{self, DispatchRoutingRow};
 use mnemo_app::mnemo2::route_eval::{self, EvalCase};
 
 /// The tool's usage line and the flag explanations.
-const USAGE: &str = "usage: mnemo2_route_eval --laya-url URL [--history] [--first-prompt | --proven]
+const USAGE: &str = "usage: mnemo2_route_eval [--laya-url URL] [--history] [--first-prompt | --proven]
          [--api-key-env NAME] [--json]
 \
 \n\
-  --laya-url URL   the running Laya's base URL (required: the managed sidecar\n\
-                   binds a dynamic loopback port and persists nothing)\n\
+  --laya-url URL   the running Laya's base URL (default: the hosted classifier\n\
+                   saved in Settings, with its saved key; required otherwise,\n\
+                   as the managed sidecar binds a dynamic loopback port)\n\
   --history        also classify step texts mined from .coding/plans/*.md and\n\
                    .coding/reviews/team-*.md plus the dispatch log's labelled\n\
                    outcomes\n\
@@ -68,7 +72,8 @@ const USAGE: &str = "usage: mnemo2_route_eval --laya-url URL [--history] [--firs
   --api-key-env NAME\n\
                    read a bearer API key for a hosted Jev-compatible endpoint\n\
                    (e.g. TypeSafe's Jev) from the environment variable NAME;\n\
-                   the key is never passed on the command line or printed\n\
+                   the key is never passed on the command line or printed;\n\
+                   it overrides a key saved in Settings\n\
   -h, --help       show this text";
 
 /// The parsed command line.
@@ -167,6 +172,42 @@ fn api_key_from_env(name: Option<&str>) -> Result<Option<String>, String> {
         ));
     }
     Ok(Some(key))
+}
+
+/// The classifier to score and its bearer key: an explicit `--laya-url` wins
+/// (with the `--api-key-env` key, if any); otherwise the hosted Jev-compatible
+/// classifier saved in Settings under `config_dir` (`[general.laya]` enabled
+/// with a `hosted_url`) and its `laya-hosted` key from keys.toml, which
+/// `--api-key-env` still overrides. No flag and no hosted classifier is an
+/// error. No error ever carries the key: a config that will not load is
+/// reported without the loader's text, which could quote keys.toml.
+fn resolve_classifier_target(
+    flags: &Flags,
+    config_dir: &Path,
+) -> Result<(String, Option<String>), String> {
+    let env_key = api_key_from_env(flags.api_key_env.as_deref())?;
+    if let Some(url) = &flags.laya_url {
+        return Ok((url.clone(), env_key));
+    }
+    let config = Config::load(config_dir).map_err(|_| {
+        format!(
+            "cannot read the Settings in {} to find a hosted classifier \
+             (config.toml or keys.toml does not parse); pass --laya-url",
+            config_dir.display()
+        )
+    })?;
+    let Some(url) = config.general.general.laya.hosted_target() else {
+        return Err(format!(
+            "--laya-url is required unless Settings has a hosted classifier\n{USAGE}"
+        ));
+    };
+    let key = env_key.or_else(|| {
+        config
+            .keys
+            .get(config::keys::LAYA_HOSTED_KEY)
+            .map(str::to_string)
+    });
+    Ok((url.to_string(), key))
 }
 
 /// Assemble the corpus the flags ask for: the hand set, optionally twinned and
@@ -278,11 +319,12 @@ async fn run() -> Result<(), String> {
             "--proven cannot be combined with --history or --first-prompt\n{USAGE}"
         ));
     }
-    let url = flags
-        .laya_url
-        .clone()
-        .ok_or_else(|| format!("--laya-url is required\n{USAGE}"))?;
-    let api_key = api_key_from_env(flags.api_key_env.as_deref())?;
+    let (url, api_key) = resolve_classifier_target(&flags, &config::resolve_config_dir(None))?;
+    if flags.laya_url.is_none() {
+        // stderr, so a `--json` report on stdout stays pure JSON. The URL only:
+        // the key never reaches the output.
+        eprintln!("using the hosted classifier at {url} (key from Settings)");
+    }
     if flags.proven {
         return run_proven(&url, flags.json, api_key).await;
     }
@@ -483,4 +525,68 @@ async fn run_proven(url: &str, json: bool, api_key: Option<String>) -> Result<()
     }
     print_proven(&report, &model_id, settings.knn_min_rows);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(laya_url: Option<&str>, api_key_env: Option<&str>) -> Flags {
+        Flags {
+            laya_url: laya_url.map(str::to_string),
+            history: false,
+            first_prompt: false,
+            proven: true,
+            json: false,
+            api_key_env: api_key_env.map(str::to_string),
+            help: false,
+        }
+    }
+
+    #[test]
+    fn route_eval_defaults_to_hosted_settings() {
+        let dir = tempfile::tempdir().expect("config dir");
+        // No hosted classifier saved: the flag is required.
+        let err = resolve_classifier_target(&flags(None, None), dir.path())
+            .expect_err("nothing to score");
+        assert!(
+            err.contains("--laya-url is required unless Settings has a hosted classifier"),
+            "{err}"
+        );
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[general.laya]\nenabled = true\nhosted_url = \"https://jev.example.com/\"\n",
+        )
+        .expect("config.toml");
+        let mut keys = config::KeyStore::default();
+        keys.insert(config::keys::LAYA_HOSTED_KEY.to_string(), "k-saved".to_string());
+        keys.save(&dir.path().join("keys.toml")).expect("keys.toml");
+
+        assert_eq!(
+            resolve_classifier_target(&flags(None, None), dir.path()),
+            Ok(("https://jev.example.com".to_string(), Some("k-saved".to_string())))
+        );
+        // An explicit --laya-url still wins, without the saved key.
+        assert_eq!(
+            resolve_classifier_target(&flags(Some("http://127.0.0.1:9"), None), dir.path()),
+            Ok(("http://127.0.0.1:9".to_string(), None))
+        );
+        // --api-key-env overrides the saved key.
+        let var = "MNEMO2_ROUTE_EVAL_TEST_KEY_D8810C85";
+        std::env::set_var(var, "k-env");
+        assert_eq!(
+            resolve_classifier_target(&flags(None, Some(var)), dir.path()),
+            Ok(("https://jev.example.com".to_string(), Some("k-env".to_string())))
+        );
+        std::env::remove_var(var);
+
+        // Disabled = no hosted classifier.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[general.laya]\nhosted_url = \"https://jev.example.com\"\n",
+        )
+        .expect("config.toml");
+        assert!(resolve_classifier_target(&flags(None, None), dir.path()).is_err());
+    }
 }

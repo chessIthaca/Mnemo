@@ -296,6 +296,12 @@ pub struct SettingsSaveDto {
     /// checkpoint). Absent = keep the current value.
     #[serde(default)]
     pub laya_reflex: Option<bool>,
+    /// The hosted Jev-compatible classifier's base URL (`[general.laya]
+    /// hosted_url`). Absent = keep; `Some("")` (blank) clears it — back to the
+    /// managed sidecar; anything else must be an `http://` or `https://` URL.
+    /// The bearer key never rides this patch (it lives in `keys.toml`).
+    #[serde(default)]
+    pub laya_hosted_url: Option<String>,
     /// Token-optimizer levers (`[general.optimizer]`, backlog e4a50d22 — all
     /// ON by default since 2027-01-25; uncheck to opt out). Absent = keep the
     /// current value, so a dialog that never touched a lever leaves the section
@@ -661,6 +667,9 @@ pub fn validate_and_apply_settings_patch(
     }
     if let Some(reflex) = patch.laya_reflex {
         general.general.laya.reflex = reflex;
+    }
+    if let Some(url) = &patch.laya_hosted_url {
+        general.general.laya.hosted_url = super::general::LayaConfig::normalize_hosted_url(url)?;
     }
     // Token-optimizer levers ([general.optimizer]): absent = keep, so an
     // untouched dialog never rewrites the section — and a config still on

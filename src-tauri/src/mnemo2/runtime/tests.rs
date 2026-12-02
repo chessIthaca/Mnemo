@@ -806,10 +806,10 @@ async fn dispatch_routing_survives_a_real_worker_start() {
         let routing = wait_for_value("the deferred label to land", || async {
             let worker = team.worker("routingworker").await.ok()?;
             let block = worker.routing?;
-            block.laya_tier.is_some().then_some(block)
+            block.hint_tier.is_some().then_some(block)
         })
         .await;
-        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
         assert_eq!(routing.routed_by, "lead");
         let status = team.handle_lead_host_tool("team_status", serde_json::json!({})).await;
         assert!(status.success, "{}", status.output);
@@ -819,7 +819,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             .iter()
             .find(|worker| worker["id"] == "routingworker")
             .expect("routing worker status");
-        assert_eq!(worker["routing"]["laya_tier"], "high");
+        assert_eq!(worker["routing"]["hint_tier"], "high");
         assert_eq!(worker["routing"]["routed_by"], "lead");
         team.shutdown().await;
     })

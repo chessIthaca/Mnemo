@@ -91,7 +91,7 @@ pub(super) fn dispatch_route_row(
     mode: RoutingMode,
     decision: Option<&DispatchRoutingDecision>,
     skip: Option<&str>,
-    laya_tier: Option<&str>,
+    hint_tier: Option<&str>,
     cleared: bool,
     lead_tier: Option<&str>,
     ran_tier: Option<&str>,
@@ -115,7 +115,7 @@ pub(super) fn dispatch_route_row(
         probabilities: decision
             .map(|decision| decision.probabilities.clone())
             .unwrap_or_default(),
-        tier: laya_tier.map(str::to_string),
+        tier: hint_tier.map(str::to_string),
         threshold: decision.map_or_else(
             || threshold_for(enabled.offered().count(), settings),
             |decision| {
@@ -150,7 +150,7 @@ pub(super) fn dispatch_lead_override_row(
     worker_id: &str,
     plan_id: &str,
     step: usize,
-    laya_tier: &str,
+    hint_tier: &str,
     lead_tier: Option<&str>,
     requested_tier: Option<&str>,
     confidence: f64,
@@ -160,7 +160,7 @@ pub(super) fn dispatch_lead_override_row(
         worker_id: worker_id.to_string(),
         plan_id: plan_id.to_string(),
         step,
-        laya_tier: Some(laya_tier.to_string()),
+        laya_tier: Some(hint_tier.to_string()),
         lead_tier: lead_tier.unwrap_or("custom").to_string(),
         requested_tier: requested_tier.map(str::to_string),
         confidence,
@@ -259,7 +259,7 @@ pub(super) fn dispatch_result(
                 match fold_request.as_deref() {
                     Some("auto") | None => routing.and_then(|routing| {
                         if routing.routed_by == "laya" {
-                            routing.laya_tier.as_deref()
+                            routing.hint_tier.as_deref()
                         } else {
                             routing.lead_tier.as_deref()
                         }
@@ -380,7 +380,7 @@ pub(super) fn dispatch_routing_line(
         };
         return Some(format!(
             "Laya: {} ({:.2}) — {choice}; logged as an override.",
-            routing.laya_tier.as_deref().unwrap_or("unknown"),
+            routing.hint_tier.as_deref().unwrap_or("unknown"),
             confidence.unwrap_or(0.0),
         ));
     }
@@ -400,12 +400,12 @@ pub(super) fn dispatch_routing_line(
     if routing.routed_by == "laya" {
         return Some(format!(
             "Laya: routed to {} ({:.2}).",
-            routing.laya_tier.as_deref().unwrap_or("unknown"),
+            routing.hint_tier.as_deref().unwrap_or("unknown"),
             confidence.unwrap_or(0.0)
         ));
     }
     if mode == RoutingMode::Shadow {
-        return Some(match (routing.laya_tier.as_deref(), confidence, routing.cleared) {
+        return Some(match (routing.hint_tier.as_deref(), confidence, routing.cleared) {
             (Some(tier), Some(confidence), true) => {
                 format!("Laya would pick {tier} ({confidence:.2}).")
             }
@@ -421,7 +421,7 @@ pub(super) fn dispatch_routing_line(
     }
     Some(format!(
         "Laya: {} ({:.2}) — matches your tier.",
-        routing.laya_tier.as_deref().unwrap_or("unknown"),
+        routing.hint_tier.as_deref().unwrap_or("unknown"),
         confidence.unwrap_or(0.0)
     ))
 }

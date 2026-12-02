@@ -151,16 +151,18 @@ pub struct InboxEntry {
 /// The one dispatch-time routing decision persisted with a worker.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerRouting {
-    /// The tier Laya selected, when it returned a known label.
-    pub laya_tier: Option<String>,
-    /// Laya's confidence, when it answered.
+    /// The tier the routing hint (kNN over past outcomes) voted for, when it voted.
+    /// Old team.json files call it `laya_tier`.
+    #[serde(default, alias = "laya_tier")]
+    pub hint_tier: Option<String>,
+    /// The hint's share (0.0-1.0), when it voted.
     pub confidence: Option<f64>,
-    /// Whether the answer cleared the configured gate.
+    /// Whether the hint cleared `knn_min_share`.
     pub cleared: bool,
     /// The explicit or fallback tier supplied by the lead, when one was used.
     pub lead_tier: Option<String>,
-    /// Who selected the running tier: `lead`, `laya`, `lead_override`, or
-    /// `fallback` (Auto fell back because Laya was offline or unsure).
+    /// Who selected the running tier: `lead`, `knn`, `lead_override` or
+    /// `fallback`. Old records may say `laya`.
     pub routed_by: String,
     /// The tier the worker actually started on at dispatch, frozen beside the
     /// decision so a later manual reroute cannot rewrite what a re-dispatch

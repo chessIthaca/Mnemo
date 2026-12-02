@@ -1013,7 +1013,7 @@ impl TeamRuntime {
                     })
                 });
                 let routing = WorkerRouting {
-                    laya_tier: None,
+                    hint_tier: None,
                     confidence: None,
                     cleared: false,
                     lead_tier: explicit_tier
@@ -1214,7 +1214,7 @@ impl TeamRuntime {
         let ran_tier = refusal.is_none().then(|| chosen_tier.clone()).flatten();
         let ran_model = refusal.is_none().then(|| chosen_model.clone()).flatten();
         let routing = WorkerRouting {
-            laya_tier: decision
+            hint_tier: decision
                 .as_ref()
                 .and_then(|decision| decision.tier)
                 .map(str::to_string),
@@ -1243,7 +1243,7 @@ impl TeamRuntime {
             settings.mode,
             decision.as_ref(),
             skip_reason,
-            routing.laya_tier.as_deref(),
+            routing.hint_tier.as_deref(),
             routing.cleared,
             routing.lead_tier.as_deref(),
             ran_tier.as_deref(),
@@ -1254,13 +1254,13 @@ impl TeamRuntime {
         );
         let mut rows = vec![row];
         if routed_by == "lead_override" {
-            if let Some(laya_tier) = routing.laya_tier.clone() {
+            if let Some(hint_tier) = routing.hint_tier.clone() {
                 rows.push(dispatch_lead_override_row(
                     ts,
                     request.worker_id.as_deref().unwrap_or_default(),
                     plan_id.as_deref().unwrap_or_default(),
                     step.unwrap_or_default(),
-                    &laya_tier,
+                    &hint_tier,
                     chosen_tier.as_deref(),
                     explicit_tier
                         .map(str::to_string)
@@ -1326,7 +1326,7 @@ impl TeamRuntime {
                 Ok(Err(_)) | Err(_) => None,
             };
             let skip = decision.is_none().then_some("offline");
-            let laya_tier = decision
+            let hint_tier = decision
                 .as_ref()
                 .and_then(|decision| decision.tier)
                 .map(str::to_string);
@@ -1344,7 +1344,7 @@ impl TeamRuntime {
                 pending.settings.mode,
                 decision.as_ref(),
                 skip,
-                laya_tier.as_deref(),
+                hint_tier.as_deref(),
                 cleared,
                 lead_tier.as_deref(),
                 pending.chosen_tier.as_deref(),
@@ -1367,13 +1367,13 @@ impl TeamRuntime {
                 pending.explicit_tier.as_deref()
             };
             if cleared_tier.is_some() && cleared_tier != lead_choice_tier {
-                if let Some(laya_tier) = laya_tier.clone() {
+                if let Some(hint_tier) = hint_tier.clone() {
                     let row = dispatch_lead_override_row(
                         ts,
                         &worker_id,
                         &pending.plan_id,
                         pending.step,
-                        &laya_tier,
+                        &hint_tier,
                         pending.chosen_tier.as_deref(),
                         pending
                             .explicit_tier
@@ -1397,7 +1397,7 @@ impl TeamRuntime {
                     .find(|worker| worker.id == worker_id)
                     .and_then(|worker| worker.routing.as_mut())
                     .map(|routing| {
-                        routing.laya_tier = laya_tier.clone();
+                        routing.hint_tier = hint_tier.clone();
                         routing.confidence =
                             decision.as_ref().map(|decision| decision.confidence);
                         routing.cleared = cleared;
@@ -1408,7 +1408,7 @@ impl TeamRuntime {
                 let _ = save_workers(&records, &usage, &save_lock, &persistence).await;
                 if let (Some(pinned), Some(tier), Some(team)) = (
                     pending.pinned_by_external_lead.as_deref(),
-                    laya_tier.as_deref(),
+                    hint_tier.as_deref(),
                     usage_limits.team(),
                 ) {
                     team.notice_laya_bypass(&worker_id, tier, pinned);

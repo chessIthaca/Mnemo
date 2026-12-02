@@ -620,7 +620,7 @@ fn convert_legacy_team_tiers(team: &mut PersistedTeam) -> bool {
     for worker in &mut team.workers {
         changed |= worker.tier.as_mut().is_some_and(convert_legacy_tier);
         if let Some(routing) = &mut worker.routing {
-            changed |= convert_legacy_optional_tier(&mut routing.laya_tier);
+            changed |= convert_legacy_optional_tier(&mut routing.hint_tier);
             changed |= convert_legacy_optional_tier(&mut routing.lead_tier);
             changed |= convert_legacy_optional_tier(&mut routing.ran_tier);
             changed |= convert_legacy_optional_tier(&mut routing.nudged);

@@ -139,6 +139,24 @@ fn worker_record_clones_share_the_transcript() {
 }
 
 #[test]
+fn legacy_worker_routing_with_laya_tier_parses() {
+    crate::mnemo2::test_budget::within_budget_sync("legacy_worker_routing_with_laya_tier_parses", move || {
+        let old = serde_json::json!({"laya_tier":"high","confidence":0.91,"cleared":true,"lead_tier":null,"routed_by":"laya","nudged":null});
+        let routing: WorkerRouting = serde_json::from_value(old).expect("old routing block");
+        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
+        assert_eq!(routing.routed_by, "laya");
+        assert_eq!(routing.ran_tier, None);
+        let written = serde_json::to_value(&routing).expect("serialize");
+        assert_eq!(written["hint_tier"], "high");
+        assert!(written.get("laya_tier").is_none());
+        let back: WorkerRouting = serde_json::from_value(written).expect("round trip");
+        assert_eq!(back, routing);
+        let missing: WorkerRouting = serde_json::from_value(serde_json::json!({"confidence":null,"cleared":false,"lead_tier":"routine","routed_by":"lead","nudged":null})).expect("no hint field");
+        assert_eq!(missing.hint_tier, None);
+    });
+}
+
+#[test]
 fn worker_record_transcript_json_shape_is_unchanged() {
     crate::mnemo2::test_budget::within_budget_sync("worker_record_transcript_json_shape_is_unchanged", move || {
         let dir = tempfile::tempdir().expect("dir");
@@ -5268,7 +5286,7 @@ async fn review_fixture(
     record.model = Some("test/scripted-difficult".into());
     record.tier = Some("high".into());
     record.routing = Some(WorkerRouting {
-        laya_tier: Some("high".into()),
+        hint_tier: Some("high".into()),
         confidence: Some(0.8),
         cleared: true,
         lead_tier: Some("high".into()),
@@ -8265,7 +8283,7 @@ async fn second_high_finding_review_nudges() {
             output: "exit status 1".to_string(),
         }];
         record.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -8380,7 +8398,7 @@ async fn ignored_nudge_is_logged_at_merge() {
         worker.tier = Some("routine".into());
         worker.model = Some("test/scripted-average".into());
         worker.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -8489,7 +8507,7 @@ async fn nudges_off_disables_strike_and_review_nudges() {
         let mut record = worker(root.path(), "nudgesoff0001");
         record.tier = Some("routine".into());
         record.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -8640,7 +8658,7 @@ async fn shadow_logs_layas_pick_and_runs_the_lead_tier() {
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         assert_eq!(worker.tier.as_deref(), Some("routine"));
         let routing = wait_laya_label(&fixture.team, "routingworker").await;
-        assert_eq!(routing.laya_tier.as_deref(), Some("routine"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("routine"));
         assert_eq!(routing.lead_tier.as_deref(), Some("routine"));
         assert_eq!(routing.routed_by, "lead");
         assert_eq!(routing.confidence, Some(0.62));
@@ -8656,7 +8674,7 @@ async fn shadow_logs_layas_pick_and_runs_the_lead_tier() {
             } if tier == "routine" && ran == "routine"
         ));
         let status = team_status_answer(&fixture.team, json!({})).await;
-        assert_eq!(status["result"][0]["routing"]["laya_tier"], "routine");
+        assert_eq!(status["result"][0]["routing"]["hint_tier"], "routine");
         fixture.team.shutdown().await;
     })
     .await;
@@ -8887,7 +8905,7 @@ async fn an_offline_laya_at_startup_is_waited_for_before_the_fallback() {
         assert_eq!(worker.tier.as_deref(), Some("high"));
         let routing = worker.routing.expect("routing");
         assert_eq!(routing.routed_by, "laya");
-        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
         assert!(matches!(
             fixture.rows().as_slice(),
             [crate::mnemo2::dispatch_routing::DispatchRoutingRow::Route {
@@ -9078,7 +9096,7 @@ async fn explicit_choice_dispatch_never_waits_for_the_classification() {
         let worker = fixture.team.worker("routingworker").await.expect("worker");
         let routing = worker.routing.expect("routing");
         assert_eq!(routing.routed_by, "lead");
-        assert_eq!(routing.laya_tier, None);
+        assert_eq!(routing.hint_tier, None);
         assert_eq!(routing.confidence, None);
         assert!(!routing.cleared);
         // The background classification still runs — under the same
@@ -9110,7 +9128,7 @@ async fn deferred_label_lands_on_the_record_and_the_ledger() {
         assert!(result.success, "{}", result.output);
         // The deferred label lands on the routing record...
         let routing = wait_laya_label(&fixture.team, "routingworker").await;
-        assert_eq!(routing.laya_tier.as_deref(), Some("routine"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("routine"));
         assert_eq!(routing.confidence, Some(0.62));
         assert!(routing.cleared);
         assert_eq!(routing.routed_by, "lead");
@@ -9381,7 +9399,7 @@ async fn merge_appends_an_outcome_with_the_derived_label() {
         worker.tier = Some("routine".into());
         worker.model = Some("test/scripted-average".into());
         worker.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -9592,7 +9610,7 @@ async fn a_merge_refreshes_the_project_learnings() {
         worker.tier = Some("routine".into());
         worker.model = Some("test/scripted-average".into());
         worker.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -9696,7 +9714,7 @@ async fn a_merge_without_the_folder_writes_no_learnings() {
         worker.tier = Some("routine".into());
         worker.model = Some("test/scripted-average".into());
         worker.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -9925,7 +9943,7 @@ async fn reused_dispatch_line_keeps_the_dispatch_time_tier() {
         // The label lands: Laya cleared difficult while the lead chose
         // average — an override in the corpus, `lead` on the record.
         let routing = wait_laya_label(&fixture.team, "routingworker").await;
-        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
         assert_eq!(routing.routed_by, "lead");
         // The worker's tier changes afterwards, on the same model: the
         // record's mutable tier now reads 'difficult' while the dispatch ran
@@ -10746,7 +10764,7 @@ async fn provisioning_failure_writes_no_route_row() {
 fn dispatch_routing_line_truth_table() {
     crate::mnemo2::test_budget::within_budget_sync("dispatch_routing_line_truth_table", move || {
         let routing = WorkerRouting {
-            laya_tier: Some("high".into()),
+            hint_tier: Some("high".into()),
             confidence: Some(0.71),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -10771,7 +10789,7 @@ fn dispatch_routing_line_truth_table() {
             )
         );
         let routing = WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             lead_tier: Some("routine".into()),
             routed_by: "lead".into(),
@@ -10807,7 +10825,7 @@ fn dispatch_routing_line_truth_table() {
             Some("Laya: unsure (0.39).")
         );
         let routing = WorkerRouting {
-            laya_tier: None,
+            hint_tier: None,
             confidence: None,
             ..routing
         };
@@ -10949,7 +10967,7 @@ async fn ipc_dispatch_on_plan_logs_a_shadow_route_row() {
         let routing = wait_laya_label(&fixture.team, "ipcworker").await;
         assert_eq!(fixture.classifier.calls(), 1);
         assert_eq!(fixture.rows().len(), 1);
-        assert_eq!(routing.laya_tier.as_deref(), Some("routine"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("routine"));
         assert_eq!(routing.lead_tier.as_deref(), Some("routine"));
         assert_eq!(routing.routed_by, "lead");
         fixture.team.shutdown().await;
@@ -11092,7 +11110,7 @@ fn legacy_team_tier_ids_convert_once_with_a_preserved_backup() {
         let mut legacy = worker(root.path(), "legacyworker1");
         legacy.tier = Some("simple".into());
         legacy.routing = Some(WorkerRouting {
-            laya_tier: Some("average".into()),
+            hint_tier: Some("average".into()),
             confidence: Some(0.9),
             cleared: true,
             lead_tier: Some("simple".into()),
@@ -11130,7 +11148,7 @@ fn legacy_team_tier_ids_convert_once_with_a_preserved_backup() {
         let converted_worker = &converted.workers[0];
         assert_eq!(converted_worker.tier.as_deref(), Some("trivial"));
         let routing = converted_worker.routing.as_ref().expect("routing");
-        assert_eq!(routing.laya_tier.as_deref(), Some("routine"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("routine"));
         assert_eq!(routing.lead_tier.as_deref(), Some("trivial"));
         assert_eq!(routing.ran_tier.as_deref(), Some("high"));
         assert_eq!(routing.nudged.as_deref(), Some("routine"));
@@ -11263,7 +11281,7 @@ async fn tier_plus_cross_tier_model_logs_the_ran_tier() {
             assert_eq!(worker.reasoning_effort.as_deref(), Some(expected_effort));
             let routing = wait_laya_label(&fixture.team, "routingworker").await;
             assert_eq!(routing.lead_tier.as_deref(), Some(requested));
-            assert_eq!(routing.laya_tier.as_deref(), Some(requested));
+            assert_eq!(routing.hint_tier.as_deref(), Some(requested));
             // `routed_by` resolves at dispatch time (plan c74b1987): the
             // override is corpus-only, the record keeps "lead".
             assert_eq!(routing.routed_by, "lead");
@@ -11399,7 +11417,7 @@ async fn ipc_shadow_dispatch_without_model_classifies_and_uses_the_default() {
         assert_eq!(fixture.classifier.calls(), 1);
         assert_eq!(fixture.rows().len(), 1);
         let routing = worker.routing.expect("routing");
-        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
         assert_eq!(routing.routed_by, "lead");
 
         let lead_tool = fixture.dispatch(None, None).await;
@@ -12915,7 +12933,7 @@ async fn repeated_finding_fixture(mode: RoutingMode, id: &str) -> ReviewFixture 
     record.tier = Some("routine".to_string());
     record.model = Some("test/scripted-simple".to_string());
     record.routing = Some(WorkerRouting {
-        laya_tier: Some("routine".to_string()),
+        hint_tier: Some("routine".to_string()),
         confidence: Some(0.62),
         cleared: true,
         lead_tier: Some("routine".to_string()),
@@ -18175,7 +18193,7 @@ async fn team_agent_done_rollback_keeps_a_concurrent_routing_update() {
         // agent_done captures its rollback snapshot before waiting for this lock.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let routing = super::record::WorkerRouting {
-            laya_tier: Some("high".into()),
+            hint_tier: Some("high".into()),
             confidence: Some(0.91),
             cleared: true,
             lead_tier: Some("high".into()),
@@ -23918,7 +23936,7 @@ async fn laya_label_on_an_agent_tier_notifies_the_pinned_dispatch() {
         .await;
         assert!(result.success, "{}", result.output);
         let routing = wait_laya_label(&fixture.team, "layaBypass01").await;
-        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
         let expected = "Laya reads layaBypass01's step as high, which runs as a Claude Code agent (opus); the pinned model test/scripted-average bypassed it.";
         let notices = || {
             fixture
@@ -24026,7 +24044,7 @@ async fn auto_escalation_onto_an_agent_tier_notifies_the_lead_with_a_block() {
             .team
             .update_worker("handTwo01", |worker| {
                 worker.routing = Some(WorkerRouting {
-                    laya_tier: None,
+                    hint_tier: None,
                     confidence: None,
                     cleared: false,
                     lead_tier: Some("routine".into()),

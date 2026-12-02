@@ -59,7 +59,12 @@ ran = "{name} ... "
 
 [mutation]
 # {diff} = a unified diff file of the change, {out} = an output folder.
-command = "cargo mutants --in-diff {diff} --no-shuffle --jobs 2 --timeout 600 --output {out}"
+# --in-place reuses the worker checkout's warm target/ instead of copying the
+# tree to a temp folder and cold-building it (with --jobs 2 that was two full
+# workspace builds per run). It is safe because Mnemo only runs the check while
+# the worker is idle, refuses a checkout that is not clean at its tip, and
+# cargo-mutants restores every file. --in-place is serial, so no --jobs.
+command = "cargo mutants --in-diff {diff} --in-place --no-shuffle --timeout 600 --output {out}"
 # A file under {out} listing the missed mutants, one per line.
 missed = "{out}/mutants.out/missed.txt"
 # Optional: the post-merge background sweep. Mnemo2 queues each successful
@@ -69,6 +74,11 @@ missed = "{out}/mutants.out/missed.txt"
 # waiting shell command needs the machine. Survivors become one "likely
 # untested" backlog item per merge, never a finding on a worker. Remove this
 # key and the sweep is off.
+#
+# OFF since 2026-12-02: its four backlog items were never triaged (one listed
+# 182 survivors, mostly to_json/Default noise), so the overnight CPU bought
+# nothing. To turn it back on, uncomment the `sweep` line at the end of this
+# table once someone works through its backlog.
 #
 # Verified with cargo-mutants 27.1.0 (2026-11-30):
 # * No --jobs: cargo-mutants rejects --jobs together with --in-place (in-place
@@ -90,4 +100,4 @@ missed = "{out}/mutants.out/missed.txt"
 # * --timeout 300, not 90: a workspace build relinks several test binaries, so
 #   a 90 s cap would report slow builds as timeouts.
 # * {tests} is the filter for the changed modules; empty means every test.
-sweep = "cargo mutants --in-diff {diff} --workspace --test-workspace=true --in-place --no-shuffle --timeout 300 --output {out} --cargo-arg=--lib --cargo-arg=--bins -- -- {tests}"
+# sweep = "cargo mutants --in-diff {diff} --workspace --test-workspace=true --in-place --no-shuffle --timeout 300 --output {out} --cargo-arg=--lib --cargo-arg=--bins -- -- {tests}"

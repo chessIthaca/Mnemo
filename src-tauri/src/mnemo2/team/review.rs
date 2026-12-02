@@ -18,7 +18,8 @@ use mnemo::tool::agent::file_edit::{FileEditArgs, PreparedEdit, prepare_edit};
 
 use crate::mnemo2::phase3;
 use crate::mnemo2::dispatch_routing::{
-    DispatchRoutingRow, RoutingMode, classify_dispatch, routing_text, threshold_for,
+    DispatchRoutingRow, RoutingMode, classify_dispatch, routing_text, text_sha256,
+    threshold_for,
 };
 use crate::mnemo2::phase3::{Finding, ReviewEvidence, ReviewRecord};
 use crate::mnemo2::runtime::LeadModel;
@@ -796,11 +797,7 @@ impl TeamRuntime {
         } else {
             "fix_downshift_unknown_label"
         };
-        use sha2::Digest as _;
-        let text_sha256 = sha2::Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let text_sha256 = text_sha256(&text);
         let ran_model = selected
             .as_ref()
             .map(|(_, choice)| choice.spec.clone())

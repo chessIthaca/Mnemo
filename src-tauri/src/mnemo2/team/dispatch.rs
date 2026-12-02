@@ -15,7 +15,7 @@ use mnemo::tool::ToolResult;
 
 use crate::mnemo2::dispatch_routing::{
     threshold_for, DispatchRoutingDecision, DispatchRoutingRow, EnabledTiers, RoutingMode,
-    RoutingSettings,
+    RoutingSettings, text_sha256,
 };
 use crate::mnemo2::ledger;
 use crate::mnemo2::phase3;
@@ -100,11 +100,7 @@ pub(super) fn dispatch_route_row(
     enabled: EnabledTiers,
     settings: &RoutingSettings,
 ) -> DispatchRoutingRow {
-    use sha2::Digest as _;
-    let text_sha256 = sha2::Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let text_sha256 = text_sha256(text);
     DispatchRoutingRow::Route {
         ts,
         worker_id: worker_id.to_string(),

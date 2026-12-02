@@ -22,7 +22,10 @@
 //! - a `lead_reroute` / `user_reroute` row's `to_tier` (a hand model change is
 //!   a learning, even when routing is off) — `custom` is not a tier;
 //! - a `lead_override` row's `lead_tier` (the lead chose another tier than
-//!   Laya's).
+//!   Laya's);
+//! - a `label_import` row's `tier` (a judged or synthetic label, plan
+//!   d4d7605c) — imported training data, never a real label and never an
+//!   evaluation case.
 //!
 //! Legacy rows keep their bytes on disk and are mapped when read:
 //! `simple` → `trivial`, `average` → `routine`, `difficult` → `high`
@@ -34,6 +37,15 @@
 //! `worker_id`; a label row with no text at all is skipped. A later label for
 //! the same worker supersedes the earlier one, so every worker casts at most
 //! one vote no matter how often it was rerouted.
+//!
+//! Imported labels weigh half a vote: a real label counts 1.0, an imported
+//! one 0.5, and the vote share is the winner's weight over the total weight
+//! of the K neighbours. Real beats imported — an import is never indexed for
+//! a text a real label already owns, and a real label arriving later
+//! withdraws the import's vote. Among imports for the same text the later
+//! row wins (one vote per text, like one vote per worker). The `min_rows`
+//! floor counts REAL labelled workers only, so imports alone can never warm a
+//! cold log.
 //!
 //! The index is incremental: when `dispatch_routing.jsonl` grows only the
 //! appended rows are embedded, and a vector is reused whenever its row's text
@@ -50,8 +62,9 @@
 //! one: it starts (or joins) a background refresh and votes on the index as it
 //! stands now. A cold or still-building index answers `None`, so Laya always
 //! gets the remaining dispatch budget; the completed build is published for
-//! the next dispatch. [`RouteKnn::indexed_rows`] is the synchronous seam for
-//! the offline eval and tests, which may wait for a build.
+//! the next dispatch. [`RouteKnn::indexed_rows`] and
+//! [`RouteKnn::classify_excluding`] are the synchronous seams for the
+//! offline eval and tests, which may wait for a build.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -73,6 +86,15 @@ pub const ROUTE_KNN_K: usize = 5;
 /// it is never indexed, voted or returned.
 const TIER_LADDER: [&str; 4] = ["trivial", "routine", "medium", "high"];
 
+/// The weight of a real label — an outcome, reroute or override the lead or
+/// user actually chose (or the outcome derivation proved): a full vote (plan
+/// d4d7605c).
+const REAL_WEIGHT: f32 = 1.0;
+
+/// The weight of an imported `label_import` label — judged or synthetic
+/// training data: half a vote, so real outcomes dominate (plan d4d7605c).
+const IMPORT_WEIGHT: f32 = 0.5;
+
 /// One kNN answer: the winning offered tier, its vote share and the neighbours
 /// that voted.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,11 +103,15 @@ pub struct RouteKnnVote {
     /// or `high` — never `escalate`). Un-offered labels are folded onto their
     /// nearest offered neighbour by [`RouteKnn::classify`].
     pub tier: String,
-    /// The winner's share of the votes (`votes_for_winner / k`, 0.0–1.0).
+    /// The winner's share of the vote weight (`winner_weight / total_weight`,
+    /// 0.0–1.0): a real label counts 1.0, an imported one 0.5 (plan d4d7605c).
     pub share: f64,
     /// How many neighbours voted (at most [`ROUTE_KNN_K`], exactly the number
     /// of indexed rows when the log is smaller than K).
     pub k: usize,
+    /// How many of the `k` voting neighbours were imported `label_import`
+    /// rows (their half-weight votes).
+    pub imported_votes: usize,
     /// The vote share of every offered tier that received a vote, keyed by
     /// tier name.
     pub probabilities: BTreeMap<String, f64>,
@@ -96,14 +122,21 @@ pub struct RouteKnnVote {
 struct RouteEntry {
     /// The routing text the vector came from.
     text: String,
+    /// The hex SHA-256 of `text` — the id that joins this entry to the row it
+    /// came from and to the imported labels it supersedes.
+    text_sha: String,
     /// The labelled tier (one of [`TIER_LADDER`]).
     tier: String,
+    /// How much this entry's vote counts: [`REAL_WEIGHT`] for a real label,
+    /// [`IMPORT_WEIGHT`] for an imported one, and 0.0 for an import a real
+    /// label superseded (a withdrawn vote never counts anywhere).
+    weight: f32,
     /// The embedded routing text, shared so an index snapshot is cheap.
     vector: Arc<Vec<f32>>,
 }
 
 /// The cached index plus the watermarks a refresh needs.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RouteIndex {
     /// Bytes of complete rows already parsed.
     byte_len: u64,
@@ -111,10 +144,17 @@ struct RouteIndex {
     model_id: String,
     /// `worker_id` → that worker's `route` row text.
     route_texts: BTreeMap<String, String>,
-    /// One entry per worker that has a label, in first-label order.
+    /// One entry per label, in first-label order; a superseded import keeps
+    /// its slot with weight 0.0.
     entries: Vec<RouteEntry>,
-    /// `worker_id` → its slot in `entries`.
+    /// `worker_id` → its slot in `entries` (real labels only).
     by_worker: BTreeMap<String, usize>,
+    /// `sha256(text)` → the slot of the imported label for that text (one
+    /// vote per case, like one vote per worker).
+    by_case: BTreeMap<String, usize>,
+    /// `sha256(text)` → how many workers with a REAL label own that text.
+    /// An import never votes for a text this map owns.
+    labelled_text_shas: BTreeMap<String, usize>,
 }
 
 /// The kNN overlay over `dispatch_routing.jsonl`.
@@ -152,7 +192,8 @@ impl RouteKnn {
         }
     }
 
-    /// The number of workers with a trustworthy label currently indexed.
+    /// The number of labelled rows currently indexed — real labels plus
+    /// imported `label_import` labels, without superseded imports.
     ///
     /// Waits for any in-flight background refresh and catches up with the log,
     /// so a caller can report a live corpus size. This is the synchronous seam
@@ -161,7 +202,28 @@ impl RouteKnn {
         self.refresh().await;
         self.index
             .read()
-            .map(|index| index.entries.len())
+            .map(|index| {
+                index
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.weight > 0.0)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// How many workers carry a REAL label (an outcome, reroute or override),
+    /// never counting imported `label_import` rows: the count the
+    /// `min_rows` floor of [`classify`](Self::classify) compares against, so
+    /// imports alone cannot warm a cold log (plan d4d7605c).
+    ///
+    /// Waits for any in-flight background refresh, like
+    /// [`indexed_rows`](Self::indexed_rows).
+    pub async fn real_label_count(&self) -> usize {
+        self.refresh().await;
+        self.index
+            .read()
+            .map(|index| index.by_worker.len())
             .unwrap_or(0)
     }
 
@@ -170,12 +232,13 @@ impl RouteKnn {
     ///
     /// This never waits for an index build: it starts a background refresh (or
     /// joins the one already running) and votes on the index as it stands now.
-    /// `None` when the log holds fewer than `min_rows` labelled workers (the
-    /// cold-start / not-enough-learning floor), when no neighbour maps onto an
-    /// offered tier, when the embedder returns an all-zero query vector, or on
-    /// any I/O / lock failure. The caller compares [`RouteKnnVote::share`] with
-    /// its own gate; an under-gate vote still returns `Some` so the eval can
-    /// report the overlay's coverage and near-misses.
+    /// `None` when the log holds fewer than `min_rows` workers with a REAL
+    /// label (the cold-start / not-enough-learning floor — imported
+    /// `label_import` rows never count toward it), when no neighbour maps onto
+    /// an offered tier, when the embedder returns an all-zero query vector, or
+    /// on any I/O / lock failure. The caller compares [`RouteKnnVote::share`]
+    /// with its own gate; an under-gate vote still returns `Some` so the eval
+    /// can report the overlay's coverage and near-misses.
     pub async fn classify(
         &self,
         text: &str,
@@ -186,7 +249,7 @@ impl RouteKnn {
             return None;
         }
         self.start_background_refresh();
-        let rows = self.index.read().ok()?.entries.len();
+        let rows = self.index.read().ok()?.by_worker.len();
         if rows < min_rows {
             return None;
         }
@@ -196,6 +259,38 @@ impl RouteKnn {
             return None;
         }
         self.vote(&query, offered)
+    }
+
+    /// Vote on `text` as [`classify`](Self::classify) does, but leave the
+    /// given text out: every indexed entry whose `text_sha256` equals
+    /// `exclude_text_sha` is skipped, so a case never votes for itself and
+    /// duplicate texts cannot leak into their own answer (the leave-one-out
+    /// eval, plan d4d7605c).
+    ///
+    /// Unlike `classify` this MAY wait for a refresh — it is the synchronous
+    /// eval seam, never the dispatch path. `min_rows` counts REAL labelled
+    /// workers only, exactly as in `classify`; imported `label_import` rows
+    /// vote at half weight but never count toward the floor.
+    pub async fn classify_excluding(
+        &self,
+        text: &str,
+        offered: OfferedLabels,
+        min_rows: usize,
+        exclude_text_sha: &str,
+    ) -> Option<RouteKnnVote> {
+        if text.trim().is_empty() || offered.count() < 2 {
+            return None;
+        }
+        self.refresh().await;
+        if self.index.read().ok()?.by_worker.len() < min_rows {
+            return None;
+        }
+        let embedder = (self.embedder)();
+        let query = embedder.embed(text).await;
+        if !has_signal(&query) {
+            return None;
+        }
+        self.vote_excluding(&query, offered, Some(exclude_text_sha))
     }
 
     /// Kick off one background build if none is running. The caller (dispatch)
@@ -251,7 +346,7 @@ impl RouteKnn {
         // completed while we waited for the fast-path check. Copy the state the
         // refresh needs out of the lock in one scoped section: a std guard must
         // never live across the embeds below.
-        let (current_len, mut entries, mut by_worker, mut route_texts, rebuild) = {
+        let (current_len, mut draft, rebuild) = {
             let Ok(index) = self.index.read() else {
                 return;
             };
@@ -261,22 +356,15 @@ impl RouteKnn {
                 return;
             }
             let rebuild = current_model != model_id || file_len < current_len;
+            // The whole index is cloned shallowly: the entry vectors are
+            // `Arc`-shared, so this snapshot stays as cheap as the per-field
+            // copies it replaces.
             (
                 current_len,
                 if rebuild {
-                    Vec::new()
+                    RouteIndex::default()
                 } else {
-                    index.entries.clone()
-                },
-                if rebuild {
-                    BTreeMap::new()
-                } else {
-                    index.by_worker.clone()
-                },
-                if rebuild {
-                    BTreeMap::new()
-                } else {
-                    index.route_texts.clone()
+                    index.clone()
                 },
                 rebuild,
             )
@@ -302,11 +390,35 @@ impl RouteKnn {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .collect();
 
+        // Work on the draft's fields; the borrows end before the publish
+        // below, and a std guard never lives across the embeds here.
+        let RouteIndex {
+            route_texts,
+            entries,
+            by_worker,
+            by_case,
+            labelled_text_shas,
+            ..
+        } = &mut draft;
+
         // Pass 1: every route row in the chunk supplies its worker's text.
         // Two passes mean a reroute or outcome row appended in the same chunk
-        // as its route row still finds it.
+        // as its route row still finds it. A fix-downshift route row is NOT
+        // the worker's dispatch text: review.rs reuses the worker id for a
+        // row whose text is the review finding (skip fix_downshift_*), so
+        // ignoring it here keeps the worker's label on the text it was
+        // actually dispatched with — otherwise the real label indexes the
+        // finding text, an import of the real step text votes, and the
+        // leave-one-out eval excludes the wrong sha (plan d4d7605c).
         for row in &rows {
             if row.get("event").and_then(Value::as_str) != Some("route") {
+                continue;
+            }
+            if row
+                .get("skip")
+                .and_then(Value::as_str)
+                .is_some_and(|skip| skip.starts_with("fix_downshift"))
+            {
                 continue;
             }
             let Some(worker_id) = row.get("worker_id").and_then(Value::as_str) else {
@@ -324,8 +436,57 @@ impl RouteKnn {
 
         // Pass 2: apply this chunk's labels in file order. A later label for
         // the same worker replaces its entry (label and, if the text changed,
-        // its vector) so each worker votes once.
+        // its vector) so each worker votes once; a later import for the same
+        // case replaces the earlier one the same way (plan d4d7605c).
         for row in &rows {
+            if row.get("event").and_then(Value::as_str) == Some("label_import") {
+                // An imported label: `escalate`, `custom` and unknown tiers
+                // are never indexed, and the case id is the text's own sha,
+                // recomputed here — never trusted from the row.
+                let Some(tier) = row
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .map(logged_tier)
+                    .filter(|tier| tier_rank(tier).is_some())
+                else {
+                    continue;
+                };
+                let Some(row_text) = row
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                else {
+                    continue;
+                };
+                let case = text_sha256(row_text);
+                // Real beats imported: a text a real label already owns never
+                // takes an import's half vote.
+                if labelled_text_shas.contains_key(&case) {
+                    continue;
+                }
+                if let Some(&slot) = by_case.get(&case) {
+                    // One vote per case: the later import replaces the earlier
+                    // entry. The text is unchanged (the shared case id is its
+                    // hash), so its vector is reused.
+                    let entry = &mut entries[slot];
+                    entry.tier = tier.to_string();
+                    entry.weight = IMPORT_WEIGHT;
+                } else {
+                    let vector = embedder.embed(row_text).await;
+                    if !has_signal(&vector) {
+                        continue;
+                    }
+                    by_case.insert(case.clone(), entries.len());
+                    entries.push(RouteEntry {
+                        text: row_text.to_string(),
+                        text_sha: case,
+                        tier: tier.to_string(),
+                        weight: IMPORT_WEIGHT,
+                        vector: Arc::new(vector),
+                    });
+                }
+                continue;
+            }
             let Some(worker_id) = row.get("worker_id").and_then(Value::as_str) else {
                 continue;
             };
@@ -341,53 +502,91 @@ impl RouteKnn {
             let Some(row_text) = route_texts.get(worker_id).cloned() else {
                 continue;
             };
+            let row_sha = text_sha256(&row_text);
+            // Ownership of the text and the withdrawal of any import for it
+            // need no vector, so both happen BEFORE the embed: a transient
+            // embedder failure must not leave an import's half vote on a
+            // text that has a real label, and the watermark moves past the
+            // row either way — the next full rebuild re-embeds it.
             if let Some(&slot) = by_worker.get(worker_id) {
-                let entry = &mut entries[slot];
-                if entry.text != row_text {
-                    let vector = embedder.embed(&row_text).await;
-                    if !has_signal(&vector) {
-                        continue;
-                    }
+                if entries[slot].text != row_text {
+                    // The worker's old text is no longer the text its real
+                    // label owns; the new one is.
+                    discount_labelled_sha(labelled_text_shas, &entries[slot].text_sha);
+                    *labelled_text_shas.entry(row_sha.clone()).or_insert(0) += 1;
+                    withdraw_import(by_case, entries, &row_sha);
+                    let entry = &mut entries[slot];
                     entry.text = row_text;
-                    entry.vector = Arc::new(vector);
+                    entry.text_sha = row_sha.clone();
+                    let vector = embedder.embed(&entry.text).await;
+                    if has_signal(&vector) {
+                        entry.vector = Arc::new(vector);
+                    }
+                    // A failed embed leaves the previous vector in place;
+                    // ownership has already moved with the label.
                 }
-                entry.tier = tier.to_string();
+                entries[slot].tier = tier.to_string();
             } else {
+                *labelled_text_shas.entry(row_sha.clone()).or_insert(0) += 1;
+                withdraw_import(by_case, entries, &row_sha);
                 let vector = embedder.embed(&row_text).await;
                 if !has_signal(&vector) {
+                    // The worker stays unindexed until a rebuild re-embeds
+                    // it, but its text is owned and the import withdrawn.
                     continue;
                 }
                 by_worker.insert(worker_id.to_string(), entries.len());
                 entries.push(RouteEntry {
                     text: row_text,
+                    text_sha: row_sha.clone(),
                     tier: tier.to_string(),
+                    weight: REAL_WEIGHT,
                     vector: Arc::new(vector),
                 });
             }
         }
 
+        draft.byte_len = complete_len as u64;
+        draft.model_id = model_id;
         if let Ok(mut index) = self.index.write() {
-            index.byte_len = complete_len as u64;
-            index.model_id = model_id;
-            index.route_texts = route_texts;
-            index.entries = entries;
-            index.by_worker = by_worker;
+            *index = draft;
         }
     }
 
     /// Majority vote among the K nearest entries that map onto an offered
     /// tier. Ties go to the cheaper tier (the earlier ladder rank), and the
-    /// share is `winner_count / k` so a 2–2 tie can never clear an inclusive
-    /// 0.80 gate.
+    /// share is the winner's weight over the total weight of the voters, so
+    /// a tie can never clear an inclusive 0.80 gate and an imported label
+    /// counts half a real one (plan d4d7605c).
     fn vote(&self, query: &[f32], offered: OfferedLabels) -> Option<RouteKnnVote> {
+        self.vote_excluding(query, offered, None)
+    }
+
+    /// [`vote`](Self::vote) with every entry whose text hashes to `exclude`
+    /// left out — the leave-one-out seam the eval queries so a case can never
+    /// vote for itself and duplicate texts cannot leak into their own answer.
+    fn vote_excluding(
+        &self,
+        query: &[f32],
+        offered: OfferedLabels,
+        exclude: Option<&str>,
+    ) -> Option<RouteKnnVote> {
         let index = self.index.read().ok()?;
-        let mut neighbors: Vec<(f32, usize)> = index
+        // Similarity, folded tier rank, weight, imported.
+        let mut neighbors: Vec<(f32, usize, f32, bool)> = index
             .entries
             .iter()
+            .filter(|entry| entry.weight > 0.0)
+            .filter(|entry| Some(entry.text_sha.as_str()) != exclude)
             .filter_map(|entry| {
                 let rank = tier_rank(&entry.tier)?;
                 let folded = fold_rank(rank, offered)?;
-                Some((cosine(query, &entry.vector), folded))
+                Some((
+                    cosine(query, &entry.vector),
+                    folded,
+                    entry.weight,
+                    entry.weight == IMPORT_WEIGHT,
+                ))
             })
             .collect();
         if neighbors.is_empty() {
@@ -397,25 +596,28 @@ impl RouteKnn {
         // deterministic.
         neighbors.sort_by(|left, right| right.0.total_cmp(&left.0));
         neighbors.truncate(ROUTE_KNN_K.min(neighbors.len()));
-        let mut counts = [0usize; TIER_LADDER.len()];
-        for (_, rank) in &neighbors {
-            counts[*rank] += 1;
-        }
         let k = neighbors.len();
+        let mut weights = [0.0f32; TIER_LADDER.len()];
+        let mut imported_votes = 0usize;
+        for (_, rank, weight, imported) in &neighbors {
+            weights[*rank] += *weight;
+            imported_votes += usize::from(*imported);
+        }
+        let total: f32 = weights.iter().sum();
         // First maximum, so a tie goes to the cheaper tier.
         let mut winner = 0;
         for rank in 1..TIER_LADDER.len() {
-            if counts[rank] > counts[winner] {
+            if weights[rank] > weights[winner] {
                 winner = rank;
             }
         }
-        let share = counts[winner] as f64 / k as f64;
+        let share = weights[winner] as f64 / total as f64;
         let probabilities = (0..TIER_LADDER.len())
-            .filter(|rank| counts[*rank] > 0)
+            .filter(|rank| weights[*rank] > 0.0)
             .map(|rank| {
                 (
                     TIER_LADDER[rank].to_string(),
-                    counts[rank] as f64 / k as f64,
+                    weights[rank] as f64 / total as f64,
                 )
             })
             .collect();
@@ -423,6 +625,7 @@ impl RouteKnn {
             tier: TIER_LADDER[winner].to_string(),
             share,
             k,
+            imported_votes,
             probabilities,
         })
     }
@@ -442,6 +645,41 @@ fn row_label(row: &Value) -> Option<&str> {
             .filter(|tier| *tier != "custom"),
         "lead_override" => row.get("lead_tier").and_then(Value::as_str),
         _ => None,
+    }
+}
+
+/// The lowercase hex SHA-256 of a routing text — the single hashing scheme
+/// for routing text (the application crate's `text_sha256` helper delegates
+/// here, so the kernel and src-tauri can never drift apart). The id a
+/// `route` row's `text_sha256` field and a `label_import` row's `case_id`
+/// carry, recomputed here and never trusted from the row.
+pub fn text_sha256(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Drop one real label from a text sha's ownership count, removing the key
+/// when the count reaches zero.
+fn discount_labelled_sha(counts: &mut BTreeMap<String, usize>, sha: &str) {
+    let Some(count) = counts.get_mut(sha) else {
+        return;
+    };
+    *count = count.saturating_sub(1);
+    if *count == 0 {
+        counts.remove(sha);
+    }
+}
+
+/// Withdraw an imported label's half vote for a text a real label owns: the
+/// import's entry is superseded (its weight drops to zero, so it never votes
+/// or counts again) and its case key is freed (plan d4d7605c).
+fn withdraw_import(by_case: &mut BTreeMap<String, usize>, entries: &mut [RouteEntry], sha: &str) {
+    if let Some(&slot) = by_case.get(sha) {
+        entries[slot].weight = 0.0;
+        by_case.remove(sha);
     }
 }
 
@@ -607,6 +845,23 @@ mod tests {
         append(
             path,
             json!({"event": "user_reroute", "worker_id": worker, "to_tier": to_tier}),
+        );
+    }
+
+    /// An imported label row. The `case_id` is deliberately wrong: the overlay
+    /// recomputes the text's own sha and never trusts the row's id.
+    fn import(path: &Path, text: &str, tier: &str) {
+        append(
+            path,
+            json!({
+                "event": "label_import",
+                "case_id": "not-a-real-sha",
+                "text": text,
+                "tier": tier,
+                "origin": "judged",
+                "judge": "opus",
+                "source_ref": "route:worker-1",
+            }),
         );
     }
 
@@ -911,5 +1166,567 @@ mod tests {
             .classify("alpha beta", all_offered(), 30)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn imported_label_votes_at_half_weight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // Two real routine labels and three imported high labels: the
+        // imports count half, so routine wins 2.0 of 3.5 total weight.
+        for index in 0..2 {
+            let worker = format!("real-{index}");
+            route(&path, &worker, "alpha beta gamma");
+            outcome(&path, &worker, Some("routine"));
+        }
+        for index in 0..3 {
+            import(&path, &format!("delta-{index} epsilon zeta"), "high");
+        }
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 5);
+        assert_eq!(knn.real_label_count().await, 2);
+        let vote = knn
+            .classify("alpha beta gamma delta epsilon zeta", all_offered(), 2)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "routine");
+        assert_eq!(vote.k, 5);
+        assert_eq!(vote.imported_votes, 3);
+        assert!((vote.share - 2.0 / 3.5).abs() < 1e-9);
+        assert!((vote.probabilities["routine"] - 2.0 / 3.5).abs() < 1e-9);
+        assert!((vote.probabilities["high"] - 1.5 / 3.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn real_label_supersedes_import_for_same_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // The import arrives first, the real label later: the import's vote
+        // is withdrawn at that refresh.
+        import(&path, "alpha beta gamma", "high");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        route(&path, "worker-1", "alpha beta gamma");
+        outcome(&path, "worker-1", Some("routine"));
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        assert_eq!(knn.real_label_count().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "routine");
+        assert_eq!(vote.k, 1);
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+        // A later import for the same text is skipped outright.
+        import(&path, "alpha beta gamma", "medium");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "routine");
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn later_import_replaces_earlier_for_same_case() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let embedder = Arc::new(TokenEmbedder::new());
+        let knn = knn(dir.path(), embedder.clone());
+        import(&path, "alpha beta gamma", "high");
+        import(&path, "alpha beta gamma", "trivial");
+        knn.indexed_rows().await;
+        // One vote per case: the later import replaced the earlier one, and
+        // the unchanged text reuses its vector (no re-embed).
+        assert_eq!(embedder.calls(), 1);
+        let vote = knn
+            .classify("alpha beta", all_offered(), 0)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "trivial");
+        assert_eq!(vote.k, 1);
+        assert_eq!(vote.imported_votes, 1);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn imports_do_not_count_toward_min_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        for index in 0..29 {
+            let worker = format!("worker-{index}");
+            route(&path, &worker, "alpha beta gamma");
+            outcome(&path, &worker, Some("routine"));
+        }
+        for index in 0..50 {
+            import(&path, &format!("delta-{index} epsilon zeta"), "high");
+        }
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 79);
+        assert_eq!(knn.real_label_count().await, 29);
+        // 29 real labels stay below the 30-row floor however many imports
+        // exist: the overlay does not answer.
+        assert!(knn
+            .classify("alpha beta gamma", all_offered(), 30)
+            .await
+            .is_none());
+        // At 29 the floor is met and the vote happens.
+        assert!(knn
+            .classify("alpha beta gamma", all_offered(), 29)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn classify_excluding_skips_every_entry_with_that_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        for index in 0..30 {
+            let worker = format!("routine-{index}");
+            route(&path, &worker, "alpha beta gamma");
+            outcome(&path, &worker, Some("routine"));
+        }
+        for index in 0..2 {
+            let worker = format!("high-{index}");
+            route(&path, &worker, "alpha beta delta");
+            outcome(&path, &worker, Some("high"));
+        }
+        knn.indexed_rows().await;
+        let query = "alpha beta delta";
+        let vote = knn
+            .classify_excluding(query, all_offered(), 30, &text_sha256(query))
+            .await
+            .expect("vote");
+        // The two high entries share the query's text and are excluded: the
+        // five nearest remaining neighbours are routine.
+        assert_eq!(vote.tier, "routine");
+        assert_eq!(vote.k, 5);
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+        // Excluding a text nobody owns leaves the high entries in the vote.
+        let vote = knn
+            .classify_excluding(query, all_offered(), 30, &"0".repeat(64))
+            .await
+            .expect("vote");
+        assert!(vote.probabilities.contains_key("high"));
+        assert_eq!(vote.imported_votes, 0);
+    }
+
+    #[tokio::test]
+    async fn escalate_import_is_never_indexed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        for index in 0..30 {
+            let worker = format!("worker-{index}");
+            route(&path, &worker, "alpha beta gamma");
+            outcome(&path, &worker, Some("routine"));
+        }
+        import(&path, "delta epsilon zeta", "escalate");
+        import(&path, "eta theta iota", "custom");
+        import(&path, "kappa lambda mu", "unknown-tier");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 30, "no import was indexed");
+        assert_eq!(knn.real_label_count().await, 30);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 30)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "routine");
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn classify_excluding_guards_and_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        for index in 0..3 {
+            let worker = format!("worker-{index}");
+            route(&path, &worker, "alpha beta gamma");
+            outcome(&path, &worker, Some("routine"));
+        }
+        knn.indexed_rows().await;
+        // A sha no entry owns, so the exclusion itself removes nobody.
+        let nobody = text_sha256("no such text");
+        // No empty text.
+        assert!(knn
+            .classify_excluding("   ", all_offered(), 3, &nobody)
+            .await
+            .is_none());
+        // At least two offered tiers.
+        let only_bottom = OfferedLabels {
+            trivial: true,
+            routine: false,
+            involved: false,
+            hard: false,
+        };
+        assert!(knn
+            .classify_excluding("alpha beta gamma", only_bottom, 3, &nobody)
+            .await
+            .is_none());
+        // EXACTLY two offered tiers (routine and high) is the last admissible
+        // choice and must still answer: `count() <= 2` would refuse it.
+        let two = OfferedLabels {
+            trivial: false,
+            routine: true,
+            involved: false,
+            hard: true,
+        };
+        assert!(knn
+            .classify_excluding("alpha beta gamma", two, 3, &nobody)
+            .await
+            .is_some());
+        assert!(knn.classify("alpha beta gamma", two, 3).await.is_some());
+        // Exactly min_rows real labels: the floor is met and it answers;
+        // one more required: None.
+        assert!(knn
+            .classify_excluding("alpha beta gamma", all_offered(), 3, &nobody)
+            .await
+            .is_some());
+        assert!(knn
+            .classify_excluding("alpha beta gamma", all_offered(), 4, &nobody)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn relabelled_worker_still_owns_its_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // A second real label for an already-labelled worker (a reroute) is
+        // for the SAME text: the text stays owned, so an import of it must
+        // not be indexed and must not vote.
+        route(&path, "worker-1", "alpha beta gamma");
+        outcome(&path, "worker-1", Some("routine"));
+        reroute(&path, "worker-1", "medium");
+        import(&path, "alpha beta gamma", "high");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        assert_eq!(knn.real_label_count().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "medium", "the later reroute label won");
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+        // A worker whose route text changed frees the OLD text: an import of
+        // the old text then votes, at half weight, while the NEW text stays
+        // owned and its import is skipped.
+        route(&path, "worker-1", "eta theta iota");
+        outcome(&path, "worker-1", Some("high"));
+        import(&path, "alpha beta gamma", "trivial");
+        import(&path, "eta theta iota", "routine");
+        knn.indexed_rows().await;
+        // The real label plus the one import of the freed old text.
+        assert_eq!(knn.indexed_rows().await, 2);
+        assert_eq!(knn.real_label_count().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.k, 2);
+        assert_eq!(vote.imported_votes, 1);
+        // The import's half vote is visible in the share: high 1.0 of 1.5.
+        assert!((vote.share - 1.0 / 1.5).abs() < 1e-9);
+        assert!((vote.probabilities["trivial"] - 0.5 / 1.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_fix_downshift_route_row_is_not_the_workers_text() {
+        // review.rs reuses a worker's id for a route row whose text is the
+        // review finding (skip fix_downshift_*): pass 1 must ignore it, or
+        // the worker's real label indexes the finding text — an import of
+        // the real step text would then vote, and the leave-one-out eval
+        // would exclude the wrong sha (plan d4d7605c review).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        route(&path, "worker-1", "alpha beta gamma");
+        outcome(&path, "worker-1", Some("routine"));
+        append(
+            &path,
+            json!({"event": "route", "worker_id": "worker-1", "skip": "fix_downshift_too_low", "text": "finding text zeta"}),
+        );
+        // The review reroutes the worker: a second real label, which without
+        // the fix would re-index the entry with the finding text.
+        reroute(&path, "worker-1", "medium");
+        import(&path, "alpha beta gamma", "high");
+        knn.indexed_rows().await;
+        // The dispatch text is what the real label owns: the import of it is
+        // not indexed and does not vote, and the later label won.
+        assert_eq!(knn.indexed_rows().await, 1);
+        assert_eq!(knn.real_label_count().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "medium");
+        assert_eq!(vote.imported_votes, 0);
+        // Leave-one-out excludes the worker's entry by the DISPATCH text's
+        // sha, not the finding text's.
+        assert!(knn
+            .classify_excluding(
+                "alpha beta gamma",
+                all_offered(),
+                1,
+                &text_sha256("alpha beta gamma")
+            )
+            .await
+            .is_none());
+        let vote = knn
+            .classify_excluding(
+                "alpha beta gamma",
+                all_offered(),
+                1,
+                &text_sha256("finding text zeta"),
+            )
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "medium");
+        assert_eq!(vote.k, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_embed_still_withdraws_the_import() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let embedder = Arc::new(TokenEmbedder::new());
+        let knn = knn(dir.path(), embedder.clone());
+        // A first real label whose embed fails still withdraws an import of
+        // the same text: ownership and the withdrawal need no vector, and
+        // the watermark moves past the row either way.
+        import(&path, "alpha beta gamma", "high");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        route(&path, "worker-1", "alpha beta gamma");
+        outcome(&path, "worker-1", Some("routine"));
+        embedder.failing.store(true, Ordering::Relaxed);
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 0, "the import no longer votes");
+        // The text stays owned: a retrying import is skipped even after the
+        // embedder recovers, until a full rebuild re-embeds the worker.
+        embedder.failing.store(false, Ordering::Relaxed);
+        import(&path, "alpha beta gamma", "medium");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 0);
+        assert!(knn
+            .classify("alpha beta gamma", all_offered(), 0)
+            .await
+            .is_none());
+        // The same holds when an already-labelled worker's text changes: the
+        // import of the NEW text is withdrawn even though its embed fails.
+        route(&path, "worker-2", "delta epsilon zeta");
+        outcome(&path, "worker-2", Some("routine"));
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        route(&path, "worker-2", "eta theta iota");
+        import(&path, "eta theta iota", "high");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 2, "the new-text import votes");
+        embedder.failing.store(true, Ordering::Relaxed);
+        outcome(&path, "worker-2", Some("high"));
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1, "the import was withdrawn");
+        embedder.failing.store(false, Ordering::Relaxed);
+        import(&path, "eta theta iota", "routine");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+    }
+
+    #[tokio::test]
+    async fn two_new_workers_share_a_text_until_both_leave() {
+        // The FIRST-label increment grows the ownership count per worker, not
+        // just per text: two new workers labelled on one text in the same
+        // refresh leave an owner behind when the first moves away, so an
+        // import of that text stays silent until the LAST worker leaves
+        // (route_knn.rs pass 2, the first-label `labelled_text_shas` step).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // Both FIRST labels on the same text, in one refresh.
+        for worker in ["worker-1", "worker-2"] {
+            route(&path, worker, "alpha beta gamma");
+            outcome(&path, worker, Some("routine"));
+        }
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 2);
+        // worker-1 moves on: worker-2 still owns the shared text, so an
+        // import of it is not indexed and does not vote.
+        route(&path, "worker-1", "omega sigma tau");
+        outcome(&path, "worker-1", Some("routine"));
+        knn.indexed_rows().await;
+        import(&path, "alpha beta gamma", "trivial");
+        knn.indexed_rows().await;
+        assert_eq!(
+            knn.indexed_rows().await,
+            2,
+            "the import must not be indexed while one owner remains"
+        );
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 2)
+            .await
+            .expect("vote");
+        assert_eq!(vote.imported_votes, 0);
+        assert!(
+            !vote.probabilities.contains_key("trivial"),
+            "the import never voted: {:?}",
+            vote.probabilities
+        );
+        // The last owner leaves too: the text is free, so a NEW import of it
+        // votes at half weight beside the two real labels.
+        route(&path, "worker-2", "delta epsilon zeta");
+        outcome(&path, "worker-2", Some("high"));
+        knn.indexed_rows().await;
+        import(&path, "alpha beta gamma", "trivial");
+        knn.indexed_rows().await;
+        assert_eq!(
+            knn.indexed_rows().await,
+            3,
+            "two real labels and the freed text's import"
+        );
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 2)
+            .await
+            .expect("vote");
+        assert_eq!(vote.k, 3);
+        assert_eq!(vote.imported_votes, 1);
+        assert!((vote.probabilities["trivial"] - 0.5 / 2.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_relabelled_worker_still_owns_its_new_text() {
+        // A worker whose route text changed records ownership of its NEW
+        // text (route_knn.rs, pass 2's slot branch). Losing that count lets
+        // an import of the new text vote beside the real label.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        route(&path, "worker-1", "alpha beta gamma");
+        outcome(&path, "worker-1", Some("routine"));
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        // The worker's route text changes and its label moves with it.
+        route(&path, "worker-1", "delta epsilon zeta");
+        outcome(&path, "worker-1", Some("high"));
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        // The new text is owned: an import of it is not indexed and does not
+        // vote.
+        import(&path, "delta epsilon zeta", "trivial");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        let vote = knn
+            .classify("delta epsilon zeta", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "high");
+        assert_eq!(vote.k, 1);
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_shared_text_stays_owned_until_its_last_worker_leaves() {
+        // The ownership count is shared: two workers on one text leave one
+        // owner when the first moves away, so the text stays owned until the
+        // LAST worker leaves. A per-worker flag (or a count that never
+        // increments past the first owner) would free the text too early and
+        // let an import vote beside a real label.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        for worker in ["worker-1", "worker-2"] {
+            route(&path, worker, "alpha beta gamma");
+            outcome(&path, worker, Some("routine"));
+            knn.indexed_rows().await;
+        }
+        assert_eq!(knn.indexed_rows().await, 2);
+        // Both workers move to the same new text, then ONE moves on again.
+        for worker in ["worker-1", "worker-2"] {
+            route(&path, worker, "delta epsilon zeta");
+            outcome(&path, worker, Some("high"));
+            knn.indexed_rows().await;
+        }
+        route(&path, "worker-1", "omega sigma tau");
+        outcome(&path, "worker-1", Some("routine"));
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 2);
+        // worker-2 still owns the shared text: an import of it is not
+        // indexed and does not vote.
+        import(&path, "delta epsilon zeta", "trivial");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 2);
+        let vote = knn
+            .classify("delta epsilon zeta", all_offered(), 2)
+            .await
+            .expect("vote");
+        // Both real owners vote (a 1.0/1.0 tie, so the cheaper tier wins);
+        // the import's `trivial` label must not appear at all.
+        assert_eq!(vote.k, 2);
+        assert_eq!(vote.imported_votes, 0);
+        assert!(
+            !vote.probabilities.contains_key("trivial"),
+            "the import never voted: {:?}",
+            vote.probabilities
+        );
+    }
+
+    #[tokio::test]
+    async fn forty_real_and_hundred_imports_answer_with_half_weight_imports() {
+        // The plan's first acceptance scenario: 40 real labels and 100
+        // label_import rows. The overlay answers (the min_rows floor counts
+        // real workers only), imported neighbours count half, and
+        // imported_votes reports how many of the K were imported.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // Two real labels on the query's exact text and 38 on an unrelated
+        // one: the five nearest neighbours are the two real labels and
+        // three imports.
+        for index in 0..2 {
+            let worker = format!("near-{index}");
+            route(&path, &worker, "alpha beta gamma delta");
+            outcome(&path, &worker, Some("routine"));
+        }
+        for index in 0..38 {
+            let worker = format!("far-{index}");
+            route(&path, &worker, "omega sigma tau");
+            outcome(&path, &worker, Some("routine"));
+        }
+        for index in 0..100 {
+            import(
+                &path,
+                &format!("alpha beta gamma delta import-{index}"),
+                "high",
+            );
+        }
+        knn.indexed_rows().await;
+        assert_eq!(knn.real_label_count().await, 40);
+        assert_eq!(knn.indexed_rows().await, 140);
+        let vote = knn
+            .classify("alpha beta gamma delta", all_offered(), 30)
+            .await
+            .expect("the overlay answers");
+        assert_eq!(vote.k, 5);
+        assert_eq!(vote.imported_votes, 3);
+        // Two real routine labels (weight 2.0) beat three imported high
+        // labels (weight 1.5): routine wins 2.0 of 3.5 total weight.
+        assert_eq!(vote.tier, "routine");
+        assert!((vote.share - 2.0 / 3.5).abs() < 1e-9);
+        assert!((vote.probabilities["routine"] - 2.0 / 3.5).abs() < 1e-9);
+        assert!((vote.probabilities["high"] - 1.5 / 3.5).abs() < 1e-9);
     }
 }

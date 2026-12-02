@@ -68,7 +68,7 @@ pub use crate::agent::failure_triage::{
 pub use crate::agent::failure_triage_knn::EmbedderGetter;
 pub use crate::agent::model_routing;
 pub use crate::agent::policy::{AgentPolicyFactory, PermissionPolicy, RouteKey};
-pub use crate::agent::route_knn::RouteKnn;
+pub use crate::agent::route_knn::{text_sha256, RouteKnn};
 pub use crate::agent::route_question::{self, OfferedLabels};
 pub use crate::agent::steering_stats::{SteeringStats, SteeringStatsSnapshot};
 pub use crate::agent::workflow_handle::{capitalize_token, AgentWorkflowHandle};

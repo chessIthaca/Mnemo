@@ -605,6 +605,10 @@ fn convert_legacy_row_tiers(row: &mut DispatchRoutingRow) -> bool {
         }
         // A revert row carries no tier ids (plan dac2028d).
         DispatchRoutingRow::Reverted { .. } => {}
+        // An imported label row is never part of a worker's routing history
+        // (it names no worker), and its tier id is normalized at import time
+        // (plan d4d7605c).
+        DispatchRoutingRow::LabelImport { .. } => {}
     }
     changed
 }

@@ -71,6 +71,7 @@ use mnemo::config::Config;
 use mnemo::headless::{EventReceiver, RecvError, Setup, SetupEvent};
 use mnemo::laya::{LayaManager, english_checkpoint};
 use mnemo::memory::classifier::ClassifierStatus;
+use mnemo::RouteKnn;
 
 use crate::mnemo2::dispatch_routing;
 use crate::mnemo2::ipc::{settings_refresh, settings_setup, Mnemo2State};
@@ -533,8 +534,9 @@ pub struct TiersTopControlWire {
     pub laya_status: &'static str,
     /// The installed checkpoint's name (`Laya (English)`), when one is.
     pub checkpoint: Option<String>,
-    /// Labelled workers the kNN has indexed (`0` with no team open — the
-    /// overlay only learns while one runs).
+    /// Real labelled workers the kNN counts toward its floor (`0` with no
+    /// team open — the overlay only learns while one runs; imported
+    /// `label_import` labels are never part of this count).
     pub knn_rows: usize,
     /// The labelled-worker count the kNN answers from (`knn_min_rows`).
     pub knn_min_rows: usize,
@@ -569,10 +571,7 @@ async fn tiers_top_control_read(
         Some(runtime) => runtime.team_handle().await.ok(),
         None => None,
     };
-    let knn_rows = match team.and_then(|team| team.route_knn()) {
-        Some(knn) => knn.indexed_rows().await,
-        None => 0,
-    };
+    let knn_rows = tiers_knn_rows(team.and_then(|team| team.route_knn())).await;
     Ok(TiersTopControlWire {
         choice: mode_key(routing.mode).to_string(),
         laya_status: status.status,
@@ -580,6 +579,18 @@ async fn tiers_top_control_read(
         knn_rows,
         knn_min_rows: routing.knn_min_rows,
     })
+}
+
+/// The Tiers top control's kNN count: REAL labelled workers only (plan
+/// d4d7605c). The page compares it with `knn_min_rows` and says "Learned
+/// from N finished workers", so imported `label_import` rows must not raise
+/// it — they vote at half weight but never count toward the floor, and
+/// counting them would claim learning the overlay cannot answer.
+async fn tiers_knn_rows(knn: Option<Arc<RouteKnn>>) -> usize {
+    match knn {
+        Some(knn) => knn.real_label_count().await,
+        None => 0,
+    }
 }
 
 /// The top control's status (design §7.1): the saved choice plus Laya's
@@ -833,6 +844,10 @@ pub fn summarize_rows(rows: &[dispatch_routing::DispatchRoutingRow]) -> RoutingL
             // A revert is a merge-quality fact, not a Laya decision: it never
             // moves a routing number (plan dac2028d).
             | Row::Reverted { .. } => {}
+            // An imported label is training data for the kNN overlay, not a
+            // Laya decision, and names no worker: it moves no routing number
+            // (plan d4d7605c).
+            | Row::LabelImport { .. } => {}
         }
     }
     summary.nudges_acted_on = nudged.intersection(&acted).count();
@@ -894,8 +909,26 @@ pub fn summarize_rows(rows: &[dispatch_routing::DispatchRoutingRow]) -> RoutingL
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use mnemo::agent::failure_triage_knn::EmbedderGetter;
     use mnemo::config::general::SafetyMode;
+    use mnemo::memory::embedder::Embedder;
     use crate::mnemo2::runtime::LeadRuntimeOptions;
+
+    /// A stub embedder: every text becomes the same non-zero vector. Only
+    /// the kNN's counting is under test here, never its votes.
+    struct CountingEmbedder;
+
+    #[async_trait]
+    impl Embedder for CountingEmbedder {
+        async fn embed(&self, _text: &str) -> Vec<f32> {
+            vec![1.0; 8]
+        }
+
+        fn model_id(&self) -> &str {
+            "counting-test"
+        }
+    }
 
     /// A temp config dir with a rich fixture: a `config.toml` whose
     /// `[general.laya]` section sits beside ones no Laya save touches —
@@ -1062,6 +1095,65 @@ simple = ["ep1/exec-model"]
     fn the_top_control_refuses_unknown_choices() {
         let err = tiers_top_control_writes("decisions").expect_err("refused");
         assert!(err.contains("off, shadow, suggest, auto"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn imported_labels_do_not_raise_the_tiers_worker_count() {
+        // The Tiers page compares this count with knn_min_rows and says
+        // "Learned from N finished workers": imported label rows vote at
+        // half weight but never count toward the floor (plan d4d7605c), so
+        // 29 real labels plus 50 imports must read 29, not 79 — or the page
+        // would claim learning the overlay cannot answer.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open routing log");
+        for index in 0..29 {
+            let worker = format!("worker-{index}");
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"event": "route", "worker_id": worker, "text": "a routed step"})
+            )
+            .expect("route row");
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"event": "outcome", "worker_id": worker, "label": "routine"})
+            )
+            .expect("outcome row");
+        }
+        for index in 0..50 {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({
+                    "event": "label_import",
+                    "case_id": "ab12",
+                    "text": format!("an imported step {index}"),
+                    "tier": "high",
+                    "origin": "judged",
+                    "judge": "opus",
+                    "source_ref": "synthetic",
+                })
+            )
+            .expect("import row");
+        }
+        drop(file);
+        let embedder: Arc<CountingEmbedder> = Arc::new(CountingEmbedder);
+        let getter: EmbedderGetter = Arc::new(move || embedder.clone() as Arc<dyn Embedder>);
+        let knn = RouteKnn::new(getter, path);
+        assert_eq!(knn.indexed_rows().await, 79, "the overlay indexes them all");
+        assert_eq!(
+            tiers_knn_rows(Some(Arc::new(knn))).await,
+            29,
+            "the page counts real labelled workers only"
+        );
+        assert_eq!(tiers_knn_rows(None).await, 0);
     }
 
     #[tokio::test]

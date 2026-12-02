@@ -306,25 +306,17 @@ pub(super) fn local_hh_mm(epoch_ms: u64) -> String {
         .unwrap_or_else(|| "later".to_string())
 }
 
-/// Whether the Laya-derived routing rows (`nudge`, `nudge_ignored`) may be
-/// written for this worker: it was dispatched with routing (its record
-/// carries a decision) or routing is on now. With routing off and an
-/// unrouted worker nothing is appended, so off mode keeps writing exactly
-/// what it wrote before routing existed. Cleanup, which has no settings
-/// handle, passes [`RoutingMode::Off`] and goes by the record alone. Label
-/// rows — a hand's reroute and a rerouted worker's terminal outcome — go
-/// through [`logs_label`] instead.
-pub(super) fn logs_routing(record: &WorkerRecord, mode: RoutingMode) -> bool {
-    record.routing.is_some() || mode != RoutingMode::Off
+/// Whether the routing rows (`nudge`, `nudge_ignored`) are written for this
+/// worker: it carries a dispatch routing record. The mode never matters:
+/// the kNN hint learns from every routed dispatch (plan d834ee41).
+pub(super) fn logs_routing(record: &WorkerRecord) -> bool {
+    record.routing.is_some()
 }
 
-/// Whether a *label* row is logged for this worker: every user or lead
-/// model change is a learning (decided 2026-11-04), so a reroute is appended
-/// in every routing mode, and a worker that was rerouted at least once
-/// keeps logging its terminal `outcome` row in every mode too — outcome
-/// labels are what calibration learns from.
-pub(super) fn logs_label(record: &WorkerRecord, mode: RoutingMode) -> bool {
-    logs_routing(record, mode) || !record.reroutes.is_empty()
+/// Whether a label row (an `outcome`, or a hand's reroute) is written:
+/// a routed worker, or one a hand rerouted at least once.
+pub(super) fn logs_label(record: &WorkerRecord) -> bool {
+    logs_routing(record) || !record.reroutes.is_empty()
 }
 
 /// The tier a worker finished on: the destination of its last reroute, else

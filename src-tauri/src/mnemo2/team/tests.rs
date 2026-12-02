@@ -44,7 +44,7 @@ use super::pump::{
 use super::review::CheckRecorder;
 use super::record::{append_inbox, audit_finished, MessageSender, WORKER_INBOX_LIMIT};
 use super::review::clear_review_for_a_newer_tip;
-use super::routing::final_tier;
+use super::routing::{final_tier, logs_label, logs_routing};
 use super::worker_session::{LocalWorkerSession, SharedWorkerSession};
 
 macro_rules! tiers_dto {
@@ -10031,8 +10031,8 @@ async fn off_mode_model_change_logs_the_user_reroute() {
 }
 
 #[tokio::test]
-async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
-    crate::mnemo2::test_budget::within_budget("off_mode_unrerouted_merge_writes_no_outcome_row", async move {
+async fn legacy_unrouted_merge_writes_no_outcome_row() {
+    crate::mnemo2::test_budget::within_budget("legacy_unrouted_merge_writes_no_outcome_row", async move {
         let git = TestGit::fake();
         let root = tempfile::tempdir().expect("workspace");
         let state = tempfile::tempdir().expect("state");
@@ -10044,9 +10044,8 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
         worker.plan_step = Some(0);
         worker.tier = Some("routine".into());
         worker.model = Some("test/scripted-average".into());
-        // No dispatch decision and no hand reroute: this worker ran with
-        // routing off and was never moved by a hand, so it stays off the
-        // calibration log.
+        // No dispatch decision and no hand reroute: a legacy record from
+        // before routing was recorded, so it stays off the calibration log.
         worker.routing = None;
         provision_agent_worktree(
             git.as_git(),
@@ -10077,11 +10076,63 @@ async fn off_mode_unrerouted_merge_writes_no_outcome_row() {
         assert!(matches!(merged.status, WorkerStatus::Merged), "{merged:?}");
         assert!(
             !state.path().join("dispatch_routing.jsonl").exists(),
-            "off mode writes no outcome row for a worker with no reroute"
+            "an unrouted worker writes no outcome row"
         );
         team.shutdown().await;
     })
     .await;
+}
+
+/// The routing gates go by the worker record, never the routing mode: an
+/// unrouted legacy worker logs nothing, a routed one logs both label and nudge
+/// rows, and a hand reroute alone is a label (plan d834ee41 step 1c).
+#[test]
+fn logs_gates_follow_the_record_not_the_mode() {
+    crate::mnemo2::test_budget::within_budget_sync("logs_gates_follow_the_record_not_the_mode", move || {
+
+            let root = tempfile::tempdir().expect("workspace");
+            let mut record = worker(root.path(), "00000002000000000006");
+            assert!(
+                !logs_routing(&record),
+                "an unrouted worker logs no nudge row"
+            );
+            assert!(
+                !logs_label(&record),
+                "an unrouted worker logs no label row"
+            );
+            record.routing = Some(WorkerRouting {
+                hint_tier: None,
+                confidence: None,
+                cleared: false,
+                lead_tier: Some("routine".into()),
+                routed_by: "lead".into(),
+                ran_tier: Some("routine".into()),
+                nudged: None,
+            });
+            assert!(logs_routing(&record), "a routed worker logs its nudge rows");
+            assert!(logs_label(&record), "a routed worker logs its label rows");
+            record.routing = None;
+            record.reroutes = vec![DispatchRoutingRow::UserReroute {
+                ts: 1,
+                worker_id: "00000002000000000006".into(),
+                plan_id: "plan0001".into(),
+                step: 1,
+                from_tier: "routine".into(),
+                to_tier: "high".into(),
+                from_model: None,
+                to_model: None,
+                status: "running".into(),
+                review_rounds: 0,
+                fix_rounds: 0,
+                nudged: false,
+            }];
+            assert!(logs_label(&record), "a hand reroute is a label");
+            assert!(
+                !logs_routing(&record),
+                "a hand reroute alone logs no nudge row"
+            );
+        },
+    );
 }
 
 #[tokio::test]

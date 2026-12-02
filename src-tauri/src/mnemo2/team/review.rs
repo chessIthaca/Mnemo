@@ -390,9 +390,7 @@ impl TeamRuntime {
         if settings.mode != RoutingMode::Off && settings.nudges {
             if let Some(finding) = escalation_finding {
                 let enabled = self.direct_nudge_tiers(updated.model.as_deref());
-                if let Some(claim) =
-                    claim_nudge(&self.records, worker_id, enabled, settings.mode).await
-                {
+                if let Some(claim) = claim_nudge(&self.records, worker_id, enabled).await {
                     let detail = if escalation_trigger == "audit" {
                         format!(
                             "high-severity audit finding {} remains after a fix round",

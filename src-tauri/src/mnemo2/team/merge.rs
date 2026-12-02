@@ -625,15 +625,14 @@ impl TeamRuntime {
             // The one terminal end a worker is labelled at (design §4.7):
             // the merge landed and the record is Merged. The retryable
             // InReview cleanup path above logs nothing; its successful retry
-            // arrives here. The outcome row follows `logs_label` — a hand
-            // reroute is a learning in every mode — while the nudge row is
-            // Laya-derived and keeps the `logs_routing` gate.
-            if logs_label(&record, self.routing_mode()) {
+            // arrives here. Label rows and nudge rows follow the record: a
+            // routed worker labels its outcome and its unacted nudge.
+            if logs_label(&record) {
                 if let Some(row) = outcome_row(&record, "merged") {
                     self.append_dispatch_routing_row(&row);
                 }
             }
-            if logs_routing(&record, self.routing_mode()) {
+            if logs_routing(&record) {
                 if let Some(row) = nudge_ignored_row(&record) {
                     self.append_dispatch_routing_row(&row);
                 }

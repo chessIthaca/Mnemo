@@ -1,18 +1,28 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { IndexPass } from "../lib/indexingEngine";
-import { emptyModel, type EndpointDetailDto, type SettingsTransport, type TierDto, type TiersDto } from "../lib/settingsEngine";
-import type { EvalRecord, LayaEvent, LayaFlagKey, LayaStatus, LayaTransport, RoutingStatusWire, TiersTopControl } from "../lib/layaSettings";
-import { LAYA_HOSTED_NOTE } from "../lib/layaSettings";
+import {
+  emptyModel,
+  type EndpointDetailDto,
+  type SettingsTransport,
+  type TierDto,
+  type TiersDto,
+} from "../lib/settingsEngine";
+import {
+  createTauriRoutingTransport,
+  ROUTING_COMMANDS,
+  type RoutingStatusWire,
+  type RoutingTransport,
+  type RoutingTransportBindings,
+  type TiersTopControl,
+} from "../lib/routingSettings";
 import TiersPage from "./TiersPage.svelte";
 
 /**
- * The Settings > Tiers page (plan 8106337a) against in-memory transports: the
- * top control's readiness states and one-save picks (with a hint, not a lock,
- * below the unlock count), the self-running Laya check with its progress,
- * result and failure states, the ladder editor's required-trivial and fold
- * hints, and the read-only collapsed sections. No tuning inputs are left:
- * the check applies the gates itself.
+ * The Settings > Tiers page (plan d834ee41) against in-memory transports: the
+ * routing hint block with its Show/Hide picks and learned-step count, the
+ * ladder editor's required-trivial and fold hints, and the collapsed "What
+ * the lead sees" preview. The page offers no classifier controls, and it calls
+ * only the routing commands.
  */
 
 function endpoint(name: string, models: string[]): EndpointDetailDto {
@@ -66,149 +76,49 @@ function ladder(overrides: Record<string, Partial<TierDto>> = {}): TiersDto {
   };
 }
 
-/** The status the page opens with, with per-test overrides. */
-function status(overrides: Partial<LayaStatus> = {}): LayaStatus {
-  return {
-    enabled: true,
-    installed: true,
-    status: "ready",
-    flags: {
-      auto_type_memories: false,
-      failure_triage: false,
-      failure_triage_knn: false,
-      steer_tool_choice: false,
-    },
-    backend: "managed",
-    hosted_url: null,
-    hosted_key_set: false,
-    ...overrides,
-  };
-}
-
 /** The top control's wire, with per-test overrides. */
 function control(overrides: Partial<TiersTopControl> = {}): TiersTopControl {
   return {
     choice: "suggest",
-    laya_status: "ready",
-    checkpoint: "Laya (English)",
     knn_rows: 42,
     knn_min_rows: 30,
     ...overrides,
   };
 }
 
-/** The routing wire, with per-test overrides (no `effort` key — the real
- * backend never sends one, and the old draft seeding it was the false
- * save prompt). */
-function routingWireSnapshot(
-  settingsOverrides: Partial<RoutingStatusWire["settings"]> = {},
-  summaryOverrides: Partial<RoutingStatusWire["summary"]> = {},
-  evalRecord: EvalRecord | null = null,
-): RoutingStatusWire {
+/** The `routing_settings_status` wire, with per-test overrides (no `effort`
+ * key — the real backend never sends one, and the old draft seeding it was the
+ * false save prompt). */
+function routingWireSnapshot(settings: Partial<RoutingStatusWire["settings"]> = {}): RoutingStatusWire {
   return {
     settings: {
       mode: "suggest",
-      min_confidence_4: 0.4,
-      min_confidence_3: 0.475,
-      min_confidence_2: 0.6,
       knn_min_share: 0.8,
       knn_min_rows: 30,
       fallback_tier: "high",
-      nudges: true,
-      min_words: 20,
-      ...settingsOverrides,
+      ...settings,
     },
-    summary: {
-      decisions_by_mode: { shadow: 31, suggest: 8 },
-      agreement_rate: null,
-      laya_accuracy: null,
-      lead_accuracy: null,
-      labelled: 42,
-      overrides_by_source: {},
-      nudges: 0,
-      nudges_acted_on: 0,
-      eval_date: null,
-      ...summaryOverrides,
-    },
-    eval: evalRecord,
   };
 }
 
-/** The last check's record, with per-test overrides. */
-function evalRecord(overrides: Partial<EvalRecord> = {}): EvalRecord {
-  return {
-    date: "2026-11-05",
-    min_confidence_4: 0.5,
-    min_confidence_3: 0.475,
-    min_confidence_2: 0.6,
-    routed_share: 0.017,
-    accuracy: 1,
-    fingerprint: null,
-    ...overrides,
-  };
-}
-
-/** An in-memory Laya transport; every method is a spy the tests can read. */
-function makeLaya(
+/** An in-memory routing transport; every method is a spy the tests can read. */
+function makeRouting(
   overrides: {
     control?: Partial<TiersTopControl>;
-    layaStatus?: Partial<LayaStatus>;
-    routing?: {
-      settings?: Partial<RoutingStatusWire["settings"]>;
-      summary?: Partial<RoutingStatusWire["summary"]>;
-      eval?: EvalRecord | null;
-    };
-    saveFlagRejects?: boolean;
-    /** What `laya_test_hosted` answers in this test. */
-    hostedTest?: { ok: boolean; error: string | null };
+    saveRejects?: boolean;
   } = {},
 ) {
   let nextControl = control(overrides.control);
-  let nextStatus = status(overrides.layaStatus);
-  const handlers: ((event: LayaEvent) => void)[] = [];
-  const routing = overrides.routing ?? {};
-  const transport: LayaTransport = {
-    status: vi.fn(async () => structuredClone(nextStatus)),
+  const transport: RoutingTransport = {
     topControl: vi.fn(async () => structuredClone(nextControl)),
-    routingStatus: vi.fn(async () =>
-      routingWireSnapshot({ mode: nextControl.choice, ...routing.settings }, routing.summary, routing.eval ?? null),
-    ),
+    routingStatus: vi.fn(async () => routingWireSnapshot({ mode: nextControl.choice })),
     saveTopControl: vi.fn(async (choice) => {
-      nextControl = {
-        ...nextControl,
-        choice,
-      };
+      if (overrides.saveRejects) throw new Error("Routing settings unavailable");
+      nextControl = { ...nextControl, choice };
       return structuredClone(nextControl);
     }),
-    setup: vi.fn(async () => undefined),
-    disable: vi.fn(async () => undefined),
-    saveFlag: vi.fn(async (key: LayaFlagKey, value: boolean) => {
-      if (overrides.saveFlagRejects) throw new Error("Laya settings unavailable");
-      nextStatus = { ...nextStatus, flags: { ...nextStatus.flags, [key]: value } };
-    }),
-    checkLaya: vi.fn(async () => undefined),
-    saveHosted: vi.fn(async (url, apiKey) => {
-      nextStatus = {
-        ...nextStatus,
-        backend: url === null ? "managed" : "hosted",
-        hosted_url: url,
-        hosted_key_set: apiKey === "" ? false : apiKey !== null || nextStatus.hosted_key_set,
-      };
-    }),
-    testHosted: vi.fn(async () => overrides.hostedTest ?? { ok: true, error: null }),
-    onLayaEvent: vi.fn(async (handler: (event: LayaEvent) => void) => {
-      handlers.push(handler);
-      return () => {};
-    }),
   };
-  return {
-    transport,
-    readControl: () => nextControl,
-    /** Push a `SetupEvent` at the page, as the real engine would. */
-    emit: (event: LayaEvent) => {
-      for (const handler of handlers) handler(event);
-    },
-  };
+  return { transport, readControl: () => nextControl };
 }
 
 /** An in-memory settings transport; only the ladder rides it here. */
@@ -228,26 +138,26 @@ function makeSettings(loaded: TiersDto, saveTiers?: (next: TiersDto) => Promise<
 
 function renderPage(
   options: {
-    laya?: ReturnType<typeof makeLaya>;
+    routing?: ReturnType<typeof makeRouting>;
+    routingTransport?: RoutingTransport | null;
     ladder?: TiersDto;
-    evalPass?: IndexPass | null;
     saveTiers?: (next: TiersDto) => Promise<TiersDto>;
     ontiers?: (next: TiersDto) => void;
   } = {},
 ) {
-  const laya = options.laya ?? makeLaya();
+  const routing = options.routing ?? makeRouting();
   const loaded = options.ladder ?? ladder({ medium: { models: [] }, escalate: { models: [] } });
   const settings = makeSettings(loaded, options.saveTiers);
+  const routingTransport = "routingTransport" in options ? (options.routingTransport ?? null) : routing.transport;
   const props = {
     transport: settings,
-    layaTransport: laya.transport,
+    routingTransport,
     endpoints: [endpoint("alpha", ["m1"])],
     tiers: loaded,
     ontiers: options.ontiers ?? (() => {}),
-    evalPass: options.evalPass ?? null,
   };
   const rendered = render(TiersPage, props);
-  return { ...rendered, laya, settings, loaded, props };
+  return { ...rendered, routing, settings, loaded, props };
 }
 
 describe("TiersPage", () => {
@@ -255,62 +165,118 @@ describe("TiersPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("disables the three Laya choices when Laya is not installed and offers the install", async () => {
-    renderPage({ laya: makeLaya({ control: { choice: "off", laya_status: "not_installed" } }) });
-    // The readiness line only renders once the control's wire has loaded.
-    await screen.findByText("Laya is not installed");
-    const watch = screen.getByRole("radio", { name: /Watch only/ });
-    const suggest = screen.getByRole("radio", { name: /^Suggest/ });
-    const auto = screen.getByRole("radio", { name: /^Auto/ });
-    expect((watch as HTMLInputElement).disabled).toBe(true);
-    expect((suggest as HTMLInputElement).disabled).toBe(true);
-    expect((auto as HTMLInputElement).disabled).toBe(true);
-    // The lead-picks choice stays pickable.
-    expect((screen.getByRole("radio", { name: /No: the lead picks/ }) as HTMLInputElement).disabled).toBe(false);
-    expect(screen.getByRole("button", { name: "Install Laya" })).toBeTruthy();
+  it("shows the routing hint block with the learned-step count", async () => {
+    renderPage({ routing: makeRouting({ control: { knn_rows: 42, knn_min_rows: 30 } }) });
+    expect(await screen.findByText("Learned from 42 finished steps; hints start at 30.")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Routing hint" })).toBeTruthy();
   });
 
-  it("offers Turn on while Laya is off, and a warning that the saved choice cannot run", async () => {
-    renderPage({ laya: makeLaya({ control: { choice: "shadow", laya_status: "disabled" } }) });
-    await screen.findByRole("button", { name: "Turn on" });
-    expect(screen.getByText("Laya is off")).toBeTruthy();
-    expect(screen.getByText(/needs Laya running/)).toBeTruthy();
+  it("still shows the learned line below the start count, and says when hints start", async () => {
+    renderPage({ routing: makeRouting({ control: { knn_rows: 12, knn_min_rows: 30 } }) });
+    expect(await screen.findByText("Learned from 12 finished steps; hints start at 30.")).toBeTruthy();
   });
 
-  it("describes the top control as Mnemo2's own and shows no Reflex switch", async () => {
-    renderPage();
-    expect(await screen.findByText("Sets how Mnemo2 picks a worker's tier.")).toBeTruthy();
-    // The kernel's per-turn routing switches never reach the page.
-    expect(screen.queryByRole("checkbox", { name: /Reflex/ })).toBeNull();
+  it("shows shadow, suggest and auto as Show hints and off as Hide hints", async () => {
+    for (const [choice, shown] of [
+      ["shadow", true],
+      ["suggest", true],
+      ["auto", true],
+      ["off", false],
+    ] as const) {
+      const page = renderPage({ routing: makeRouting({ control: { choice } }) });
+      const scope = within(page.container);
+      await scope.findByText(/^Learned from/);
+      expect((scope.getByRole("radio", { name: /^Show hints/ }) as HTMLInputElement).checked).toBe(shown);
+      expect((scope.getByRole("radio", { name: /^Hide hints/ }) as HTMLInputElement).checked).toBe(!shown);
+      cleanup();
+    }
   });
 
-  it("offers Retry with the failure's error after a failed start", async () => {
-    renderPage({ laya: makeLaya({ control: { choice: "suggest", laya_status: "failed" } }) });
-    await screen.findByRole("button", { name: "Retry" });
-    expect(screen.getByText("Laya failed to start")).toBeTruthy();
+  it("mode off hides the hint: Hide is selected and no fallback line shows", async () => {
+    const page = renderPage({ routing: makeRouting({ control: { choice: "off" } }) });
+    const scope = within(page.container);
+    await scope.findByText(/^Learned from/);
+    expect((scope.getByRole("radio", { name: /^Hide hints/ }) as HTMLInputElement).checked).toBe(true);
+    expect(scope.queryByText(/Tier auto without a clear hint/)).toBeNull();
   });
 
-  it("shows the checkpoint and the kNN labelled-worker count when ready", async () => {
-    renderPage({ laya: makeLaya({ control: { choice: "suggest", laya_status: "ready", checkpoint: "Laya (English)", knn_rows: 42, knn_min_rows: 30 } }) });
-    expect(await screen.findByText("Laya (English) ready")).toBeTruthy();
-    expect(screen.getByText("Learned from 42 finished workers.")).toBeTruthy();
+  it("a shown hint names the fallback tier", async () => {
+    renderPage({ routing: makeRouting({ control: { choice: "auto" } }) });
+    expect(await screen.findByText("Tier auto without a clear hint runs on high.")).toBeTruthy();
   });
 
-  it("says when Laya starts using what it has learned, while it is below that count", async () => {
-    renderPage({ laya: makeLaya({ control: { choice: "suggest", laya_status: "ready", knn_rows: 12, knn_min_rows: 30 } }) });
-    expect(await screen.findByText("Learned from 12 finished workers; it starts using them at 30.")).toBeTruthy();
+  it("Hide hints saves off and Show hints saves suggest", async () => {
+    const routing = makeRouting({ control: { choice: "suggest" } });
+    renderPage({ routing });
+    await screen.findByText(/^Learned from/);
+    await fireEvent.click(screen.getByRole("radio", { name: /^Hide hints/ }));
+    await waitFor(() => expect((screen.getByRole("radio", { name: /^Hide hints/ }) as HTMLInputElement).checked).toBe(true));
+    expect(routing.transport.saveTopControl).toHaveBeenCalledWith("off");
+    await fireEvent.click(screen.getByRole("radio", { name: /^Show hints/ }));
+    await waitFor(() => expect((screen.getByRole("radio", { name: /^Show hints/ }) as HTMLInputElement).checked).toBe(true));
+    expect(routing.transport.saveTopControl).toHaveBeenCalledWith("suggest");
+    expect(routing.transport.saveTopControl).toHaveBeenCalledTimes(2);
   });
 
-  it("saves the picked choice once through the combined command", async () => {
-    const page = renderPage({ laya: makeLaya({ control: { choice: "off" } }) });
-    await screen.findByRole("radio", { name: /Watch only/ });
-    await fireEvent.click(screen.getByRole("radio", { name: /Watch only/ }));
-    await waitFor(() => expect(page.laya.transport.saveTopControl).toHaveBeenCalledTimes(1));
-    expect(page.laya.transport.saveTopControl).toHaveBeenCalledWith("shadow");
+  it("shows a failed save's error", async () => {
+    renderPage({ routing: makeRouting({ control: { choice: "suggest" }, saveRejects: true }) });
+    await screen.findByText(/^Learned from/);
+    await fireEvent.click(screen.getByRole("radio", { name: /^Hide hints/ }));
+    expect(await screen.findByText("Routing settings unavailable")).toBeTruthy();
+  });
+
+  it("offers no Laya controls", async () => {
+    const page = renderPage();
+    const scope = within(page.container);
+    await scope.findByText(/^Learned from/);
+    expect(page.container.textContent).not.toMatch(/laya/i);
+    expect(scope.queryByRole("checkbox")).toBeNull();
+    expect(scope.queryByLabelText("Hosted URL")).toBeNull();
+    expect(scope.queryByRole("button", { name: /Install|Turn on|Check again/ })).toBeNull();
+    expect(scope.queryByRole("progressbar")).toBeNull();
+  });
+
+  it("invokes only the routing commands", async () => {
+    const commands: string[] = [];
+    const invoke = vi.fn(async (command: string, payload?: Record<string, unknown>) => {
+      commands.push(command);
+      if (command === "routing_settings_status") return routingWireSnapshot();
+      if (command === "save_tiers_top_control") return { ...control(), choice: (payload?.choice as string) ?? "off" };
+      return control();
+    }) as unknown as RoutingTransportBindings["invoke"];
+    const routing = createTauriRoutingTransport({ invoke });
+    renderPage({ routingTransport: routing });
+    await screen.findByText(/^Learned from/);
+    await fireEvent.click(screen.getByRole("radio", { name: /^Hide hints/ }));
+    await waitFor(() => expect(commands).toContain("save_tiers_top_control"));
+    expect(commands.length).toBeGreaterThan(0);
+    for (const command of commands) expect(ROUTING_COMMANDS).toContain(command);
+  });
+
+  it("the dispatch preview offers auto only for suggest and auto", async () => {
+    const line = "auto - pick from similar finished steps, else the fallback tier (never escalate)";
+    for (const [choice, shown] of [
+      ["suggest", true],
+      ["auto", true],
+      ["off", false],
+      ["shadow", false],
+    ] as const) {
+      const page = renderPage({ routing: makeRouting({ control: { choice } }) });
+      const scope = within(page.container);
+      await scope.findByText(/^Learned from/);
+      expect(page.container.textContent?.includes(line)).toBe(shown);
+      cleanup();
+    }
+  });
+
+  it("explains routing settings need the desktop app without a routing transport", async () => {
+    renderPage({ routingTransport: null });
+    expect(await screen.findByText("Routing settings are available in the desktop app.")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Trivial tier" })).toBeTruthy();
   });
 
   it("keeps the trivial tier's last model — the remove button refuses", async () => {
-    renderPage({ laya: makeLaya() });
+    renderPage({ routing: makeRouting() });
     const trivial = await screen.findByRole("region", { name: "Trivial tier" });
     expect(
       (within(trivial).getByRole("button", { name: "Remove alpha/m1 from Trivial" }) as HTMLButtonElement).disabled,
@@ -331,7 +297,7 @@ describe("TiersPage", () => {
   });
 
   it("hints at the tier an empty tier folds down to, and notes escalate", async () => {
-    renderPage({ laya: makeLaya() });
+    renderPage({ routing: makeRouting() });
     const medium = await screen.findByRole("region", { name: "Medium tier" });
     expect(within(medium).getByText("uses Routine's model")).toBeTruthy();
     const escalate = screen.getByRole("region", { name: "Escalate tier" });
@@ -450,128 +416,6 @@ describe("TiersPage", () => {
     expect(within(escalate).queryByLabelText("Agent effort")).toBeNull();
   });
 
-  it("shows the Laya label chips only while Laya helps pick", async () => {
-    const helping = renderPage({ laya: makeLaya({ control: { choice: "suggest" } }) });
-    const helpingScope = within(helping.container);
-    // The kNN line only renders once the control's wire has loaded.
-    await waitFor(() => expect(helpingScope.getByText("Learned from 42 finished workers.")).toBeTruthy());
-    expect(helpingScope.getByText("Laya: involved")).toBeTruthy();
-    expect(helpingScope.getByText("Laya: hard")).toBeTruthy();
-    expect(helpingScope.getByText("Laya: routine")).toBeTruthy();
-    // Escalate is never offered a label.
-    const escalate = helpingScope.getByRole("region", { name: "Escalate tier" });
-    expect(within(escalate).queryByText(/Laya:/)).toBeNull();
-
-    const notHelping = renderPage({ laya: makeLaya({ control: { choice: "off" } }) });
-    const offScope = within(notHelping.container);
-    await waitFor(() => expect(offScope.getByRole("region", { name: "Medium tier" })).toBeTruthy());
-    // With the lead picking, no rung carries a Laya label.
-    expect(offScope.queryByText("Laya: involved")).toBeNull();
-    expect(offScope.queryByText("Laya: routine")).toBeNull();
-  });
-
-  it("hides 'How Laya is doing' for 'No: the lead picks' and shows it read-only when Laya helps", async () => {
-    const off = renderPage({ laya: makeLaya({ control: { choice: "off" } }) });
-    await screen.findByText("Laya (English) ready");
-    expect(off.container.textContent).not.toContain("How Laya is doing");
-
-    const helping = renderPage({ laya: makeLaya() });
-    const summary = await within(helping.container).findByText("How Laya is doing");
-    await fireEvent.click(summary);
-    expect(within(helping.container).getByText("Set by the Laya check.")).toBeTruthy();
-    // The gates row is read-only text, three two-decimal numbers.
-    expect(helping.container.textContent).toContain("0.40 / 0.47 / 0.60");
-    expect(within(helping.container).queryByLabelText(/gate/i)).toBeNull();
-  });
-
-  it("has no tuning inputs", async () => {
-    renderPage();
-    await screen.findByText("Laya (English) ready");
-    expect(screen.queryByLabelText("Four-label gate")).toBeNull();
-    expect(screen.queryByText("Run eval")).toBeNull();
-    expect(screen.queryByText(/Force on/)).toBeNull();
-    expect(screen.queryByLabelText("trivial effort")).toBeNull();
-  });
-
-  it("shows the check's progress", async () => {
-    renderPage({ evalPass: { state: "running", done: 34, total: 207, detail: null } });
-    expect(await screen.findByText(/34 of 207 test tasks/)).toBeTruthy();
-    const bar = screen.getByRole("progressbar", { name: "Laya check progress" });
-    expect(bar.getAttribute("aria-valuenow")).toBe("16");
-  });
-
-  it("shows a failed check as an alert", async () => {
-    renderPage({ evalPass: { state: "failed", done: 10, total: 207, detail: "Laya stopped answering" } });
-    expect(
-      await screen.findByText("The Laya check failed: Laya stopped answering"),
-    ).toBeTruthy();
-  });
-
-  it("shows the last check and the coverage note", async () => {
-    renderPage({ laya: makeLaya({ routing: { eval: evalRecord() } }) });
-    expect(
-      await screen.findByText("Last checked 2026-11-05: confident on 2% of test tasks, 100% of those right."),
-    ).toBeTruthy();
-    expect(
-      screen.getByText("Laya leaves most choices to the lead until it has learned from more finished workers."),
-    ).toBeTruthy();
-  });
-
-  it("Check again calls the transport, and it is disabled while running", async () => {
-    const page = renderPage();
-    const again = await screen.findByRole("button", { name: "Check again" });
-    expect((again as HTMLButtonElement).disabled).toBe(false);
-    await fireEvent.click(again);
-    await waitFor(() => expect(page.laya.transport.checkLaya).toHaveBeenCalledTimes(1));
-
-    const busy = renderPage({ evalPass: { state: "running", done: 34, total: 207, detail: null } });
-    const busyAgain = await within(busy.container).findByRole("button", { name: "Check again" });
-    expect((busyAgain as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("re-reads routing when a check finishes", async () => {
-    const page = renderPage({ evalPass: { state: "running", done: 10, total: 207, detail: null } });
-    await waitFor(() => expect(page.laya.transport.routingStatus).toHaveBeenCalledTimes(1));
-    await page.rerender({ evalPass: { state: "done", done: 207, total: 207, detail: "Confident on 2% of test tasks" } });
-    await waitFor(() => expect(page.laya.transport.routingStatus).toHaveBeenCalledTimes(2));
-  });
-
-  it("a choice below its unlock count saves directly with a hint", async () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const page = renderPage({ laya: makeLaya({ routing: { summary: { labelled: 0 } } }) });
-    const hint = await screen.findByText(/Best after/);
-    expect(hint.textContent).toContain("0 of 30 decisions with outcome labels");
-    await fireEvent.click(screen.getByRole("radio", { name: /^Auto/ }));
-    await waitFor(() => expect(page.laya.transport.saveTopControl).toHaveBeenCalledWith("auto"));
-    // No force, no confirm — the pick saves straight through.
-    expect(confirm).not.toHaveBeenCalled();
-    confirm.mockRestore();
-  });
-
-  it("a flag switch saves at once and reverts on failure", async () => {
-    const page = renderPage({ laya: makeLaya() });
-    const box = await within(page.container).findByRole("checkbox", { name: /Auto-type memories/ });
-    expect((box as HTMLInputElement).checked).toBe(false);
-    await fireEvent.click(box);
-    await waitFor(() => expect(page.laya.transport.saveFlag).toHaveBeenCalledWith("auto_type_memories", true));
-    // The save refreshed the snapshot: the switch stays on.
-    expect(
-      (within(page.container).getByRole("checkbox", { name: /Auto-type memories/ }) as HTMLInputElement)
-        .checked,
-    ).toBe(true);
-
-    const failing = renderPage({ laya: makeLaya({ saveFlagRejects: true }) });
-    const failingBox = await within(failing.container).findByRole("checkbox", { name: /Auto-type memories/ });
-    await fireEvent.click(failingBox);
-    await waitFor(() => expect(failing.laya.transport.saveFlag).toHaveBeenCalledTimes(1));
-    // The save refused: the box goes back and the error shows.
-    expect(
-      (within(failing.container).getByRole("checkbox", { name: /Auto-type memories/ }) as HTMLInputElement)
-        .checked,
-    ).toBe(false);
-    expect(await within(failing.container).findByText("Laya settings unavailable")).toBeTruthy();
-  });
-
   it("the ladder is not dirty after a save that changes resolves_to", async () => {
     // The backend normalizes a rung's fold target on save; the stored copy
     // then differs from the draft. The page must re-seed the draft from it,
@@ -594,166 +438,5 @@ describe("TiersPage", () => {
     await waitFor(() =>
       expect((screen.getByRole("button", { name: "Save tiers" }) as HTMLButtonElement).disabled).toBe(true),
     );
-  });
-
-  it("defaults to this computer and shows no hosted fields", async () => {
-    renderPage();
-    const local = (await screen.findByRole("radio", { name: /On this computer/ })) as HTMLInputElement;
-    expect(local.checked).toBe(true);
-    expect(screen.queryByLabelText("Hosted URL")).toBeNull();
-    expect(screen.queryByLabelText("Hosted API key")).toBeNull();
-    expect(screen.queryByText(LAYA_HOSTED_NOTE)).toBeNull();
-  });
-
-  it("shows the saved hosted URL, a password key field and the saved placeholder", async () => {
-    renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: true },
-        control: { choice: "suggest", laya_status: "ready" },
-      }),
-    });
-    const url = (await screen.findByLabelText("Hosted URL")) as HTMLInputElement;
-    // The form opens on the saved mode, URL already filled in.
-    expect(url.value).toBe("https://jev.example");
-    const key = screen.getByLabelText("Hosted API key") as HTMLInputElement;
-    expect(key.type).toBe("password");
-    // Write-only: the key is never sent to the page, only whether one exists.
-    expect(key.value).toBe("");
-    expect(key.placeholder).toBe("Saved. Type to replace.");
-    expect(screen.getByText(LAYA_HOSTED_NOTE)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Test" })).toBeTruthy();
-  });
-
-  it("leaves the placeholder empty when no hosted key is saved", async () => {
-    renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: false },
-      }),
-    });
-    const key = (await screen.findByLabelText("Hosted API key")) as HTMLInputElement;
-    expect(key.placeholder).toBe("");
-  });
-
-  it("saves the hosted URL with a null key when the key field is empty", async () => {
-    const page = renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: true },
-      }),
-    });
-    await screen.findByLabelText("Hosted URL");
-    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    // null keeps the saved key; only an empty string removes it.
-    await waitFor(() =>
-      expect(page.laya.transport.saveHosted).toHaveBeenCalledWith("https://jev.example", null),
-    );
-  });
-
-  it("clears the key field after a successful save", async () => {
-    const page = renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: false },
-      }),
-    });
-    const key = (await screen.findByLabelText("Hosted API key")) as HTMLInputElement;
-    await fireEvent.input(key, { target: { value: "sk-secret" } });
-    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(page.laya.transport.saveHosted).toHaveBeenCalledWith("https://jev.example", "sk-secret"),
-    );
-    // The page keeps no key past the save.
-    await waitFor(() =>
-      expect((screen.getByLabelText("Hosted API key") as HTMLInputElement).value).toBe(""),
-    );
-  });
-
-  it("switching back to this computer saves no URL", async () => {
-    const page = renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: true },
-      }),
-    });
-    await screen.findByLabelText("Hosted URL");
-    await fireEvent.click(screen.getByRole("radio", { name: /On this computer/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Use this computer" }));
-    await waitFor(() => expect(page.laya.transport.saveHosted).toHaveBeenCalledWith(null, null));
-  });
-
-  it("Remove key sends an empty key and keeps the URL", async () => {
-    const page = renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: true },
-      }),
-    });
-    await screen.findByLabelText("Hosted URL");
-    await fireEvent.click(screen.getByRole("button", { name: "Remove key" }));
-    await waitFor(() =>
-      expect(page.laya.transport.saveHosted).toHaveBeenCalledWith("https://jev.example", ""),
-    );
-  });
-
-  it("disables Save while the hosted URL is empty", async () => {
-    renderPage();
-    await screen.findByRole("radio", { name: /Hosted service/ });
-    await fireEvent.click(screen.getByRole("radio", { name: /Hosted service/ }));
-    expect((screen.getByLabelText("Hosted URL") as HTMLInputElement).value).toBe("");
-    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("Test reports Connected", async () => {
-    const page = renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: true },
-      }),
-    });
-    await screen.findByLabelText("Hosted URL");
-    await fireEvent.click(screen.getByRole("button", { name: "Test" }));
-    await waitFor(() =>
-      expect(page.laya.transport.testHosted).toHaveBeenCalledWith("https://jev.example", null),
-    );
-    expect(await screen.findByText("Connected")).toBeTruthy();
-  });
-
-  it("Test shows the error the service returned", async () => {
-    renderPage({
-      laya: makeLaya({
-        layaStatus: { backend: "hosted", hosted_url: "https://jev.example", hosted_key_set: true },
-        hostedTest: { ok: false, error: "401 Unauthorized" },
-      }),
-    });
-    await screen.findByLabelText("Hosted URL");
-    await fireEvent.click(screen.getByRole("button", { name: "Test" }));
-    expect(await screen.findByText("401 Unauthorized")).toBeTruthy();
-  });
-
-  it("hides the install button and the download progress when Laya is hosted", async () => {
-    const page = renderPage({
-      laya: makeLaya({
-        control: { choice: "off", laya_status: "not_installed" },
-        layaStatus: {
-          backend: "hosted",
-          hosted_url: "https://jev.example",
-          hosted_key_set: true,
-          installed: false,
-          status: "not_installed",
-        },
-      }),
-    });
-    await screen.findByLabelText("Hosted URL");
-    // Hosted Laya is never installed: the managed install path stays hidden.
-    expect(screen.queryByRole("button", { name: "Install Laya" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Turn on" })).toBeTruthy();
-    page.laya.emit({ type: "progress", step: "laya_runtime", label: "Downloading the checkpoint", fraction: 0.4 });
-    await waitFor(() => expect(screen.queryByRole("progressbar", { name: "Install progress" })).toBeNull());
-    expect(screen.queryByText("Downloading the checkpoint")).toBeNull();
-  });
-
-  it("still shows the download progress when Laya is managed", async () => {
-    const page = renderPage({
-      laya: makeLaya({ control: { choice: "off", laya_status: "not_installed" } }),
-    });
-    await screen.findByText("Laya is not installed");
-    page.laya.emit({ type: "progress", step: "laya_runtime", label: "Downloading the checkpoint", fraction: 0.4 });
-    expect(await screen.findByText("Downloading the checkpoint")).toBeTruthy();
-    expect(screen.getByRole("progressbar", { name: "Install progress" })).toBeTruthy();
   });
 });

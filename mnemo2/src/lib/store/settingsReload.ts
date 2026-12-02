@@ -6,8 +6,7 @@ let unlisten: (() => void) | null = null;
 
 /**
  * Show one host notice as the window's toast: the fixed "reloaded" text after
- * a successful live reload (plus the Laya restart sentence when a hand edit
- * touched `[general.laya]`), or the file name and parse error of a rejected
+ * a successful live reload, or the file name and parse error of a rejected
  * one.
  */
 export function showSettingsReloadNotice(notice: SettingsReloadNotice): void {

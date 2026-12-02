@@ -88,8 +88,8 @@
 {#if current !== null || error !== null}
   <Sheet
     open={true}
-    title="Update Laya's learnings?"
-    eyebrow="LAYA'S LEARNINGS"
+    title="Update what the routing hint has learned?"
+    eyebrow="ROUTING HINT"
     onclose={() => {
       // With an offer left, closing the sheet declines it. With nothing left to
       // decide it only dismisses the failed answer, and must not decide again.

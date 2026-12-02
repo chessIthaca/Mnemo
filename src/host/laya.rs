@@ -323,6 +323,11 @@ pub struct LayaManager {
     /// The live classifier slot (provided by the host layer), so the
     /// crash-recovery monitor can re-point the client at a replacement server.
     classifier_slot: Mutex<Option<ClassifierSlot>>,
+    /// Set by [`LayaManager::detach`] when the HOSTED classifier takes the
+    /// slot: from then on no start, recovery or readiness task of this
+    /// manager may lease or spawn a server, point the slot or write the
+    /// shared status (the hosted client shares it).
+    detached: AtomicBool,
     /// Is the shared-server liveness monitor task running? Guarded by a
     /// MUTEX, not an atomic, because the arming check and the exiting task's
     /// disarm decision must not interleave: a lease taken in the window
@@ -424,6 +429,7 @@ impl LayaManager {
             models: Mutex::new(None),
             attached: Mutex::new(None),
             classifier_slot: Mutex::new(None),
+            detached: AtomicBool::new(false),
             monitor_running: Mutex::new(false),
             #[cfg(test)]
             serve_override: None,
@@ -636,16 +642,34 @@ impl LayaManager {
     /// Hand the liveness monitor the live classifier slot, so a crash
     /// recovery can re-point the running client at a replacement server.
     /// The host layer (Setup) calls this whenever it fills the slot.
+    /// Providing a slot re-attaches a manager an earlier [`Self::detach`]
+    /// cut loose.
     pub fn provide_classifier_slot(&self, slot: Option<ClassifierSlot>) {
+        if slot.is_some() {
+            self.detached.store(false, Ordering::SeqCst);
+        }
         *self
             .classifier_slot
             .lock()
             .expect("laya classifier slot lock poisoned") = slot;
     }
 
-    /// Whether this manager still owns the live classifier slot. A hosted
-    /// switch detaches it (`provide_classifier_slot(None)`), after which no
-    /// start or recovery of this manager may write the slot.
+    /// Cut this manager loose from the live classifier because the HOSTED
+    /// classifier takes over the slot: it forgets the slot, and every start,
+    /// recovery and readiness task it still runs bails out quietly — no
+    /// lease, no spawn, no slot write, no status write. The caller still
+    /// [`stop`](Self::stop)s it to release a running server.
+    pub fn detach(&self) {
+        self.detached.store(true, Ordering::SeqCst);
+        self.provide_classifier_slot(None);
+    }
+
+    /// Whether [`Self::detach`] cut this manager loose.
+    pub fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::SeqCst)
+    }
+
+    /// Whether this manager still holds the live classifier slot.
     pub fn holds_classifier_slot(&self) -> bool {
         self.classifier_slot
             .lock()
@@ -691,6 +715,11 @@ impl LayaManager {
     ///   attach being watched) is loading, not gone → `Keep` — a probe
     ///   failure must never spawn a second server beside a cold start.
     fn shared_tick(&self, strikes: u32) -> TickOutcome {
+        // Detached (hosted mode): no promotion, no recovery — the monitor
+        // disarms once `stop` has taken the lease.
+        if self.is_detached() {
+            return TickOutcome::Keep;
+        }
         let Some(info) = shared_service::read_service(&self.service_dir()) else {
             return TickOutcome::Recover;
         };
@@ -738,6 +767,11 @@ impl LayaManager {
     /// a spawn or a still-loading attach is started fire-and-forget, so the
     /// recovery never blocks the monitor tick.
     async fn recover_shared_server(self: &Arc<Self>, models: &str) -> Option<u16> {
+        // A detached manager (the hosted classifier took the slot) neither
+        // leases nor spawns, and never writes the shared status.
+        if self.is_detached() {
+            return None;
+        }
         let status = Arc::clone(&self.status);
         let slot = self
             .classifier_slot
@@ -749,6 +783,11 @@ impl LayaManager {
         let wanted = models.to_string();
         let acquired =
             tokio::task::spawn_blocking(move || acquiring.acquire(&wanted)).await;
+        if self.is_detached() {
+            // Detached while acquiring: give back what was just taken.
+            self.stop();
+            return None;
+        }
         match acquired {
             Ok(Ok(LayaServer::Attached { port })) => {
                 point_slot(self, &slot, port, &status);
@@ -2032,9 +2071,9 @@ async fn wait_until_ready(
     port: u16,
     hf_dir: &Path,
     checkpoint: Option<&LayaCheckpoint>,
-    budgets: (Duration, Duration),
+    manager: &LayaManager,
 ) -> bool {
-    let (idle_budget, absolute_budget) = budgets;
+    let (idle_budget, absolute_budget) = manager.probe_budgets();
     let Ok(client) = Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -2048,6 +2087,11 @@ async fn wait_until_ready(
     let mut elapsed = Duration::ZERO;
     let tick = Duration::from_millis(750);
     loop {
+        // A hosted switch detached the manager: stop waiting, and never
+        // write the status the hosted client now shares.
+        if manager.is_detached() {
+            return false;
+        }
         // The absolute cap bounds the TOTAL wait unconditionally — a writer
         // that keeps growing the HF dir (a wedged retry loop, a second app
         // instance sharing this cache) must not reset it forever.
@@ -2067,7 +2111,7 @@ async fn wait_until_ready(
             last_size = now_size;
             idle = Duration::ZERO;
             // Keep the UI honest: this wait IS a download.
-            if let Some(c) = checkpoint {
+            if let Some(c) = checkpoint.filter(|_| !manager.is_detached()) {
                 let progress = progress_fraction(now_size, c.size_mb);
                 emit_download(sink, status, c.id, progress);
             }
@@ -2174,8 +2218,14 @@ pub async fn await_shared_ready(
     let mut current = port;
     let mut current_pid = pid;
     for attempt in 0..2 {
-        let ready = wait_until_ready(sink, &status, current, &hf_dir, progress, manager.probe_budgets())
+        let ready = wait_until_ready(sink, &status, current, &hf_dir, progress, &manager)
             .await;
+        // Detached (the hosted classifier took the slot): bail out quietly —
+        // no status write, no monitor, no replacement lease or spawn.
+        if manager.is_detached() {
+            manager.stop();
+            return None;
+        }
         if ready {
             eprintln!("info: the shared laya-serve is ready on port {current}");
             manager.ensure_shared_monitor();
@@ -2214,6 +2264,11 @@ pub async fn await_shared_ready(
         let wanted = models.to_string();
         let acquired =
             tokio::task::spawn_blocking(move || acquiring.acquire(&wanted)).await;
+        if manager.is_detached() {
+            // Detached while acquiring: give back what was just taken.
+            manager.stop();
+            return None;
+        }
         match acquired {
             Ok(Ok(LayaServer::Attached { port })) => {
                 point_slot(&manager, &slot, port, &status);
@@ -2258,18 +2313,16 @@ pub async fn await_shared_ready(
 /// client, not just the status (the old client would keep talking to a dead
 /// port).
 ///
-/// Skipped once `manager` no longer holds the slot
-/// ([`LayaManager::holds_classifier_slot`]): a switch to the HOSTED
-/// classifier detaches every managed manager (`provide_classifier_slot(None)`)
-/// before the hosted client fills the slot, and a late recovery or start of
-/// the managed sidecar must never overwrite it.
+/// Skipped once a switch to the HOSTED classifier [`LayaManager::detach`]ed
+/// `manager`: the hosted client owns the slot then, and a late recovery or
+/// start of the managed sidecar must never overwrite it.
 fn point_slot(
     manager: &LayaManager,
     slot: &Option<ClassifierSlot>,
     port: u16,
     status: &Arc<RwLock<ClassifierStatus>>,
 ) {
-    if !manager.holds_classifier_slot() {
+    if manager.is_detached() {
         return;
     }
     if let Some(slot) = slot {
@@ -2300,7 +2353,13 @@ pub async fn await_ready(
     let status = Arc::clone(&manager.status);
     let hf_dir = manager.hf_cache_dir();
     let ready =
-        wait_until_ready(sink, &status, port, &hf_dir, progress, manager.probe_budgets()).await;
+        wait_until_ready(sink, &status, port, &hf_dir, progress, &manager).await;
+    if manager.is_detached() {
+        // The hosted classifier took the slot meanwhile: release this start
+        // quietly, leaving the shared status to the hosted client.
+        manager.stop();
+        return None;
+    }
     if ready {
         // Confirm this start still owns the child before declaring
         // Ready: a save-driven stop + restart can land between the
@@ -2362,6 +2421,11 @@ pub async fn finish_start(
     let wanted = models.to_string();
     let acquired =
         tokio::task::spawn_blocking(move || acquiring.acquire_on(&wanted, Some(port))).await;
+    if manager.is_detached() {
+        // Detached while starting: give back what was just taken.
+        manager.stop();
+        return None;
+    }
     match acquired {
         Ok(Ok(LayaServer::Attached { port: shared })) => {
             if shared != port {
@@ -2924,12 +2988,56 @@ mod tests {
         let status = Arc::new(RwLock::new(ClassifierStatus::Disabled));
         let manager = LayaManager::with_base(base.path().to_path_buf(), Arc::clone(&status));
         let slot: ClassifierSlot = Arc::new(RwLock::new(None));
-        point_slot(&manager, &Some(Arc::clone(&slot)), 9, &status);
-        assert!(slot.read().unwrap().is_none(), "a manager without the slot writes nothing");
         manager.provide_classifier_slot(Some(Arc::clone(&slot)));
         assert!(manager.holds_classifier_slot());
         point_slot(&manager, &Some(Arc::clone(&slot)), 9, &status);
-        assert!(slot.read().unwrap().is_some(), "the owning manager points the slot");
+        assert!(slot.read().unwrap().is_some(), "an attached manager points the slot");
+
+        *slot.write().unwrap() = None;
+        manager.detach();
+        assert!(manager.is_detached() && !manager.holds_classifier_slot());
+        point_slot(&manager, &Some(Arc::clone(&slot)), 9, &status);
+        assert!(slot.read().unwrap().is_none(), "a detached manager writes nothing");
+
+        // Providing a slot again re-attaches it (a switch back to managed).
+        manager.provide_classifier_slot(Some(Arc::clone(&slot)));
+        assert!(!manager.is_detached());
+    }
+
+    #[tokio::test]
+    async fn a_detached_managers_recovery_neither_acquires_nor_writes_status() {
+        let base = tempfile::tempdir().expect("base");
+        let status = Arc::new(RwLock::new(ClassifierStatus::Starting));
+        let manager = Arc::new(LayaManager::with_base(
+            base.path().to_path_buf(),
+            Arc::clone(&status),
+        ));
+        manager.provide_classifier_slot(Some(Arc::new(RwLock::new(None))));
+        manager.detach();
+
+        // The monitor's recovery: no lease, no spawn, no status write.
+        assert_eq!(manager.recover_shared_server("english").await, None);
+        assert!(!manager.stop(), "nothing was leased or spawned");
+        assert!(!manager.service_dir().exists(), "no server was published");
+        assert_eq!(*status.read().unwrap(), ClassifierStatus::Starting);
+        // A tick does not promote or strike.
+        assert!(matches!(manager.shared_tick(0), TickOutcome::Keep));
+        assert_eq!(*status.read().unwrap(), ClassifierStatus::Starting);
+
+        // A running readiness wait bails out quietly too.
+        let waited = await_shared_ready(
+            &None,
+            Arc::clone(&manager),
+            "english",
+            9,
+            std::process::id(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(waited, None);
+        assert_eq!(*status.read().unwrap(), ClassifierStatus::Starting);
+        assert!(!manager.service_dir().exists());
     }
 
     #[test]

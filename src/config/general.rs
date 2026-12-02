@@ -334,6 +334,11 @@ pub const HOSTED_URL_SCHEME_ERROR: &str = "the hosted URL must start with http:/
 pub const HOSTED_URL_CREDENTIALS_ERROR: &str =
     "the hosted URL must not contain a user name or password; put the key in the API key field";
 
+/// The message a hosted classifier URL with a `?query` or `#fragment` is
+/// rejected with.
+pub const HOSTED_URL_QUERY_ERROR: &str =
+    "the hosted URL must be a base URL without '?' or '#'; put the key in the API key field";
+
 /// Normalize a hosted classifier URL the way `[general.laya] hosted_url`
 /// stores it: trimmed, trailing `/` stripped, blank = `None`.
 fn trim_hosted_url(raw: &str) -> Option<String> {
@@ -401,6 +406,11 @@ impl LayaConfig {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         if authority.contains('@') {
             return Err(HOSTED_URL_CREDENTIALS_ERROR.to_string());
+        }
+        // A base URL has no query or fragment, and one could carry a secret
+        // (`?key=…`) onto log lines and the status wire.
+        if rest.contains(['?', '#']) {
+            return Err(HOSTED_URL_QUERY_ERROR.to_string());
         }
         Ok(Some(url))
     }
@@ -1759,6 +1769,19 @@ hosted_url = "  https://jev.example.com/  "
             LayaConfig::normalize_hosted_url("https://jev.example.com/a@b"),
             Ok(Some("https://jev.example.com/a@b".into()))
         );
+        // No query or fragment: a base URL has neither, and either could
+        // carry a secret.
+        for bad in ["https://jev.example.com?key=SECRET", "https://jev.example.com/v1#k"] {
+            assert_eq!(
+                LayaConfig::normalize_hosted_url(bad),
+                Err(HOSTED_URL_QUERY_ERROR.to_string()),
+                "{bad}"
+            );
+        }
+        let queried: LayaConfig =
+            toml::from_str("enabled = true\nhosted_url = \"https://jev.example.com?key=S\"\n")
+                .unwrap();
+        assert_eq!(queried.hosted_url, None, "the loader refuses it too");
         // A hand edit the save path would refuse loads as unset.
         let edited: LayaConfig =
             toml::from_str("enabled = true\nhosted_url = \"https://u:p@jev.example.com\"\n")

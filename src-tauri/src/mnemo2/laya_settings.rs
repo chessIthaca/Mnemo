@@ -303,7 +303,7 @@ pub(crate) async fn apply_laya_backend(
     }
     if save.is_hosted {
         for manager in managers {
-            manager.provide_classifier_slot(None);
+            manager.detach();
             manager.stop();
         }
     }
@@ -1689,7 +1689,9 @@ simple = ["ep1/exec-model"]
             changed: false,
         };
         apply_laya_backend(&setup, noop, &managers, Some(&runtime)).await;
-        assert!(managers.iter().all(|m| m.holds_classifier_slot()));
+        assert!(managers
+            .iter()
+            .all(|m| m.holds_classifier_slot() && !m.is_detached()));
         assert!(slot.read().expect("slot lock").is_none());
 
         // managed -> hosted: every manager is detached and stopped, and the
@@ -1700,8 +1702,10 @@ simple = ["ep1/exec-model"]
         assert!(save.is_hosted && !save.was_hosted && save.changed);
         apply_laya_backend(&setup, save, &managers, Some(&runtime)).await;
         for manager in &managers {
-            assert!(!manager.holds_classifier_slot(), "detached");
-            assert!(!manager.stop(), "already stopped: nothing left to release");
+            // Detached: no start, recovery or readiness task of this manager
+            // may write the slot or the status any more.
+            assert!(manager.is_detached());
+            assert!(!manager.holds_classifier_slot());
         }
         assert!(slot.read().expect("slot lock").is_some(), "the hosted client is live");
         assert!(runtime.laya_manager().is_none(), "hosted mode adopts no manager");

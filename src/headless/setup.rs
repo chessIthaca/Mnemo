@@ -2210,7 +2210,7 @@ impl Setup {
     /// forgets the slot, so no liveness monitor can re-point it at a local
     /// sidecar.
     fn attach_hosted(&self, live: &LiveHandles, url: &str) {
-        self.laya.provide_classifier_slot(None);
+        self.laya.detach();
         let key = self.laya_hosted_key();
         let classifier = match crate::memory::classifier::LayaClassifier::new(
             url,

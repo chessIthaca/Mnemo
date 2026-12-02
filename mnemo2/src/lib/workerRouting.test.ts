@@ -1,20 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { WorkerRouting } from "./types";
-import { nudgeChipText, routingChipText } from "./workerRouting";
+import { routingChipText } from "./workerRouting";
 
 /**
- * The mission-control routing chips (plan 2ba2168a, design §4.10): the wording
- * the worker card shows for a dispatch decision and for a live nudge.
+ * The mission-control routing chip (plan 2ba2168a, design §4.10): the wording
+ * the worker card shows for a dispatch decision.
  */
 
 /** One decision, with per-test overrides. */
 function routing(overrides: Partial<WorkerRouting> = {}): WorkerRouting {
   return {
-    laya_tier: "routine",
+    hint_tier: "routine",
     confidence: 0.62,
     cleared: true,
     lead_tier: null,
-    routed_by: "laya",
+    routed_by: "knn",
     ran_tier: "routine",
     nudged: null,
     ...overrides,
@@ -22,54 +22,45 @@ function routing(overrides: Partial<WorkerRouting> = {}): WorkerRouting {
 }
 
 describe("routingChipText", () => {
-  it("reads the cleared tier with its confidence", () => {
-    expect(routingChipText(routing())).toBe("Laya: routine 0.62");
+  it("reads the cleared hint with its share", () => {
+    expect(routingChipText(routing())).toBe("Hint: routine 0.62");
   });
 
-  it("drops the confidence when the answer carried none", () => {
-    expect(routingChipText(routing({ confidence: null }))).toBe("Laya: routine");
+  it("drops the share when none was recorded", () => {
+    expect(routingChipText(routing({ confidence: null }))).toBe("Hint: routine");
   });
 
-  it("names the lead's tier when Laya did not clear the gate", () => {
-    expect(routingChipText(routing({ cleared: false, laya_tier: "high", lead_tier: "high" }))).toBe(
-      "lead chose high",
-    );
-  });
-
-  it("falls back to the tier that ran, then to 'Laya unsure'", () => {
-    expect(routingChipText(routing({ cleared: false, laya_tier: null, lead_tier: null, ran_tier: "trivial" }))).toBe(
-      "lead chose trivial",
-    );
+  it("names the lead's tier when the hint did not clear", () => {
     expect(
-      routingChipText(routing({ cleared: false, laya_tier: null, lead_tier: null, ran_tier: null })),
-    ).toBe("Laya unsure");
+      routingChipText(
+        routing({ cleared: false, hint_tier: "high", lead_tier: "high", routed_by: "lead" }),
+      ),
+    ).toBe("lead chose high");
+  });
+
+  it("names a fallback", () => {
+    expect(
+      routingChipText(
+        routing({ cleared: false, hint_tier: null, lead_tier: "routine", routed_by: "fallback" }),
+      ),
+    ).toBe("fallback routine");
+  });
+
+  it("falls back to the tier that ran, then to no chip", () => {
+    expect(
+      routingChipText(
+        routing({ cleared: false, hint_tier: null, lead_tier: null, ran_tier: "trivial" }),
+      ),
+    ).toBe("lead chose trivial");
+    expect(
+      routingChipText(
+        routing({ cleared: false, hint_tier: null, lead_tier: null, ran_tier: null }),
+      ),
+    ).toBeNull();
   });
 
   it("renders nothing without a decision", () => {
     expect(routingChipText(null)).toBeNull();
     expect(routingChipText(undefined)).toBeNull();
-  });
-});
-
-describe("nudgeChipText", () => {
-  it("shows the suggested tier while the worker runs elsewhere", () => {
-    expect(nudgeChipText(routing({ nudged: "high" }), "routine", "working")).toBe(
-      "Laya suggests high — stuck",
-    );
-  });
-
-  it("clears once the worker runs on the suggested tier", () => {
-    expect(nudgeChipText(routing({ nudged: "high" }), "high", "working")).toBeNull();
-  });
-
-  it("clears when the run finished", () => {
-    for (const status of ["merged", "failed", "stopped", "completed"] as const) {
-      expect(nudgeChipText(routing({ nudged: "high" }), "routine", status)).toBeNull();
-    }
-  });
-
-  it("renders nothing without a nudge", () => {
-    expect(nudgeChipText(routing(), "average", "working")).toBeNull();
-    expect(nudgeChipText(null, "average", "working")).toBeNull();
   });
 });

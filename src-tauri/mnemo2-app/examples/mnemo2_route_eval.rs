@@ -13,6 +13,15 @@
 //! The last run's suggestions land in `<training_dir>/route_eval.json`, which
 //! the Laya page shows beside its gates.
 //!
+//! `--proven` runs the honest measurement instead (plan d4d7605c): the hand set
+//! and the mined corpora carry no proven tier, so it scores Laya and the kNN
+//! overlay on the dispatch log's REAL proven tiers only, querying every case
+//! leave-one-out, and sweeps the overlay's `min_share` so a data import can be
+//! measured before and after. It replaces the ad-hoc join script the
+//! 2026-12-01 baseline was hand-computed with.
+//!
+//! `--json` prints the same numbers as JSON instead of the human tables.
+//!
 //! `--laya-url` is required: the managed sidecar binds a dynamically chosen
 //! loopback port and persists nothing, so a separate process cannot discover
 //! it.
@@ -25,21 +34,33 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use mnemo::OfferedLabels;
+use mnemo::config::{self, Config};
 use mnemo::memory::classifier::{ClassifierStatus, LayaClassifier};
+use mnemo::memory::EmbedderStatus;
+use mnemo::provider::client_factory::build_embedder;
+use mnemo::EmbedderGetter;
+use mnemo::OfferedLabels;
+use mnemo::RouteKnn;
 
 use mnemo_app::mnemo2::dispatch_routing::{self, DispatchRoutingRow};
 use mnemo_app::mnemo2::route_eval::{self, EvalCase};
 
 /// The tool's usage line and the flag explanations.
-const USAGE: &str = "usage: mnemo2_route_eval --laya-url URL [--history] [--first-prompt]\n\
+const USAGE: &str = "usage: mnemo2_route_eval --laya-url URL [--history] [--first-prompt | --proven] [--json]
+\
 \n\
   --laya-url URL   the running Laya's base URL (required: the managed sidecar\n\
                    binds a dynamic loopback port and persists nothing)\n\
   --history        also classify step texts mined from .coding/plans/*.md and\n\
                    .coding/reviews/team-*.md plus the dispatch log's labelled\n\
                    outcomes\n\
-  --first-prompt   classify plain-language first-prompt twins of the hand set";
+  --first-prompt   classify plain-language first-prompt twins of the hand set\n\
+  --proven         score Laya and the kNN overlay on the dispatch log's real\n\
+                   proven tiers only, each case excluded from its own vote,\n\
+                   and sweep the overlay's min_share (exclusive with\n\
+                   --history and --first-prompt)\n\
+  --json           print the report as JSON instead of the tables\n\
+  -h, --help       show this text";
 
 /// The parsed command line.
 struct Flags {
@@ -49,6 +70,12 @@ struct Flags {
     history: bool,
     /// Twin the hand set into first-prompt form.
     first_prompt: bool,
+    /// Score only the dispatch log's real proven tiers, leave-one-out.
+    proven: bool,
+    /// Print the report as JSON instead of the human tables.
+    json: bool,
+    /// Show the usage text and stop.
+    help: bool,
 }
 
 #[tokio::main]
@@ -65,7 +92,14 @@ async fn main() -> ExitCode {
 /// Parse the flags; an unknown flag or a missing value is an error carrying
 /// the usage text.
 fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
-    let mut flags = Flags { laya_url: None, history: false, first_prompt: false };
+    let mut flags = Flags {
+        laya_url: None,
+        history: false,
+        first_prompt: false,
+        proven: false,
+        json: false,
+        help: false,
+    };
     let mut args = args.peekable();
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -75,6 +109,9 @@ fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
             }
             "--history" => flags.history = true,
             "--first-prompt" => flags.first_prompt = true,
+            "--proven" => flags.proven = true,
+            "--json" => flags.json = true,
+            "-h" | "--help" => flags.help = true,
             other => return Err(format!("unknown flag '{other}'\n{USAGE}")),
         }
     }
@@ -181,10 +218,22 @@ fn print_report(report: &route_eval::EvalReport, cases: usize) {
 /// three and two offered) and write the record.
 async fn run() -> Result<(), String> {
     let flags = parse_flags(std::env::args().skip(1))?;
+    if flags.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if flags.proven && (flags.history || flags.first_prompt) {
+        return Err(format!(
+            "--proven cannot be combined with --history or --first-prompt\n{USAGE}"
+        ));
+    }
     let url = flags
         .laya_url
         .clone()
         .ok_or_else(|| format!("--laya-url is required\n{USAGE}"))?;
+    if flags.proven {
+        return run_proven(&url, flags.json).await;
+    }
     let cases = corpus(&flags)?;
     if cases.is_empty() {
         return Err("the corpus is empty".to_string());
@@ -212,11 +261,171 @@ async fn run() -> Result<(), String> {
     for offered in [four_offered, three_offered, two_offered] {
         let scores = route_eval::classify_corpus(&classifier, offered, &cases).await;
         reports.push(route_eval::report(&scores, offered));
-        print_report(reports.last().expect("just pushed"), cases.len());
+        if !flags.json {
+            print_report(reports.last().expect("just pushed"), cases.len());
+        }
     }
 
     let record = route_eval::eval_record(&reports[0], &reports[1], &reports[2]);
     route_eval::save_eval_record(&record)?;
-    println!("\nwrote {}", route_eval::route_eval_path().display());
+    if flags.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("\nwrote {}", route_eval::route_eval_path().display());
+    }
+    Ok(())
+}
+
+/// Format a share as a percentage.
+fn percent(share: f64) -> String {
+    format!("{:.1}%", share * 100.0)
+}
+
+/// One policy's line: how much of the corpus it answered, then its exact and
+/// within-one shares of those answers.
+fn print_tier_score(label: &str, score: &route_eval::TierScore, cases: usize) {
+    let coverage = if cases == 0 {
+        0.0
+    } else {
+        score.answered as f64 / cases as f64
+    };
+    println!(
+        "{label:<24} answered {:>4} ({:>6})   exact {:>6}   within one {:>6}",
+        score.answered,
+        percent(coverage),
+        percent(score.exact),
+        percent(score.within_one),
+    );
+}
+
+/// Print the proven-tier report: the cases per tier, Laya's exact/within-one
+/// and its answer histogram, the overlay's leave-one-out coverage/exact sweep,
+/// the combined policy at the shipped share and how much of the overlay's
+/// evidence is imported rather than real.
+fn print_proven(report: &route_eval::ProvenReport, model_id: &str, min_rows: usize) {
+    println!(
+        "\nproven tiers: {} cases ({} skipped for an empty text), real labels only",
+        report.cases, report.skipped
+    );
+    println!("{:<10} {:>6}", "tier", "cases");
+    for (tier, count) in &report.by_expected {
+        println!("{tier:<10} {count:>6}");
+    }
+    println!();
+    print_tier_score("Laya (every answer)", &report.laya, report.cases);
+    print_tier_score("Laya (at its default gate)", &report.laya_gated, report.cases);
+    println!("Laya's answers:");
+    for (tier, count) in &report.laya_answer_histogram {
+        let share = if report.cases == 0 {
+            0.0
+        } else {
+            *count as f64 / report.cases as f64
+        };
+        println!("  {tier:<8} {count:>4}  {}", percent(share));
+    }
+    println!(
+        "\nkNN leave-one-out (embedder '{model_id}', floor of {min_rows} real labels):"
+    );
+    println!(
+        "{:>6}  {:>8}  {:>8}  {:>6}",
+        "share", "answered", "coverage", "exact"
+    );
+    for row in &report.knn_sweep {
+        let coverage = if report.cases == 0 {
+            0.0
+        } else {
+            row.answered as f64 / report.cases as f64
+        };
+        let exact = if row.answered == 0 {
+            0.0
+        } else {
+            row.correct as f64 / row.answered as f64
+        };
+        println!(
+            "{:>6.2}  {:>8}  {:>8}  {:>6}",
+            row.min_share,
+            row.answered,
+            percent(coverage),
+            percent(exact)
+        );
+    }
+    println!(
+        "\ncombined at the shipped min_share {:.2}:",
+        dispatch_routing::RoutingSettings::default().knn_min_share
+    );
+    print_tier_score(
+        "combined policy",
+        &report.combined_at_default_share,
+        report.cases,
+    );
+    println!(
+        "imported neighbours: {} of the overlay's votes",
+        percent(report.knn_imported_vote_share)
+    );
+}
+
+/// The honest measurement (plan d4d7605c): the dispatch log's real proven
+/// tiers only, Laya and the kNN overlay scored on them with each case
+/// excluded from its own vote. The overlay is built with the app's configured
+/// embedder over the real routing log, so its vectors are the ones dispatch
+/// computes.
+async fn run_proven(url: &str, json: bool) -> Result<(), String> {
+    let cases = route_eval::proven_cases(&read_log_rows());
+    if cases.is_empty() {
+        return Err(
+            "the routing log proves no tier yet — no worker carries a real outcome label"
+                .to_string(),
+        );
+    }
+    let config_dir = config::resolve_config_dir(None);
+    let config = Config::load(&config_dir).map_err(|error| error.to_string())?;
+    let status = Arc::new(RwLock::new(EmbedderStatus::default()));
+    let embedder = build_embedder(
+        &config,
+        &config::embedder_cache_dir(&config_dir),
+        Arc::clone(&status),
+    );
+    if let Some(model) = &config.general.general.bundled_embedding_model {
+        if embedder.model_id() != model {
+            return Err(format!(
+                "the configured embedder '{model}' did not load (active: '{}'); the overlay's \
+                 vectors would not be the ones dispatch writes — fix the model install first",
+                embedder.model_id()
+            ));
+        }
+    }
+    let model_id = embedder.model_id().to_string();
+    let getter: EmbedderGetter = Arc::new(move || Arc::clone(&embedder));
+    let knn = RouteKnn::new(getter, dispatch_routing::dispatch_routing_log_path());
+    let settings = dispatch_routing::load_routing_settings(&config_dir);
+    let classifier_status = Arc::new(RwLock::new(ClassifierStatus::default()));
+    let offered = OfferedLabels {
+        trivial: true,
+        routine: true,
+        involved: true,
+        hard: true,
+    };
+    let classifier = LayaClassifier::with_timeout(url, classifier_status, Duration::from_secs(30))
+        .map_err(|error| format!("cannot build the Laya client for {url}: {error}"))?;
+    if !json {
+        println!(
+            "scoring {} proven cases, one at a time, against {url}",
+            cases.len()
+        );
+    }
+    let report =
+        route_eval::evaluate_proven(&cases, &classifier, &knn, offered, settings.knn_min_rows)
+            .await;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+        );
+        return Ok(());
+    }
+    print_proven(&report, &model_id, settings.knn_min_rows);
     Ok(())
 }

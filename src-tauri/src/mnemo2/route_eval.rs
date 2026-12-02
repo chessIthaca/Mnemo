@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use mnemo::training_log_dir;
 use mnemo::RouteKnn;
-use mnemo::{route_question, OfferedLabels};
-use mnemo::config::endpoints::TierLadder;
+use mnemo::{route_question, text_sha256, OfferedLabels};
+use mnemo::config::endpoints::{TierLadder, TIER_IDS};
 use mnemo::memory::classifier::{Answer, Classifier};
 
 use super::dispatch_routing::{DispatchRoutingRow, RoutingSettings};
@@ -610,10 +610,361 @@ pub async fn evaluate_knn(
     }
 }
 
-/// Score one case's answer: an un-offered label in the answer folds onto the
-/// nearest offered one; any other label counts as no answer. The score
-/// carries the top option's probability, the number the gates are calibrated
-/// on (`route_question::answer_confidence`).
+/// One case the routing log proves the tier for — a worker's dispatched step
+/// text and the last real tier label anyone gave that worker (plan d4d7605c).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProvenCase {
+    /// The step text the worker was dispatched with.
+    pub text: String,
+    /// `sha256(text)` — the same case id a log row's `text_sha256` and a kNN
+    /// entry's `text_sha` carry, so the leave-one-out query can exclude it.
+    pub text_sha: String,
+    /// The proven ladder tier: `trivial`, `routine`, `medium` or `high`.
+    pub expected: String,
+}
+
+/// The ladder tier a stored label names, through the two sanctioned mappings
+/// only: [`logged_tier_label`] converts legacy ids (`simple`, `average`,
+/// `difficult`) and refuses whatever the ladder cannot route to — `escalate`
+/// (never a training label), `custom` and unknown strings — and
+/// [`route_question::tier_for_label`] gives the tier id back.
+fn proven_tier(label: &str) -> Option<&'static str> {
+    logged_tier_label(label).and_then(route_question::tier_for_label)
+}
+
+/// The cases the dispatch log proves a tier for: one per worker, the label
+/// being the LAST real one that worker got — an `outcome` label, a reroute's
+/// `to_tier` (a `custom` destination is not a tier) or a `lead_override`'s
+/// `lead_tier`. Legacy ids convert; an `escalate` row is dropped rather than
+/// counted, so an earlier real label still stands. Imported `label_import`
+/// rows are never cases: they are training data, not proof.
+///
+/// The text is the one the overlay indexes for that worker — its last route
+/// row that is not a fix-downshift row (review.rs reuses the worker id there
+/// for the finding text) and is not empty — so the leave-one-out query
+/// excludes exactly the entry that worker's real label sits on.
+pub fn proven_cases(rows: &[DispatchRoutingRow]) -> Vec<ProvenCase> {
+    let mut texts: BTreeMap<&str, &str> = BTreeMap::new();
+    for row in rows {
+        let DispatchRoutingRow::Route { worker_id, text, skip, .. } = row else {
+            continue;
+        };
+        if skip
+            .as_deref()
+            .is_some_and(|skip| skip.starts_with("fix_downshift"))
+            || text.trim().is_empty()
+        {
+            continue;
+        }
+        texts.insert(worker_id.as_str(), text.as_str());
+    }
+    let mut labels: BTreeMap<&str, &'static str> = BTreeMap::new();
+    for row in rows {
+        let (worker_id, label) = match row {
+            DispatchRoutingRow::Outcome { worker_id, label: Some(label), .. } => {
+                (worker_id.as_str(), label.as_str())
+            }
+            DispatchRoutingRow::LeadReroute { worker_id, to_tier, .. }
+            | DispatchRoutingRow::UserReroute { worker_id, to_tier, .. } => {
+                (worker_id.as_str(), to_tier.as_str())
+            }
+            DispatchRoutingRow::LeadOverride { worker_id, lead_tier, .. } => {
+                (worker_id.as_str(), lead_tier.as_str())
+            }
+            _ => continue,
+        };
+        if let Some(tier) = proven_tier(label) {
+            labels.insert(worker_id, tier);
+        }
+    }
+    texts
+        .into_iter()
+        .filter_map(|(worker, text)| {
+            Some(ProvenCase {
+                text: text.to_string(),
+                text_sha: text_sha256(text),
+                expected: labels.get(worker)?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The histogram bucket for a case no answer named.
+const NO_ANSWER: &str = "none";
+
+/// The `knn_min_share` values the proven eval sweeps — from half the vote to
+/// the shipped default gate.
+const PROVEN_MIN_SHARES: [f64; 4] = [0.5, 0.6, 0.7, 0.8];
+
+/// One policy's score over the proven cases.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TierScore {
+    /// Cases the policy answered.
+    pub answered: usize,
+    /// Of those, how many named the proven tier exactly.
+    pub correct: usize,
+    /// `correct / answered` (`0.0` when nothing was answered).
+    pub exact: f64,
+    /// The share of the answered cases at most one rung off
+    /// (`0.0` when nothing was answered).
+    pub within_one: f64,
+}
+
+impl TierScore {
+    /// A score from the answered count, the exact count and the within-one
+    /// count.
+    fn new(answered: usize, correct: usize, within_one: usize) -> Self {
+        let share = |part: usize| {
+            if answered == 0 {
+                0.0
+            } else {
+                part as f64 / answered as f64
+            }
+        };
+        Self {
+            answered,
+            correct,
+            exact: share(correct),
+            within_one: share(within_one),
+        }
+    }
+}
+
+/// One point of the kNN coverage/exact sweep: what the overlay's leave-one-out
+/// vote would answer at `min_share`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct KnnSweepRow {
+    /// The vote share an answer had to clear.
+    pub min_share: f64,
+    /// Cases the overlay answered.
+    pub answered: usize,
+    /// Of those, how many named the proven tier exactly.
+    pub correct: usize,
+}
+
+/// One expected/got pair of [`ProvenReport::confusion_laya`] as JSON sees it:
+/// a JSON object cannot key on a pair, so the map serializes as a list.
+#[derive(Serialize)]
+struct ConfusionRow<'a> {
+    /// The proven tier.
+    expected: &'a str,
+    /// The tier Laya answered (or [`NO_ANSWER`]).
+    got: &'a str,
+    /// How many cases fell in this cell.
+    count: usize,
+}
+
+/// Serialize the confusion map as a list of `{expected, got, count}` rows.
+fn serialize_confusion<S: serde::Serializer>(
+    confusion: &BTreeMap<(String, String), usize>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut rows = serializer.serialize_seq(Some(confusion.len()))?;
+    for ((expected, got), count) in confusion {
+        rows.serialize_element(&ConfusionRow {
+            expected,
+            got,
+            count: *count,
+        })?;
+    }
+    rows.end()
+}
+
+/// The honest tier report: how Laya does on the dispatch log's REAL proven
+/// tiers, how the kNN overlay does on the same cases with each case excluded
+/// from its own vote, and what the combined dispatch policy does (plan
+/// d4d7605c). Imported `label_import` rows never appear here — they are
+/// training data, not proof — and the tier scores therefore measure exactly
+/// what a data import can improve.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProvenReport {
+    /// Cases scored (a case whose text is empty is skipped, see `skipped`).
+    pub cases: usize,
+    /// Cases skipped because their text is empty.
+    pub skipped: usize,
+    /// How many cases each proven tier has: `trivial`..`high`.
+    pub by_expected: BTreeMap<String, usize>,
+    /// Laya on every case it named a tier for, its gate not applied.
+    pub laya: TierScore,
+    /// Laya at its default gate for the offered set.
+    pub laya_gated: TierScore,
+    /// How often Laya named each tier ([`NO_ANSWER`] = it named none).
+    pub laya_answer_histogram: BTreeMap<String, usize>,
+    /// The overlay's coverage and exact share at each swept `min_share`.
+    pub knn_sweep: Vec<KnnSweepRow>,
+    /// The combined policy (kNN when its vote clears the shipped default share,
+    /// else Laya's gated answer).
+    pub combined_at_default_share: TierScore,
+    /// What Laya answered where: `(proven tier, its answer or [`NO_ANSWER`])`.
+    #[serde(serialize_with = "serialize_confusion")]
+    pub confusion_laya: BTreeMap<(String, String), usize>,
+    /// Of the neighbours the overlay's votes drew on, the share that carried an
+    /// imported `label_import` label rather than a real one.
+    pub knn_imported_vote_share: f64,
+}
+
+/// The ladder tier `tier` folds onto under `offered`: an un-offered rung folds
+/// up onto its nearest offered neighbour, exactly as every answer does, so a
+/// reduced offered set is not scored as a miss.
+fn folded_tier(tier: &str, offered: OfferedLabels) -> Option<String> {
+    let label = label_for_tier(tier)?;
+    let folded = fold_label(label, offered)?;
+    route_question::tier_for_label(&folded).map(str::to_string)
+}
+
+/// Whether two ladder tiers are at most one rung apart on the kernel's own
+/// ladder order (`trivial`, `routine`, `medium`, `high`).
+fn within_one_rung(left: &str, right: &str) -> bool {
+    let rank = |tier: &str| TIER_IDS.iter().position(|id| *id == tier);
+    match (rank(left), rank(right)) {
+        (Some(left), Some(right)) => left.abs_diff(right) <= 1,
+        _ => false,
+    }
+}
+
+/// Score Laya and the kNN overlay on the log's proven tiers, with every case
+/// queried leave-one-out: the overlay answers each case with its own text's
+/// entry excluded, so a case can never vote for itself and duplicate texts
+/// cannot leak into their own answer (plan d4d7605c).
+///
+/// The combined row is the shipped default `knn_min_share` from
+/// [`RoutingSettings::default`] — the sweep above it shows the neighbours of
+/// that gate. `min_rows` is passed through to the overlay, whose floor counts
+/// REAL labelled workers only.
+pub async fn evaluate_proven(
+    cases: &[ProvenCase],
+    laya: &dyn Classifier,
+    knn: &RouteKnn,
+    offered: OfferedLabels,
+    min_rows: usize,
+) -> ProvenReport {
+    let default_gate = route_question::default_min_confidence(offered.count());
+    let default_share = RoutingSettings::default().knn_min_share;
+    let scored: Vec<&ProvenCase> = cases
+        .iter()
+        .filter(|case| !case.text.trim().is_empty())
+        .collect();
+    let skipped = cases.len() - scored.len();
+    let eval_cases: Vec<EvalCase> = scored
+        .iter()
+        .map(|case| EvalCase {
+            text: case.text.clone(),
+            expected: label_for_tier(&case.expected).map(str::to_string),
+        })
+        .collect();
+    let scores = classify_corpus(laya, offered, &eval_cases).await;
+
+    let mut by_expected: BTreeMap<String, usize> = BTreeMap::new();
+    let mut histogram: BTreeMap<String, usize> = BTreeMap::new();
+    let mut confusion: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let (mut laya_answered, mut laya_correct, mut laya_within) = (0, 0, 0);
+    let (mut gated_answered, mut gated_correct, mut gated_within) = (0, 0, 0);
+    let (mut combined_answered, mut combined_correct, mut combined_within) = (0, 0, 0);
+    let mut sweep: Vec<KnnSweepRow> = PROVEN_MIN_SHARES
+        .iter()
+        .map(|min_share| KnnSweepRow {
+            min_share: *min_share,
+            answered: 0,
+            correct: 0,
+        })
+        .collect();
+    let (mut imported, mut neighbours) = (0usize, 0usize);
+
+    for (index, case) in scored.iter().enumerate() {
+        let expected = folded_tier(&case.expected, offered).unwrap_or_else(|| case.expected.clone());
+        *by_expected.entry(expected.clone()).or_default() += 1;
+        let score = scores.get(index);
+        let answer: Option<String> = score
+            .and_then(|score| score.label.as_deref())
+            .and_then(route_question::tier_for_label)
+            .map(str::to_string);
+        *histogram
+            .entry(answer.clone().unwrap_or_else(|| NO_ANSWER.to_string()))
+            .or_default() += 1;
+        *confusion
+            .entry((
+                expected.clone(),
+                answer.clone().unwrap_or_else(|| NO_ANSWER.to_string()),
+            ))
+            .or_default() += 1;
+        if let Some(answer) = &answer {
+            laya_answered += 1;
+            if *answer == expected {
+                laya_correct += 1;
+            }
+            if within_one_rung(&expected, answer) {
+                laya_within += 1;
+            }
+        }
+        let gated = score.is_some_and(|score| score.routed_at(default_gate));
+        if gated {
+            if let Some(answer) = &answer {
+                gated_answered += 1;
+                if *answer == expected {
+                    gated_correct += 1;
+                }
+                if within_one_rung(&expected, answer) {
+                    gated_within += 1;
+                }
+            }
+        }
+
+        // One leave-one-out query per case; every swept share reads that vote.
+        let vote = knn
+            .classify_excluding(&case.text, offered, min_rows, &case.text_sha)
+            .await;
+        if let Some(vote) = &vote {
+            imported += vote.imported_votes;
+            neighbours += vote.k;
+            for row in sweep.iter_mut() {
+                if vote.share >= row.min_share {
+                    row.answered += 1;
+                    if vote.tier == expected {
+                        row.correct += 1;
+                    }
+                }
+            }
+        }
+        let chosen: Option<String> = match &vote {
+            Some(vote) if vote.share >= default_share => Some(vote.tier.clone()),
+            _ if gated => answer.clone(),
+            _ => None,
+        };
+        if let Some(chosen) = chosen {
+            combined_answered += 1;
+            if chosen == expected {
+                combined_correct += 1;
+            }
+            if within_one_rung(&expected, &chosen) {
+                combined_within += 1;
+            }
+        }
+    }
+
+    ProvenReport {
+        cases: scored.len(),
+        skipped,
+        by_expected,
+        laya: TierScore::new(laya_answered, laya_correct, laya_within),
+        laya_gated: TierScore::new(gated_answered, gated_correct, gated_within),
+        laya_answer_histogram: histogram,
+        knn_sweep: sweep,
+        combined_at_default_share: TierScore::new(
+            combined_answered,
+            combined_correct,
+            combined_within,
+        ),
+        confusion_laya: confusion,
+        knn_imported_vote_share: if neighbours == 0 {
+            0.0
+        } else {
+            imported as f64 / neighbours as f64
+        },
+    }
+}
+
+
 fn score_case(case: &EvalCase, answer: Option<&Answer>, offered: OfferedLabels) -> CaseScore {
     let (label, confidence) = match answer {
         Some(choice @ Answer::Choice { label, .. }) => (
@@ -1442,5 +1793,220 @@ mod tests {
         assert_eq!(loaded.min_confidence_3, None);
         // A missing file is no record at all.
         assert_eq!(load_eval_record_at(&dir.path().join("missing.json")), None);
+    }
+
+    fn reroute_row(worker: &str, to_tier: &str) -> DispatchRoutingRow {
+        DispatchRoutingRow::LeadReroute {
+            ts: 3,
+            worker_id: worker.to_string(),
+            plan_id: "plan".to_string(),
+            step: 1,
+            from_tier: "routine".to_string(),
+            to_tier: to_tier.to_string(),
+            from_model: None,
+            to_model: None,
+            status: "working".to_string(),
+            review_rounds: 0,
+            fix_rounds: 0,
+            nudged: false,
+        }
+    }
+
+    fn override_row(worker: &str, lead_tier: &str) -> DispatchRoutingRow {
+        DispatchRoutingRow::LeadOverride {
+            ts: 4,
+            worker_id: worker.to_string(),
+            plan_id: "plan".to_string(),
+            step: 1,
+            laya_tier: None,
+            lead_tier: lead_tier.to_string(),
+            requested_tier: None,
+            confidence: 0.4,
+        }
+    }
+
+    fn import_row(text: &str, tier: &str) -> DispatchRoutingRow {
+        DispatchRoutingRow::LabelImport {
+            ts: 5,
+            case_id: String::new(),
+            text: text.to_string(),
+            tier: tier.to_string(),
+            origin: "judged".to_string(),
+            judge: Some("opus".to_string()),
+            source_ref: "synthetic".to_string(),
+        }
+    }
+
+    #[test]
+    fn proven_cases_take_last_real_label_per_worker() {
+        let rows = vec![
+            route_row("worker-a", "alpha beta", None),
+            outcome_row("worker-a", Some("routine")),
+            // A later label for the same worker wins.
+            reroute_row("worker-a", "high"),
+            // A fix-downshift route row carries the finding text, not the
+            // dispatch text: the case keeps the dispatched text.
+            route_row(
+                "worker-a",
+                "a review finding about the merge",
+                Some("fix_downshift_selected"),
+            ),
+        ];
+        let cases = proven_cases(&rows);
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].text, "alpha beta");
+        assert_eq!(cases[0].text_sha, text_sha256("alpha beta"));
+        assert_eq!(cases[0].expected, "high");
+    }
+
+    #[test]
+    fn proven_cases_ignore_label_imports_and_escalate() {
+        let rows = vec![
+            // An import is training data, never a case.
+            import_row("an imported step text", "high"),
+            // A worker whose only label is an escalation has no proven tier.
+            route_row("worker-a", "alpha beta", None),
+            outcome_row("worker-a", Some("escalate")),
+            // A label without a dispatched text is no case either.
+            outcome_row("worker-b", Some("routine")),
+        ];
+        assert!(proven_cases(&rows).is_empty());
+
+        // An escalation row is dropped, so an earlier real label still stands;
+        // a `custom` destination is not a tier.
+        let rows = vec![
+            route_row("worker-c", "gamma delta", None),
+            outcome_row("worker-c", Some("routine")),
+            outcome_row("worker-c", Some("escalate")),
+            reroute_row("worker-c", "custom"),
+        ];
+        let cases = proven_cases(&rows);
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].expected, "routine");
+    }
+
+    #[test]
+    fn proven_cases_convert_legacy_ids() {
+        let rows = vec![
+            route_row("worker-a", "alpha", None),
+            outcome_row("worker-a", Some("simple")),
+            route_row("worker-b", "beta", None),
+            reroute_row("worker-b", "average"),
+            route_row("worker-c", "gamma", None),
+            outcome_row("worker-c", Some("difficult")),
+            route_row("worker-d", "delta", None),
+            override_row("worker-d", "medium"),
+        ];
+        let cases = proven_cases(&rows);
+        let expected: BTreeMap<&str, &str> = cases
+            .iter()
+            .map(|case| (case.text.as_str(), case.expected.as_str()))
+            .collect();
+        assert_eq!(expected["alpha"], "trivial");
+        assert_eq!(expected["beta"], "routine");
+        assert_eq!(expected["gamma"], "high");
+        assert_eq!(expected["delta"], "medium");
+    }
+
+    /// A deterministic token-hash embedder: distinct texts get distinct
+    /// vectors, which the zero-vector `ColdEmbedder` cannot do.
+    struct TokenEmbedder;
+
+    #[async_trait]
+    impl mnemo::memory::embedder::Embedder for TokenEmbedder {
+        async fn embed(&self, text: &str) -> Vec<f32> {
+            let mut vector = vec![0.0f32; 8];
+            let dims = vector.len();
+            for word in text.split_whitespace() {
+                let hash = word
+                    .bytes()
+                    .fold(0usize, |hash, byte| hash.wrapping_mul(31) + byte as usize);
+                vector[hash % dims] += 1.0;
+            }
+            vector
+        }
+
+        fn model_id(&self) -> &str {
+            "token-test"
+        }
+    }
+
+    /// Write `rows` as log lines.
+    fn append_rows(path: &Path, rows: &[DispatchRoutingRow]) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open routing log");
+        for row in rows {
+            writeln!(file, "{}", serde_json::to_string(row).expect("row serializes"))
+                .expect("row");
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluate_proven_excludes_the_case_itself() {
+        use std::sync::Arc;
+
+        use mnemo::agent::failure_triage_knn::EmbedderGetter;
+        use mnemo::agent::route_knn::RouteKnn;
+        use mnemo::memory::embedder::Embedder;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        // Exactly one entry per distinct text: a case's only neighbour would be
+        // itself, which the leave-one-out query must exclude.
+        let rows = vec![
+            route_row("worker-a", "alpha beta gamma", None),
+            outcome_row("worker-a", Some("routine")),
+        ];
+        append_rows(&path, &rows);
+        let getter: EmbedderGetter = Arc::new(|| Arc::new(TokenEmbedder) as Arc<dyn Embedder>);
+        let knn = RouteKnn::new(getter, path);
+        let cases = proven_cases(&rows);
+        assert_eq!(cases.len(), 1);
+        let stub = StubClassifier {
+            answer: Some(Answer::Choice {
+                label: "routine".to_string(),
+                confidence: 0.9,
+                probabilities: BTreeMap::new(),
+            }),
+        };
+        let report = evaluate_proven(&cases, &stub, &knn, four(), 1).await;
+        assert_eq!(report.cases, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.by_expected.get("routine"), Some(&1));
+        // The overlay is warm — its one entry is indexed — so an empty sweep is
+        // the leave-one-out exclusion at work, not a cold index.
+        assert_eq!(knn.indexed_rows().await, 1);
+        for row in &report.knn_sweep {
+            assert_eq!(row.answered, 0, "share {} answered itself", row.min_share);
+            assert_eq!(row.correct, 0);
+        }
+        assert_eq!(report.knn_imported_vote_share, 0.0);
+        // Without the exclusion the very same query answers — the exclusion is
+        // what removed the vote.
+        assert!(knn.classify(&cases[0].text, four(), 1).await.is_some());
+        // Laya still answers, so the combined policy keeps its case.
+        assert_eq!(report.laya.answered, 1);
+        assert_eq!(report.laya.correct, 1);
+        assert!((report.laya.exact - 1.0).abs() < 1e-9);
+        assert_eq!(report.laya_gated.answered, 1);
+        assert_eq!(report.combined_at_default_share.answered, 1);
+        assert_eq!(report.combined_at_default_share.correct, 1);
+        assert_eq!(
+            report
+                .confusion_laya
+                .get(&("routine".to_string(), "routine".to_string())),
+            Some(&1)
+        );
+        assert_eq!(report.laya_answer_histogram.get("routine"), Some(&1));
+        // `--json` prints the report, so it must serialize: the confusion map
+        // keys on a PAIR, which a JSON object cannot, so it emits a list.
+        let json = serde_json::to_value(&report).expect("the report serializes");
+        assert!(json
+            .get("confusion_laya")
+            .is_some_and(|rows| rows.as_array().is_some_and(|rows| rows.len() == 1)));
     }
 }

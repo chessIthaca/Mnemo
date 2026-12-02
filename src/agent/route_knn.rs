@@ -1375,6 +1375,19 @@ mod tests {
             .classify_excluding("alpha beta gamma", only_bottom, 3, &nobody)
             .await
             .is_none());
+        // EXACTLY two offered tiers (routine and high) is the last admissible
+        // choice and must still answer: `count() <= 2` would refuse it.
+        let two = OfferedLabels {
+            trivial: false,
+            routine: true,
+            involved: false,
+            hard: true,
+        };
+        assert!(knn
+            .classify_excluding("alpha beta gamma", two, 3, &nobody)
+            .await
+            .is_some());
+        assert!(knn.classify("alpha beta gamma", two, 3).await.is_some());
         // Exactly min_rows real labels: the floor is met and it answers;
         // one more required: None.
         assert!(knn
@@ -1531,6 +1544,66 @@ mod tests {
         import(&path, "eta theta iota", "routine");
         knn.indexed_rows().await;
         assert_eq!(knn.indexed_rows().await, 1);
+    }
+
+    #[tokio::test]
+    async fn two_new_workers_share_a_text_until_both_leave() {
+        // The FIRST-label increment grows the ownership count per worker, not
+        // just per text: two new workers labelled on one text in the same
+        // refresh leave an owner behind when the first moves away, so an
+        // import of that text stays silent until the LAST worker leaves
+        // (route_knn.rs pass 2, the first-label `labelled_text_shas` step).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // Both FIRST labels on the same text, in one refresh.
+        for worker in ["worker-1", "worker-2"] {
+            route(&path, worker, "alpha beta gamma");
+            outcome(&path, worker, Some("routine"));
+        }
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 2);
+        // worker-1 moves on: worker-2 still owns the shared text, so an
+        // import of it is not indexed and does not vote.
+        route(&path, "worker-1", "omega sigma tau");
+        outcome(&path, "worker-1", Some("routine"));
+        knn.indexed_rows().await;
+        import(&path, "alpha beta gamma", "trivial");
+        knn.indexed_rows().await;
+        assert_eq!(
+            knn.indexed_rows().await,
+            2,
+            "the import must not be indexed while one owner remains"
+        );
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 2)
+            .await
+            .expect("vote");
+        assert_eq!(vote.imported_votes, 0);
+        assert!(
+            !vote.probabilities.contains_key("trivial"),
+            "the import never voted: {:?}",
+            vote.probabilities
+        );
+        // The last owner leaves too: the text is free, so a NEW import of it
+        // votes at half weight beside the two real labels.
+        route(&path, "worker-2", "delta epsilon zeta");
+        outcome(&path, "worker-2", Some("high"));
+        knn.indexed_rows().await;
+        import(&path, "alpha beta gamma", "trivial");
+        knn.indexed_rows().await;
+        assert_eq!(
+            knn.indexed_rows().await,
+            3,
+            "two real labels and the freed text's import"
+        );
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 2)
+            .await
+            .expect("vote");
+        assert_eq!(vote.k, 3);
+        assert_eq!(vote.imported_votes, 1);
+        assert!((vote.probabilities["trivial"] - 0.5 / 2.5).abs() < 1e-9);
     }
 
     #[tokio::test]

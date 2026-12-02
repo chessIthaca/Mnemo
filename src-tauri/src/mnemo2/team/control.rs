@@ -397,20 +397,19 @@ impl TeamRuntime {
         let before = self.worker(worker_id).await?;
         let record = self.stop_inner(worker_id).await?;
         if !matches!(before.status, WorkerStatus::Stopped) {
-            // A hand reroute is a learning in every mode, so a rerouted
-            // worker's outcome row is written even off; the nudge row is
-            // Laya-derived and keeps the `logs_routing` gate.
-            if logs_label(&record, self.routing_mode()) {
+            // Label rows and nudge rows follow the record.
+            if logs_label(&record) {
                 if let Some(row) = outcome_row(&record, "stopped") {
                     self.append_dispatch_routing_row(&row);
                 }
             }
-            if logs_routing(&record, self.routing_mode()) {
+            if logs_routing(&record) {
                 if let Some(row) = nudge_ignored_row(&record) {
                     self.append_dispatch_routing_row(&row);
                 }
             }
         }
+
         Ok(record)
     }
 

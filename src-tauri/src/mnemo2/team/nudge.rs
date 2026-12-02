@@ -11,14 +11,12 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, Mutex};
 
-use crate::mnemo2::dispatch_routing::{
-    DispatchRoutingRow, EnabledTiers, RoutingMode, RoutingSettings,
-};
+use crate::mnemo2::dispatch_routing::{DispatchRoutingRow, EnabledTiers};
 use crate::mnemo2::phase3::Finding;
 
 use super::record::{ChangeSource, ToolErrorNote, WorkerRecord};
 use super::routing::{
-    direct_tiers_over, final_tier, logs_routing, next_tier_above, ModelInventory, NUDGE_LADDER,
+    direct_tiers_over, final_tier, next_tier_above, ModelInventory, NUDGE_LADDER,
 };
 use super::{unix_ms, BoardSignal};
 
@@ -88,9 +86,6 @@ pub(super) struct ClaimedNudge {
     plan_id: String,
     /// The 1-based step number in the plan.
     step: usize,
-    /// Whether the routing rows' `logs_routing` gate passes for this
-    /// worker: the notice may fire without it, the row may not.
-    logs: bool,
 }
 
 /// Claim the worker's one nudge (design §4.6) under the record lock: mark
@@ -103,12 +98,10 @@ pub(super) async fn claim_nudge(
     records: &Arc<Mutex<Vec<WorkerRecord>>>,
     worker_id: &str,
     enabled: EnabledTiers,
-    mode: RoutingMode,
 ) -> Option<ClaimedNudge> {
     let mut records = records.lock().await;
     let worker = records.iter_mut().find(|worker| worker.id == worker_id)?;
     let from_tier = final_tier(worker);
-    let logs = logs_routing(worker, mode);
     let routing = worker.routing.as_mut()?;
     if routing.nudged.is_some() {
         return None;
@@ -121,14 +114,13 @@ pub(super) async fn claim_nudge(
         to_tier,
         plan_id: worker.plan_id.clone().unwrap_or_default(),
         step: worker.plan_step.map_or(0, |step| step + 1),
-        logs,
     })
 }
 
 /// Deliver a claimed nudge: queue the lead notice on the board-signal bus
 /// (the runtime delivers it prefixed like every TeamManager notice) and
-/// append the `Nudge` row (design §4.7) behind the same `logs_routing`
-/// gate as the reroute rows. Never switches the worker's model. `tool_errors`
+/// append the `Nudge` row (design §4.7) always — a claimed nudge is a routed
+/// worker. Never switches the worker's model. `tool_errors`
 /// is the strike nudge's failing-streak text (empty for every other nudge).
 pub(super) fn deliver_nudge(
     signals: &broadcast::Sender<BoardSignal>,
@@ -151,21 +143,19 @@ pub(super) fn deliver_nudge(
             claim.name, claim.to_tier
         ),
     });
-    if claim.logs {
-        mnemo::model_routing::append_row(
-            routing_log_path,
-            &DispatchRoutingRow::Nudge {
-                ts: unix_ms(),
-                worker_id: worker_id.to_string(),
-                plan_id: claim.plan_id.clone(),
-                step: claim.step,
-                reason: reason.to_string(),
-                from_tier: claim.from_tier.clone(),
-                to_tier: claim.to_tier.clone(),
-                detail: detail.to_string(),
-            },
-        );
-    }
+    mnemo::model_routing::append_row(
+        routing_log_path,
+        &DispatchRoutingRow::Nudge {
+            ts: unix_ms(),
+            worker_id: worker_id.to_string(),
+            plan_id: claim.plan_id.clone(),
+            step: claim.step,
+            reason: reason.to_string(),
+            from_tier: claim.from_tier.clone(),
+            to_tier: claim.to_tier.clone(),
+            detail: detail.to_string(),
+        },
+    );
 }
 
 /// The `nudge_ignored` row (design §4.7): a nudged worker reached a
@@ -192,8 +182,8 @@ pub(super) fn nudge_ignored_row(record: &WorkerRecord) -> Option<DispatchRouting
 }
 
 /// The shared handles a pump-side strike nudge needs (design §4.6): the
-/// records to claim on, the tier-ladder inputs, the notice bus, the routing
-/// log, and the settings in force.
+/// records to claim on, the tier-ladder inputs, the notice bus and the
+/// routing log.
 pub(super) struct StrikeNudges<'a> {
     pub(super) records: &'a Arc<Mutex<Vec<WorkerRecord>>>,
     /// The available models: never the raw list, so a nudge never suggests
@@ -202,7 +192,6 @@ pub(super) struct StrikeNudges<'a> {
     pub(super) tiers: &'a Arc<std::sync::RwLock<mnemo::headless::TiersDto>>,
     pub(super) signals: &'a broadcast::Sender<BoardSignal>,
     pub(super) routing_log_path: &'a Path,
-    pub(super) settings: &'a RoutingSettings,
 }
 
 /// Try the worker's one strike nudge (design §4.6): the pump saw its
@@ -227,9 +216,7 @@ pub(super) async fn try_strike_nudge(worker_id: &str, nudges: StrikeNudges<'_>, 
         &nudges.tiers.read().unwrap_or_else(|e| e.into_inner()),
         current_model.as_deref(),
     );
-    let Some(claim) =
-        claim_nudge(nudges.records, worker_id, enabled, nudges.settings.mode).await
-    else {
+    let Some(claim) = claim_nudge(nudges.records, worker_id, enabled).await else {
         return;
     };
     let (reason, detail) = if repeated {

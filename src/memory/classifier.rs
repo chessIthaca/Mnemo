@@ -414,18 +414,65 @@ impl LayaClassifier {
     /// timeout, non-success status, unparseable body), the failure-protected
     /// contract the [`Classifier`] trait promises its callers.
     async fn post_systemone(&self, body: &serde_json::Value) -> Option<serde_json::Value> {
-        let url = format!("{}{}", self.endpoint, LAYA_SYSTEMONE_PATH);
-        let mut request = self.client.post(&url).json(body);
-        // Only a configured key adds the header, so the request to a local
-        // `laya-serve` stays byte-for-byte what it was.
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().await.ok()?;
+        let response = self.systemone_request_builder(body).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
         response.json().await.ok()
+    }
+
+    /// The `/v1/systemone` POST for `body`, with the bearer header only when a
+    /// key is configured — so the request to a local `laya-serve` stays
+    /// byte-for-byte what it was.
+    fn systemone_request_builder(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        let url = format!("{}{}", self.endpoint, LAYA_SYSTEMONE_PATH);
+        let request = self.client.post(&url).json(body);
+        match &self.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
+    }
+
+    /// The connection test Settings runs against a (hosted) Jev-compatible
+    /// service: ONE small `choice` question through the same request
+    /// [`Classifier::classify`] sends, but keeping WHY it failed —
+    /// [`post_systemone`](Self::post_systemone)'s `None` loses the status.
+    ///
+    /// `Ok(())` once an answer parsed. The error is a short reason —
+    /// `"401 Unauthorized"` (the HTTP status), `"timed out"`,
+    /// `"connection failed"` or `"no answer in the response"` — built only
+    /// from the status and fixed text, so it never carries the key. Leaves
+    /// the shared status untouched.
+    pub async fn probe(&self) -> Result<(), String> {
+        let question = Question::Choice {
+            instructions: "Which kind of message is this?".into(),
+            criteria: BTreeMap::from([
+                ("check".to_string(), "a connection check".to_string()),
+                ("other".to_string(), "anything else".to_string()),
+            ]),
+        };
+        let body = Self::systemone_request("Mnemo connection check", &question)
+            .ok_or_else(|| "the test question could not be built".to_string())?;
+        let response = self
+            .systemone_request_builder(&body)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    "timed out".to_string()
+                } else {
+                    "connection failed".to_string()
+                }
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status.to_string());
+        }
+        let no_answer = || "no answer in the response".to_string();
+        let payload: serde_json::Value = response.json().await.map_err(|_| no_answer())?;
+        Self::parse_answer(&question, &payload)
+            .map(|_| ())
+            .ok_or_else(no_answer)
     }
 
     /// Flip the shared status. A poisoned lock means another thread panicked
@@ -821,6 +868,34 @@ mod tests {
         let classifier = LayaClassifier::with_timeout(endpoint, Arc::clone(&status), timeout)
             .expect("build Laya classifier");
         (classifier, status)
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_the_status_and_never_the_key() {
+        let server = StubServer::start(401, r#"{"error":"bad key"}"#).await;
+        let (classifier, _status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+        let classifier = classifier.with_api_key(Some("k-secret".into()));
+        let err = classifier.probe().await.expect_err("a 401 fails the probe");
+        assert!(err.contains("401"), "{err}");
+        assert!(!err.contains("k-secret"), "{err}");
+        let request = server.recorded().expect("the stub saw the probe");
+        assert_eq!(request.path, LAYA_SYSTEMONE_PATH);
+        assert_eq!(request.authorization.as_deref(), Some("Bearer k-secret"));
+
+        let ok = StubServer::start(
+            200,
+            r#"{"answers":{"question":{"choice":"check","confidence":0.9}}}"#,
+        )
+        .await;
+        let (classifier, _status) = laya_classifier(&ok.base_url(), Duration::from_secs(5));
+        assert_eq!(classifier.probe().await, Ok(()));
+
+        let empty = StubServer::start(200, r#"{"answers":{}}"#).await;
+        let (classifier, _status) = laya_classifier(&empty.base_url(), Duration::from_secs(5));
+        assert_eq!(
+            classifier.probe().await,
+            Err("no answer in the response".to_string())
+        );
     }
 
     #[tokio::test]

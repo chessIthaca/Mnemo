@@ -115,4 +115,39 @@ describe("layaSettings", () => {
     // One flag at a time — nothing else rides the payload.
     expect(calls[0].payload).toEqual({ flags: { failure_triage: true } });
   });
+
+  it("saves the hosted choice through save_laya_hosted, url and key by name", async () => {
+    const { calls, bindings } = recordingBindings();
+    const transport = createTauriLayaTransport(bindings);
+    // A new key, an unchanged key (null) and the managed choice (no URL).
+    await transport.saveHosted("https://jev.example.com", "sk-secret");
+    await transport.saveHosted("https://jev.example.com", null);
+    await transport.saveHosted(null, null);
+    expect(calls.map((call) => call.command)).toEqual([
+      "save_laya_hosted",
+      "save_laya_hosted",
+      "save_laya_hosted",
+    ]);
+    // Tauri camel-cases the Rust parameters, so the key rides as `apiKey`.
+    expect(calls[0].payload).toEqual({ url: "https://jev.example.com", apiKey: "sk-secret" });
+    expect(calls[1].payload).toEqual({ url: "https://jev.example.com", apiKey: null });
+    expect(calls[2].payload).toEqual({ url: null, apiKey: null });
+  });
+
+  it("tests a hosted service through laya_test_hosted and returns its verdict", async () => {
+    const calls: { command: string; payload: Record<string, unknown> }[] = [];
+    const bindings = {
+      invoke: (async (command: string, payload?: Record<string, unknown>) => {
+        calls.push({ command, payload: (payload as Record<string, unknown> | undefined) ?? {} });
+        return { ok: false, error: "401 Unauthorized" };
+      }) as unknown as LayaTransportBindings["invoke"],
+      listen: (async () => () => {}) as unknown as LayaTransportBindings["listen"],
+    };
+    const transport = createTauriLayaTransport(bindings);
+    const result = await transport.testHosted("https://jev.example.com", "sk-secret");
+    expect(calls.map((call) => call.command)).toEqual(["laya_test_hosted"]);
+    expect(calls[0].payload).toEqual({ url: "https://jev.example.com", apiKey: "sk-secret" });
+    // The verdict rides straight through, error text and all.
+    expect(result).toEqual({ ok: false, error: "401 Unauthorized" });
+  });
 });

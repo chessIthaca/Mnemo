@@ -17,7 +17,7 @@ import {
  * the real SettingsDialog against this fake.
  */
 
-/** The status the scene opens on: enabled, installed, ready. */
+/** The status the scene opens on: enabled, installed, ready, on this computer. */
 const READY: LayaStatus = {
   enabled: true,
   installed: true,
@@ -28,6 +28,9 @@ const READY: LayaStatus = {
     failure_triage_knn: false,
     steer_tool_choice: false,
   },
+  backend: "managed",
+  hosted_url: null,
+  hosted_key_set: false,
 };
 
 /** The top control the scene opens on: Suggest, Laya ready, kNN warm. */
@@ -118,6 +121,19 @@ function createPreviewLayaTransport(): LayaTransport {
       status = { ...status, enabled: false, status: "disabled" };
       control = { ...control, laya_status: "disabled" };
     },
+    saveHosted: async (url, _apiKey) => {
+      // The preview keeps no key: it only learns whether one was sent.
+      status = {
+        ...status,
+        backend: url === null ? "managed" : "hosted",
+        hosted_url: url,
+        hosted_key_set: _apiKey !== null,
+      };
+    },
+    testHosted: async (url) => ({
+      ok: url.startsWith("https://"),
+      error: url.startsWith("https://") ? null : "Could not reach the service",
+    }),
     saveFlag: async (key, value) => {
       status = { ...status, flags: { ...status.flags, [key]: value } };
     },

@@ -7,13 +7,17 @@
   import {
     checkSummaryText,
     LAYA_FLAG_META,
+    LAYA_HOSTED_KEY_SAVED,
+    LAYA_HOSTED_NOTE,
     LAYA_STATUS_META,
     lowCoverage,
     modeAvailable,
     modeUnlockText,
     shareText,
+    type LayaBackend,
     type LayaEvent,
     type LayaFlagKey,
+    type LayaHostedTestResult,
     type LayaStatus,
     type LayaTransport,
     type RoutingStatusWire,
@@ -61,6 +65,28 @@
   let setupBusy = $state(false);
   let setupError = $state("");
   let savingChoice = $state(false);
+
+  // ── Where Laya runs: this computer, or a hosted Jev-compatible service ───
+
+  /** The backend the user is editing (`null` = follow the saved choice). */
+  let backendDraft = $state<LayaBackend | null>(null);
+  /** The hosted URL being typed (`null` = follow the saved URL). */
+  let hostedUrlDraft = $state<string | null>(null);
+  /** The key being typed — it starts empty and is never read back from the wire. */
+  let hostedKey = $state("");
+  let hostedTesting = $state(false);
+  /** The last Test's verdict, shown inline until the next one. */
+  let hostedTest = $state<LayaHostedTestResult | null>(null);
+  let backendSaving = $state(false);
+  let backendError = $state("");
+  let backendSaved = $state(false);
+
+  /** The backend shown: the draft, else the saved one (`managed` before the load). */
+  const backendChoice = $derived(backendDraft ?? snapshot?.backend ?? "managed");
+  /** The URL shown: the draft, else the saved one. */
+  const hostedUrl = $derived(hostedUrlDraft ?? snapshot?.hosted_url ?? "");
+  /** Whether the runtime in use right now is the hosted one (the install UI follows it). */
+  const hosted = $derived(snapshot?.backend === "hosted");
 
   /** The four answers, ordered by how much they hand to Laya. */
   const CHOICES: readonly {
@@ -200,6 +226,82 @@
       setupError = errorText(error);
     } finally {
       void refreshAll();
+    }
+  }
+
+  /** Pick a backend to edit; nothing is written until Save. */
+  function pickBackend(next: LayaBackend): void {
+    backendDraft = next;
+    backendSaved = false;
+    backendError = "";
+    hostedTest = null;
+  }
+
+  /** Test the typed hosted service without saving it. */
+  async function testHosted(): Promise<void> {
+    const active = layaTransport;
+    const url = hostedUrl.trim();
+    if (active === null || url === "") return;
+    hostedTesting = true;
+    hostedTest = null;
+    try {
+      // An empty field sends no key; the backend falls back to the saved one.
+      hostedTest = await active.testHosted(url, hostedKey === "" ? null : hostedKey);
+    } catch (error) {
+      hostedTest = { ok: false, error: errorText(error) };
+    } finally {
+      hostedTesting = false;
+    }
+  }
+
+  /**
+   * Save the backend choice. Hosted sends the typed URL and key (`null` when
+   * the field is empty, which keeps the saved key); this computer sends no
+   * URL, which drops back to the managed sidecar.
+   */
+  async function saveHostedChoice(): Promise<void> {
+    const active = layaTransport;
+    if (active === null) return;
+    backendSaving = true;
+    backendError = "";
+    backendSaved = false;
+    try {
+      if (backendChoice === "hosted") {
+        await active.saveHosted(hostedUrl.trim(), hostedKey === "" ? null : hostedKey);
+      } else {
+        await active.saveHosted(null, null);
+      }
+      // The key is write-only: it never stays in the page past the save.
+      hostedKey = "";
+      hostedTest = null;
+      await refreshAll();
+      backendDraft = null;
+      hostedUrlDraft = null;
+      backendSaved = true;
+    } catch (error) {
+      backendError = errorText(error);
+    } finally {
+      backendSaving = false;
+    }
+  }
+
+  /** Drop the saved hosted key (an empty string clears it; the URL stays). */
+  async function removeHostedKey(): Promise<void> {
+    const active = layaTransport;
+    if (active === null) return;
+    backendSaving = true;
+    backendError = "";
+    backendSaved = false;
+    try {
+      await active.saveHosted(snapshot?.hosted_url ?? null, "");
+      hostedKey = "";
+      hostedTest = null;
+      await refreshAll();
+      backendSaved = true;
+    } catch (error) {
+      backendError = errorText(error);
+    } finally {
+      backendSaving = false;
     }
   }
 
@@ -530,14 +632,122 @@
           </label>
         {/each}
       </div>
+      {#if layaTransport !== null && snapshot !== null}
+        <div class="backend" role="group" aria-label="Where Laya runs">
+          <span class="micro">Where Laya runs</span>
+          <div class="choice-grid" role="radiogroup" aria-label="Where Laya runs">
+            <label class="choice-card" class:selected={backendChoice === "managed"}>
+              <input
+                type="radio"
+                name="laya-backend"
+                value="managed"
+                checked={backendChoice === "managed"}
+                disabled={backendSaving}
+                onchange={() => pickBackend("managed")}
+              />
+              <span class="choice-title">On this computer</span>
+              <span class="micro">Mnemo installs and runs Laya here; the text it classifies never leaves this machine.</span>
+            </label>
+            <label class="choice-card" class:selected={backendChoice === "hosted"}>
+              <input
+                type="radio"
+                name="laya-backend"
+                value="hosted"
+                checked={backendChoice === "hosted"}
+                disabled={backendSaving}
+                onchange={() => pickBackend("hosted")}
+              />
+              <span class="choice-title">Hosted service (Jev-compatible)</span>
+              <span class="micro">Run Laya on a hosted Jev-compatible service instead of on this machine.</span>
+            </label>
+          </div>
+          {#if backendChoice === "hosted"}
+            <div class="hosted-form">
+              <label class="hosted-field">
+                <span class="micro">Base URL</span>
+                <input
+                  aria-label="Hosted URL"
+                  value={hostedUrl}
+                  placeholder="https://jev.example.com"
+                  spellcheck="false"
+                  autocomplete="off"
+                  oninput={(event) => {
+                    hostedUrlDraft = event.currentTarget.value;
+                    backendSaved = false;
+                  }}
+                />
+              </label>
+              <label class="hosted-field">
+                <span class="micro">API key</span>
+                <input
+                  aria-label="Hosted API key"
+                  type="password"
+                  autocomplete="off"
+                  value={hostedKey}
+                  placeholder={snapshot.hosted_key_set ? LAYA_HOSTED_KEY_SAVED : ""}
+                  oninput={(event) => {
+                    hostedKey = event.currentTarget.value;
+                  }}
+                />
+              </label>
+            </div>
+            <p class="micro hosted-note">{LAYA_HOSTED_NOTE}</p>
+            <div class="section-buttons">
+              <button
+                class="button button-quiet"
+                disabled={hostedTesting || hostedUrl.trim() === ""}
+                onclick={() => void testHosted()}
+              >
+                {hostedTesting ? "Testing…" : "Test"}
+              </button>
+              {#if hostedTest}
+                {#if hostedTest.ok}
+                  <span class="result ok" role="status">Connected</span>
+                {:else}
+                  <span class="result bad" role="status">{hostedTest.error ?? "Connection failed"}</span>
+                {/if}
+              {/if}
+              <span class="spacer"></span>
+              {#if snapshot.hosted_key_set}
+                <button
+                  class="button button-quiet"
+                  disabled={backendSaving}
+                  onclick={() => void removeHostedKey()}
+                >
+                  Remove key
+                </button>
+              {/if}
+              <button
+                class="button button-primary"
+                disabled={backendSaving || hostedUrl.trim() === ""}
+                onclick={() => void saveHostedChoice()}
+              >
+                {backendSaving ? "Saving…" : "Save"}
+              </button>
+            </div>
+          {:else if snapshot.backend === "hosted"}
+            <div class="section-buttons">
+              <button
+                class="button button-primary"
+                disabled={backendSaving}
+                onclick={() => void saveHostedChoice()}
+              >
+                {backendSaving ? "Saving…" : "Use this computer"}
+              </button>
+            </div>
+          {/if}
+          {#if backendError}<p class="section-error" role="alert">{backendError}</p>{/if}
+          {#if backendSaved}<p class="section-note">Saved.</p>{/if}
+        </div>
+      {/if}
       {#if layaTransport !== null && topControl !== null}
         <div class="readiness">
-          {#if shownStatus === "not_installed"}
+          {#if shownStatus === "not_installed" && !hosted}
             <span class="status-state">Laya is not installed</span>
             <button class="button button-primary" disabled={setupBusy} onclick={startSetup}>
               {setupBusy ? "Installing…" : "Install Laya"}
             </button>
-          {:else if shownStatus === "disabled"}
+          {:else if shownStatus === "not_installed" || shownStatus === "disabled"}
             <span class="status-state">Laya is off</span>
             <button class="button button-primary" disabled={setupBusy} onclick={startSetup}>
               {setupBusy ? "Turning on…" : "Turn on"}
@@ -549,14 +759,14 @@
           {:else if shownStatus === "installing" || shownStatus === "starting"}
             <span class="status-state">{LAYA_STATUS_META[shownStatus]}</span>
           {:else}
-            <span class="status-state ok">{topControl.checkpoint ?? "Laya"} ready</span>
+            <span class="status-state ok">{hosted ? "Hosted service" : (topControl.checkpoint ?? "Laya")} ready</span>
             <span class="micro">
               Learned from {topControl.knn_rows} finished workers{topControl.knn_rows < topControl.knn_min_rows ? `; it starts using them at ${topControl.knn_min_rows}` : ""}.
             </span>
             <button class="button button-quiet" disabled={setupBusy} onclick={stopLaya}>Turn off</button>
           {/if}
         </div>
-        {#if progress}
+        {#if progress && !hosted}
           {#if progress.fraction != null}
             <div
               class="progress"
@@ -844,6 +1054,16 @@
   .choice-card:has(input:disabled) { opacity: 0.55; cursor: not-allowed; }
   .choice-title { font-weight: 650; font-size: var(--text-body); }
   .readiness { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+  /* Where Laya runs */
+  .backend { display: grid; gap: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+  .hosted-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+  .hosted-field { display: grid; gap: 2px; flex: 1; min-width: 220px; }
+  .hosted-field input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); color: var(--ink); font-size: var(--text-body); }
+  .hosted-note { margin: 0; }
+  .spacer { flex: 1; }
+  .result.ok { color: var(--accent); font-size: var(--text-meta); font-weight: 650; }
+  .result.bad { color: var(--danger); font-size: var(--text-meta); overflow-wrap: anywhere; }
   .status-state { font-weight: 650; font-size: var(--text-body); }
   .status-state.ok { color: var(--accent); }
   .failure-note { overflow-wrap: anywhere; }

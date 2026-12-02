@@ -200,6 +200,9 @@ function makeLayaTransport() {
         failure_triage_knn: false,
         steer_tool_choice: false,
       },
+      backend: "managed",
+      hosted_url: null,
+      hosted_key_set: false,
     })),
     topControl: vi.fn(async () => control),
     routingStatus: vi.fn(async () => ({

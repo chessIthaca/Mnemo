@@ -5,9 +5,10 @@ import { isTauriRuntime } from "./runtime";
 /**
  * Decision-model (Laya) settings for the Tiers page: the transport to
  * `laya_status` / `laya_setup` / `laya_disable` / `save_laya_settings` /
- * `laya_check_start` (src-tauri/src/mnemo2/laya_settings.rs), the top
- * control's wire, the view-model metadata (the status wording, the opt-in
- * flags with plain explanations) and the Laya check's summary wording.
+ * `laya_check_start` / `save_laya_hosted` / `laya_test_hosted`
+ * (src-tauri/src/mnemo2/laya_settings.rs), the top control's wire, the
+ * view-model metadata (the status wording, the opt-in flags with plain
+ * explanations, where Laya runs) and the Laya check's summary wording.
  * Wire fields are snake_case (serde), like every settings DTO in this app.
  */
 
@@ -34,6 +35,12 @@ export interface LayaFlags {
 /** The coarse runtime state `laya_status` reports. */
 export type LayaStatusWord = "disabled" | "not_installed" | "installing" | "starting" | "ready" | "failed";
 
+/**
+ * Where the classifier runs: the local laya-serve sidecar (`managed`), or a
+ * hosted Jev-compatible service that speaks the same wire (`hosted`).
+ */
+export type LayaBackend = "managed" | "hosted";
+
 /** The `laya_status` snapshot — everything the Tiers page renders. */
 export interface LayaStatus {
   /** The master `[general.laya]` toggle on disk. */
@@ -42,7 +49,26 @@ export interface LayaStatus {
   installed: boolean;
   status: LayaStatusWord;
   flags: LayaFlags;
+  /** Which backend the saved settings select. */
+  backend: LayaBackend;
+  /** The hosted service's base URL, when one is saved (`null` = managed). */
+  hosted_url: string | null;
+  /** Whether a hosted key is saved — the key itself is never sent to the page. */
+  hosted_key_set: boolean;
 }
+
+/** What `laya_test_hosted` answers: reachable or why not. */
+export interface LayaHostedTestResult {
+  ok: boolean;
+  error: string | null;
+}
+
+/** The one plain sentence the hosted option carries about what leaves the machine. */
+export const LAYA_HOSTED_NOTE =
+  "Mnemo will send step texts and other text it classifies to this service.";
+
+/** The key field's placeholder once a key is saved (the page never reads it back). */
+export const LAYA_HOSTED_KEY_SAVED = "Saved. Type to replace.";
 
 /** One setup-pipeline event from the laya channel (`SetupEvent` on the wire). */
 export interface LayaEvent {
@@ -128,6 +154,13 @@ export interface LayaTransport {
   topControl(): Promise<TiersTopControl>;
   /** Save the top control's choice; returns the fresh wire. */
   saveTopControl(choice: TierChoice): Promise<TiersTopControl>;
+  /**
+   * Save the backend choice: the hosted URL (`null` = back to this computer)
+   * and a new key (`null` keeps the saved one, `""` removes it).
+   */
+  saveHosted(url: string | null, apiKey: string | null): Promise<void>;
+  /** Test a hosted service's URL + key without saving either. */
+  testHosted(url: string, apiKey: string | null): Promise<LayaHostedTestResult>;
 }
 
 /** The real IPC transport over the Tauri bindings. */
@@ -145,6 +178,9 @@ export function createTauriLayaTransport(bindings: LayaTransportBindings): LayaT
     topControl: () => bindings.invoke<TiersTopControl>("tiers_top_control_status"),
     saveTopControl: (choice) =>
       bindings.invoke<TiersTopControl>("save_tiers_top_control", { choice }),
+    saveHosted: (url, apiKey) => bindings.invoke<void>("save_laya_hosted", { url, apiKey }),
+    testHosted: (url, apiKey) =>
+      bindings.invoke<LayaHostedTestResult>("laya_test_hosted", { url, apiKey }),
   };
 }
 

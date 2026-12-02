@@ -806,14 +806,11 @@ pub fn dispatch_routing_log_path() -> PathBuf {
 /// The lowercase hex SHA-256 of a routing text — the id a `route` row's
 /// `text_sha256` field carries, recomputed for every `label_import` row's
 /// `case_id` so an imported label joins the text it labels by content (plan
-/// d4d7605c). The single hashing scheme for routing text: callers never roll
-/// their own.
+/// d4d7605c). The single hashing scheme for routing text: this delegates to
+/// the kernel's [`mnemo::text_sha256`], which the overlay indexes by, so
+/// callers never roll their own.
 pub fn text_sha256(text: &str) -> String {
-    use sha2::Digest as _;
-    sha2::Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    mnemo::text_sha256(text)
 }
 
 /// The tier's rank on the fixed five-tier ladder, or `None` for an unknown id.

@@ -632,12 +632,12 @@ fn row_label(row: &Value) -> Option<&str> {
     }
 }
 
-/// The lowercase hex SHA-256 of a routing text — the same id a `route` row's
-/// `text_sha256` field and a `label_import` row's `case_id` carry, recomputed
-/// here and never trusted from the row. The single hashing scheme for routing
-/// text, written exactly like the src-tauri helper this crate cannot import
-/// (the kernel does not depend on the application crate).
-fn text_sha256(text: &str) -> String {
+/// The lowercase hex SHA-256 of a routing text — the single hashing scheme
+/// for routing text (the application crate's `text_sha256` helper delegates
+/// here, so the kernel and src-tauri can never drift apart). The id a
+/// `route` row's `text_sha256` field and a `label_import` row's `case_id`
+/// carry, recomputed here and never trusted from the row.
+pub fn text_sha256(text: &str) -> String {
     use sha2::Digest as _;
     sha2::Sha256::digest(text.as_bytes())
         .iter()
@@ -1318,5 +1318,90 @@ mod tests {
         assert_eq!(vote.tier, "routine");
         assert_eq!(vote.imported_votes, 0);
         assert!((vote.share - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn classify_excluding_guards_and_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        for index in 0..3 {
+            let worker = format!("worker-{index}");
+            route(&path, &worker, "alpha beta gamma");
+            outcome(&path, &worker, Some("routine"));
+        }
+        knn.indexed_rows().await;
+        // A sha no entry owns, so the exclusion itself removes nobody.
+        let nobody = text_sha256("no such text");
+        // No empty text.
+        assert!(knn
+            .classify_excluding("   ", all_offered(), 3, &nobody)
+            .await
+            .is_none());
+        // At least two offered tiers.
+        let only_bottom = OfferedLabels {
+            trivial: true,
+            routine: false,
+            involved: false,
+            hard: false,
+        };
+        assert!(knn
+            .classify_excluding("alpha beta gamma", only_bottom, 3, &nobody)
+            .await
+            .is_none());
+        // Exactly min_rows real labels: the floor is met and it answers;
+        // one more required: None.
+        assert!(knn
+            .classify_excluding("alpha beta gamma", all_offered(), 3, &nobody)
+            .await
+            .is_some());
+        assert!(knn
+            .classify_excluding("alpha beta gamma", all_offered(), 4, &nobody)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn relabelled_worker_still_owns_its_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dispatch_routing.jsonl");
+        let knn = knn(dir.path(), Arc::new(TokenEmbedder::new()));
+        // A second real label for an already-labelled worker (a reroute) is
+        // for the SAME text: the text stays owned, so an import of it must
+        // not be indexed and must not vote.
+        route(&path, "worker-1", "alpha beta gamma");
+        outcome(&path, "worker-1", Some("routine"));
+        reroute(&path, "worker-1", "medium");
+        import(&path, "alpha beta gamma", "high");
+        knn.indexed_rows().await;
+        assert_eq!(knn.indexed_rows().await, 1);
+        assert_eq!(knn.real_label_count().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.tier, "medium", "the later reroute label won");
+        assert_eq!(vote.imported_votes, 0);
+        assert!((vote.share - 1.0).abs() < 1e-9);
+        // A worker whose route text changed frees the OLD text: an import of
+        // the old text then votes, at half weight, while the NEW text stays
+        // owned and its import is skipped.
+        route(&path, "worker-1", "eta theta iota");
+        outcome(&path, "worker-1", Some("high"));
+        import(&path, "alpha beta gamma", "trivial");
+        import(&path, "eta theta iota", "routine");
+        knn.indexed_rows().await;
+        // The real label plus the one import of the freed old text.
+        assert_eq!(knn.indexed_rows().await, 2);
+        assert_eq!(knn.real_label_count().await, 1);
+        let vote = knn
+            .classify("alpha beta gamma", all_offered(), 1)
+            .await
+            .expect("vote");
+        assert_eq!(vote.k, 2);
+        assert_eq!(vote.imported_votes, 1);
+        // The import's half vote is visible in the share: high 1.0 of 1.5.
+        assert!((vote.share - 1.0 / 1.5).abs() < 1e-9);
+        assert!((vote.probabilities["trivial"] - 0.5 / 1.5).abs() < 1e-9);
     }
 }

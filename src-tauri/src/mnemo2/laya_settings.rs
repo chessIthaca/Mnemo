@@ -833,6 +833,10 @@ pub fn summarize_rows(rows: &[dispatch_routing::DispatchRoutingRow]) -> RoutingL
             // A revert is a merge-quality fact, not a Laya decision: it never
             // moves a routing number (plan dac2028d).
             | Row::Reverted { .. } => {}
+            // An imported label is training data for the kNN overlay, not a
+            // Laya decision, and names no worker: it moves no routing number
+            // (plan d4d7605c).
+            | Row::LabelImport { .. } => {}
         }
     }
     summary.nudges_acted_on = nudged.intersection(&acted).count();

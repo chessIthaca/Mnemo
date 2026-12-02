@@ -515,10 +515,16 @@ and `step` (1-based).
 | `nudge` | `reason` (`strikes`, `circles`, `drift` or `review`), `from_tier`, `to_tier`, `detail` |
 | `nudge_ignored` | `tier` |
 | `outcome` | `status` (merged, failed, stopped or abandoned), `final_tier`, `models_used`, `review_rounds`, `fix_rounds`, `findings`, `findings_high`, `audits`, `cost_micros`, `label` (§4.8) |
+| `label_import` | `case_id` (recomputed sha256 of `text`), `text`, `tier`, `origin`, `judge`, `source_ref` — deliberately NO `worker_id`/`plan_id`/`step` (plan d4d7605c) |
 
 `outcome` is written once per implementation worker, when it reaches a
 terminal status (merge, abandon, failed-and-stopped). That is the same place
 the ledger records a merge.
+
+`label_import` rows are judged or synthetic training data for the kNN
+overlay, appended by the label-import CLI (plan d4d7605c): they weigh half a
+real label in the overlay's vote, never count toward `knn_min_rows`, and are
+skipped for a text a real label already owns.
 
 ### 4.8 Outcome labels and the eval
 

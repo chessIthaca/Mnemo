@@ -750,6 +750,32 @@ pub enum DispatchRoutingRow {
         /// The commit that reverted the merge on the lead branch.
         revert_commit: String,
     },
+    /// A judged or synthetic tier label imported for the kNN overlay (plan
+    /// d4d7605c): training data for a step text that carries no real outcome.
+    /// Not a real label — the overlay weighs it at half a vote and the eval
+    /// never scores it. This row deliberately has NO `worker_id`, `plan_id`
+    /// or `step`.
+    LabelImport {
+        /// Unix milliseconds when the label was imported.
+        ts: u64,
+        /// Hex SHA-256 of `text` (recomputed from it at import time, never
+        /// trusted from input) — joins the label to the text it labels, the
+        /// same id a `route` row's `text_sha256` carries.
+        case_id: String,
+        /// The labelled step text.
+        text: String,
+        /// The ladder tier the label assigns: `trivial`..`high`, never
+        /// `escalate` or `custom`.
+        tier: String,
+        /// Where the label came from: `judged` (a strong model read the
+        /// exported text) or `synthetic` (a made-up spec for a thin tier).
+        origin: String,
+        /// Who produced the label: a model or agent name.
+        judge: Option<String>,
+        /// What the label was judged from: `route:<worker_id>`,
+        /// `plan:<plan_id>#<step>` or `synthetic`.
+        source_ref: String,
+    },
 }
 
 impl DispatchRoutingRow {
@@ -764,6 +790,8 @@ impl DispatchRoutingRow {
             | Self::NudgeIgnored { worker_id, .. }
             | Self::Outcome { worker_id, .. }
             | Self::Reverted { worker_id, .. } => *worker_id = id.to_string(),
+            // An imported label names no worker, so nothing is rewritten.
+            Self::LabelImport { .. } => {}
         }
     }
 }
@@ -773,6 +801,19 @@ impl DispatchRoutingRow {
 /// per-turn `routing.jsonl`.
 pub fn dispatch_routing_log_path() -> PathBuf {
     training_log_dir().join("dispatch_routing.jsonl")
+}
+
+/// The lowercase hex SHA-256 of a routing text — the id a `route` row's
+/// `text_sha256` field carries, recomputed for every `label_import` row's
+/// `case_id` so an imported label joins the text it labels by content (plan
+/// d4d7605c). The single hashing scheme for routing text: callers never roll
+/// their own.
+pub fn text_sha256(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The tier's rank on the fixed five-tier ladder, or `None` for an unknown id.
@@ -1509,6 +1550,40 @@ high = "high"
             let parsed: DispatchRoutingRow = serde_json::from_str(line).expect("row");
             assert_eq!(&parsed, expected, "event: {tag}");
         }
+    }
+
+    /// An imported label row keeps the plan's shape (d4d7605c, decision 1)
+    /// on disk, with no `worker_id`, `plan_id` or `step`.
+    #[test]
+    fn label_import_row_round_trips() {
+        let text = "Fix the swap race in set_explicit_provider";
+        let row = DispatchRoutingRow::LabelImport {
+            ts: 1_700_000_000_008,
+            case_id: text_sha256(text),
+            text: text.into(),
+            tier: "high".into(),
+            origin: "judged".into(),
+            judge: Some("opus".into()),
+            source_ref: "route:agent-01".into(),
+        };
+        let line = serde_json::to_string(&row).expect("serialize the row");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).expect("row json"),
+            serde_json::json!({
+                "event": "label_import",
+                "ts": 1_700_000_000_008u64,
+                "case_id": text_sha256(text),
+                "text": text,
+                "tier": "high",
+                "origin": "judged",
+                "judge": "opus",
+                "source_ref": "route:agent-01",
+            })
+        );
+        assert_eq!(
+            serde_json::from_str::<DispatchRoutingRow>(&line).expect("parse the row"),
+            row
+        );
     }
 
     #[test]

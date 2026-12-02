@@ -258,13 +258,27 @@ fn row_plan_id(line: &str) -> Option<String> {
     value.get("plan_id")?.as_str().map(str::to_string)
 }
 
+/// The `event` tag a routing row carries, if the line parses.
+fn row_event(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    value.get("event")?.as_str().map(str::to_string)
+}
+
 /// Whether a routing row belongs to the project whose plans live in
 /// `plans_dir`: its plan id is a plain file stem and the plan file exists.
 ///
 /// Shared with the quality report, which reads the machine-wide routing log and
 /// must count only this project's rows, the same test the learnings export uses
 /// to decide which rows travel with the repository.
+///
+/// An imported `label_import` row names no plan: it is judged or synthetic
+/// training data whose text and tier travel with the repository that keeps
+/// the learnings folder (plan d4d7605c), droppable again by filtering the
+/// event — so it is a project row even though no plan owns it.
 pub(crate) fn is_project_row(line: &str, plans_dir: &Path) -> bool {
+    if row_event(line).as_deref() == Some("label_import") {
+        return true;
+    }
     let Some(plan_id) = row_plan_id(line) else {
         return false;
     };
@@ -489,6 +503,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(bundle_path(root.path())).expect("bundle"),
             format!("{keep}\n")
+        );
+    }
+
+    #[test]
+    fn label_import_rows_travel_without_a_plan() {
+        // An imported label names no plan, but its training data still
+        // travels with the repository's bundle (plan d4d7605c); dropping it
+        // again is a one-event filter.
+        let root = project_root();
+        std::fs::create_dir_all(root.path().join(LEARNINGS_DIR)).expect("learnings dir");
+        add_plan(root.path(), "plan0001");
+        let keep = route_row("w1", "plan0001");
+        let import = concat!(
+            r#"{"event":"label_import","ts":1,"case_id":"ab12","text":"a judged step","#,
+            r#""tier":"high","origin":"judged","judge":"opus","source_ref":"route:w1"}"#,
+        );
+        let log = log_path(root.path());
+        write_text(&log, &format!("{keep}\n{import}\n"));
+        assert!(export_project_learnings(&log, root.path()).expect("export"));
+        assert_eq!(
+            std::fs::read_to_string(bundle_path(root.path())).expect("bundle"),
+            format!("{keep}\n{import}\n")
         );
     }
 

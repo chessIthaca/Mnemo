@@ -272,6 +272,11 @@ pub struct LayaClassifier {
     endpoint: String,
     /// The shared status the IPC layer surfaces to Settings.
     status: Arc<RwLock<ClassifierStatus>>,
+    /// The bearer key for a hosted Jev-compatible endpoint, if any. `None`
+    /// sends no `Authorization` header at all, which is what a local
+    /// `laya-serve` expects. Held privately on purpose: never printed, logged
+    /// or copied into an error message.
+    api_key: Option<String>,
 }
 
 impl LayaClassifier {
@@ -302,7 +307,23 @@ impl LayaClassifier {
             client,
             endpoint: endpoint.into().trim().trim_end_matches('/').to_string(),
             status,
+            api_key: None,
         })
+    }
+
+    /// Attach the optional bearer API key a hosted Jev-compatible endpoint
+    /// (TypeSafe's Jev) requires on its `/v1/systemone` route.
+    ///
+    /// A blank key — empty or whitespace only — becomes `None`, so a caller can
+    /// pass an unset environment variable straight through. A local
+    /// `laya-serve` needs no key: with `None` the request carries no
+    /// `Authorization` header, exactly as before this method existed. The key
+    /// stays private to the client and is never logged or reported.
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
+        self
     }
 
     /// The `/v1/systemone` request body for several typed questions about ONE
@@ -394,7 +415,13 @@ impl LayaClassifier {
     /// contract the [`Classifier`] trait promises its callers.
     async fn post_systemone(&self, body: &serde_json::Value) -> Option<serde_json::Value> {
         let url = format!("{}{}", self.endpoint, LAYA_SYSTEMONE_PATH);
-        let response = self.client.post(&url).json(body).send().await.ok()?;
+        let mut request = self.client.post(&url).json(body);
+        // Only a configured key adds the header, so the request to a local
+        // `laya-serve` stays byte-for-byte what it was.
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -667,6 +694,9 @@ mod tests {
         method: String,
         path: String,
         body: serde_json::Value,
+        /// The `Authorization` header's value, if the request carried one
+        /// (header names are case-insensitive; the value keeps its case).
+        authorization: Option<String>,
     }
 
     /// A one-shot HTTP stub: serves one canned response (or never answers, for
@@ -725,8 +755,20 @@ mod tests {
                 let path = request_line.next().unwrap_or_default().to_string();
                 let parsed = serde_json::from_slice(&buf[head_end..head_end + content_length])
                     .unwrap_or(serde_json::Value::Null);
-                *recorded.lock().expect("request lock") =
-                    Some(RecordedRequest { method, path, body: parsed });
+                // Header names are case-insensitive; the VALUE keeps its case,
+                // so match the name lowercased and slice the original line.
+                let authorization = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                });
+                *recorded.lock().expect("request lock") = Some(RecordedRequest {
+                    method,
+                    path,
+                    body: parsed,
+                    authorization,
+                });
 
                 let reason = if status == 200 { "OK" } else { "Error" };
                 let response = format!(
@@ -832,6 +874,66 @@ mod tests {
                 }
             })
         );
+    }
+
+    // ---- The optional bearer key (a hosted Jev-compatible endpoint) -------
+
+    /// The `laya-serve` choice answer the key tests reuse: only the header
+    /// matters, so one canned body serves them all.
+    const CHOICE_ANSWER_BODY: &str = r#"{"model":"english","answers":{"question":{"choice":"billing","confidence":0.94,"probabilities":{"billing":0.94,"other":0.06}}}}"#;
+
+    #[tokio::test]
+    async fn laya_sends_bearer_when_api_key_set() {
+        // TypeSafe's Jev serves the same `/v1/systemone` shape as `laya-serve`
+        // but requires a bearer key: the key travels as the `Authorization`
+        // header and the answer still parses as usual.
+        let server = StubServer::start(200, CHOICE_ANSWER_BODY).await;
+        let (classifier, status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+        let classifier = classifier.with_api_key(Some("k1".to_string()));
+
+        let answer = classifier
+            .classify("billed twice, refund please", &billing_choice())
+            .await
+            .expect("a choice answer");
+        assert!(matches!(answer, Answer::Choice { ref label, .. } if label == "billing"));
+        assert_eq!(*status.read().expect("status lock"), ClassifierStatus::Ready);
+
+        let request = server.recorded().expect("recorded request");
+        assert_eq!(request.authorization.as_deref(), Some("Bearer k1"));
+    }
+
+    #[tokio::test]
+    async fn laya_sends_no_auth_header_without_key() {
+        // A local `laya-serve` needs no key, so the default client's request
+        // carries no `Authorization` header — as it did before the key existed.
+        let server = StubServer::start(200, CHOICE_ANSWER_BODY).await;
+        let (classifier, _status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+
+        let answer = classifier
+            .classify("billed twice, refund please", &billing_choice())
+            .await
+            .expect("a choice answer");
+        assert!(matches!(answer, Answer::Choice { ref label, .. } if label == "billing"));
+
+        let request = server.recorded().expect("recorded request");
+        assert_eq!(request.authorization, None);
+    }
+
+    #[tokio::test]
+    async fn with_api_key_blank_is_none() {
+        // An unset or empty environment variable arrives as a blank key and
+        // must not add a header: `with_api_key` normalizes it to `None`.
+        let server = StubServer::start(200, CHOICE_ANSWER_BODY).await;
+        let (classifier, _status) = laya_classifier(&server.base_url(), Duration::from_secs(5));
+        let classifier = classifier.with_api_key(Some("   ".to_string()));
+
+        classifier
+            .classify("billed twice, refund please", &billing_choice())
+            .await
+            .expect("a choice answer");
+
+        let request = server.recorded().expect("recorded request");
+        assert_eq!(request.authorization, None);
     }
 
     // ---- The compound (multi-question) ask --------------------------------

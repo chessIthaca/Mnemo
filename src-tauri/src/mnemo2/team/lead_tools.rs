@@ -243,7 +243,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_route_fix".to_string(),
-                description: "Route a larger finding back to its tracked worker for repair and delta review. Pass `tier` to run this fix round on a ladder tier, or `auto` to classify the finding; auto never steps down for high-severity findings or shared contracts. The prompt includes every open finding.".to_string(),
+                description: "Route a larger finding back to its tracked worker for repair and delta review. Pass `tier` to run this fix round on a ladder tier; `auto` (or no tier) keeps the worker's current tier. The prompt includes every open finding.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"finding_id":{"type":"string"},"tier":{"type":"string","enum":["auto","trivial","routine","medium","high","escalate"]}},"required":["worker_id","finding_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),

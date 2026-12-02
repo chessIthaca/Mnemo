@@ -964,7 +964,10 @@ pub async fn evaluate_proven(
     }
 }
 
-
+/// Score one case's answer: an un-offered label in the answer folds onto the
+/// nearest offered one; any other label counts as no answer. The score
+/// carries the top option's probability, the number the gates are calibrated
+/// on (`route_question::answer_confidence`).
 fn score_case(case: &EvalCase, answer: Option<&Answer>, offered: OfferedLabels) -> CaseScore {
     let (label, confidence) = match answer {
         Some(choice @ Answer::Choice { label, .. }) => (

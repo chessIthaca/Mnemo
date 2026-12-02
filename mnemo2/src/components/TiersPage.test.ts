@@ -218,7 +218,9 @@ describe("TiersPage", () => {
     expect(routing.transport.saveTopControl).toHaveBeenCalledTimes(2);
   });
 
-  it("shows a failed save's error", async () => {
+  it("a failed hint save shows the error", async () => {
+    // pickHint's catch path: a refused save puts the message in the page's
+    // alert slot instead of replacing the saved control.
     renderPage({ routing: makeRouting({ control: { choice: "suggest" }, saveRejects: true }) });
     await screen.findByText(/^Learned from/);
     await fireEvent.click(screen.getByRole("radio", { name: /^Hide hints/ }));

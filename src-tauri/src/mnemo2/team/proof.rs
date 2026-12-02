@@ -149,12 +149,26 @@ pub struct MutationCfg {
     pub command: String,
     /// A file under `{out}` listing the missed mutants, one per line.
     pub missed: String,
+    /// Whether Mnemo runs this check by itself after every high-risk worker's
+    /// turn. `auto = false` makes it a request-only check: the lead asks for it
+    /// with `team_mutation_check`, for critical changes (decision 2026-12-02).
+    /// Absent means `true`, so a project that never wrote the key keeps the
+    /// automatic run.
+    #[serde(default = "default_true")]
+    pub auto: bool,
     /// The background sweep command (see [`run_mutation_sweep`]): `{diff}` and
     /// `{out}` as in `command`, plus `{tests}`, the test selection derived
     /// from the changed files. Absent means the project runs no sweep. It
     /// writes the same `missed` file as `command`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<String>,
+}
+
+/// The serde default of [`MutationCfg::auto`]: a table that names no `auto` key
+/// runs after every high-risk turn, which is how every project behaved before
+/// the key existed.
+fn default_true() -> bool {
+    true
 }
 
 /// The optional tables of `.coding/checks.toml`; every other key (`commands`
@@ -3736,6 +3750,7 @@ $rest = $args[1..($args.Length-1)]
         let cfg = MutationCfg {
             command: command.to_string(),
             missed: "{out}/mutants.out/missed.txt".to_string(),
+            auto: true,
             sweep: None,
         };
         std::fs::write(root.join("scratch.txt"), "work in progress\n").expect("untracked file");
@@ -3853,6 +3868,7 @@ $rest = $args[1..($args.Length-1)]
             Some(MutationCfg {
                 command: "cargo mutants --in-diff {diff} --output {out}".to_string(),
                 missed: "{out}/mutants.out/missed.txt".to_string(),
+                auto: true,
                 sweep: None,
             })
         );
@@ -3904,6 +3920,37 @@ $rest = $args[1..($args.Length-1)]
             assert!(wire.get("sweep").is_none(), "{wire}");
             let back: MutationCfg = serde_json::from_value(wire).expect("decode");
             assert_eq!(back, without);
+        })
+    }
+
+    /// `[mutation] auto` decides whether Mnemo runs the check by itself: a table
+    /// that writes `auto = false` loads false, and one without the key loads
+    /// true so every project that never wrote it keeps the automatic run
+    /// (decision 2026-12-02).
+    #[test]
+    fn load_proof_config_reads_mutation_auto() {
+        crate::mnemo2::test_budget::within_budget_sync("load_proof_config_reads_mutation_auto", move || {
+            let dir = tempfile::tempdir().expect("root");
+            let root = dir.path();
+            std::fs::create_dir_all(root.join(".coding")).expect("coding dir");
+            let checks = |auto: &str| {
+                format!(
+                    "[mutation]\ncommand = \"cargo mutants --in-diff {{diff}} --output {{out}}\"\nmissed = \"{{out}}/mutants.out/missed.txt\"\n{auto}"
+                )
+            };
+
+            std::fs::write(root.join(".coding/checks.toml"), checks("auto = false\n"))
+                .expect("checks with auto off");
+            let off = load_proof_config(root).mutation.expect("the mutation table");
+            assert!(!off.auto, "auto = false loads false");
+            // The key travels in the wire shape a remote node reads.
+            let wire = serde_json::to_value(&off).expect("encode");
+            assert_eq!(wire.get("auto"), Some(&serde_json::Value::Bool(false)), "{wire}");
+
+            std::fs::write(root.join(".coding/checks.toml"), checks("")).expect("checks without");
+            let on = load_proof_config(root).mutation.expect("the mutation table");
+            assert!(on.auto, "a table that names no auto key keeps the automatic run");
+            assert_eq!(on.command, "cargo mutants --in-diff {diff} --output {out}");
         })
     }
 
@@ -4007,6 +4054,7 @@ $rest = $args[1..($args.Length-1)]
         MutationCfg {
             command: "blocking {diff}".to_string(),
             missed: "{out}/mutants.out/missed.txt".to_string(),
+            auto: true,
             sweep: Some("sweep --diff {diff} --out {out} --tests {tests}".to_string()),
         }
     }

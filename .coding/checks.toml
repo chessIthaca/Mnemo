@@ -67,6 +67,11 @@ ran = "{name} ... "
 command = "cargo mutants --in-diff {diff} --no-shuffle --jobs 1 --jobserver-tasks 16 --timeout 600 --output {out}"
 # A file under {out} listing the missed mutants, one per line.
 missed = "{out}/mutants.out/missed.txt"
+# auto = false: Mnemo never runs this after a worker's turn; the lead asks with
+# team_mutation_check for critical changes (2026-12-02: the automatic run cost
+# ~1h CPU per high-risk tip for a few findings). Omit it or set true to run
+# after every high-risk turn.
+auto = false
 # Optional: the post-merge background sweep. Mnemo2 queues each successful
 # team_merge and, when nothing else needs the machine, sweeps the merged change
 # (diff <merge>^1..<merge>) in <workspace>/.worktrees/mutation-sweep -- one job,

@@ -16676,6 +16676,17 @@ async fn high_risk(team: &TeamRuntime, worker_id: &str) {
     .await;
 }
 
+/// Switch the fixture's `[mutation]` table to `auto = false`: Mnemo runs no
+/// mutation check of its own, and the lead asks with `team_mutation_check`
+/// (decision 2026-12-02). The fixture file's mutation table is its last one, so
+/// the appended key lands inside it.
+fn mutation_auto_off(root: &std::path::Path) {
+    let path = root.join(".coding/checks.toml");
+    let mut checks = std::fs::read_to_string(&path).expect("the fixture's checks.toml");
+    checks.push_str("auto = false\n");
+    std::fs::write(&path, checks).expect("the project asks for the mutation check");
+}
+
 /// Every notice text already queued for the test.
 fn notice_texts(
     receiver: &mut tokio::sync::broadcast::Receiver<BoardSignal>,
@@ -16894,6 +16905,69 @@ async fn automatic_mutation_skips_a_test_only_change() {
         .await
         .expect("the lead asked for the run");
     eventually(|| async { (mutate_calls.load(Ordering::SeqCst) == 1).then_some(()) }).await;
+    team.shutdown().await;
+}
+
+/// A project that switched `[mutation] auto` off starts no automatic mutation
+/// run: a high-risk turn with a source change runs only the red check, reaches
+/// no mutation job, and sends no mutation notice (decision 2026-12-02).
+#[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
+async fn mutation_auto_false_skips_the_automatic_run() {
+    let (root, _state, team, worker_id) = proof_fixture("proveMutantAutoOff1").await;
+    mutation_auto_off(root.path());
+    high_risk(&team, &worker_id).await;
+    let proofs = ScriptedProofs::new(proof::RedOutcome::Red {
+        output: "test regression_proves_red ... FAILED".to_string(),
+    });
+    let mutate_calls = proofs.mutate_calls.clone();
+    team.set_proof_runner_for_test(Arc::new(proofs));
+    let mut notices = team.subscribe_board();
+    proving::spawn_turn_proofs(&team.proof_ctx(), worker_id.clone()).await;
+    // The red check still runs and its claim drops there: a mutation job started
+    // beside it would have reached the runner well before that.
+    eventually(|| async { (!team.proof_ctx().proving.is_active(&worker_id)).then_some(()) }).await;
+    assert_eq!(
+        mutate_calls.load(Ordering::SeqCst),
+        0,
+        "auto = false starts no automatic mutation run"
+    );
+    let seen = notice_texts(&mut notices);
+    assert!(
+        seen.iter().all(|text| !text.contains("mutation")),
+        "no mutation notice arrives: {seen:?}"
+    );
+    let worker = team.worker(&worker_id).await.expect("worker");
+    assert!(worker.error.is_none(), "{:?}", worker.error);
+    team.shutdown().await;
+}
+
+/// `team_mutation_check` still runs when the project switched the automatic run
+/// off: the lead asks for the critical change, and the run reports its uncaught
+/// changes as findings (decision 2026-12-02).
+#[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
+async fn mutation_check_tool_runs_when_auto_is_false() {
+    let (root, _state, team, worker_id) = proof_fixture("proveMutantAutoOff2").await;
+    mutation_auto_off(root.path());
+    high_risk(&team, &worker_id).await;
+    let proofs = ScriptedProofs::with_mutants(vec![scripted_mutant(1, "x == 1")]);
+    let mutate_calls = proofs.mutate_calls.clone();
+    team.set_proof_runner_for_test(Arc::new(proofs));
+    team.mutation_check_tool(&worker_id)
+        .await
+        .expect("the lead's request runs even with auto off");
+    eventually(|| async { (mutate_calls.load(Ordering::SeqCst) == 1).then_some(()) }).await;
+    eventually(|| async { (!team.proof_ctx().proving.is_active(&worker_id)).then_some(()) }).await;
+    let worker = team.worker(&worker_id).await.expect("worker");
+    assert!(
+        worker
+            .findings
+            .iter()
+            .any(|finding| finding.title.starts_with("No test catches:")),
+        "the run reports the uncaught change: {:?}",
+        worker.findings
+    );
     team.shutdown().await;
 }
 

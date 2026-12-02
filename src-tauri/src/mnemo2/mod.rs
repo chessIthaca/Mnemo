@@ -45,6 +45,11 @@ pub mod route_eval;
 /// `mnemo2_memory_eval` example CLI (plan 373dec00, step 1).
 pub mod memory_eval;
 
+/// Label candidates export and imported-label validation for the kNN routing
+/// overlay (plan d4d7605c, step 3) — shared by the `mnemo2-app` package's
+/// `mnemo2_route_labels` example CLI and the lead's judging pass.
+pub mod route_labels;
+
 /// Best-effort naming of the processes holding a worker checkout's files.
 pub mod lock_holders;
 

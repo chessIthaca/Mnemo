@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE in the repository root.
 
-//! The Laya nudges: the failing-tool-call streak, the one nudge a
+//! The routing nudges: the failing-tool-call streak, the one nudge a
 //! worker may be offered, its routing row, and the brief helpers a
 //! routed fix and its pending downshift use.
 
@@ -12,14 +12,13 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
 use crate::mnemo2::dispatch_routing::{
-    DispatchRoutingRow, EnabledTiers, RoutingMode, RoutingSettings, TEXT_MAX_CHARS,
+    DispatchRoutingRow, EnabledTiers, RoutingMode, RoutingSettings,
 };
 use crate::mnemo2::phase3::Finding;
 
-use super::record::{ChangeSource, MessageSender, ToolErrorNote, WorkerRecord};
+use super::record::{ChangeSource, ToolErrorNote, WorkerRecord};
 use super::routing::{
-    direct_tiers_over, final_tier, logs_routing, next_tier_above, tier_is_above,
-    ModelInventory, NUDGE_LADDER,
+    direct_tiers_over, final_tier, logs_routing, next_tier_above, ModelInventory, NUDGE_LADDER,
 };
 use super::{unix_ms, BoardSignal};
 
@@ -95,19 +94,16 @@ pub(super) struct ClaimedNudge {
 }
 
 /// Claim the worker's one nudge (design §4.6) under the record lock: mark
-/// `routing.nudged` with the tier the nudge suggests, so at most one ever
+/// `routing.nudged` with the next enabled tier up, so at most one nudge ever
 /// fires for a worker, and report what the notice and row need. `None`
 /// when the worker is gone, carries no routing record (there is nowhere to
 /// mark the one nudge), was already nudged, or has no enabled tier above
-/// its own. `suggest` names the tier Laya cleared (the drift nudge), which
-/// must still sit above the worker's own; `None` takes the next enabled
-/// tier up. The caller must not hold the records lock.
+/// its own. The caller must not hold the records lock.
 pub(super) async fn claim_nudge(
     records: &Arc<Mutex<Vec<WorkerRecord>>>,
     worker_id: &str,
     enabled: EnabledTiers,
     mode: RoutingMode,
-    suggest: Option<&str>,
 ) -> Option<ClaimedNudge> {
     let mut records = records.lock().await;
     let worker = records.iter_mut().find(|worker| worker.id == worker_id)?;
@@ -117,11 +113,7 @@ pub(super) async fn claim_nudge(
     if routing.nudged.is_some() {
         return None;
     }
-    let to_tier = match suggest {
-        Some(tier) if tier_is_above(&from_tier, tier) => tier.to_string(),
-        Some(_) => return None,
-        None => next_tier_above(enabled, &from_tier)?.to_string(),
-    };
+    let to_tier = next_tier_above(enabled, &from_tier)?.to_string();
     routing.nudged = Some(to_tier.clone());
     Some(ClaimedNudge {
         name: worker.name.clone(),
@@ -155,7 +147,7 @@ pub(super) fn deliver_nudge(
     let _ = signals.send(BoardSignal::Notice {
         key: format!("nudge:{worker_id}"),
         text: format!(
-            "worker_id={worker_id} Laya nudge: {} {detail}; consider team_resume with tier {}.{tool_errors}",
+            "worker_id={worker_id} Routing nudge: {} {detail}; consider team_resume with tier {}.{tool_errors}",
             claim.name, claim.to_tier
         ),
     });
@@ -174,60 +166,6 @@ pub(super) fn deliver_nudge(
             },
         );
     }
-}
-
-/// The text the drift check classifies: the worker's plan step, a blank line,
-/// then the new lead or user message, capped at [`TEXT_MAX_CHARS`] chars like
-/// the dispatch routing text. The step comes from the plan board, which stores
-/// it without a checkbox prefix.
-///
-/// The whole message always survives the cap — it is the new signal, and it is
-/// already capped on its own — so an over-long step is cut to the room left
-/// beside it; with no room left, the message alone is classified. Cutting the
-/// combined text from the front instead would drop the message of a long plan
-/// step and silence every message that adds scope.
-/// [`routing_text`](crate::mnemo2::dispatch_routing::routing_text)'s
-/// minimum-word gate is deliberately absent: the message alone already passed
-/// the drift `min_words` check, and a short step must not silence the check.
-pub(super) fn drift_text(step_text: &str, message: &str) -> String {
-    let message: String = message.chars().take(TEXT_MAX_CHARS).collect();
-    let step = step_text.trim();
-    // The two newlines between the step and the message.
-    let step_budget = TEXT_MAX_CHARS.saturating_sub(message.chars().count() + 2);
-    if step.is_empty() || step_budget == 0 {
-        return message;
-    }
-    let step: String = step.chars().take(step_budget).collect();
-    format!("{step}\n\n{message}")
-}
-
-/// Whether a delivered message can show that a worker's task got harder, and
-/// so reaches the drift check (design §4.6). `record` is the worker as it was
-/// before this message joined its inbox.
-///
-/// Two kinds of message are never read. Text Mnemo2 wrote itself
-/// ([`MessageSender::Mnemo`]: a route-fix brief, a plan-changed notice) is not
-/// new guidance from anyone, and a failed fix round has its own escalation. A
-/// read-back worker's first lead or user message answers the worker's questions
-/// and releases a step the lead already rated. Plan-changed notices do not count
-/// as that message: they often arrive first, because the lead records its
-/// answers as plan decisions before replying. The reply counts whatever its
-/// delivery form, since one that lands before the read-back turn has ended is a
-/// steer.
-///
-/// Laya sees only the text, and both kinds read like implementation specs
-/// whatever they add, so this goes by what the message is. Nothing in the text
-/// separates new requirements from restated ones.
-pub(super) fn message_can_show_drift(record: &WorkerRecord, sender: MessageSender) -> bool {
-    if sender == MessageSender::Mnemo {
-        return false;
-    }
-    let read_back_unanswered = record.read_back
-        && record
-            .inbox
-            .iter()
-            .all(|entry| entry.sender == MessageSender::Mnemo);
-    !read_back_unanswered
 }
 
 /// The `nudge_ignored` row (design §4.7): a nudged worker reached a
@@ -290,7 +228,7 @@ pub(super) async fn try_strike_nudge(worker_id: &str, nudges: StrikeNudges<'_>, 
         current_model.as_deref(),
     );
     let Some(claim) =
-        claim_nudge(nudges.records, worker_id, enabled, nudges.settings.mode, None).await
+        claim_nudge(nudges.records, worker_id, enabled, nudges.settings.mode).await
     else {
         return;
     };

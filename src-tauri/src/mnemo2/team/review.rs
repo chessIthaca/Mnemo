@@ -17,15 +17,11 @@ use mnemo::tool::agent::edit_ops::count_matches;
 use mnemo::tool::agent::file_edit::{FileEditArgs, PreparedEdit, prepare_edit};
 
 use crate::mnemo2::phase3;
-use crate::mnemo2::dispatch_routing::{
-    DispatchRoutingRow, RoutingMode, classify_dispatch, routing_text, text_sha256,
-    threshold_for,
-};
+use crate::mnemo2::dispatch_routing::{DispatchRoutingRow, RoutingMode};
 use crate::mnemo2::phase3::{Finding, ReviewEvidence, ReviewRecord};
-use crate::mnemo2::runtime::LeadModel;
 use crate::mnemo2::usage::ProjectUsage;
 
-use super::{TeamRuntime, now_key, unix_ms};
+use super::{TeamRuntime, now_key};
 use super::audit::validate_audit_linkage;
 use super::findings_ledger;
 use super::nudge::{claim_nudge, deliver_nudge, pending_fix_downshift, route_fix_brief};
@@ -395,7 +391,7 @@ impl TeamRuntime {
             if let Some(finding) = escalation_finding {
                 let enabled = self.direct_nudge_tiers(updated.model.as_deref());
                 if let Some(claim) =
-                    claim_nudge(&self.records, worker_id, enabled, settings.mode, None).await
+                    claim_nudge(&self.records, worker_id, enabled, settings.mode).await
                 {
                     let detail = if escalation_trigger == "audit" {
                         format!(
@@ -695,158 +691,6 @@ impl TeamRuntime {
         self.worker(worker_id).await
     }
 
-    fn finding_is_shared_contract(&self, worker: &WorkerRecord, finding: &Finding) -> bool {
-        let Some(plan_id) = worker.plan_id.as_deref() else {
-            return false;
-        };
-        let Some(board) = self.board() else {
-            return false;
-        };
-        let Ok(markdown) = board.read_markdown(plan_id) else {
-            return false;
-        };
-        let mut interfaces = false;
-        for line in markdown.lines() {
-            if line.starts_with("## ") {
-                interfaces = line.trim() == "## Interfaces";
-            } else if interfaces && line.contains(&finding.file) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Classify a routed finding for `team_route_fix(tier: "auto")`. The
-    /// classification is logged for shadow/gate diagnostics but is not an
-    /// ordinary dispatch-training row (`skip` stays set).
-    async fn classify_fix_tier(
-        &self,
-        worker: &WorkerRecord,
-        finding: &Finding,
-    ) -> Result<Option<(String, LeadModel)>, String> {
-        let settings = self
-            .routing
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if settings.mode == RoutingMode::Off {
-            return Err("tier 'auto' needs routing mode shadow, suggest, or auto".to_string());
-        }
-        let text = routing_text(
-            &finding.title,
-            &format!("{}\nFile: {}", finding.detail, finding.file),
-        )
-        .unwrap_or_default();
-        let enabled = self.enabled_routing_tiers();
-        let classifier = self.classifier.as_ref().and_then(|slot| {
-            slot.read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let decision = if let Some(classifier) = classifier {
-            let attempt = async {
-                let _permit = self
-                    .routing_permit
-                    .acquire()
-                    .await
-                    .map_err(|_| "Laya routing is closed".to_string())?;
-                Ok::<_, String>(
-                    classify_dispatch(
-                        classifier.as_ref(),
-                        self.route_knn.as_deref(),
-                        &text,
-                        enabled,
-                        &settings,
-                    )
-                    .await,
-                )
-            };
-            match tokio::time::timeout(std::time::Duration::from_secs(3), attempt).await {
-                Ok(result) => result?,
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-        let current_tier = worker
-            .tier
-            .clone()
-            .or_else(|| worker.routing.as_ref().and_then(|routing| routing.ran_tier.clone()));
-        let protected = finding.severity == "high" || self.finding_is_shared_contract(worker, finding);
-        let mut selected = None;
-        let skip = if decision.is_none() {
-            "fix_downshift_offline"
-        } else if !decision.as_ref().is_some_and(|decision| decision.cleared) {
-            "fix_downshift_below_gate"
-        } else if settings.mode == RoutingMode::Shadow {
-            "fix_downshift_shadow"
-        } else if protected {
-            "fix_downshift_protected"
-        } else if let Some(tier) = decision.as_ref().and_then(|decision| decision.tier) {
-            let (ran_tier, choice) = self.resolve_tier_choice(tier)?;
-            let cheaper = current_tier.as_deref().is_some_and(|current| {
-                NUDGE_LADDER.iter().position(|candidate| *candidate == ran_tier)
-                    < NUDGE_LADDER.iter().position(|candidate| *candidate == current)
-            });
-            if cheaper {
-                selected = Some((ran_tier, choice));
-                "fix_downshift_selected"
-            } else {
-                "fix_downshift_not_cheaper"
-            }
-        } else {
-            "fix_downshift_unknown_label"
-        };
-        let text_sha256 = text_sha256(&text);
-        let ran_model = selected
-            .as_ref()
-            .map(|(_, choice)| choice.spec.clone())
-            .or_else(|| worker.model.clone());
-        let row = DispatchRoutingRow::Route {
-            ts: unix_ms(),
-            worker_id: worker.id.clone(),
-            plan_id: worker.plan_id.clone().unwrap_or_default(),
-            step: worker.plan_step.map_or(0, |step| step + 1),
-            mode: settings.mode,
-            text_sha256,
-            label: decision
-                .as_ref()
-                .map(|decision| decision.label.clone())
-                .unwrap_or_default(),
-            confidence: decision.as_ref().map_or(0.0, |decision| decision.confidence),
-            probabilities: decision
-                .as_ref()
-                .map(|decision| decision.probabilities.clone())
-                .unwrap_or_default(),
-            tier: decision.as_ref().and_then(|decision| decision.tier).map(str::to_string),
-            threshold: decision.as_ref().map_or_else(
-                || threshold_for(enabled.offered().count(), &settings),
-                |decision| {
-                    if decision.source == "knn" {
-                        settings.knn_min_share
-                    } else {
-                        threshold_for(enabled.offered().count(), &settings)
-                    }
-                },
-            ),
-            cleared: decision.as_ref().is_some_and(|decision| decision.cleared),
-            lead_tier: current_tier.clone(),
-            ran_tier: selected
-                .as_ref()
-                .map(|(tier, _)| tier.clone())
-                .or(current_tier),
-            ran_model: ran_model.clone(),
-            text,
-            skip: Some(skip.to_string()),
-            source: decision.as_ref().map(|decision| decision.source.to_string()),
-            knn_label: decision.as_ref().and_then(|decision| decision.knn_label.clone()),
-            knn_share: decision.as_ref().and_then(|decision| decision.knn_share),
-            knn_k: decision.as_ref().and_then(|decision| decision.knn_k),
-        };
-        self.append_dispatch_routing_row(&row);
-        Ok(selected)
-    }
-
     /// Route a non-tiny finding to the original tracked worker.
     pub async fn route_fix(
         &self,
@@ -856,8 +700,9 @@ impl TeamRuntime {
         self.route_fix_with_tier(worker_id, finding_id, None).await
     }
 
-    /// Route a fix on its current model or an explicitly/classifier-selected
-    /// ladder tier. The worker keeps its session and transcript.
+    /// Route a fix on its current model or an explicitly selected ladder tier;
+    /// `auto` keeps the current tier. The worker keeps its session and
+    /// transcript.
     pub async fn route_fix_with_tier(
         &self,
         worker_id: &str,
@@ -899,7 +744,8 @@ impl TeamRuntime {
         let previous = self.worker(worker_id).await?;
         let selected = match tier.map(str::trim).filter(|tier| !tier.is_empty()) {
             None => None,
-            Some("auto") => self.classify_fix_tier(&previous, &finding).await?,
+            // auto keeps the worker's current tier (the classifier downshift is gone)
+            Some("auto") => None,
             Some(tier) => Some(self.resolve_tier_choice(tier)?),
         };
         if let Some((ran_tier, choice)) = selected {

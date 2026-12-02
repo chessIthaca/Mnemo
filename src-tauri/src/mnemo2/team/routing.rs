@@ -545,17 +545,6 @@ pub(super) fn next_tier_above(enabled: EnabledTiers, current: &str) -> Option<&'
         .map(|(tier, _)| *tier)
 }
 
-/// Whether `candidate` sits strictly above `tier` on the nudge ladder.
-pub(super) fn tier_is_above(tier: &str, candidate: &str) -> bool {
-    match (
-        NUDGE_LADDER.iter().position(|name| *name == tier),
-        NUDGE_LADDER.iter().position(|name| *name == candidate),
-    ) {
-        (Some(rank), Some(candidate)) => candidate > rank,
-        _ => false,
-    }
-}
-
 impl TeamRuntime {
     /// The live dispatch-routing kNN overlay, when the engine exposes its
     /// shared embedder. The eval reads it to report Laya-only and kNN+Laya

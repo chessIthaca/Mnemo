@@ -329,6 +329,11 @@ pub struct LayaConfig {
 /// The message a hosted classifier URL that is not http(s) is rejected with.
 pub const HOSTED_URL_SCHEME_ERROR: &str = "the hosted URL must start with http:// or https://";
 
+/// The message a hosted classifier URL carrying `user:password@` is rejected
+/// with.
+pub const HOSTED_URL_CREDENTIALS_ERROR: &str =
+    "the hosted URL must not contain a user name or password; put the key in the API key field";
+
 /// Normalize a hosted classifier URL the way `[general.laya] hosted_url`
 /// stores it: trimmed, trailing `/` stripped, blank = `None`.
 fn trim_hosted_url(raw: &str) -> Option<String> {
@@ -337,13 +342,19 @@ fn trim_hosted_url(raw: &str) -> Option<String> {
 }
 
 /// `deserialize_with` for [`LayaConfig::hosted_url`]: the stored value is
-/// normalized ([`trim_hosted_url`]) so a hand-edited `"  "` reads as unset.
+/// normalized and validated ([`LayaConfig::normalize_hosted_url`]), so a hand-edited
+/// `"  "` or a URL the save path would refuse reads as unset.
 fn deserialize_hosted_url<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw: Option<String> = Option::deserialize(deserializer)?;
-    Ok(raw.as_deref().and_then(trim_hosted_url))
+    // A hand-edited URL the save path would refuse (no http/https, or
+    // credentials in it) reads as unset: managed mode, and nothing secret
+    // reaches a log line or the status wire.
+    Ok(raw
+        .as_deref()
+        .and_then(|raw| LayaConfig::normalize_hosted_url(raw).ok().flatten()))
 }
 
 /// `skip_serializing_if` guard for the Laya-gated boolean opt-ins
@@ -382,10 +393,16 @@ impl LayaConfig {
         let rest = lower
             .strip_prefix("https://")
             .or_else(|| lower.strip_prefix("http://"));
-        match rest {
-            Some(host) if !host.is_empty() && !host.starts_with('/') => Ok(Some(url)),
-            _ => Err(HOSTED_URL_SCHEME_ERROR.to_string()),
+        let Some(rest) = rest.filter(|r| !r.is_empty() && !r.starts_with('/')) else {
+            return Err(HOSTED_URL_SCHEME_ERROR.to_string());
+        };
+        // The URL is logged and shown in Settings, so it must not carry
+        // credentials: the key belongs in the key field.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return Err(HOSTED_URL_CREDENTIALS_ERROR.to_string());
         }
+        Ok(Some(url))
     }
 
     /// The hosted classifier URL when hosted mode is on: `enabled` AND a
@@ -1730,6 +1747,23 @@ hosted_url = "  https://jev.example.com/  "
                 "{bad}"
             );
         }
+        // Credentials in the authority are refused; an '@' later is not.
+        for bad in ["https://user:secret@jev.example.com", "http://k@127.0.0.1:9/v1"] {
+            assert_eq!(
+                LayaConfig::normalize_hosted_url(bad),
+                Err(HOSTED_URL_CREDENTIALS_ERROR.to_string()),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            LayaConfig::normalize_hosted_url("https://jev.example.com/a@b"),
+            Ok(Some("https://jev.example.com/a@b".into()))
+        );
+        // A hand edit the save path would refuse loads as unset.
+        let edited: LayaConfig =
+            toml::from_str("enabled = true\nhosted_url = \"https://u:p@jev.example.com\"\n")
+                .unwrap();
+        assert_eq!(edited.hosted_url, None);
     }
 
     #[test]

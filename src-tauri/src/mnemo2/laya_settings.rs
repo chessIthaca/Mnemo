@@ -253,8 +253,10 @@ pub(crate) async fn save_laya_hosted_core(
         Some(raw) => LayaConfig::normalize_hosted_url(raw)?,
         None => None,
     };
+    // Fixed error texts on this path: a config load parses keys.toml, and a
+    // toml parse error can quote an `api_key` line onto the IPC wire.
     let before = Config::load(setup.config_dir())
-        .map_err(|err| err.to_string())?
+        .map_err(|_| "the config (config.toml or keys.toml) could not be read".to_string())?
         .general
         .general
         .laya;
@@ -269,7 +271,10 @@ pub(crate) async fn save_laya_hosted_core(
         laya_hosted_url: Some(url.clone().unwrap_or_default()),
         ..SettingsSaveDto::default()
     };
-    setup.patch_settings(patch).await.map_err(|err| err.to_string())?;
+    setup
+        .patch_settings(patch)
+        .await
+        .map_err(|_| "saving the hosted classifier URL failed".to_string())?;
     let mut after = before.clone();
     after.hosted_url = url;
     Ok(HostedSave {
@@ -750,7 +755,10 @@ async fn tiers_top_control_read(
     Ok(TiersTopControlWire {
         choice: mode_key(routing.mode).to_string(),
         laya_status: status.status,
-        checkpoint: status.installed.then(|| english_checkpoint().name.to_string()),
+        // A hosted backend runs no local checkpoint (its `installed` is true
+        // only because there is nothing to install).
+        checkpoint: (status.installed && status.backend == "managed")
+            .then(|| english_checkpoint().name.to_string()),
         knn_rows,
         knn_min_rows: routing.knn_min_rows,
     })
@@ -1590,6 +1598,8 @@ simple = ["ep1/exec-model"]
         assert_eq!(wire.hosted_url.as_deref(), Some("https://jev.example.com"));
         assert!(wire.hosted_key_set);
         assert!(wire.installed, "a hosted backend has nothing to install");
+        let top = tiers_top_control_read(&setup, None).await.expect("top control");
+        assert_eq!(top.checkpoint, None, "no local checkpoint name in hosted mode");
         let json = serde_json::to_string(&wire).expect("json");
         assert!(!json.contains(key), "the status wire never carries the key: {json}");
         assert!(!format!("{wire:?}").contains(key));
@@ -1630,6 +1640,72 @@ simple = ["ep1/exec-model"]
         assert_eq!(wire.backend, "managed");
         assert_eq!(wire.hosted_url, None);
         assert!(!wire.installed, "managed mode reads the checkpoint again");
+    }
+
+    #[tokio::test]
+    async fn apply_laya_backend_switches_a_live_lead_to_hosted() {
+        let root = tempfile::tempdir().expect("workspace");
+        let config = tempfile::tempdir().expect("config");
+        let state = tempfile::tempdir().expect("state");
+        write_lead_config(config.path());
+        let mut text =
+            std::fs::read_to_string(config.path().join("config.toml")).expect("config.toml");
+        text.push_str("\n[general.laya]\nenabled = true\n");
+        std::fs::write(config.path().join("config.toml"), text).expect("config.toml");
+        let runtime = LeadRuntime::open(LeadRuntimeOptions {
+            workspace_root: root.path().to_path_buf(),
+            config_dir: Some(config.path().to_path_buf()),
+            state_dir: state.path().to_path_buf(),
+            model: None,
+            git: mnemo::project::git_seam::cli_git(),
+        })
+        .await
+        .expect("the lead opens");
+        let engine = runtime.engine_handle().await.expect("engine");
+        let setup = Setup::open(Some(config.path().to_path_buf()))
+            .expect("setup")
+            .for_engine(&engine);
+        let slot = setup.classifier_slot().expect("engine-backed");
+
+        // Two managed managers that own the live slot (the lead's and the
+        // settings-side hold).
+        let status = Arc::new(std::sync::RwLock::new(ClassifierStatus::Disabled));
+        let base = tempfile::tempdir().expect("laya base");
+        let managers: Vec<Arc<LayaManager>> = (0..2)
+            .map(|i| {
+                let manager = Arc::new(LayaManager::with_base(
+                    base.path().join(format!("m{i}")),
+                    Arc::clone(&status),
+                ));
+                manager.provide_classifier_slot(Some(Arc::clone(&slot)));
+                manager
+            })
+            .collect();
+
+        // A no-op save (nothing changed) touches nothing.
+        let noop = HostedSave {
+            was_hosted: true,
+            is_hosted: true,
+            changed: false,
+        };
+        apply_laya_backend(&setup, noop, &managers, Some(&runtime)).await;
+        assert!(managers.iter().all(|m| m.holds_classifier_slot()));
+        assert!(slot.read().expect("slot lock").is_none());
+
+        // managed -> hosted: every manager is detached and stopped, and the
+        // slot holds the hosted client.
+        let save = save_laya_hosted_core(&setup, Some("http://127.0.0.1:9".into()), None)
+            .await
+            .expect("save");
+        assert!(save.is_hosted && !save.was_hosted && save.changed);
+        apply_laya_backend(&setup, save, &managers, Some(&runtime)).await;
+        for manager in &managers {
+            assert!(!manager.holds_classifier_slot(), "detached");
+            assert!(!manager.stop(), "already stopped: nothing left to release");
+        }
+        assert!(slot.read().expect("slot lock").is_some(), "the hosted client is live");
+        assert!(runtime.laya_manager().is_none(), "hosted mode adopts no manager");
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

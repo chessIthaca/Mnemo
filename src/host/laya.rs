@@ -643,6 +643,16 @@ impl LayaManager {
             .expect("laya classifier slot lock poisoned") = slot;
     }
 
+    /// Whether this manager still owns the live classifier slot. A hosted
+    /// switch detaches it (`provide_classifier_slot(None)`), after which no
+    /// start or recovery of this manager may write the slot.
+    pub fn holds_classifier_slot(&self) -> bool {
+        self.classifier_slot
+            .lock()
+            .expect("laya classifier slot lock poisoned")
+            .is_some()
+    }
+
     /// The readiness budgets for this manager's waits: the production pair,
     /// or the test shrink.
     fn probe_budgets(&self) -> (Duration, Duration) {
@@ -741,13 +751,13 @@ impl LayaManager {
             tokio::task::spawn_blocking(move || acquiring.acquire(&wanted)).await;
         match acquired {
             Ok(Ok(LayaServer::Attached { port })) => {
-                point_slot(&slot, port, &status);
+                point_slot(self, &slot, port, &status);
                 eprintln!("info: attached to the replacement laya-serve on port {port}");
                 push_status(&None, &status, ClassifierStatus::Ready);
                 Some(port)
             }
             Ok(Ok(LayaServer::Attaching { port, pid })) => {
-                point_slot(&slot, port, &status);
+                point_slot(self, &slot, port, &status);
                 let manager = Arc::clone(self);
                 let wanted = models.to_string();
                 tokio::spawn(async move {
@@ -756,7 +766,7 @@ impl LayaManager {
                 Some(port)
             }
             Ok(Ok(LayaServer::Spawned { port, generation, .. })) => {
-                point_slot(&slot, port, &status);
+                point_slot(self, &slot, port, &status);
                 let manager = Arc::clone(self);
                 tokio::spawn(async move {
                     await_ready(&None, manager, port, generation, None).await;
@@ -1910,10 +1920,11 @@ fn is_setup_progress(status: &ClassifierStatus, checkpoint_id: &str) -> bool {
 /// enabled config always wants the sidecar); `laya_off` — the only case
 /// where a post-setup `Disabled` is the honest status — when Laya is off
 /// entirely. Re-deriving from the live config means a mid-setup save always
-/// wins over the just-finished download.
+/// wins over the just-finished download. A saved `hosted_url` means the
+/// hosted classifier owns the slot: no autostart, whatever `enabled` says.
 fn setup_autostart_decision(laya: &LayaConfig) -> (bool, bool) {
     let laya_off = !laya.enabled;
-    (!laya_off, laya_off)
+    (!laya_off && laya.hosted_url.is_none(), laya_off)
 }/// Fire-and-forget setup: download the runtime + `checkpoint`, then start
 /// the server so the freshly enabled classifier goes live without a
 /// restart. The autostart decision is re-derived from the LIVE config
@@ -1957,9 +1968,9 @@ pub fn spawn_setup_task(
                 // Swap the live classifier slot to the fresh sidecar
                 // endpoint (until now it was None — enabled without an
                 // install).
-                if let (Some(slot), Some(port)) = (&classifier_slot, started) {
-                    *slot.write().expect("classifier slot lock poisoned") =
-                        build_managed_classifier(port, Arc::clone(&status));
+                // Unless a hosted switch detached this manager meanwhile.
+                if let Some(port) = started {
+                    point_slot(&manager, &classifier_slot, port, &status);
                 }
             }
             Ok(()) => {
@@ -2205,21 +2216,21 @@ pub async fn await_shared_ready(
             tokio::task::spawn_blocking(move || acquiring.acquire(&wanted)).await;
         match acquired {
             Ok(Ok(LayaServer::Attached { port })) => {
-                point_slot(&slot, port, &status);
+                point_slot(&manager, &slot, port, &status);
                 eprintln!("info: attached to the shared laya-serve on port {port}");
                 manager.ensure_shared_monitor();
                 push_status(sink, &status, ClassifierStatus::Ready);
                 return Some(port);
             }
             Ok(Ok(LayaServer::Attaching { port, pid })) => {
-                point_slot(&slot, port, &status);
+                point_slot(&manager, &slot, port, &status);
                 current = port;
                 current_pid = pid;
                 continue;
             }
             Ok(Ok(server @ LayaServer::Spawned { generation, .. })) => {
                 let port = server.port();
-                point_slot(&slot, port, &status);
+                point_slot(&manager, &slot, port, &status);
                 let waiting = Arc::clone(&manager);
                 let port = await_ready(sink, waiting, port, generation, progress).await;
                 if server.is_shared() && port.is_some() {
@@ -2246,11 +2257,21 @@ pub async fn await_shared_ready(
 /// Point the classifier slot at `port` — every recovery path moves the LIVE
 /// client, not just the status (the old client would keep talking to a dead
 /// port).
+///
+/// Skipped once `manager` no longer holds the slot
+/// ([`LayaManager::holds_classifier_slot`]): a switch to the HOSTED
+/// classifier detaches every managed manager (`provide_classifier_slot(None)`)
+/// before the hosted client fills the slot, and a late recovery or start of
+/// the managed sidecar must never overwrite it.
 fn point_slot(
+    manager: &LayaManager,
     slot: &Option<ClassifierSlot>,
     port: u16,
     status: &Arc<RwLock<ClassifierStatus>>,
 ) {
+    if !manager.holds_classifier_slot() {
+        return;
+    }
     if let Some(slot) = slot {
         *slot.write().expect("classifier slot lock poisoned") =
             build_managed_classifier(port, Arc::clone(status));
@@ -2344,7 +2365,7 @@ pub async fn finish_start(
     match acquired {
         Ok(Ok(LayaServer::Attached { port: shared })) => {
             if shared != port {
-                point_slot(&slot, shared, &status);
+                point_slot(&manager, &slot, shared, &status);
             }
             eprintln!("info: attached to the shared laya-serve on port {shared}");
             manager.ensure_shared_monitor();
@@ -2358,7 +2379,7 @@ pub async fn finish_start(
             // Another instance's server is live but still loading: the client
             // points at its port, the status is Starting, and the shared
             // readiness wait below drives Ready (or falls back if it dies).
-            point_slot(&slot, shared, &status);
+            point_slot(&manager, &slot, shared, &status);
             await_shared_ready(sink, manager, models, shared, pid, slot, progress).await
         }
         Ok(Ok(server @ LayaServer::Spawned { generation, .. })) => {
@@ -2889,6 +2910,26 @@ mod tests {
         // Enabled: the host owns the runtime, so the finished setup autostarts.
         cfg.enabled = true;
         assert_eq!(setup_autostart_decision(&cfg), (true, false));
+        // A hosted classifier owns the slot: the finished download never
+        // starts the sidecar.
+        cfg.hosted_url = Some("https://jev.example.com".into());
+        assert_eq!(setup_autostart_decision(&cfg), (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_detached_manager_never_points_the_slot() {
+        // A hosted switch detaches every managed manager; a late recovery or
+        // start of the sidecar must leave the hosted client in the slot.
+        let base = tempfile::tempdir().expect("base");
+        let status = Arc::new(RwLock::new(ClassifierStatus::Disabled));
+        let manager = LayaManager::with_base(base.path().to_path_buf(), Arc::clone(&status));
+        let slot: ClassifierSlot = Arc::new(RwLock::new(None));
+        point_slot(&manager, &Some(Arc::clone(&slot)), 9, &status);
+        assert!(slot.read().unwrap().is_none(), "a manager without the slot writes nothing");
+        manager.provide_classifier_slot(Some(Arc::clone(&slot)));
+        assert!(manager.holds_classifier_slot());
+        point_slot(&manager, &Some(Arc::clone(&slot)), 9, &status);
+        assert!(slot.read().unwrap().is_some(), "the owning manager points the slot");
     }
 
     #[test]

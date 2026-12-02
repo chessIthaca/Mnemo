@@ -2125,8 +2125,10 @@ impl Setup {
         match &self.key_source {
             KeySource::File => {
                 let keys_path = self.config_dir.join("keys.toml");
+                // Fixed error texts: a keys.toml parse error can quote an
+                // `api_key` line, and this error reaches the IPC wire.
                 let mut store = crate::config::keys::KeyStore::load_or_default(&keys_path)
-                    .map_err(|e| EngineError::start_failed(e.to_string()))?;
+                    .map_err(|_| EngineError::start_failed("keys.toml could not be read"))?;
                 let name = crate::config::keys::LAYA_HOSTED_KEY;
                 match secret {
                     Some(secret) => store.insert(name.to_string(), secret.expose().trim().to_string()),
@@ -2139,7 +2141,7 @@ impl Setup {
                 }
                 store
                     .save(&keys_path)
-                    .map_err(|e| EngineError::start_failed(e.to_string()))?;
+                    .map_err(|_| EngineError::start_failed("keys.toml could not be written"))?;
                 Ok(())
             }
             _ => Err(EngineError::start_failed(
@@ -2150,8 +2152,10 @@ impl Setup {
     }
 
     /// Whether a hosted Laya classifier key is available — never the value.
+    /// Only keys.toml or an explicit in-memory entry count: an `Env` source
+    /// holds the provider key for every endpoint, never the hosted one.
     pub fn has_laya_hosted_key(&self) -> bool {
-        self.has_api_key(crate::config::keys::LAYA_HOSTED_KEY)
+        self.laya_hosted_key().is_some()
     }
 
     /// The hosted Laya key itself — crate-internal on purpose: it moves only
@@ -2167,7 +2171,10 @@ impl Setup {
                     .ok()
                     .and_then(|store| store.get(name).map(str::to_string))
             }
-            KeySource::Env(var) => std::env::var(var).ok(),
+            // The Env source is ONE variable holding the LLM provider key for
+            // every endpoint name: it must never reach a third-party
+            // classifier as its bearer key.
+            KeySource::Env(_) => None,
             KeySource::InMemory(map) => map.get(name).cloned(),
         }
     }
@@ -3946,6 +3953,61 @@ mod tests {
             *setup.classifier_status.read().expect("status lock"),
             ClassifierStatus::Disabled
         );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn env_key_source_never_reaches_the_hosted_classifier() {
+        // The Env source is ONE variable holding the provider key for every
+        // endpoint name: the hosted classifier must not receive it.
+        let var = "MNEMO_TEST_ENV_KEY_SOURCE_D8810C85";
+        std::env::set_var(var, "provider-secret");
+        let (url, seen) = hosted_stub(
+            200,
+            r#"{"answers":{"question":{"choice":"trivial","confidence":0.9}}}"#,
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        write_ready_config(cfg.path());
+        set_hosted_laya_in_config(cfg.path(), true, &url);
+        let engine = start_engine(root.path(), cfg.path()).await;
+        let setup = Setup::open(Some(cfg.path().to_path_buf()))
+            .expect("open")
+            .with_key_source(KeySource::Env(var.to_string()))
+            .for_engine(&engine);
+        assert!(!setup.has_laya_hosted_key(), "hosted_key_set stays false");
+        assert_eq!(setup.attach_laya().await, None);
+        let classifier = setup
+            .classifier_slot()
+            .expect("engine-backed")
+            .read()
+            .expect("slot lock")
+            .clone()
+            .expect("hosted client");
+        let question = crate::memory::classifier::Question::Choice {
+            instructions: "How hard?".into(),
+            criteria: std::collections::BTreeMap::from([
+                ("trivial".to_string(), "small".to_string()),
+                ("high".to_string(), "big".to_string()),
+            ]),
+        };
+        assert!(classifier.classify("x", &question).await.is_some());
+        assert_eq!(
+            seen.lock().expect("stub lock").as_deref(),
+            Some(""),
+            "no Authorization header"
+        );
+
+        // The connection test without a key sends none either.
+        let (url, seen) = hosted_stub(
+            200,
+            r#"{"answers":{"question":{"choice":"check","confidence":0.9}}}"#,
+        )
+        .await;
+        assert_eq!(setup.test_laya_hosted(&url, None).await, Ok(()));
+        assert_eq!(seen.lock().expect("stub lock").as_deref(), Some(""));
+        std::env::remove_var(var);
         engine.shutdown().await.expect("shutdown");
     }
 

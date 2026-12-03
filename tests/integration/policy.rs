@@ -114,6 +114,10 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
         "junction creation, held-checkout fallback test",
     ),
     (
+        "src-tauri/src/mnemo2/team/tests/deletion_tests.rs",
+        "junction creation, held-checkout fallback test",
+    ),
+    (
         "src-tauri/src/mnemo2/trace_view.rs",
         "reveal-in-file-manager command (explorer vs open)",
     ),

@@ -69,7 +69,6 @@ use crate::tool::agent::{
     search_read::SearchReadTool,
     shell::ShellTool,
     spawn_agent::SpawnAgentTool,
-    tool_choice::ToolChoiceHandle,
     web_fetch::WebFetchTool,
     write_review_report::WriteReviewReportTool,
 };
@@ -338,11 +337,6 @@ pub struct AgentLoopFactory {
     /// LLM at call time (currently `memory_consolidate`) see Settings swaps on
     /// their next call without rebuilding the registry. Mirrors `vision`.
     provider_slot: Arc<SwappableProvider>,
-    /// The shared Laya tool-choice gate for `search` / `search_read` (backlog
-    /// e2c47d5f) — `None` until the IPC layer wires it via `with_tool_choice`
-    /// (the SAME shared classifier slot + the `steer_tool_choice` flag
-    /// mirror). When not wired, both tools keep their regex heuristics.
-    tool_choice: Option<ToolChoiceHandle>,
     /// The shared Laya failure-triage gate (backlog 1a4049c1) — `None` until
     /// the IPC layer wires it via `with_failure_triage` (the SAME shared
     /// classifier slot + the `failure_triage` flag mirror). Attached to every
@@ -687,10 +681,6 @@ impl AgentLoopFactory {
             // `with_reflex` (backlog a8495cc1). Until then the escalation lane
             // ladder (backlog ad56c7bd) never classifies.
             reflex: None,
-            // No tool-choice gate at construction — wired via
-            // `with_tool_choice` (backlog e2c47d5f). Until then the search
-            // tools keep their regex auto-delegation heuristics byte-identically.
-            tool_choice: None,
             // No tool-surface selection at construction (2c.2/G2): every
             // kernel group registers — today's exact registration order.
             // The Engine (3a) supplies per-agent selections at spawn.
@@ -706,26 +696,6 @@ impl AgentLoopFactory {
     pub fn with_mcp(mut self, mcp: Arc<crate::mcp::McpManager>) -> Self {
         self.mcp = Some(mcp);
         self
-    }
-
-    /// Wire the shared Laya tool-choice gate (backlog e2c47d5f): the `search`
-    /// and `search_read` tools read the shared classifier slot + the
-    /// `[general.laya] steer_tool_choice` flag at call time. When not wired,
-    /// both tools keep their regex auto-delegation heuristics.
-    pub fn with_tool_choice(mut self, handle: ToolChoiceHandle) -> Self {
-        self.tool_choice = Some(handle);
-        self
-    }
-
-    /// Flip the tool-choice enable flag on the shared gate — the Settings save
-    /// path (rewire) calls this so the toggle reaches already-built tools with
-    /// no registry rebuild.
-    pub fn set_tool_choice_enabled(&self, on: bool) {
-        if let Some(handle) = &self.tool_choice {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// Set the per-agent tool-surface selection (2c.2/G2, §5.9.2): the
@@ -1746,14 +1716,6 @@ impl AgentLoopFactory {
         if let Some(store) = &self.memory {
             search_tool = search_tool.with_memory(store.clone());
             search_read_tool = search_read_tool.with_memory(store.clone());
-        }
-        // Laya tool-choice steering (backlog e2c47d5f, opt-in): the shared
-        // classifier slot + the `steer_tool_choice` flag mirror, read per call
-        // so a Settings save lands on the next search without a rebuild.
-        // Unwired → the regex heuristics run byte-identically.
-        if let Some(handle) = &self.tool_choice {
-            search_tool = search_tool.with_tool_choice(handle.clone());
-            search_read_tool = search_read_tool.with_tool_choice(handle.clone());
         }
         if want(ToolGroup::Read, "search") {
             registry.register(Box::new(search_tool));
@@ -3685,25 +3647,6 @@ mod tests {
             registry2.get("list_models").is_some(),
             "list_models should be registered once a model resolver is wired in"
         );
-    }
-
-    #[test]
-    fn tool_choice_gate_flips_live_through_the_factory() {
-        // The gate's flag is the SAME Arc the rewire path flips via
-        // `set_tool_choice_enabled`, so a Settings toggle reaches
-        // already-built tools with no registry rebuild (backlog e2c47d5f).
-        let dir = tempdir().unwrap();
-        let handle = ToolChoiceHandle {
-            classifier: Arc::new(std::sync::RwLock::new(None)),
-            enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            log_path: None,
-        };
-        let flag = Arc::clone(&handle.enabled);
-        let factory = make_factory(dir.path()).with_tool_choice(handle);
-        factory.set_tool_choice_enabled(true);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
-        factory.set_tool_choice_enabled(false);
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

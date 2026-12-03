@@ -492,7 +492,7 @@ pub(crate) fn wire_brain(
 
     // Install the [memory] retrieval knobs (decay, caps, digest budgets) from
     // the loaded config — recall + memory_write read the store's snapshot per
-
+    // call. Settings saves update it via rewire_vision_embedder.
     if let Some(store) = &store {
         store.set_memory_search_config(config.general.memory.clone());
     }

@@ -3,10 +3,10 @@
 // See LICENSE in the repository root.
 
 //! Dispatch routing: the tier ladder over the model inventory, the
-//! lead's model/tier choice, the classifier call at dispatch, and the
-//! routing-log rows a dispatch or a reroute appends.
+//! lead's model/tier choice, the routing hint at dispatch (the kNN overlay over
+//! past outcomes), and the routing-log rows a dispatch or a reroute appends.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -15,26 +15,19 @@ use mnemo::RouteKnn;
 use serde_json::{json, Value};
 
 use crate::mnemo2::dispatch_routing::{
-    classify_dispatch, load_routing_settings, outcome_label, routing_text,
-    DispatchRoutingDecision, DispatchRoutingRow, EnabledTiers, RoutingMode, RoutingSettings,
+    classify_dispatch, load_routing_settings, outcome_label, routing_text, DispatchRoutingRow,
+    EnabledTiers, RoutingMode,
 };
-use crate::mnemo2::runtime::{LeadModel, TEAM_NOTICE_PREFIX};
+use crate::mnemo2::runtime::LeadModel;
 
 use super::nudge::append_reroute_metadata;
 use super::record::{session_model_spec, ChangeSource, MessageSender, WorkerRecord, WorkerRouting};
 use super::dispatch::{
     dispatch_lead_override_row, dispatch_route_row, DispatchRequest, DispatchSource,
 };
-use super::pump::save_workers;
 use super::{status_name, unix_ms, TeamRuntime};
 
-/// How long an offline Laya is retried before a dispatch falls back: the
-/// model server needs a moment after a rebuild restarts it, and a dispatch
-/// in that window would otherwise run on the fallback tier at once.
-pub(super) const ROUTING_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The budget of one classification attempt, routing permit wait included.
-pub(super) const ROUTING_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A dispatch handed to the lead's own Claude Code agent instead of a Mnemo
 /// worker session: the Claude model to run (`opus`, `sonnet`, `haiku`,
@@ -57,57 +50,16 @@ pub(super) struct RoutedDispatch {
     pub(super) reasoning_effort: Option<String>,
     pub(super) routing: Option<WorkerRouting>,
     pub(super) rows: Vec<DispatchRoutingRow>,
-    /// The classification an explicit-choice dispatch defers to the
-    /// background (plan c74b1987): `Some` only when the lead's tier or
-    /// model choice made the inline await pure overhead. The dispatch
-    /// returns with a null Laya label; the spawned task writes the corpus
-    /// rows and attaches the label to the worker's routing record.
-    pub(super) pending: Option<PendingClassification>,
+
     /// The Claude Code agent this dispatch hands the step to: `Some` when
     /// the tier routing settled on (before fold-down) carries `claude_agent`
     /// and the attached external lead dispatched by tier with no explicit
     /// model. Provisioning runs as today, but no Mnemo session starts; the
     /// lead runs its own agent on the prompt in the dispatch answer.
     pub(super) claude_agent: Option<ClaudeAgentDispatch>,
-    pub(super) error: Option<String>,
+
 }
 
-/// Everything the background classification of an explicit-choice dispatch
-/// needs: the same classifier, permit, timeout and corpus rows as the
-/// inline path, plus the dispatch-time choices those rows record. The
-/// worker id is attached when the task is spawned, after provisioning.
-pub(super) struct PendingClassification {
-    /// The classifier resolved at dispatch time, exactly like the inline
-    /// path's.
-    classifier: std::sync::Arc<dyn mnemo::memory::classifier::Classifier>,
-    /// The kNN overlay over the routing log, cloned at dispatch time.
-    knn: Option<Arc<RouteKnn>>,
-    /// The serialized routing permit, shared with the inline path and the
-    /// drift checks.
-    permit: Arc<tokio::sync::Semaphore>,
-    /// The classified step text plus brief.
-    text: String,
-    /// The tiers that resolve to a model.
-    enabled: EnabledTiers,
-    /// The dispatch-routing settings snapshot at dispatch time.
-    settings: RoutingSettings,
-    /// The plan the dispatch ran under, for the corpus rows.
-    plan_id: String,
-    /// The 1-based step for the corpus rows.
-    step: usize,
-    /// The lead's requested tier, when one was passed.
-    explicit_tier: Option<String>,
-    /// The tier the lead's choice resolved to.
-    chosen_tier: Option<String>,
-    /// The model spec the dispatch runs on.
-    chosen_model: Option<String>,
-    /// Whether a model choice was passed: the override comparison reads the
-    /// resolved tier then, the requested tier otherwise.
-    model_choice: bool,
-    /// The model the external lead pinned, so a label that lands on a tier
-    /// which runs as a Claude Code agent can say the pin bypassed it.
-    pinned_by_external_lead: Option<String>,
-}
 
 /// How the tier setup the lead reads has moved (plan e52e0be1 decision 2):
 /// a revision that a changed ladder or a usage limit bumps, when it last
@@ -122,8 +74,6 @@ pub(super) struct TierChanges {
     lead_seen: AtomicU64,
     /// The runtime's first ladder is its starting setup, not a change.
     loaded: AtomicBool,
-    /// Workers whose pinned model a Laya label already flagged.
-    bypass_noticed: std::sync::Mutex<HashSet<String>>,
 }
 
 impl TierChanges {
@@ -156,13 +106,6 @@ impl TierChanges {
         ))
     }
 
-    /// True the first time `worker_id` asks, false after.
-    fn first_bypass_notice(&self, worker_id: &str) -> bool {
-        self.bypass_noticed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(worker_id.to_string())
-    }
 }
 
 /// How long a model whose worker hit a provider usage limit stays out of the
@@ -539,8 +482,8 @@ pub(super) fn next_tier_above(enabled: EnabledTiers, current: &str) -> Option<&'
 
 impl TeamRuntime {
     /// The live dispatch-routing kNN overlay, when the engine exposes its
-    /// shared embedder. The eval reads it to report Laya-only and kNN+Laya
-    /// accuracy side by side.
+    /// shared embedder. The eval reads it to score the hint's accuracy against
+    /// proven tiers.
     pub fn route_knn(&self) -> Option<Arc<RouteKnn>> {
         self.route_knn.clone()
     }
@@ -666,25 +609,6 @@ impl TeamRuntime {
         ))
     }
 
-    /// Tell the external lead, once per worker, that Laya reads a
-    /// model-pinned dispatch's step as a tier that runs as a Claude Code
-    /// agent the pin bypassed.
-    pub(super) fn notice_laya_bypass(&self, worker_id: &str, laya_tier: &str, pinned: &str) {
-        let Some(agent) = self
-            .tier_ladder()
-            .get(laya_tier)
-            .and_then(|rung| rung.claude_agent.clone())
-        else {
-            return;
-        };
-        if !self.external_lead_attached() || !self.tier_changes().first_bypass_notice(worker_id) {
-            return;
-        }
-        self.push_external_notice(format!(
-            "{TEAM_NOTICE_PREFIX} worker_id={worker_id}\nLaya reads {worker_id}'s step as {laya_tier}, which runs as a Claude Code agent ({agent}); the pinned model {pinned} bypassed it."
-        ));
-    }
-
     /// Refresh the model inventory, tiers and prices after a settings save.
     pub fn set_catalog(
         &self,
@@ -699,9 +623,9 @@ impl TeamRuntime {
     }
 
     /// Re-read the `[routing]` table of `mnemo2.toml` into the live team, so a
-    /// routing-settings save (the Laya page's Save, the eval's Apply) takes
-    /// effect on the next dispatch without a restart. [`Self::set_catalog`] is
-    /// the other reload path — a model-settings save.
+    /// routing-settings save takes effect on the next dispatch without a
+    /// restart. [`Self::set_catalog`] is the other reload path — a
+    /// model-settings save.
     pub fn reload_routing_settings(&self) {
         *self.routing.write().unwrap_or_else(|e| e.into_inner()) =
             load_routing_settings(&self.config_dir);
@@ -878,7 +802,7 @@ impl TeamRuntime {
 
     /// The Claude Code agent a dispatch hands its step to: `Some` when the
     /// tier routing settled on (before fold-down — the lead's explicit tier,
-    /// Laya's cleared tier, or Auto's fallback tier) carries `claude_agent`,
+    /// the hint's cleared tier, or Auto's fallback tier) carries `claude_agent`,
     /// the dispatch comes from the attached external lead by tier, and the
     /// lead did not name an explicit model (an explicit model always runs a
     /// Mnemo worker). Everything else resolves exactly as today.
@@ -926,9 +850,6 @@ impl TeamRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let requested_tier = request.tier.as_deref();
-        if requested_tier == Some("auto") && matches!(settings.mode, RoutingMode::Off | RoutingMode::Shadow) {
-            return Err("tier auto needs routing mode suggest or auto (Settings > Tiers)".into());
-        }
         // The escalation rung is never a first pick: fresh work dispatches on
         // high, and team_resume or team_route_fix moves an existing worker up.
         if request.source == DispatchSource::LeadTool {
@@ -952,161 +873,32 @@ impl TeamRuntime {
                 return Err(required);
             }
         }
-        if settings.mode == RoutingMode::Off {
-            let (model, tier) =
-                self.lead_choice_with_tier(requested_tier, request.model.clone())?;
-            let reasoning_effort = request.reasoning_effort.clone().or_else(|| {
-                tier.as_deref()
-                    .and_then(|tier| self.tier_ladder().get(tier).and_then(|rung| rung.effort.clone()))
-            });
-            return Ok(RoutedDispatch {
-                model,
-                tier,
-                reasoning_effort,
-                routing: None,
-                rows: Vec::new(),
-                pending: None,
-                claude_agent: self.claude_agent_dispatch(request, requested_tier),
-                error: None,
-            });
-        }
-
         let explicit_tier = requested_tier.filter(|tier| *tier != "auto");
         let has_explicit_choice = explicit_tier.is_some() || request.model.is_some();
         let enabled = self.enabled_routing_tiers();
-        let classified_text = routing_text(step_text, brief).filter(|text| {
-            text.split_whitespace().count() >= settings.min_words
-        });
-        let classifier = self.classifier.as_ref().and_then(|slot| {
-            slot.read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        // An explicit lead/user choice never waits on the classification
-        // (plan c74b1987): the decision cannot change what runs — refusals
-        // only occur on non-explicit paths — so it runs in the background
-        // under the same permit and timeout, writes the same corpus rows,
-        // and attaches its label to the worker's routing record when it
-        // lands. Skip conditions (too short, one tier, no classifier) stay
-        // inline: their outcome is decided without a call, exactly as
-        // before.
-        if has_explicit_choice
-            && classified_text.is_some()
-            && enabled.offered().count() >= 2
-        {
-            if let Some(classifier) = classifier {
-                let (chosen_model, chosen_tier) =
-                    self.lead_choice_with_tier(explicit_tier, request.model.clone())?;
-                let reasoning_effort = request.reasoning_effort.clone().or_else(|| {
-                    chosen_tier.as_deref().and_then(|tier| {
-                        self.tier_ladder()
-                            .get(tier)
-                            .and_then(|rung| rung.effort.clone())
-                    })
-                });
-                let routing = WorkerRouting {
-                    hint_tier: None,
-                    confidence: None,
-                    cleared: false,
-                    lead_tier: explicit_tier
-                        .map(str::to_string)
-                        .or_else(|| chosen_tier.clone()),
-                    routed_by: "lead".to_string(),
-                    ran_tier: chosen_tier.clone(),
-                    nudged: None,
-                };
-                return Ok(RoutedDispatch {
-                    model: chosen_model.clone(),
-                    tier: chosen_tier.clone(),
-                    reasoning_effort,
-                    routing: Some(routing),
-                    rows: Vec::new(),
-                    claude_agent: self.claude_agent_dispatch(request, explicit_tier),
-                    pending: Some(PendingClassification {
-                        classifier,
-                        knn: self.route_knn.clone(),
-                        permit: self.routing_permit.clone(),
-                        text: classified_text.unwrap_or_default(),
-                        enabled,
-                        settings,
-                        plan_id: request
-                            .plan
-                            .as_ref()
-                            .map(|plan| plan.plan_id.clone())
-                            .unwrap_or_default(),
-                        step: request.plan.as_ref().map_or(0, |plan| plan.step + 1),
-                        explicit_tier: explicit_tier.map(str::to_string),
-                        chosen_tier: chosen_tier.clone(),
-                        chosen_model,
-                        model_choice: request.model.is_some(),
-                        pinned_by_external_lead: request
-                            .model
-                            .clone()
-                            .filter(|_| request.sender == MessageSender::ExternalLead),
-                    }),
-                    error: None,
-                });
+        let classified_text = routing_text(step_text, brief)
+            .filter(|text| text.split_whitespace().count() >= settings.min_words);
+        let skip_reason: Option<&'static str> = if classified_text.is_none() {
+            Some("too_short")
+        } else if enabled.offered().count() < 2 {
+            Some("one_tier")
+        } else {
+            None
+        };
+        let decision = match (&classified_text, skip_reason, self.route_knn.as_deref()) {
+            (Some(text), None, Some(knn)) => {
+                classify_dispatch(knn, text, enabled.offered(), &settings).await
             }
-        }
-        let (decision, skip_reason): (Option<DispatchRoutingDecision>, Option<&'static str>) =
-            if classified_text.is_none() {
-                (None, Some("too_short"))
-            } else if enabled.offered().count() < 2 {
-                (None, Some("one_tier"))
-            } else if let Some(classifier) = classifier {
-                // A missing answer or a timeout is retried with backoff for
-                // up to ROUTING_STARTUP_GRACE while the answer can change
-                // what runs (Auto, or Suggest with tier auto): right after a
-                // rebuild the model server is still loading. The permit is
-                // held per attempt only, never across the sleeps.
-                let wait_for_laya = settings.mode == RoutingMode::Auto
-                    || (settings.mode == RoutingMode::Suggest && requested_tier == Some("auto"));
-                let deadline = tokio::time::Instant::now() + ROUTING_STARTUP_GRACE;
-                let mut backoff = std::time::Duration::from_secs(1);
-                loop {
-                    let attempt = async {
-                        let _permit = self
-                            .routing_permit
-                            .acquire()
-                            .await
-                            .map_err(|_| "Laya routing is closed".to_string())?;
-                        Ok::<Option<DispatchRoutingDecision>, String>(
-                            classify_dispatch(
-                                classifier.as_ref(),
-                                self.route_knn.as_deref(),
-                                classified_text.as_deref().unwrap_or(""),
-                                enabled,
-                                &settings,
-                            )
-                            .await,
-                        )
-                    };
-                    match tokio::time::timeout(ROUTING_ATTEMPT_TIMEOUT, attempt).await {
-                        Ok(Ok(Some(decision))) => break (Some(decision), None),
-                        Ok(Ok(None)) | Err(_) => {}
-                        Ok(Err(error)) => return Err(error),
-                    }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if !wait_for_laya || remaining.is_zero() {
-                        break (None, Some("offline"));
-                    }
-                    tokio::time::sleep(backoff.min(remaining)).await;
-                    backoff = backoff.saturating_mul(2);
-                }
-            } else {
-                (None, Some("offline"))
-            };
+            _ => None,
+        };
         let cleared_tier = decision
             .as_ref()
             .filter(|decision| decision.cleared)
             .and_then(|decision| decision.tier);
-        // Laya was asked but gave no usable tier: offline after the grace
-        // window, or an answer under its threshold. Auto then falls back,
-        // and high-stakes work (review_risk high, or a bug_fixing plan)
-        // falls back to the high tier instead of the configured one.
-        let laya_unanswered = skip_reason == Some("offline")
-            || (decision.is_some() && cleared_tier.is_none());
-        let high_stakes = laya_unanswered
+        // Nothing cleared: auto falls back, and high-stakes work (review_risk
+        // high, or a bug_fixing plan) falls back to the high tier instead of
+        // the configured one.
+        let high_stakes = cleared_tier.is_none()
             && (request.review_risk.as_deref() == Some("high")
                 || request.plan.as_ref().is_some_and(|plan| {
                     self.board()
@@ -1118,83 +910,35 @@ impl TeamRuntime {
         } else {
             settings.fallback_tier.clone()
         };
-
-        let mut refusal = None;
-        let (chosen_model, chosen_tier) = if has_explicit_choice {
-            self.lead_choice_with_tier(explicit_tier, request.model.clone())?
-        } else if let Some(tier) = cleared_tier.filter(|_| {
-            settings.mode == RoutingMode::Auto
-                || (settings.mode == RoutingMode::Suggest && requested_tier == Some("auto"))
-        }) {
-            let (ran_tier, choice) = self.resolve_tier_choice(tier)?;
-            (Some(choice.spec), Some(ran_tier))
-        } else if settings.mode == RoutingMode::Suggest && requested_tier == Some("auto") {
-            refusal = Some(if skip_reason == Some("offline") {
-                "Laya is not running; pass a tier".to_string()
-            } else {
-                format!(
-                    "Laya is unsure ({:.2}); pass a tier",
-                    decision.as_ref().map_or(0.0, |decision| decision.confidence)
-                )
-            });
-            (None, None)
-        } else if settings.mode == RoutingMode::Auto {
-            if self.tiered_models().is_empty() {
-                (self.lead_model_choice(None, None)?, None)
-            } else {
-                let (ran_tier, choice) = self.resolve_tier_choice(&fallback_tier)?;
-                (Some(choice.spec), Some(ran_tier))
-            }
-        } else {
-            (self.lead_model_choice(None, None)?, None)
-        };
-        // The tier routing settled on, before fold-down: the explicit tier,
-        // Laya's cleared tier, or Auto's fallback tier when one resolved.
-        // This is the tier a claude_agent rung is decided from, never the
-        // fold-down destination `chosen_tier` may have moved to.
-        let settled_tier = if has_explicit_choice {
-            explicit_tier
-        } else if cleared_tier
-            .filter(|_| {
-                settings.mode == RoutingMode::Auto
-                    || (settings.mode == RoutingMode::Suggest && requested_tier == Some("auto"))
-            })
-            .is_some()
-        {
-            cleared_tier
-        } else if settings.mode == RoutingMode::Auto && !self.tiered_models().is_empty() {
-            Some(fallback_tier.as_str())
-        } else {
-            None
-        };
-        let auto_fallback_tier = (!has_explicit_choice
-            && settings.mode == RoutingMode::Auto
-            && cleared_tier.is_none()
-            && chosen_tier.is_some())
-        .then(|| fallback_tier.clone());
-        let routed_by = if has_explicit_choice {
+        let wants_auto = !has_explicit_choice
+            && (requested_tier == Some("auto") || settings.mode == RoutingMode::Auto);
+        let (chosen_model, chosen_tier, settled_tier, routed_by) = if has_explicit_choice {
+            let (model, tier) =
+                self.lead_choice_with_tier(explicit_tier, request.model.clone())?;
             let lead_tier = if request.model.is_some() {
-                chosen_tier.as_deref()
+                tier.clone()
             } else {
-                explicit_tier
+                explicit_tier.map(str::to_string)
             };
-            if cleared_tier.is_some() && cleared_tier != lead_tier {
+            let by = if cleared_tier.is_some() && cleared_tier.map(str::to_string) != lead_tier {
                 "lead_override"
             } else {
                 "lead"
-            }
-        } else if cleared_tier.is_some()
-            && refusal.is_none()
-            && (settings.mode == RoutingMode::Auto
-                || (settings.mode == RoutingMode::Suggest && requested_tier == Some("auto")))
-        {
-            "laya"
-        } else if auto_fallback_tier.is_some() && laya_unanswered {
-            // The tier came from Auto's fallback because Laya could not
-            // decide — not from the lead.
-            "fallback"
+            };
+            (model, tier, explicit_tier.map(str::to_string), by)
+        } else if !wants_auto || self.tiered_models().is_empty() {
+            (self.lead_model_choice(None, None)?, None, None, "lead")
+        } else if let Some(tier) = cleared_tier {
+            let (ran_tier, choice) = self.resolve_tier_choice(tier)?;
+            (Some(choice.spec), Some(ran_tier), Some(tier.to_string()), "knn")
         } else {
-            "lead"
+            let (ran_tier, choice) = self.resolve_tier_choice(&fallback_tier)?;
+            (
+                Some(choice.spec),
+                Some(ran_tier),
+                Some(fallback_tier.clone()),
+                "fallback",
+            )
         };
         let reasoning_effort = request.reasoning_effort.clone().or_else(|| {
             chosen_tier.as_deref().and_then(|tier| {
@@ -1203,8 +947,6 @@ impl TeamRuntime {
                     .and_then(|rung| rung.effort.clone())
             })
         });
-        let ran_tier = refusal.is_none().then(|| chosen_tier.clone()).flatten();
-        let ran_model = refusal.is_none().then(|| chosen_model.clone()).flatten();
         let routing = WorkerRouting {
             hint_tier: decision
                 .as_ref()
@@ -1212,16 +954,15 @@ impl TeamRuntime {
                 .map(str::to_string),
             confidence: decision.as_ref().map(|decision| decision.confidence),
             cleared: decision.as_ref().is_some_and(|decision| decision.cleared),
-            lead_tier: (routed_by != "laya")
-                .then(|| {
-                    explicit_tier
-                        .map(str::to_string)
-                        .or_else(|| auto_fallback_tier.clone())
-                        .or_else(|| chosen_tier.clone())
-                })
-                .flatten(),
+            lead_tier: match routed_by {
+                "knn" => None,
+                "fallback" => Some(fallback_tier.clone()),
+                _ => explicit_tier
+                    .map(str::to_string)
+                    .or_else(|| chosen_tier.clone()),
+            },
             routed_by: routed_by.to_string(),
-            ran_tier: ran_tier.clone(),
+            ran_tier: chosen_tier.clone(),
             nudged: None,
         };
         let plan_id = request.plan.as_ref().map(|plan| plan.plan_id.clone());
@@ -1238,10 +979,9 @@ impl TeamRuntime {
             routing.hint_tier.as_deref(),
             routing.cleared,
             routing.lead_tier.as_deref(),
-            ran_tier.as_deref(),
-            ran_model.as_deref(),
+            chosen_tier.as_deref(),
+            chosen_model.as_deref(),
             classified_text.as_deref().unwrap_or_default(),
-            enabled,
             &settings,
         );
         let mut rows = vec![row];
@@ -1268,146 +1008,11 @@ impl TeamRuntime {
             reasoning_effort,
             routing: Some(routing),
             rows,
-            pending: None,
-            claude_agent: self.claude_agent_dispatch(request, settled_tier),
-            error: refusal,
+            claude_agent: self.claude_agent_dispatch(request, settled_tier.as_deref()),
         })
     }
 
-    /// Run the classification an explicit-choice dispatch deferred
-    /// (plan c74b1987): the same permit and 3-second timeout as the
-    /// inline path, the same corpus rows, and — when the worker record
-    /// still exists — the label attached to its routing block, following
-    /// the nudge path's live-record mutation. The dispatch has already
-    /// returned; nothing here can block or fail it, so a record gone to
-    /// cleanup drops the attach silently while the corpus rows still land.
-    pub(super) fn spawn_pending_classification(&self, pending: PendingClassification, worker_id: String) {
-        let records = self.records.clone();
-        let routing_log_path = self.routing_log_path.clone();
-        let usage = self.usage.clone();
-        let save_lock = self.save_lock.clone();
-        let persistence = self.persistence.clone();
-        let usage_limits = self.usage_limits.clone();
-        tokio::spawn(async move {
-            let attempt = async {
-                let _permit = pending
-                    .permit
-                    .acquire()
-                    .await
-                    .map_err(|_| "Laya routing is closed".to_string())?;
-                Ok::<Option<DispatchRoutingDecision>, String>(
-                    classify_dispatch(
-                        pending.classifier.as_ref(),
-                        pending.knn.as_deref(),
-                        &pending.text,
-                        pending.enabled,
-                        &pending.settings,
-                    )
-                    .await,
-                )
-            };
-            // The same 3-second budget as the inline path, permit wait
-            // included; a closed permit or a timeout is an offline skip.
-            let decision = match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                attempt,
-            )
-            .await
-            {
-                Ok(Ok(decision)) => decision,
-                Ok(Err(_)) | Err(_) => None,
-            };
-            let skip = decision.is_none().then_some("offline");
-            let hint_tier = decision
-                .as_ref()
-                .and_then(|decision| decision.tier)
-                .map(str::to_string);
-            let cleared = decision.as_ref().is_some_and(|decision| decision.cleared);
-            let lead_tier = pending
-                .explicit_tier
-                .clone()
-                .or_else(|| pending.chosen_tier.clone());
-            let ts = unix_ms();
-            let row = dispatch_route_row(
-                ts,
-                &worker_id,
-                &pending.plan_id,
-                pending.step,
-                pending.settings.mode,
-                decision.as_ref(),
-                skip,
-                hint_tier.as_deref(),
-                cleared,
-                lead_tier.as_deref(),
-                pending.chosen_tier.as_deref(),
-                pending.chosen_model.as_deref(),
-                &pending.text,
-                pending.enabled,
-                &pending.settings,
-            );
-            mnemo::model_routing::append_row(&routing_log_path, &row);
-            // The override row an explicit choice logs when Laya cleared a
-            // different tier — the same condition the inline path's
-            // `routed_by` computation applies to an explicit choice.
-            let cleared_tier = decision
-                .as_ref()
-                .filter(|decision| decision.cleared)
-                .and_then(|decision| decision.tier);
-            let lead_choice_tier = if pending.model_choice {
-                pending.chosen_tier.as_deref()
-            } else {
-                pending.explicit_tier.as_deref()
-            };
-            if cleared_tier.is_some() && cleared_tier != lead_choice_tier {
-                if let Some(hint_tier) = hint_tier.clone() {
-                    let row = dispatch_lead_override_row(
-                        ts,
-                        &worker_id,
-                        &pending.plan_id,
-                        pending.step,
-                        &hint_tier,
-                        pending.chosen_tier.as_deref(),
-                        pending
-                            .explicit_tier
-                            .as_deref()
-                            .map(str::to_string)
-                            .filter(|requested| {
-                                Some(requested.as_str()) != pending.chosen_tier.as_deref()
-                            })
-                            .as_deref(),
-                        decision.as_ref().map_or(0.0, |decision| decision.confidence),
-                    );
-                    mnemo::model_routing::append_row(&routing_log_path, &row);
-                }
-            }
-            // Attach the label to the live record; a record gone to cleanup
-            // drops the attach silently — the corpus rows above still land.
-            let attached = {
-                let mut records = records.lock().await;
-                records
-                    .iter_mut()
-                    .find(|worker| worker.id == worker_id)
-                    .and_then(|worker| worker.routing.as_mut())
-                    .map(|routing| {
-                        routing.hint_tier = hint_tier.clone();
-                        routing.confidence =
-                            decision.as_ref().map(|decision| decision.confidence);
-                        routing.cleared = cleared;
-                    })
-                    .is_some()
-            };
-            if attached {
-                let _ = save_workers(&records, &usage, &save_lock, &persistence).await;
-                if let (Some(pinned), Some(tier), Some(team)) = (
-                    pending.pinned_by_external_lead.as_deref(),
-                    hint_tier.as_deref(),
-                    usage_limits.team(),
-                ) {
-                    team.notice_laya_bypass(&worker_id, tier, pinned);
-                }
-            }
-        });
-    }
+
 
     /// The tier a model spec belongs to: the first ladder rung whose list
     /// names an available model.
@@ -1544,12 +1149,9 @@ impl TeamRuntime {
                 rung.name, rung.definition
             ));
         }
-        if matches!(
-            self.routing.read().unwrap_or_else(|e| e.into_inner()).mode,
-            RoutingMode::Suggest | RoutingMode::Auto
-        ) {
-            lines.push("auto - let Laya choose from the step spec (never escalate)".into());
-        }
+        lines.push(
+            "auto - pick from similar finished steps, else the fallback tier (never escalate)".into(),
+        );
         Some(lines.join("\n"))
     }
 

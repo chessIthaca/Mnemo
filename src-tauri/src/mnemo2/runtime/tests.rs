@@ -676,23 +676,6 @@ async fn mergeable_worker(
 }
 
 
-struct DispatchRoutingClassifier;
-
-#[async_trait::async_trait]
-impl mnemo::memory::Classifier for DispatchRoutingClassifier {
-    async fn classify(
-        &self,
-        _state: &str,
-        _question: &mnemo::memory::Question,
-    ) -> Option<mnemo::memory::Answer> {
-        Some(mnemo::memory::Answer::Choice {
-            label: mnemo::agent::route_question::LABEL_HARD.into(),
-            confidence: 0.71,
-            probabilities: std::collections::BTreeMap::new(),
-        })
-    }
-}
-
 #[tokio::test]
 async fn dispatch_routing_survives_a_real_worker_start() {
     crate::mnemo2::test_budget::within_budget("dispatch_routing_survives_a_real_worker_start", async move {
@@ -728,7 +711,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             .await
             .expect("start the engine"),
         );
-        let mut team = TeamRuntime::open(TeamRuntimeOptions {
+        let team = TeamRuntime::open(TeamRuntimeOptions {
             engine,
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
@@ -758,11 +741,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             },
             Vec::new(),
         );
-        let classifier: std::sync::Arc<dyn mnemo::memory::Classifier> =
-            std::sync::Arc::new(DispatchRoutingClassifier);
-        team.set_classifier_for_test(std::sync::Arc::new(std::sync::RwLock::new(Some(
-            classifier,
-        ))));
+
         let board = std::sync::Arc::new(mnemo::app::plan_board::PlanBoard::new(
             root.path().join(".coding/plans"),
             root.path().join(".coding/reviews"),
@@ -792,25 +771,32 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             )
             .await;
         assert!(dispatched.success, "{}", dispatched.output);
-        // The explicit tier never waits on the classification (plan
-        // c74b1987): the dispatch answers while the label is deferred.
-        assert!(dispatched.output.contains(
-            "Laya: classifying in the background; the label will land on the routing record."
-        ));
+        // The dispatch runs the lead's tier and writes its routing record; no
+        // routing line is printed without a hint.
+        assert!(
+            !dispatched.output.contains("Routing hint"),
+            "{}",
+            dispatched.output
+        );
+        assert!(
+            !dispatched.output.contains("Tier auto:"),
+            "{}",
+            dispatched.output
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), server.next_arrival())
             .await
             .expect("the worker's first request arrives");
-        // The deferred label lands on the record and survives the real
-        // session start; `routed_by` resolved at dispatch time, so the
-        // override is corpus-only and the record keeps "lead".
-        let routing = wait_for_value("the deferred label to land", || async {
-            let worker = team.worker("routingworker").await.ok()?;
-            let block = worker.routing?;
-            block.hint_tier.is_some().then_some(block)
-        })
-        .await;
-        assert_eq!(routing.hint_tier.as_deref(), Some("high"));
+        // The record survives the real session start: the hint is consulted at
+        // dispatch, so nothing lands later.
+        let routing = team
+            .worker("routingworker")
+            .await
+            .ok()
+            .and_then(|worker| worker.routing)
+            .expect("the routing record survives the session start");
+        assert_eq!(routing.hint_tier, None);
         assert_eq!(routing.routed_by, "lead");
+        assert_eq!(routing.ran_tier.as_deref(), Some("routine"));
         let status = team.handle_lead_host_tool("team_status", serde_json::json!({})).await;
         assert!(status.success, "{}", status.output);
         let status: serde_json::Value = serde_json::from_str(&status.output).expect("status JSON");
@@ -819,7 +805,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             .iter()
             .find(|worker| worker["id"] == "routingworker")
             .expect("routing worker status");
-        assert_eq!(worker["routing"]["hint_tier"], "high");
+        assert!(worker["routing"]["hint_tier"].is_null(), "{worker}");
         assert_eq!(worker["routing"]["routed_by"], "lead");
         team.shutdown().await;
     })
@@ -1211,15 +1197,14 @@ async fn laya_enabled_and_installed_fills_the_slot_and_shutdown_stops_it() {
 }
 
 #[tokio::test]
-async fn production_lead_open_wires_the_live_classifier_slot() {
-    crate::mnemo2::test_budget::within_budget("production_lead_open_wires_the_live_classifier_slot", async move {
+async fn production_lead_open_loads_the_routing_settings() {
+    crate::mnemo2::test_budget::within_budget("production_lead_open_loads_the_routing_settings", async move {
         let git = TestGit::fake();
         let root = tempfile::tempdir().expect("workspace");
         let config = tempfile::tempdir().expect("config");
         let state = tempfile::tempdir().expect("state");
         write_config(config.path(), &["scripted-a"]);
-        enable_laya_in_config(config.path());
-        doctor_installed_laya(config.path());
+
         crate::mnemo2::dispatch_routing::save_routing_settings(
             config.path(),
             &crate::mnemo2::dispatch_routing::RoutingSettings {
@@ -1234,18 +1219,7 @@ async fn production_lead_open_wires_the_live_classifier_slot() {
         )
         .await
         .expect("open the lead through the production team path");
-        let engine = runtime.engine_handle().await.expect("engine handle");
-        let setup = mnemo::headless::Setup::open(Some(config.path().to_path_buf()))
-            .expect("open setup")
-            .for_engine(&engine);
-        let engine_slot = setup
-            .classifier_slot()
-            .expect("engine-backed classifier slot");
         let team = runtime.team_handle().await.expect("production team");
-        let team_slot = team
-            .classifier_slot_for_test()
-            .expect("the team shares the live classifier slot");
-        assert!(Arc::ptr_eq(&engine_slot, &team_slot));
         assert_eq!(
             team.routing_settings_for_test().mode,
             crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
@@ -4508,7 +4482,7 @@ async fn dispatch_by_tier_resolves_first_model_and_lists_tiers() {
         let tier = &dispatch.parameters["properties"]["tier"];
         assert_eq!(
             tier["enum"],
-            serde_json::json!(["trivial", "routine", "medium", "high", "escalate"])
+            serde_json::json!(["trivial", "routine", "medium", "high", "escalate", "auto"])
         );
         let description = tier["description"].as_str().expect("tier description");
         assert!(
@@ -8909,8 +8883,8 @@ async fn change_model_still_restarts_idle_and_stopped_workers() {
 }
 
 /// Plan 2ba2168a step 1: Mnemo2 worker and lead sessions opt out of
-/// the pre-prompt routing gate at spawn — Laya routes a worker once at
-/// dispatch instead, so no turn is ever classified per prompt and no
+/// per-turn routing at spawn — the routing hint answers once at dispatch
+/// instead, so no turn is ever classified per prompt and no
 /// routing.jsonl rows are written for the team's sessions.
 #[tokio::test]
 async fn mnemo2_worker_sessions_skip_turn_routing() {

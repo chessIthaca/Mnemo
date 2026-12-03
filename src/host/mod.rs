@@ -17,7 +17,6 @@ pub mod config_watcher;
 pub mod embed_download;
 pub mod index_progress;
 pub mod disk;
-pub mod laya;
 pub mod machine_slots;
 pub mod util;
 // The machine-wide shared models host (plan d3336a8a step 2): the

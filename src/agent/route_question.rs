@@ -2,38 +2,30 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE in the repository root.
 
-//! The shared routing choice question over four neutral labels, plus the
-//! strike counters the worker pump and the turn loop share (plan 2ba2168a,
-//! design §4.3).
+//! The four routing labels a step's tier is recorded under — the labels the
+//! kNN hint over `dispatch_routing.jsonl` votes with — plus the strike
+//! counters the worker pump and the turn loop share (plan 2ba2168a, design
+//! §4.3; plan d834ee41 removed the classifier that used to answer a question
+//! over them).
 //!
 //! The four labels are:
 //!
-//! - [`LABEL_TRIVIAL`] — a mechanical edit ([`DESCRIBE_TRIVIAL`]);
-//! - [`LABEL_ROUTINE`] — specified implementation work ([`DESCRIBE_ROUTINE`]);
-//! - [`LABEL_INVOLVED`] — a normal multi-file change with a clear spec
-//!   ([`DESCRIBE_INVOLVED`]);
+//! - [`LABEL_TRIVIAL`] — a mechanical edit;
+//! - [`LABEL_ROUTINE`] — specified implementation work;
+//! - [`LABEL_INVOLVED`] — a normal multi-file change with a clear spec;
 //! - [`LABEL_HARD`] — work with a subtle failure mode, a shared contract or a
-//!   design decision the spec leaves open ([`DESCRIBE_HARD`]).
+//!   design decision the spec leaves open.
 //!
 //! The labels are deliberately neutral English — never model-quality
 //! adjectives, and never the harder tier ids they map onto (`medium` /
-//! `high`; see [`tier_for_label`]) — because model- or tier-shaped names skew
-//! a choice answer; they are also never yes/no-ish words (see
-//! `Question::Choice`'s docs in `crate::memory::classifier`). The text is
-//! **byte-stable**: every consumer must ask byte-identical questions, so
-//! changing one of these constants means re-running their evals.
+//! `high`; see [`tier_for_label`]) — because they are on-disk wire values in
+//! the routing log: renaming one means migrating that log.
 //!
-//! # Folding
+//! # Ladder order
 //!
-//! A consumer offers a label only when it has somewhere to route it
-//! ([`OfferedLabels`]). An un-offered label's description is folded into the
-//! nearest offered label — **up** first, so a dropped easy or middle label's
-//! work is judged by the next harder label still offered, and **down** only
-//! for [`LABEL_HARD`], whose work lands on the hardest label still offered
-//! below it. An offered label's own description always comes first, followed
-//! by `", "` and the folded text. Fewer than two offered labels means no
-//! question at all ([`route_question`] returns `None`): there is nothing to
-//! choose between.
+//! [`LABEL_LADDER`] is the one place label order lives: [`label_above`] walks
+//! it to escalate to the next offered label, and [`label_for_tier`] maps a
+//! recorded tier back to its label.
 //!
 //! # Strikes
 //!
@@ -46,7 +38,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::memory::classifier::Question;
 use crate::tool::ToolResult;
 
 use super::dispatch::EDIT_GATE_MARK;
@@ -67,54 +58,16 @@ pub const LABEL_INVOLVED: &str = "involved";
 /// open design decision.
 pub const LABEL_HARD: &str = "hard";
 
-/// The question a routing consumer asks for a step. One shared string, so
-/// every routing surface asks a byte-identical question.
-pub const ROUTE_INSTRUCTIONS: &str =
-    "How demanding is this task for a coding agent that has the full spec in front of it?";
-
-/// What [`LABEL_TRIVIAL`] covers.
-pub const DESCRIBE_TRIVIAL: &str = "rename, typo, version bump, config value, copy change, add a log line, delete dead code, update a doc comment, single-file mechanical edit";
-
-/// What [`LABEL_ROUTINE`] covers.
-pub const DESCRIBE_ROUTINE: &str = "implement a specified function, add tests for existing code, wire an existing API into a new caller, UI component from a spec, schema or DTO field, follow an existing pattern in a new place, refactor inside one module";
-
-/// What [`LABEL_INVOLVED`] covers — written from the `medium` tier's
-/// definition (design §3.1) and byte-stable like every other description:
-/// the question text never follows user-edited tier names or definitions.
-pub const DESCRIBE_INVOLVED: &str = "multi-file change with a clear spec, feature across a few modules, endpoint with its tests and UI, migration of call sites, non-trivial refactor";
-
-/// What [`LABEL_HARD`] covers.
-pub const DESCRIBE_HARD: &str = "subtle bug, race or deadlock, flaky test, data loss, memory or performance regression, security, persistence format, cross-module or shared-contract change, concurrency, migration, design decision the spec leaves open";
-
-/// The default confidence gate for a four-label question. Provisional until
-/// the eval runs (design §5.1); the 4-label top probability has a floor of
-/// 0.25, so it needs its own gate next to the 3- and 2-label ones.
-pub const DEFAULT_MIN_CONFIDENCE_4: f64 = 0.40;
-
-/// The default confidence gate for a three-label question. Provisional until
-/// the eval runs (design §4.4).
-pub const DEFAULT_MIN_CONFIDENCE_3: f64 = 0.475;
-
-/// The default confidence gate for a two-label question. Provisional until
-/// the eval runs (design §4.4).
-pub const DEFAULT_MIN_CONFIDENCE_2: f64 = 0.60;
-
-/// The four labels in ascending difficulty order, each with the description
-/// the question shows for it.
-const LABEL_LADDER: [(&str, &str); 4] = [
-    (LABEL_TRIVIAL, DESCRIBE_TRIVIAL),
-    (LABEL_ROUTINE, DESCRIBE_ROUTINE),
-    (LABEL_INVOLVED, DESCRIBE_INVOLVED),
-    (LABEL_HARD, DESCRIBE_HARD),
-];
+/// The four labels in ascending difficulty order.
+const LABEL_LADDER: [&str; 4] = [LABEL_TRIVIAL, LABEL_ROUTINE, LABEL_INVOLVED, LABEL_HARD];
 
 /// Which of the four labels have somewhere to route to.
 ///
-/// A label is offered only when its target resolves to a live endpoint; an
-/// un-offered label's description is folded into a neighbour by
-/// [`route_question`]. All four are offered whenever routing runs on the
-/// tier ladder: an empty tier folds down to the tier below it at run time
-/// (design §3.2), so its label still has somewhere to route to.
+/// A label is offered only when its target resolves to a live endpoint. All
+/// four are offered whenever routing runs on the tier ladder: an empty tier
+/// folds down to the tier below it at run time (design §3.2), so its label
+/// still has somewhere to route to. [`is_offered`] is the accessor every
+/// ladder walk goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OfferedLabels {
     /// [`LABEL_TRIVIAL`] has a target.
@@ -137,34 +90,6 @@ impl OfferedLabels {
     }
 }
 
-/// The choice question over the offered labels, with folding. `None` when
-/// fewer than two labels are offered — there is nothing to choose between.
-///
-/// An offered label's criteria entry starts with its own description; an
-/// un-offered label's description is appended to the nearest offered label
-/// (`", "` + the folded text), so no description is silently dropped.
-pub fn route_question(offered: OfferedLabels) -> Option<Question> {
-    if offered.count() < 2 {
-        return None;
-    }
-    let mut criteria = BTreeMap::new();
-    for (label, description) in LABEL_LADDER {
-        if !is_offered(label, offered) {
-            continue;
-        }
-        let mut text = description.to_string();
-        for (dropped, dropped_description) in LABEL_LADDER {
-            if is_offered(dropped, offered) || fold_target(dropped, offered) != Some(label) {
-                continue;
-            }
-            text.push_str(", ");
-            text.push_str(dropped_description);
-        }
-        criteria.insert(label.to_string(), text);
-    }
-    Some(Question::Choice { instructions: ROUTE_INSTRUCTIONS.to_string(), criteria })
-}
-
 /// Whether `label` is one of the four labels and is offered.
 fn is_offered(label: &str, offered: OfferedLabels) -> bool {
     if label == LABEL_TRIVIAL {
@@ -183,30 +108,7 @@ fn is_offered(label: &str, offered: OfferedLabels) -> bool {
 /// Where `label` sits on the ladder (0 `trivial`, 1 `routine`, 2 `involved`,
 /// 3 `hard`), or `None` for a label the ladder does not know.
 fn ladder_rank(label: &str) -> Option<usize> {
-    LABEL_LADDER.iter().position(|(candidate, _)| *candidate == label)
-}
-
-/// The offered label an un-offered label's description folds into: the
-/// nearest offered label above it, else the hardest offered label below it.
-fn fold_target(label: &str, offered: OfferedLabels) -> Option<&'static str> {
-    let rank = ladder_rank(label)?;
-    // Up first (design §4.3: a dropped label's work is judged by the next
-    // harder label still offered), so a dropped `routine` folds into `hard`.
-    if let Some((candidate, _)) = LABEL_LADDER
-        .into_iter()
-        .skip(rank + 1)
-        .find(|(candidate, _)| is_offered(candidate, offered))
-    {
-        return Some(candidate);
-    }
-    // Nothing above is offered: fold down onto the hardest label still
-    // offered below (the dropped `hard` case).
-    LABEL_LADDER
-        .into_iter()
-        .take(rank)
-        .rev()
-        .find(|(candidate, _)| is_offered(candidate, offered))
-        .map(|(candidate, _)| candidate)
+    LABEL_LADDER.iter().position(|candidate| *candidate == label)
 }
 
 /// The label one level harder, if offered (`trivial` → `routine` →
@@ -217,8 +119,7 @@ pub fn label_above(label: &str, offered: OfferedLabels) -> Option<&'static str> 
     LABEL_LADDER
         .into_iter()
         .skip(rank + 1)
-        .find(|(candidate, _)| is_offered(candidate, offered))
-        .map(|(candidate, _)| candidate)
+        .find(|candidate| is_offered(candidate, offered))
 }
 
 /// The tier id a routing label maps to (design §3.1): `trivial` → `trivial`,
@@ -383,135 +284,22 @@ mod tests {
         OfferedLabels { trivial: true, routine: true, involved: true, hard: true }
     }
 
-    fn criteria_of(offered: OfferedLabels) -> BTreeMap<String, String> {
-        match route_question(offered).expect("a question for two or more labels") {
-            Question::Choice { criteria, .. } => criteria,
-            other => panic!("the routing question must be a choice, got {other:?}"),
+    #[test]
+    fn ladder_order_is_trivial_to_hard() {
+        // The ladder is the one place label order lives: `label_above` walks
+        // it to find the next rung up, so its order must stay trivial → hard.
+        assert_eq!(LABEL_LADDER, [LABEL_TRIVIAL, LABEL_ROUTINE, LABEL_INVOLVED, LABEL_HARD]);
+        let all = all_offered();
+        let mut walked = vec![LABEL_TRIVIAL];
+        let mut current = LABEL_TRIVIAL;
+        while let Some(next) = label_above(current, all) {
+            walked.push(next);
+            current = next;
         }
-    }
-
-    #[test]
-    fn question_has_four_neutral_labels_when_all_are_offered() {
-        let offered = all_offered();
-        assert_eq!(offered.count(), 4);
-        let Question::Choice { instructions, criteria } =
-            route_question(offered).expect("four labels offered")
-        else {
-            panic!("the routing question must be a choice");
-        };
-        assert_eq!(instructions, ROUTE_INSTRUCTIONS);
-        assert_eq!(criteria.len(), 4);
-        // Every label carries exactly its own byte-stable description — no
-        // folding salt when all four are offered.
-        assert_eq!(criteria.get(LABEL_TRIVIAL).map(String::as_str), Some(DESCRIBE_TRIVIAL));
-        assert_eq!(criteria.get(LABEL_ROUTINE).map(String::as_str), Some(DESCRIBE_ROUTINE));
-        assert_eq!(criteria.get(LABEL_INVOLVED).map(String::as_str), Some(DESCRIBE_INVOLVED));
-        assert_eq!(criteria.get(LABEL_HARD).map(String::as_str), Some(DESCRIBE_HARD));
-        // Neutral labels only: never the tier ids the harder rungs map onto,
-        // never model-quality adjectives (design §4.3).
-        for forbidden in ["simple", "average", "difficult", "medium", "high", "escalate", "cheap", "capable"] {
-            assert!(!criteria.contains_key(forbidden), "{forbidden} must not be a label");
-        }
-    }
-
-    #[test]
-    fn unoffered_hard_folds_down_into_involved() {
-        let criteria = criteria_of(OfferedLabels {
-            trivial: true,
-            routine: true,
-            involved: true,
-            hard: false,
-        });
-        assert_eq!(criteria.len(), 3);
-        assert_eq!(criteria[LABEL_TRIVIAL].as_str(), DESCRIBE_TRIVIAL);
-        assert_eq!(criteria[LABEL_ROUTINE].as_str(), DESCRIBE_ROUTINE);
-        // A dropped `hard` folds DOWN onto the hardest label still offered
-        // below it (design §4.3): `involved` judges it.
-        assert_eq!(
-            criteria[LABEL_INVOLVED].as_str(),
-            format!("{DESCRIBE_INVOLVED}, {DESCRIBE_HARD}")
-        );
-    }
-
-    #[test]
-    fn unoffered_trivial_folds_up_into_routine() {
-        let criteria = criteria_of(OfferedLabels {
-            trivial: false,
-            routine: true,
-            involved: true,
-            hard: true,
-        });
-        assert_eq!(criteria.len(), 3);
-        assert_eq!(
-            criteria[LABEL_ROUTINE].as_str(),
-            format!("{DESCRIBE_ROUTINE}, {DESCRIBE_TRIVIAL}")
-        );
-        assert_eq!(criteria[LABEL_INVOLVED].as_str(), DESCRIBE_INVOLVED);
-        assert_eq!(criteria[LABEL_HARD].as_str(), DESCRIBE_HARD);
-    }
-
-    #[test]
-    fn unoffered_routine_folds_up_into_involved() {
-        // A dropped middle label goes to the next label UP (design §4.3), so
-        // `routine` work is judged by `involved` when `routine` has no target.
-        let criteria = criteria_of(OfferedLabels {
-            trivial: true,
-            routine: false,
-            involved: true,
-            hard: true,
-        });
-        assert_eq!(criteria.len(), 3);
-        assert_eq!(criteria[LABEL_TRIVIAL].as_str(), DESCRIBE_TRIVIAL);
-        assert_eq!(
-            criteria[LABEL_INVOLVED].as_str(),
-            format!("{DESCRIBE_INVOLVED}, {DESCRIBE_ROUTINE}")
-        );
-        assert_eq!(criteria[LABEL_HARD].as_str(), DESCRIBE_HARD);
-    }
-
-    #[test]
-    fn two_extreme_labels_fold_both_middles_into_hard() {
-        // The eval's two-label run: only `trivial` and `hard` are offered, so
-        // both middle labels fold UP into `hard`, in ladder order.
-        let criteria = criteria_of(OfferedLabels {
-            trivial: true,
-            routine: false,
-            involved: false,
-            hard: true,
-        });
-        assert_eq!(criteria.len(), 2);
-        assert_eq!(criteria[LABEL_TRIVIAL].as_str(), DESCRIBE_TRIVIAL);
-        assert_eq!(
-            criteria[LABEL_HARD].as_str(),
-            format!("{DESCRIBE_HARD}, {DESCRIBE_ROUTINE}, {DESCRIBE_INVOLVED}")
-        );
-    }
-
-    #[test]
-    fn one_offered_label_asks_nothing() {
-        let singles = [
-            OfferedLabels { trivial: true, routine: false, involved: false, hard: false },
-            OfferedLabels { trivial: false, routine: true, involved: false, hard: false },
-            OfferedLabels { trivial: false, routine: false, involved: true, hard: false },
-            OfferedLabels { trivial: false, routine: false, involved: false, hard: true },
-        ];
-        for offered in singles {
-            assert_eq!(offered.count(), 1);
-            assert!(route_question(offered).is_none(), "one label leaves nothing to choose");
-        }
-        let none = OfferedLabels { trivial: false, routine: false, involved: false, hard: false };
-        assert_eq!(none.count(), 0);
-        assert!(route_question(none).is_none());
-    }
-
-    #[test]
-    fn label_ladder_is_the_four_labels_in_order() {
-        // The ladder is the one place label order lives: folding and
-        // `label_above` walk it, so its order must stay trivial → hard.
-        assert_eq!(
-            LABEL_LADDER.map(|(label, _)| label),
-            [LABEL_TRIVIAL, LABEL_ROUTINE, LABEL_INVOLVED, LABEL_HARD],
-        );
+        assert_eq!(walked, LABEL_LADDER.to_vec());
+        assert_eq!(ladder_rank(LABEL_TRIVIAL), Some(0));
+        assert_eq!(ladder_rank(LABEL_HARD), Some(3));
+        assert_eq!(ladder_rank("unknown"), None);
     }
 
     #[test]

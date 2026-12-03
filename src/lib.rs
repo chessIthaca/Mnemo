@@ -79,10 +79,9 @@ pub use crate::runtime::{
 };
 // Deeply-consumed host/runtime modules — the app's ipc layer names
 // many symbols in each; module re-exports keep the imports one name
-// deep (`mnemo::laya::…`, `mnemo::embed_download::…`, …).
+// deep (`mnemo::embed_download::…`, `mnemo::shared_service::…`, …).
 pub use crate::host::embed_download;
 pub use crate::host::index_progress;
-pub use crate::host::laya;
 pub use crate::host::maintenance;
 pub use crate::host::rewire;
 pub use crate::host::shared_service;

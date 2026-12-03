@@ -90,9 +90,7 @@ pub fn rewire_vision_embedder(targets: &RewireTargets, cfg: &Config) {
         // every consumer reads its flag/config at call time, so a save
         // lands on the very next call — no restart, no rebuild.
         let laya_cfg = &cfg.general.general.laya;
-        // Auto-typing flag (backlog a147b63c): memory_write reads the
-        // mirrored flag at call time.
-        factory.set_auto_typing_enabled(laya_cfg.auto_type_memories);
+        // Tool-choice steering (backlog e2c47d5f): search/search_read
         // Tool-choice steering (backlog e2c47d5f): search/search_read
         // read the flag per call.
         factory.set_tool_choice_enabled(laya_cfg.steer_tool_choice);

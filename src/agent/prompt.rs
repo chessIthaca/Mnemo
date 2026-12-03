@@ -305,9 +305,6 @@ digests to stay compact.
 root cause → fix + regression test name · PLAN: plan digest · HOW: recurring \
 workflow · REVIEW: report digest.
 
-With Laya auto-typing enabled (opt-in), a confident classifier may correct \
-the prefix (low confidence keeps yours) — still choose it well.
-
 Pointer-first: a typed record carries the gist + path/commit pointer; the \
 file stays the truth — read the file for detail.
 
@@ -1151,8 +1148,10 @@ mod tests {
         // Bumped 2026-11-23 (plan 5520c914 step 1): the PLAN KIND paragraph
         // tells the lead to record a bug plan's regression test by its bare
         // name — never a file path, module prefix or note in parentheses.
+        // Bumped 2026-12-02 (plan d834ee41 step 4a): the auto-typing sentence
+        // left MEMORY_RECORDS with Laya — memory_write never retypes a title.
         const GOLDEN_HEAD: &str =
-            "len=14179|sha256=e27808377197cc8c29c636c163a7a0cdd483cf1366572349a52e811b2076a245";
+            "len=14037|sha256=76ad78b17e2e38d9f7970acf154c43acdcf47f7ec10735ea258eb9b293ff2f4f";
         for marker in [
             "CORE PRINCIPLES:",
             "WORKFLOW LIFECYCLE — a plan-first state machine.",

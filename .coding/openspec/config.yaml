@@ -314,10 +314,13 @@ governed_files:
   #   content belongs to the capabilities that own each tab (plan-cards,
   #   llm-trace, memory-store, code-index).
   #
-  #   src/project/git_ops.rs stays UNGOVERNED here on purpose: its checkpoint and
-  #   branch helpers are shared merge plumbing (the team merge path uses them
-  #   too), too broad to gate from this capability — batch 3's merge-gate decides
-  #   who owns it. The worktree pool's fallback and placement
+  #   src/project/git_ops.rs stays UNGOVERNED on purpose, decided by plan
+  #   af28001d's batch 3 (merge-gate): its checkpoint and branch helpers are
+  #   checkout-level plumbing shared by the workflow engine's Run-All checkpoint
+  #   and the plan branch preparation, and the team merge goes through the git
+  #   seam (mnemo::project::git_seam), not through git_ops — gating it from
+  #   merge-gate would demand an OpenSpec delta for a checkpoint commit that
+  #   changes no merge behaviour. The worktree pool's fallback and placement
   #   (src-tauri/src/mnemo2/team/fallback_worktree.rs, team/placement.rs) belong
   #   to agent-workers.
   project-lifecycle:
@@ -337,3 +340,80 @@ governed_files:
     - mnemo2/src/lib/workbenchEngine.ts
     - mnemo2/src/lib/store.ts
     - mnemo2/src/lib/store/preferences.ts
+  # worker-lifecycle — .coding/openspec/specs/worker-lifecycle/spec.md:
+  #   the worker record and its one lifecycle status, the stateless team-changed
+  #   signal, needs-attention, the stuck-worker nudge and repeated-report
+  #   refusal, the ledger's merged() test for "landed", deletion, and the Mission
+  #   Control list/row/detail panels.
+  #
+  #   team/record.rs is governed here as well as by dispatch-routing,
+  #   external-lead, tier-ladder and worker-brief — that double governance is
+  #   deliberate: this capability's central requirement (one persisted worker
+  #   with one lifecycle status) is implemented there, so the spec gate must fire
+  #   for that file. Everything else this capability names that another spec
+  #   already governs (team.rs, persistence.rs, spawn.rs, pump.rs, dispatch.rs,
+  #   escalation.rs, guardrails.rs, nudge.rs, deletion.rs, control.rs) stays that
+  #   spec's, and this capability cross-references it.
+  worker-lifecycle:
+    - src-tauri/src/mnemo2/team/record.rs
+    - src-tauri/src/mnemo2/ledger.rs
+    - src-tauri/src/mnemo2/team/worker_session.rs
+    - mnemo2/src/components/ControlRoom.svelte
+    - mnemo2/src/components/WorkerPanel.svelte
+    - mnemo2/src/components/WorkerRow.svelte
+    - mnemo2/src/components/WorkerDetail.svelte
+    - mnemo2/src/components/WorkerThread.svelte
+    - mnemo2/src/components/TeamPeek.svelte
+    - mnemo2/src/lib/teamEngine.ts
+    - mnemo2/src/lib/teamState.ts
+    - mnemo2/src/lib/workerSelection.ts
+  # check-runs — .coding/openspec/specs/check-runs/spec.md:
+  #   how a check command is scheduled, scoped, executed and reported: the
+  #   machine-wide line and its lock, the heavy slots, the audience-scoped command
+  #   list, the path skips, the refusals and notes, the lead snapshot check, and
+  #   the Checks view. What a recorded check MEANS (a check recorded on the tip it
+  #   ran on, the one flake rerun) and the .coding/checks.toml file itself stay
+  #   regression-proof's; this capability cross-references them.
+  check-runs:
+    - src-tauri/src/mnemo2/team/check_run.rs
+    - src-tauri/src/mnemo2/team/check_queue.rs
+    - src-tauri/src/mnemo2/team/check_activity.rs
+    - src-tauri/src/mnemo2/team/tests/check_record_tests.rs
+    - src/tool/agent/run_checks.rs
+    - src/host/machine_slots.rs
+    - mnemo2/src/components/ChecksView.svelte
+  # merge-gate — .coding/openspec/specs/merge-gate/spec.md:
+  #   the merge decision and its mechanics: the gates read at the merge-time tip,
+  #   the --no-ff merge of the exact reviewed commit, the branch and checkout
+  #   cleanup, the conflict halt, the merge record and its revert, and the merge
+  #   train. team/merge.rs is governed here as well as by dispatch-routing,
+  #   external-lead, tier-ladder and worker-brief — deliberate double governance,
+  #   because the merge gate is implemented there and the spec gate must fire.
+  #   The integrate path (external-lead), the regression proof (regression-proof),
+  #   the review and findings (review-findings) and the pool's fallback worktree
+  #   (agent-workers) are cross-referenced, not governed again.
+  merge-gate:
+    - src-tauri/src/mnemo2/team/merge.rs
+    - src-tauri/src/mnemo2/team/merge_train.rs
+    - src-tauri/src/mnemo2/team/tests/merge_train_tests.rs
+    - mnemo2/src/components/MergeCard.svelte
+  # review-findings — .coding/openspec/specs/review-findings/spec.md:
+  #   how a review is written down and how its findings are tracked: the review
+  #   record bound to its tip with structured evidence, the fixed/wontfix close,
+  #   the read-only reviewer and its one report tool, the failed-reviewer
+  #   protocol, the findings ledger, the independent audit and its tip, and the
+  #   Findings/Evidence panels. team/review.rs and src-tauri/src/mnemo2/phase3.rs
+  #   are governed here as well as — for review.rs — by dispatch-routing,
+  #   external-lead, tier-ladder and worker-brief: deliberate double governance,
+  #   because the review's evidence and findings code is implemented there.
+  #   team/audit.rs stays external-lead's; this capability cross-references it.
+  review-findings:
+    - src-tauri/src/mnemo2/team/review.rs
+    - src-tauri/src/mnemo2/team/findings_ledger.rs
+    - src-tauri/src/mnemo2/team/tests/review_gate_tests.rs
+    - src-tauri/src/mnemo2/phase3.rs
+    - src/tool/agent/write_review_report.rs
+    - mnemo2/src/components/FindingsPanel.svelte
+    - mnemo2/src/components/ReviewEvidence.svelte
+    - mnemo2/src/lib/review.ts
+    - docs/REVIEW-POLICY.md

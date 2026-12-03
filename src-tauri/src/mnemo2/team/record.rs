@@ -510,7 +510,8 @@ pub struct WorkerRecord {
     /// `None` for workers recorded before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
-    /// The dispatch-time Laya decision, absent for legacy and unrouted workers.
+    /// The dispatch-time routing decision, absent for legacy and unrouted
+    /// workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<WorkerRouting>,
     /// The `lead_reroute` / `user_reroute` rows this worker logged, in order:

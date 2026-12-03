@@ -14,8 +14,7 @@ use mnemo::config::endpoints::TierLadder;
 use mnemo::tool::ToolResult;
 
 use crate::mnemo2::dispatch_routing::{
-    threshold_for, DispatchRoutingDecision, DispatchRoutingRow, EnabledTiers, RoutingMode,
-    RoutingSettings, text_sha256,
+    DispatchRoutingDecision, DispatchRoutingRow, RoutingMode, RoutingSettings, text_sha256,
 };
 use crate::mnemo2::ledger;
 use crate::mnemo2::phase3;
@@ -97,7 +96,6 @@ pub(super) fn dispatch_route_row(
     ran_tier: Option<&str>,
     ran_model: Option<&str>,
     text: &str,
-    enabled: EnabledTiers,
     settings: &RoutingSettings,
 ) -> DispatchRoutingRow {
     let text_sha256 = text_sha256(text);
@@ -116,16 +114,7 @@ pub(super) fn dispatch_route_row(
             .map(|decision| decision.probabilities.clone())
             .unwrap_or_default(),
         tier: hint_tier.map(str::to_string),
-        threshold: decision.map_or_else(
-            || threshold_for(enabled.offered().count(), settings),
-            |decision| {
-                if decision.source == "knn" {
-                    settings.knn_min_share
-                } else {
-                    threshold_for(enabled.offered().count(), settings)
-                }
-            },
-        ),
+        threshold: settings.knn_min_share,
         cleared,
         lead_tier: lead_tier.map(str::to_string),
         ran_tier: ran_tier.map(str::to_string),
@@ -140,10 +129,10 @@ pub(super) fn dispatch_route_row(
 }
 
 /// The `LeadOverride` corpus row an explicit choice logs when it overrode a
-/// tier Laya cleared: shared by the inline path and the deferred
-/// classification so both write identical rows. `lead_tier` is the tier
-/// the choice resolved to (`custom` when it has none) and
-/// `requested_tier` the tier the lead asked for when that differs.
+/// tier the routing hint cleared: one construction shared by every dispatch
+/// path, so the rows are identical. `lead_tier` is the tier the choice
+/// resolved to (`custom` when it has none) and `requested_tier` the tier the
+/// lead asked for when that differs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_lead_override_row(
     ts: u64,
@@ -243,29 +232,26 @@ pub(super) fn claude_session_block(worker: &WorkerRecord) -> Option<Value> {
 /// A dispatch answer: the compact worker entry next to the idempotent-reuse
 /// flag. `data` keeps the whole record, as the single-worker answers do.
 pub(super) fn dispatch_result(
-    result: Result<(WorkerRecord, bool, bool), String>,
+    result: Result<(WorkerRecord, bool), String>,
     action: &str,
     mode: RoutingMode,
-    fold_request: Option<String>,
+
     explicit_model: bool,
     warnings: Vec<String>,
 ) -> ToolResult {
     match result {
-        Ok((worker, reused, laya_pending)) => {
+        Ok((worker, reused)) => {
             let routing = worker.routing.as_ref();
             let requested = if explicit_model {
                 None
             } else {
-                match fold_request.as_deref() {
-                    Some("auto") | None => routing.and_then(|routing| {
-                        if routing.routed_by == "laya" {
-                            routing.hint_tier.as_deref()
-                        } else {
-                            routing.lead_tier.as_deref()
-                        }
-                    }),
-                    Some(tier) => Some(tier),
-                }
+                routing.and_then(|routing| {
+                    if routing.routed_by == "knn" || routing.routed_by == "laya" {
+                        routing.hint_tier.as_deref()
+                    } else {
+                        routing.lead_tier.as_deref()
+                    }
+                })
             };
             let ran_tier = routing
                 .and_then(|routing| routing.ran_tier.as_deref())
@@ -298,7 +284,7 @@ pub(super) fn dispatch_result(
             }))
             .unwrap_or_else(|_| action.to_string());
             let mut lines = Vec::new();
-            if let Some(line) = dispatch_routing_line(mode, routing, laya_pending) {
+            if let Some(line) = dispatch_routing_line(mode, routing) {
                 lines.push(line);
             }
             if let Some(note) = &routing_note {
@@ -340,90 +326,40 @@ fn claude_session_line(worker: &WorkerRecord, block: &Value) -> String {
     )
 }
 
+/// The one routing line of a dispatch answer, if any: what tier auto ran
+/// on (every mode), or the routing hint when a cleared kNN vote disagreed
+/// with the lead's explicit choice (hidden in mode off).
 pub(super) fn dispatch_routing_line(
     mode: RoutingMode,
     routing: Option<&WorkerRouting>,
-    laya_pending: bool,
 ) -> Option<String> {
     let routing = routing?;
-    if mode == RoutingMode::Off {
-        return None;
-    }
-    // An explicit-choice dispatch returns before its classification lands
-    // (plan c74b1987): say so instead of misreporting the still-null label
-    // as an offline classifier.
-    if laya_pending {
-        return Some(
-            "Laya: classifying in the background; the label will land on the routing record."
-                .to_string(),
-        );
-    }
-    // The dispatch-time ran tier (audit finding M1): a later manual reroute
-    // may have moved the worker to another tier, but what the dispatch ran
-    // is what this line reports.
-    let ran_tier = routing.ran_tier.as_deref();
-    let confidence = routing.confidence;
-
-    if routing.routed_by == "lead_override" {
-        let choice = match (ran_tier, routing.lead_tier.as_deref()) {
-            (Some(ran), Some(requested)) if ran != requested => {
-                format!("you ran {ran} (requested {requested})")
-            }
-            _ => format!(
-                "you chose {}",
-                routing
-                    .lead_tier
-                    .as_deref()
-                    .or(ran_tier)
-                    .unwrap_or("a custom model")
-            ),
-        };
-        return Some(format!(
-            "Laya: {} ({:.2}) — {choice}; logged as an override.",
+    // The dispatch-time ran tier: a later manual reroute may have moved the
+    // worker to another tier, but what the dispatch ran is what this line
+    // reports.
+    let ran = routing.ran_tier.as_deref();
+    match routing.routed_by.as_str() {
+        "knn" => Some(format!(
+            "Tier auto: ran on {} (learned from past work, share {:.2}).",
+            ran.or(routing.hint_tier.as_deref()).unwrap_or("unknown"),
+            routing.confidence.unwrap_or(0.0)
+        )),
+        "fallback" => Some(format!(
+            "Tier auto: no clear routing hint; ran on the {} tier (fallback).",
+            ran.or(routing.lead_tier.as_deref()).unwrap_or("fallback")
+        )),
+        "lead_override" if mode != RoutingMode::Off => Some(format!(
+            "Routing hint: past similar steps finished at {} (share {:.2}); you chose {}.",
             routing.hint_tier.as_deref().unwrap_or("unknown"),
-            confidence.unwrap_or(0.0),
-        ));
+            routing.confidence.unwrap_or(0.0),
+            routing
+                .lead_tier
+                .as_deref()
+                .or(ran)
+                .unwrap_or("a custom model")
+        )),
+        _ => None,
     }
-    // Auto's fallback because Laya could not decide (offline after the
-    // startup grace, or unsure): name the tier it fell back to.
-    if routing.routed_by == "fallback" {
-        let tier = ran_tier
-            .or(routing.lead_tier.as_deref())
-            .unwrap_or("fallback");
-        return Some(match confidence {
-            Some(confidence) => {
-                format!("Laya: unsure ({confidence:.2}); ran on the {tier} tier (fallback).")
-            }
-            None => format!("Laya: offline; ran on the {tier} tier (fallback)."),
-        });
-    }
-    if routing.routed_by == "laya" {
-        return Some(format!(
-            "Laya: routed to {} ({:.2}).",
-            routing.hint_tier.as_deref().unwrap_or("unknown"),
-            confidence.unwrap_or(0.0)
-        ));
-    }
-    if mode == RoutingMode::Shadow {
-        return Some(match (routing.hint_tier.as_deref(), confidence, routing.cleared) {
-            (Some(tier), Some(confidence), true) => {
-                format!("Laya would pick {tier} ({confidence:.2}).")
-            }
-            (_, Some(confidence), _) => format!("Laya: unsure ({confidence:.2})."),
-            _ => "Laya: offline.".to_string(),
-        });
-    }
-    if !routing.cleared {
-        return Some(match confidence {
-            Some(confidence) => format!("Laya: unsure ({confidence:.2})."),
-            None => "Laya: offline.".to_string(),
-        });
-    }
-    Some(format!(
-        "Laya: {} ({:.2}) — matches your tier.",
-        routing.hint_tier.as_deref().unwrap_or("unknown"),
-        confidence.unwrap_or(0.0)
-    ))
 }
 
 /// Scan a plan document for its `## Acceptance scenarios` section.
@@ -568,7 +504,6 @@ impl TeamRuntime {
             read_back,
         })
         .await
-        .map(|(worker, reused, _)| (worker, reused))
     }
 
     /// Plan-free dispatch, kept for tests that exercise worker lifecycle only.
@@ -603,7 +538,7 @@ impl TeamRuntime {
             read_back: false,
         })
         .await
-        .map(|(worker, _, _)| worker)
+        .map(|(worker, _)| worker)
     }
 
     #[cfg(test)]
@@ -628,17 +563,15 @@ impl TeamRuntime {
             read_back: false,
         })
         .await
-        .map(|(worker, _, _)| worker)
+        .map(|(worker, _)| worker)
     }
 
-    /// The one dispatch entry point. The returned triple is the worker, the
-    /// idempotent-reuse flag, and whether a deferred classification is
-    /// running in the background (plan c74b1987) — the dispatch answer
-    /// reports that instead of a label that has not landed yet.
+    /// The one dispatch entry point. The returned pair is the worker and the
+    /// idempotent-reuse flag.
     pub(super) async fn dispatch_request(
         &self,
         request: DispatchRequest,
-    ) -> Result<(WorkerRecord, bool, bool), String> {
+    ) -> Result<(WorkerRecord, bool), String> {
         self.dispatch_request_on(request, None).await
     }
 
@@ -649,10 +582,10 @@ impl TeamRuntime {
         &self,
         request: DispatchRequest,
         host: Option<String>,
-    ) -> Result<(WorkerRecord, bool, bool), String> {
+    ) -> Result<(WorkerRecord, bool), String> {
         let routed = self.prepare_dispatch_routing(&request).await?;
         let result = self.dispatch_locked(request, routed, host).await;
-        if matches!(result, Ok((_, false, _))) {
+        if matches!(result, Ok((_, false))) {
             self.signal_board_changed();
         }
         result
@@ -695,7 +628,7 @@ impl TeamRuntime {
         request: DispatchRequest,
         routed: Option<RoutedDispatch>,
         host: Option<String>,
-    ) -> Result<(WorkerRecord, bool, bool), String> {
+    ) -> Result<(WorkerRecord, bool), String> {
         // The gate the router applies to a Claude Code agent dispatch: an
         // external-lead dispatch by tier, with no explicit model. A reused
         // worker id skips routing, so the retry path needs it here.
@@ -785,7 +718,7 @@ impl TeamRuntime {
                 {
                     return Box::pin(self.retry_agent_worker(existing, agent, host.as_deref()))
                         .await
-                        .map(|worker| (worker, true, false));
+                        .map(|worker| (worker, true));
                 }
                 if !existing.brief_sent
                     && !self.live.lock().await.contains_key(id)
@@ -811,9 +744,9 @@ impl TeamRuntime {
                     let existing = self.refresh_before_redispatch(existing).await;
                     return Box::pin(self.start_worker(existing))
                         .await
-                        .map(|worker| (worker, true, false));
+                        .map(|worker| (worker, true));
                 }
-                return Ok((existing, true, false));
+                return Ok((existing, true));
             }
         }
         // The plan board refuses before any record, branch, or worktree exists.
@@ -839,16 +772,8 @@ impl TeamRuntime {
             }
             None => None,
         };
-        let (
-            model,
-            reasoning_effort,
-            tier,
-            routing,
-            routing_rows,
-            routing_error,
-            routing_pending,
-            claude_agent,
-        ) = if dispatch_routing {
+        let (model, reasoning_effort, tier, routing, routing_rows, claude_agent) = if dispatch_routing
+        {
             let routed = routed.ok_or_else(|| "dispatch routing was not prepared".to_string())?;
             (
                 routed.model,
@@ -856,19 +781,11 @@ impl TeamRuntime {
                 routed.tier,
                 routed.routing,
                 routed.rows,
-                routed.error,
-                routed.pending,
                 routed.claude_agent,
             )
         } else {
-            (model, reasoning_effort, tier, None, Vec::new(), None, None, None)
+            (model, reasoning_effort, tier, None, Vec::new(), None)
         };
-        if let Some(error) = routing_error {
-            for row in &routing_rows {
-                self.append_dispatch_routing_row(row);
-            }
-            return Err(error);
-        }
         self.validate_model(&model, &reasoning_effort)?;
         if let Some(id) = worker_id.as_deref() {
             let branch = agent_branch(id);
@@ -927,8 +844,8 @@ impl TeamRuntime {
         // Provisioning leaves the worker stopped; the read-back flag lands on
         // the stored record before its session starts, so the opening kickoff
         // matches the record the session was started from.
-        let mut pending_spawned = false;
         let result = match provisioned {
+
             Ok(record) => {
                 for mut row in routing_rows {
                     row.with_worker_id(&record.id);
@@ -945,13 +862,6 @@ impl TeamRuntime {
                     worker.opening_prompt = prompt_for_record;
                 })
                 .await;
-                // The classification an explicit-choice dispatch deferred:
-                // spawned now that the worker id exists, never blocking the
-                // dispatch that has already returned without it.
-                if let Some(pending) = routing_pending {
-                    self.spawn_pending_classification(pending, record.id.clone());
-                    pending_spawned = true;
-                }
                 let mut record = WorkerRecord {
                     read_back,
                     routing,
@@ -1046,7 +956,7 @@ impl TeamRuntime {
                 }
             }
         }
-        result.map(|worker| (worker, false, pending_spawned))
+        result.map(|worker| (worker, false))
     }
 
     /// Prepare `record`'s checkout on a worker node and store it on the record.

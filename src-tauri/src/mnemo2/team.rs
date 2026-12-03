@@ -495,12 +495,11 @@ pub struct TeamRuntime {
     /// with every worker pump, which marks the model a usage-limited worker
     /// ran on and, in routing mode auto, resumes that worker. In memory only.
     usage_limits: routing::UsageLimits,
-    classifier: Option<ClassifierSlot>,
     /// The online-learning overlay over `dispatch_routing.jsonl`, present when
-    /// the engine exposes its shared embedder. Consulted before Laya.
+    /// the engine exposes its shared embedder. It answers the dispatch routing
+    /// hint.
     route_knn: Option<Arc<RouteKnn>>,
-    /// One classifier call at a time, shared with the drift checks.
-    routing_permit: Arc<tokio::sync::Semaphore>,
+    /// The routing log this team appends its rows to.
     routing_log_path: PathBuf,
     /// The model catalog and its tier assignment, shared with the worker
     /// pumps so a nudge suggests a tier from the catalog in force when the
@@ -814,7 +813,7 @@ impl TeamRuntime {
         );
         // The kNN overlay shares the app's live embedder (never a second
         // backend). With no own memory store there is nothing to embed with,
-        // so the overlay is absent and Laya decides every dispatch.
+        // so the overlay is absent and dispatches get no routing hint.
         let route_knn = options.engine.embedder_handle().map(|initial| {
             // A back-reference only: the team's own handle owns the engine.
             let engine = Arc::downgrade(&options.engine);
@@ -864,9 +863,7 @@ impl TeamRuntime {
             config_dir: config_dir.clone(),
             routing: Arc::new(std::sync::RwLock::new(load_routing_settings(&config_dir))),
             usage_limits: routing::UsageLimits::default(),
-            classifier: options.classifier,
             route_knn,
-            routing_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             routing_log_path,
             models: Arc::new(std::sync::RwLock::new(options.models)),
             tiers: Arc::new(std::sync::RwLock::new(mnemo::headless::TiersDto::default())),
@@ -1773,17 +1770,6 @@ impl TeamRuntime {
         }
     }
 
-    /// Install a stub classifier for runtime integration tests.
-    #[cfg(test)]
-    pub(crate) fn set_classifier_for_test(&mut self, classifier: ClassifierSlot) {
-        self.classifier = Some(classifier);
-    }
-
-    /// Inspect the classifier handle installed at open in integration tests.
-    #[cfg(test)]
-    pub(crate) fn classifier_slot_for_test(&self) -> Option<ClassifierSlot> {
-        self.classifier.clone()
-    }
 
     /// Inspect the routing settings loaded at open in integration tests.
     #[cfg(test)]

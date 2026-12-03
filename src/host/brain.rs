@@ -480,12 +480,6 @@ pub(crate) fn wire_brain(
     // the slot).
     let classifier_slot: Arc<RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>> =
         Arc::new(RwLock::new(classifier.clone()));
-    // The tool-choice flag (backlog e2c47d5f): the SAME classifier slot feeds
-    // the search/search_read tools; Settings saves flip this flag via
-    // `set_tool_choice_enabled`.
-    let tool_choice_flag = Arc::new(std::sync::atomic::AtomicBool::new(
-        config.general.general.laya.steer_tool_choice,
-    ));
     // G8 (§5.9.8 :726-728): the Rust-only INJECTED store — overrides the
     // backend wiring entirely (the serde enum stays the wire). No own
     // concrete store is opened: the agent funnel (the tools, recall +
@@ -1241,15 +1235,6 @@ pub(crate) fn wire_brain(
     // and the slot directory are read per command by shell / run_checks / jobs /
     // step_verify, so a Settings save lands on the next heavy command.
     .with_machine_config(machine_config, machine_dir)
-    // Wire the shared Laya tool-choice gate (backlog e2c47d5f): the search /
-    // search_read tools read the classifier slot + flag at call time, and a
-    // Settings save flips the flag via `set_tool_choice_enabled` — no rebuild.
-    .with_tool_choice(crate::tool::agent::tool_choice::ToolChoiceHandle {
-        classifier: classifier_slot.clone(),
-        enabled: tool_choice_flag.clone(),
-        // The app logs to the default `~/.mnemo/laya/training/` home.
-        log_path: None,
-    })
     // Wire the shared Laya failure-triage gate (backlog 1a4049c1): every loop
     // the factory builds carries the classifier slot + flag, so the
     // tool-dispatch auto-retry and both provider retry layers act on

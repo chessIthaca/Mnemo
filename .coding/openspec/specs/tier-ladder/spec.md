@@ -6,10 +6,10 @@ The five worker tiers in `endpoints.toml`, how an empty tier resolves, and how c
 ## Requirements
 
 ### Requirement: Five fixed tiers
-The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id, a name, a definition, an ordered model list and an optional reasoning effort. Escalate SHALL never be offered to Laya or the kNN overlay as a routing answer, and the lead's team_dispatch SHALL refuse it for fresh work; team_resume and team_route_fix MAY move an existing worker to it.
+The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id, a name, a definition, an ordered model list and an optional reasoning effort. Escalate SHALL never be a kNN routing hint answer, and the lead's team_dispatch SHALL refuse it for fresh work; team_resume and team_route_fix MAY move an existing worker to it.
 
 #### Scenario: Routing never picks escalate
-- **WHEN** routing mode is auto and Laya classifies a dispatch
+- **WHEN** the lead dispatches with tier auto and the kNN hint clears
 - **THEN** the chosen tier is one of trivial, routine, medium or high
 
 #### Scenario: Lead picks escalate for fresh work
@@ -47,11 +47,11 @@ The system SHALL hold an exclusive OS file lock on `<config>/config.write.lock` 
 - **THEN** one waits for the other's lock and both edits are kept
 
 ### Requirement: One Tiers page
-The system SHALL configure the ladder, the Laya routing choice (shown on top) and the Laya settings (at the bottom) on one Settings > Tiers page in Mnemo2.
+The system SHALL configure the ladder and the routing hint on one Settings > Tiers page in Mnemo2. The page MUST NOT offer any Laya install, hosted service or Laya feature settings.
 
-#### Scenario: Laya not configured
-- **WHEN** Laya is not running and the user picks a routing choice that needs Laya
-- **THEN** the Tiers page says the choice needs Laya and the lead's tier stands until then
+#### Scenario: Routing hint block
+- **WHEN** the user opens Settings > Tiers
+- **THEN** the page shows how many finished steps the hint has learned from and when hints start
 
 ### Requirement: A tier can run as a Claude Code agent
 Every tier except escalate MAY carry `claude_agent` set to opus, sonnet, haiku or fable. When an external Claude Code lead is attached and a dispatch settles on such a tier, the step SHALL be handed to the lead's own Claude Code agent with that model instead of a Mnemo worker session; without an external lead the tier SHALL resolve to its models exactly as before.

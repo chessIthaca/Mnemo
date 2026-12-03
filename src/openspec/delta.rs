@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{Requirement, Spec};
+use super::{Requirement, Scenario, Spec};
 
 /// A set of OpenSpec changes for one capability.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +244,7 @@ pub fn apply_recorded(
         // spec it already changed. This plan's own History line on the target
         // name means the rename is already recorded: appending it again would
         // duplicate it, and the intermediate text is not a pre-change block.
-        if already_recorded(&result, &rename.to, &line) {
+        if recorded_on(&result, &rename.to, &line) {
             continue;
         }
         require_exists(&result, DeltaOperation::Renamed, &rename.from)?;
@@ -285,9 +285,12 @@ pub fn apply_recorded(
         };
         let line = history_line(provenance, "modified", note);
         // Already applied by an earlier, partially written close: its History
-        // line is the last one, so append nothing and snapshot nothing — the
-        // intermediate text is not a pre-change block.
-        if already_recorded(&result, &requirement.name, &line) {
+        // line is the last one AND the requirement already carries this
+        // delta's rule and scenarios. The line alone never proves it — two
+        // MODIFIED deltas of one plan with the same change note build the same
+        // line — so the text is compared too, and a real second revision still
+        // appends its own line.
+        if already_applied(&result, requirement, &line) {
             continue;
         }
         require_exists(&result, DeltaOperation::Modified, &requirement.name)?;
@@ -368,11 +371,48 @@ fn existing(spec: &Spec, name: &str) -> Requirement {
 }
 
 /// Whether this plan's History line is already the last one on `name` — the
-/// mark of an operation an earlier, partially written close already applied.
-fn already_recorded(spec: &Spec, name: &str, line: &str) -> bool {
+/// mark of a rename an earlier, partially written close already applied. A
+/// real second rename has a different `from`, so its line differs.
+fn recorded_on(spec: &Spec, name: &str, line: &str) -> bool {
     spec.requirement(name)
         .and_then(|requirement| requirement.history.last())
         .is_some_and(|last| last == line)
+}
+
+/// Whether a MODIFIED entry is already in `spec`: its History line is the last
+/// one and the requirement already carries the delta's text and scenarios.
+///
+/// The line alone is not enough — two MODIFIED deltas in one plan with the
+/// same (or empty) change note build the same line — so the rule and its
+/// scenarios are compared field by field before the operation is treated as
+/// already applied.
+fn already_applied(spec: &Spec, requirement: &Requirement, line: &str) -> bool {
+    let Some(current) = spec.requirement(&requirement.name) else {
+        return false;
+    };
+    current.history.last().is_some_and(|last| last == line)
+        && current.text.trim() == requirement.text.trim()
+        && same_scenarios(&current.scenarios, &requirement.scenarios)
+}
+
+/// Whether two scenario lists describe the same WHEN, THEN and AND bullets.
+fn same_scenarios(current: &[Scenario], next: &[Scenario]) -> bool {
+    current.len() == next.len()
+        && current.iter().zip(next).all(|(current, next)| {
+            current.name.trim() == next.name.trim()
+                && same_bullets(&current.when, &next.when)
+                && same_bullets(&current.then, &next.then)
+                && same_bullets(&current.and, &next.and)
+        })
+}
+
+/// Whether two bullet lists hold the same trimmed values, in order.
+fn same_bullets(current: &[String], next: &[String]) -> bool {
+    current.len() == next.len()
+        && current
+            .iter()
+            .zip(next)
+            .all(|(current, next)| current.trim() == next.trim())
 }
 
 /// Snapshot a requirement's pre-change block once per delta.

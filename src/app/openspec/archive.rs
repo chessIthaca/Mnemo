@@ -627,6 +627,49 @@ mod tests {
     }
 
     #[test]
+    fn two_modifies_of_one_requirement_in_one_plan_both_apply() {
+        let dir = openspec_dir_with_current_spec();
+        // Both deltas carry the same empty change note, so their History lines
+        // are identical and only the text tells the two revisions apart.
+        let first = modified_delta();
+        let mut second = modified_delta();
+        second.modified[0].text =
+            "The system MUST preserve the contract, revision three.".to_string();
+        close(dir.path(), &[first, second]);
+
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(spec.contains("revision three"), "{spec}");
+        assert!(!spec.contains("revision two"), "{spec}");
+        assert_eq!(spec.matches("· modified ·").count(), 2, "{spec}");
+
+        // previous.md still holds the pre-plan block once, not the
+        // intermediate revision.
+        let previous = std::fs::read_to_string(
+            archive_dir(dir.path())
+                .join("specs")
+                .join("dispatch-routing")
+                .join("previous.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            previous.matches("### Requirement: Modify me").count(),
+            1,
+            "{previous}"
+        );
+        assert!(
+            previous.contains("The system SHALL preserve the contract."),
+            "{previous}"
+        );
+        assert!(!previous.contains("revision two"), "{previous}");
+    }
+
+    #[test]
     fn close_history_link_points_at_the_archive_dir() {
         let dir = openspec_dir_with_current_spec();
         close(dir.path(), &[modified_delta()]);

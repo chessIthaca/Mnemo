@@ -97,7 +97,7 @@ Never start `claude` on the host yourself, and never pass credentials. If the ho
 
 ## Briefs
 
-The worker automatically receives the plan (title, goal, context, decisions, interfaces, acceptance scenarios, step list) and the full text of its step. The design belongs in the step text, written as a spec as the `mnemo-plan` skill describes, because the brief is not saved in the plan: a later worker on the same step never sees it. If you notice while writing a brief that the step lacks signatures, rules or test names, add them to the plan first, with `plan_update` `add_steps` or `decision`. Your `brief` then carries only what is specific to this dispatch:
+The worker automatically receives the plan (title, goal, context, decisions, interfaces, acceptance scenarios, step list) and the full text of its step. The design belongs in the step text, written as a spec as the `mnemo-plan` skill describes, because the brief is not saved in the plan: a later worker on the same step never sees it. If you notice while writing a brief that the step lacks signatures, rules or test names, add them to the plan first, with `plan_update` `add_steps` or `decision`. A `plan_update` that adds steps touching a capability's governed files needs a `spec_deltas` entry (or `spec_impact` none with a reason); write its `why` (at least 40 characters: the problem the rule solves and the alternatives rejected), its `decisions` and a one-line `change` note, as the `mnemo-plan` skill shows. Your `brief` then carries only what is specific to this dispatch:
 
 - the goal of this task in one or two sentences;
 - the files it owns, and the files it must not touch because another step owns them;
@@ -205,7 +205,7 @@ Mnemo2 sends lead notices that start with "[TeamManager notice — not the human
 - "<id> was handed back from Claude Code": you were away longer than the hand-back grace while that agent worker waited for its launch or its agent had stalled. It is an interrupted Mnemo worker now; the notice names its checkout, whether it holds uncommitted changes, and the calls that bring it back.
 - "finished its read-only audit": adjudicate it, see High-risk work.
 - "Plan this backlog item <id>": the user handed you a backlog idea. Write the plan with `plan_create` and pass that item's `backlog_id`; the item is marked done with the new plan's id.
-- "Plan X step N is done", "Plan X is closed", "cannot close yet", "could not be ticked": board events. Read them, then `plan_show`. A "cannot close yet" can name a spec change that no longer applies to the current spec: fix it with `plan_update`, then tick the last step again.
+- "Plan X step N is done", "Plan X is closed", "cannot close yet", "could not be ticked": board events. Read them, then `plan_show`. A "cannot close yet" can name a spec change that no longer applies to the current spec: fix it with `plan_update`, then tick the last step again. Keep its `why` (at least 40 characters) when you re-send a modified requirement, and put the correction in its `change` note.
 
 They reach you three ways:
 

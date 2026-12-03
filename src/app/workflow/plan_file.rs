@@ -555,6 +555,43 @@ mod tests {
     }
 
     #[test]
+    fn plan_file_spec_changes_show_why() {
+        // The plan's `## Spec changes` section carries the requirement's Why and
+        // Decisions, so the lead sees the reasoning it recorded before closing.
+        let mut requirement = Requirement::new(
+            "Reasoned requirement",
+            "The system SHALL explain why the rule exists.",
+            vec![Scenario::new(
+                "Observed",
+                vec!["a plan closes".to_string()],
+                vec!["the spec states why".to_string()],
+                vec![],
+            )],
+        );
+        requirement.why = "Short specs lose the reason a rule exists, so a later reader \
+                            cannot tell a deliberate rule from an accident."
+            .to_string();
+        requirement.decisions = vec!["Keep the why in the spec, not in the archive.".to_string()];
+        let mut delta = Delta {
+            capability: "plan-board".to_string(),
+            ..Delta::default()
+        };
+        delta.added.push(requirement);
+        let rendered = render_spec_changes(&[delta]);
+        assert!(rendered.contains("**Why:**"), "{rendered}");
+        assert!(rendered.contains("**Decisions:**"), "{rendered}");
+        assert!(
+            rendered.contains("- Keep the why in the spec, not in the archive."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.find("**Why:**").unwrap()
+                < rendered.find("###### Scenario: Observed").unwrap(),
+            "the reasoning sits between the rule and its scenarios:\n{rendered}"
+        );
+    }
+
+    #[test]
     fn additional_schema_sections_render_before_steps_without_changing_plan_parsing() {
         let dir = tempdir().unwrap();
         let plan = PlanFile::new("T", "G", "C", vec!["step one".into()]);

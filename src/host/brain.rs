@@ -86,12 +86,10 @@ pub struct Brain {
     /// the enabled/disabled/failed state surfaces live to Settings. `Disabled`
     /// unless the config enables Laya.
     pub classifier_status: Arc<RwLock<crate::memory::classifier::ClassifierStatus>>,
-    /// The shared classifier SLOT (the live handle, backlog a147b63c):
-    /// created in `wire_brain` and shared by the factory's
-    /// `memory_write` tools (call-time read) and the headless `Setup`'s
-    /// live handles (rewire swaps it) — one Arc, no rebuilds. The
-    /// auto-typing FLAG mirror lives in the factory's gate handle
-    /// (Settings saves flip it via `set_auto_typing_enabled`).
+    /// The shared classifier SLOT (the live handle): created in
+    /// `wire_brain` and shared by the factory's classifier-backed gates
+    /// (call-time read) and the headless `Setup`'s live handles (rewire
+    /// swaps it) — one Arc, no rebuilds.
     pub classifier_slot:
         Arc<RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>>,
     /// A configured bundled embedding model that wasn't installed at startup
@@ -477,16 +475,11 @@ pub(crate) fn wire_brain(
     // shared slot below before the first agent spawns), so the kernel
     // brain leaves it empty here.
     let classifier: Option<Arc<dyn crate::memory::classifier::Classifier>> = None;
-    // The shared classifier SLOT + the auto-typing flag (backlog a147b63c):
-    // one Arc pair feeds the factory's memory_write tools (call-time read)
-    // and the IPC RuntimeState (rewire swaps the slot; Settings saves flip
-    // the flag via `set_auto_typing_enabled`).
-    let classifier_slot: Arc<
-        RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>,
-    > = Arc::new(RwLock::new(classifier.clone()));
-    let auto_typing_flag = Arc::new(std::sync::atomic::AtomicBool::new(
-        config.general.general.laya.auto_type_memories,
-    ));
+    // The shared classifier SLOT: one Arc feeds the factory's classifier-
+    // backed gates (call-time read) and the IPC RuntimeState (rewire swaps
+    // the slot).
+    let classifier_slot: Arc<RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>> =
+        Arc::new(RwLock::new(classifier.clone()));
     // The tool-choice flag (backlog e2c47d5f): the SAME classifier slot feeds
     // the search/search_read tools; Settings saves flip this flag via
     // `set_tool_choice_enabled`.
@@ -1248,14 +1241,6 @@ pub(crate) fn wire_brain(
     // and the slot directory are read per command by shell / run_checks / jobs /
     // step_verify, so a Settings save lands on the next heavy command.
     .with_machine_config(machine_config, machine_dir)
-    // Wire the shared Laya auto-typing gate (backlog a147b63c):
-    // memory_write reads the classifier slot + flag at call time, and
-    // Settings saves flip the flag via `set_auto_typing_enabled` — no
-    // registry rebuild ever needed.
-    .with_auto_typing(crate::tool::memory::AutoTypingHandle {
-        classifier: classifier_slot.clone(),
-        enabled: auto_typing_flag.clone(),
-    })
     // Wire the shared Laya tool-choice gate (backlog e2c47d5f): the search /
     // search_read tools read the classifier slot + flag at call time, and a
     // Settings save flips the flag via `set_tool_choice_enabled` — no rebuild.

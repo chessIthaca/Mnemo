@@ -77,7 +77,7 @@ use super::failure_triage::FailureTriageHandle;
 use super::model_routing::RoutingGate;
 use crate::tool::memory::retrieval::MemorySearchTool;
 use crate::tool::memory::{
-    AutoTypingHandle, MemoryAmendTool, MemoryConsolidateTool, MemoryDeleteTool,
+    MemoryAmendTool, MemoryConsolidateTool, MemoryDeleteTool,
     MemorySupersedeTool, MemoryUpdateTool, MemoryWriteTool,
 };
 use crate::tool::ToolRegistry;
@@ -338,11 +338,6 @@ pub struct AgentLoopFactory {
     /// LLM at call time (currently `memory_consolidate`) see Settings swaps on
     /// their next call without rebuilding the registry. Mirrors `vision`.
     provider_slot: Arc<SwappableProvider>,
-    /// The shared Laya auto-typing gate for `memory_write` (backlog
-    /// a147b63c) — `None` until the IPC layer wires it via
-    /// `with_auto_typing` (the app runtime's shared classifier slot + the
-    /// `auto_type_memories` flag mirror).
-    typing: Option<AutoTypingHandle>,
     /// The shared Laya tool-choice gate for `search` / `search_read` (backlog
     /// e2c47d5f) — `None` until the IPC layer wires it via `with_tool_choice`
     /// (the SAME shared classifier slot + the `steer_tool_choice` flag
@@ -683,11 +678,6 @@ impl AgentLoopFactory {
             staleness_log: crate::index_staleness::StalenessLog::global(),
             background_tasks: crate::runtime::agent::BackgroundTasks::default(),
             mcp: None,
-            // No auto-typing gate at construction — the IPC layer wires it
-            // via `with_auto_typing` once the app runtime's classifier slot
-            // exists (backlog a147b63c). Until then `memory_write` never
-            // asks a classifier.
-            typing: None,
             // No failure-triage gate at construction either — wired via
             // `with_failure_triage` (backlog 1a4049c1). Until then every
             // failure-handling site keeps its pre-classifier behavior.
@@ -716,26 +706,6 @@ impl AgentLoopFactory {
     pub fn with_mcp(mut self, mcp: Arc<crate::mcp::McpManager>) -> Self {
         self.mcp = Some(mcp);
         self
-    }
-
-    /// Wire the shared Laya auto-typing gate (backlog a147b63c): the
-    /// `memory_write` tool reads the shared classifier slot + the
-    /// `[general.laya] auto_type_memories` flag at call time. When not
-    /// wired, `memory_write` keeps its pre-auto-typing behavior.
-    pub fn with_auto_typing(mut self, handle: AutoTypingHandle) -> Self {
-        self.typing = Some(handle);
-        self
-    }
-
-    /// Flip the auto-typing enable flag on the shared gate — the Settings
-    /// save path (rewire) calls this so the toggle reaches already-built
-    /// tools with no registry rebuild.
-    pub fn set_auto_typing_enabled(&self, on: bool) {
-        if let Some(handle) = &self.typing {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// Wire the shared Laya tool-choice gate (backlog e2c47d5f): the `search`
@@ -2012,9 +1982,8 @@ impl AgentLoopFactory {
             // a `[machine]` record's edit to the shared corpus and accepts
             // `memory_write scope=machine`. `None` until the host wires it.
             let machine = self.machine_knowledge.clone();
-            let typing = self.typing.clone();
             let mk_write = |store: Arc<dyn MemoryStoreTrait>| {
-                let tool = match &knowledge {
+                match &knowledge {
                     Some(k) => MemoryWriteTool::with_knowledge(
                         store.clone(),
                         k.clone(),
@@ -2025,12 +1994,6 @@ impl AgentLoopFactory {
                     .with_agent_root(root.map(|r| r.project_root.clone()))
                     .with_machine_knowledge(machine.clone()),
                     None => MemoryWriteTool::new(store.clone()),
-                };
-                // The Laya auto-typing gate rides every memory_write —
-                // call-time reads keep Settings swaps/toggles live.
-                match &typing {
-                    Some(handle) => tool.with_auto_typing(handle.clone()),
-                    None => tool,
                 }
             };
             registry.register(Box::new(mk_write(store.clone())));
@@ -3722,24 +3685,6 @@ mod tests {
             registry2.get("list_models").is_some(),
             "list_models should be registered once a model resolver is wired in"
         );
-    }
-
-    #[test]
-    fn auto_typing_gate_flips_live_through_the_factory() {
-        // The gate's flag is the SAME Arc the rewire path flips via
-        // `set_auto_typing_enabled`, so a Settings toggle reaches
-        // already-built tools with no registry rebuild (backlog a147b63c).
-        let dir = tempdir().unwrap();
-        let handle = AutoTypingHandle {
-            classifier: Arc::new(std::sync::RwLock::new(None)),
-            enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-        let flag = Arc::clone(&handle.enabled);
-        let factory = make_factory(dir.path()).with_auto_typing(handle);
-        factory.set_auto_typing_enabled(true);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
-        factory.set_auto_typing_enabled(false);
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

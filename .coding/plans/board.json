@@ -6494,10 +6494,10 @@
     },
     {
       "id": "0993bfcd",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796303479183,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796303781970,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0993bfcd-20261203-131621.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},

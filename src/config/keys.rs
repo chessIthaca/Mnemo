@@ -32,10 +32,8 @@ use zeroize::Zeroize;
 
 use crate::error::Result;
 
-/// The fixed `keys.toml` entry holding the bearer key of a hosted
-/// Jev-compatible Laya classifier (`[general.laya] hosted_url`). It is not
-/// an endpoint name: endpoint saves keep it (see `Config::save_all`), and it
-/// is write-only over IPC — Settings learns only whether it is set.
+/// Formerly the hosted Laya classifier's key; the name stays reserved and a
+/// stale entry is pruned on save.
 pub const LAYA_HOSTED_KEY: &str = "laya-hosted";
 
 /// One entry in `keys.toml`: `[<endpoint-name>]` with an `api_key`.

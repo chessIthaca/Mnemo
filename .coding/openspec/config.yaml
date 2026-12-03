@@ -130,3 +130,13 @@ governed_files:
     - src/app/tool/workflow/board.rs
     - src/app/openspec/schema.rs
     - src/app/openspec/capability_spec.rs
+  # code-search — .coding/openspec/specs/code-search/spec.md:
+  #   "Search covers large source files and names what it skips" — the
+  #   search walk ceiling and skipped-file note in src/tool/agent/search.rs
+  #   and search_read.rs, and the code graph's oversize-file record in
+  #   src/codegraph/walk.rs / mod.rs that the index-served path scans.
+  code-search:
+    - src/tool/agent/search.rs
+    - src/tool/agent/search_read.rs
+    - src/codegraph/walk.rs
+    - src/codegraph/mod.rs

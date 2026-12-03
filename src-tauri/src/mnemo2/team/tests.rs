@@ -8535,7 +8535,7 @@ async fn saved_routing_mode_reaches_the_open_team() {
         );
 
         let shadow = RoutingSettings { mode: RoutingMode::Shadow, ..RoutingSettings::default() };
-        crate::mnemo2::laya_settings::apply_routing_settings(config.path(), &shadow, Some(&team))
+        crate::mnemo2::routing_settings::apply_routing_settings(config.path(), &shadow, Some(&team))
             .expect("save through the command's core");
 
         assert_eq!(

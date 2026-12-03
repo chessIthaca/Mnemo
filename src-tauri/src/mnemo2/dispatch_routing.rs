@@ -1484,7 +1484,7 @@ high = "high"
         let labelled = vec![route.clone(), outcome.clone()];
         let cases = crate::mnemo2::route_eval::outcome_cases(&labelled);
         assert_eq!(cases.len(), 1, "the fixture yields one labelled case");
-        let summary = crate::mnemo2::laya_settings::summarize_rows(&labelled);
+        let summary = crate::mnemo2::routing_settings::summarize_rows(&labelled);
         let mut with_revert = labelled.clone();
         with_revert.push(reverted.clone());
         assert_eq!(
@@ -1493,7 +1493,7 @@ high = "high"
             "the eval mines no case from a revert"
         );
         assert_eq!(
-            crate::mnemo2::laya_settings::summarize_rows(&with_revert),
+            crate::mnemo2::routing_settings::summarize_rows(&with_revert),
             summary,
             "the page summary counts no revert"
         );

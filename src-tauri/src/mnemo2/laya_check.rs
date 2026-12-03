@@ -5,11 +5,8 @@
 //! The automatic Laya check (plan 8106337a): the routing eval the app runs
 //! by itself, like the indexing passes — no longer a button's job.
 //!
-//! The check starts when a project opens ([`crate::mnemo2::ipc`]), when the
-//! Tiers top control saves a choice other than `off`
-//! ([`crate::mnemo2::laya_settings::save_tiers_top_control`]), when a Laya
-//! install settles ([`crate::mnemo2::laya_settings::settle_held_manager`])
-//! and on the Check-again button ([`laya_check_start`]).
+//! The check starts when a project opens ([`crate::mnemo2::ipc`]) and on the
+//! Check-again button ([`laya_check_start`]).
 //! [`spawn_laya_check`] is the one way in: unforced, it silently skips
 //! when routing is off, Laya is down or the record's fingerprint still
 //! matches — the eval is deterministic for the hand set and Laya's
@@ -20,7 +17,7 @@
 //! tracker's third pass ([`PassKind::Laya`]) on the same
 //! `mnemo2://indexing` channel as code and memory. A successful check
 //! writes its record and applies its suggested gates itself (through
-//! [`crate::mnemo2::laya_settings::update_routing_settings`]; a gate with
+//! [`crate::mnemo2::routing_settings::update_routing_settings`]; a gate with
 //! no suggestion stays as stored). A check where Laya mostly did not
 //! answer fails visibly and writes nothing — the gates stand.
 
@@ -39,7 +36,7 @@ use mnemo::memory::classifier::{Classifier, ClassifierStatus};
 use crate::mnemo2::dispatch_routing::{self, RoutingMode};
 use crate::mnemo2::indexing::{IndexingTracker, PassKind};
 use crate::mnemo2::ipc::{settings_setup, Mnemo2State};
-use crate::mnemo2::laya_settings::update_routing_settings;
+use crate::mnemo2::routing_settings::update_routing_settings;
 use crate::mnemo2::route_eval;
 use crate::mnemo2::team::TeamRuntime;
 

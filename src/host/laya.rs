@@ -878,12 +878,6 @@ impl LayaManager {
             .expect("laya monitor lock poisoned")
     }
 
-    /// Number of shared readiness tasks entered (tests).
-    #[cfg(test)]
-    pub(crate) fn shared_ready_task_count(&self) -> u64 {
-        self.shared_ready_tasks.load(Ordering::SeqCst)
-    }
-
     /// The shared server this instance's classifier points at, as recorded at
     /// the last attach/spawn (tests assert the recovery re-points it).
     #[cfg(test)]

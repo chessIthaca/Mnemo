@@ -82,16 +82,6 @@ pub struct Brain {
     /// the circuit breaker's transitions surface live to the UI.
     /// `pub(crate)` so console mode can drive the deferred embedder load.
     pub embedder_status: Arc<RwLock<crate::memory::embedder::EmbedderStatus>>,
-    /// The shared classifier status — the same `Arc` held by `IpcState`, so
-    /// the enabled/disabled/failed state surfaces live to Settings. `Disabled`
-    /// unless the config enables Laya.
-    pub classifier_status: Arc<RwLock<crate::memory::classifier::ClassifierStatus>>,
-    /// The shared classifier SLOT (the live handle): created in
-    /// `wire_brain` and shared by the factory's classifier-backed gates
-    /// (call-time read) and the headless `Setup`'s live handles (rewire
-    /// swaps it) — one Arc, no rebuilds.
-    pub classifier_slot:
-        Arc<RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>>,
     /// A configured bundled embedding model that wasn't installed at startup
     /// (first run): the store started on the hash embedder and the setup hook
     /// must download this model in the background, swapping it into the live
@@ -463,23 +453,6 @@ pub(crate) fn wire_brain(
             _ => (embedder, pending_download, pending_load),
         };
 
-    // The optional Laya classifier (opt-in; disabled by default). Built only
-    // when [general.laya] enables it — otherwise `None` with
-    // status Disabled and no HTTP client at all, so the app behaves exactly as
-    // before. Constructing the client does no I/O: startup is never blocked.
-    let classifier_status = Arc::new(RwLock::new(
-        crate::memory::classifier::ClassifierStatus::Disabled,
-    ));
-    // The classifier itself is attached by the HOST after the build (the
-    // managed runtime is host-owned — the app's attach_laya fills the
-    // shared slot below before the first agent spawns), so the kernel
-    // brain leaves it empty here.
-    let classifier: Option<Arc<dyn crate::memory::classifier::Classifier>> = None;
-    // The shared classifier SLOT: one Arc feeds the factory's classifier-
-    // backed gates (call-time read) and the IPC RuntimeState (rewire swaps
-    // the slot).
-    let classifier_slot: Arc<RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>> =
-        Arc::new(RwLock::new(classifier.clone()));
     // G8 (§5.9.8 :726-728): the Rust-only INJECTED store — overrides the
     // backend wiring entirely (the serde enum stays the wire). No own
     // concrete store is opened: the agent funnel (the tools, recall +
@@ -519,7 +492,7 @@ pub(crate) fn wire_brain(
 
     // Install the [memory] retrieval knobs (decay, caps, digest budgets) from
     // the loaded config — recall + memory_write read the store's snapshot per
-    // call. Settings saves update it via rewire_vision_embedder_and_classifier.
+    // call. Settings saves update it via rewire_vision_embedder.
     if let Some(store) = &store {
         store.set_memory_search_config(config.general.memory.clone());
     }
@@ -1273,8 +1246,6 @@ pub(crate) fn wire_brain(
         #[cfg(feature = "browser")]
         browser,
         embedder_status,
-        classifier_status,
-        classifier_slot,
         pending_model_download: pending_download,
         pending_model_load: pending_load,
         embedder_rewire_chain: Arc::new(std::sync::Mutex::new(None)),

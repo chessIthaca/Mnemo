@@ -14,8 +14,8 @@
 //! of deep inside the brain; a missing embedding model is NOT fatal —
 //! the engine runs on the deterministic hash fallback and `semantic:
 //! false` reports it). The mutating surface (endpoints + keys D2,
-//! settings D4, the classifier D5, the embeddings D6, the project group
-//! D8) threads through this type.
+//! settings D4, the embeddings D6, the project group D8) threads through
+//! this type.
 //!
 //! G4 (§5.9.4 :676-677): this module never CALLS `global_config_dir` —
 //! the dir arrives explicitly (or via
@@ -111,8 +111,6 @@ use crate::headless::types::EventReceiver;
 pub use crate::host::embed_download::EmbeddingModelDto;
 #[cfg(feature = "embeddings")]
 use crate::host::embed_download::EmbedderStatusSink;
-use crate::host::laya::{LayaManager, StatusSink};
-use crate::memory::classifier::{ClassifierSlot, ClassifierStatus};
 use crate::memory::embedder::EmbedderStatus;
 
 /// One to-do of a first-run flow (§5.8 :570) — the ordered list a setup
@@ -134,12 +132,6 @@ pub enum SetupStep {
     /// Scaffold the project (`.coding/` + the `agent.md` template) —
     /// optional: engines work on plain directories (G3).
     Project,
-    /// Install the managed Laya classifier runtime (job 4 D5,
-    /// §5.8 :554): uv → venv → `laya[serve]` → the English checkpoint,
-    /// then the loopback sidecar. Never in the missing list — the
-    /// engine runs without a classifier; this step only tags
-    /// [`SetupEvent`]s from [`Setup::classifier_setup`].
-    LayaRuntime,
 }
 
 impl fmt::Display for SetupStep {
@@ -154,16 +146,13 @@ impl fmt::Display for SetupStep {
                 write!(f, "the configured embedding model (install it)")
             }
             SetupStep::Project => write!(f, "a scaffolded project (.coding + agent.md)"),
-            SetupStep::LayaRuntime => {
-                write!(f, "the managed Laya classifier runtime")
-            }
         }
     }
 }
 
 /// A setup-pipeline progress event (§5.8 :588-589) — binding-ready: the
-/// installers (the classifier D5, the embedder D6) stream `Progress`
-/// while they run, then one terminal `Done`/`Failed` naming the step.
+/// installer (the embedder D6) streams `Progress` while it runs, then one
+/// terminal `Done`/`Failed` naming the step.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SetupEvent {
@@ -307,10 +296,6 @@ struct LiveHandles {
     trace: Arc<crate::provider::trace::LlmRequestLog>,
     /// The brain's shared config — every later spawn reads it.
     config: Arc<tokio::sync::Mutex<Config>>,
-    /// The brain's classifier slot (D5) — the classifier-setup
-    /// autostart arm swaps it to the fresh sidecar endpoint, the same
-    /// swap the GUI's `laya_setup` performs.
-    classifier_slot: Option<ClassifierSlot>,
     /// The project's MCP overrides file (the workspace's
     /// `.coding/mcp.toml`) — the live-apply MCP leg re-merges the global
     /// file with it before pushing the manager's list, the same wiring the
@@ -370,8 +355,7 @@ pub struct ProjectReadiness {
 /// The readiness snapshot (§5.8 :562-571) — what a setup UI shows
 /// first: where the config lives, which endpoints exist + have keys,
 /// which model is default, whether the engine can run NOW, the
-/// semantic-search + classifier legs, the project facts, and the
-/// ordered to-do list.
+/// semantic-search leg, the project facts, and the ordered to-do list.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SetupStatus {
     /// The resolved config dir backing this report.
@@ -387,13 +371,6 @@ pub struct SetupStatus {
     /// The semantic-search leg (a missing model is NOT fatal — the
     /// engine runs on the hash fallback, `semantic: false`).
     pub embedder: EmbedderReadiness,
-    /// The classifier leg (D5): the LIVE managed-runtime status — the
-    /// brain's shared Arc when the Setup is engine-backed, this
-    /// Setup's own pipeline status otherwise. A config-enabled
-    /// install without a live runtime reads `Disabled` (honest: no
-    /// classifier call is attempted until
-    /// [`Setup::classifier_setup`] or an attached engine lights one).
-    pub classifier: ClassifierStatus,
     /// The project facts, present when a workspace root was given.
     pub project: Option<ProjectReadiness>,
     /// The ordered first-run to-do list (§5.8 :570).
@@ -409,12 +386,7 @@ pub enum ReloadOutcome {
     Unchanged,
     /// The freshly loaded config was applied through the same live-apply a
     /// Settings save runs.
-    Reloaded {
-        /// The hand edit touched `[general.laya]`, whose runtime leg only runs
-        /// through [`Setup::classifier_setup`] — it applies at the next engine
-        /// start, and the notice says so.
-        laya_changed: bool,
-    },
+    Reloaded,
     /// The files changed but could not be loaded: the old config stays live
     /// (never a half-parsed apply).
     Failed {
@@ -435,20 +407,16 @@ impl ReloadOutcome {
     /// Whether a reload ran and applied — the caller refreshes its model
     /// catalog on this.
     pub fn reloaded(&self) -> bool {
-        matches!(self, ReloadOutcome::Reloaded { .. })
+        matches!(self, ReloadOutcome::Reloaded)
     }
 
     /// The notice the window shows, or `None` when nothing changed.
     pub fn notice(&self) -> Option<ReloadNotice> {
         match self {
             ReloadOutcome::Unchanged => None,
-            ReloadOutcome::Reloaded { laya_changed: false } => Some(ReloadNotice {
+            ReloadOutcome::Reloaded => Some(ReloadNotice {
                 ok: true,
                 message: RELOADED_NOTICE.to_string(),
-            }),
-            ReloadOutcome::Reloaded { laya_changed: true } => Some(ReloadNotice {
-                ok: true,
-                message: format!("{RELOADED_NOTICE} {LAYA_RESTART_NOTICE}"),
             }),
             ReloadOutcome::Failed { files, error } => Some(ReloadNotice {
                 ok: false,
@@ -469,9 +437,6 @@ pub struct ReloadNotice {
 
 /// The notice text after a live settings reload.
 pub const RELOADED_NOTICE: &str = "Settings changed in another window or by hand; reloaded.";
-/// The extra sentence when the hand edit touched `[general.laya]`.
-pub const LAYA_RESTART_NOTICE: &str =
-    "Laya changes take effect after a restart or a save in Settings.";
 
 /// The file list of a failure notice: the changed files, or "the settings"
 /// when the check could not name any (a Setup with no baseline).
@@ -498,14 +463,6 @@ pub struct Setup {
     /// The live-engine handles (D4, §5.8 :527) — `None` until
     /// [`Setup::for_engine`]; `patch_settings` applies through them.
     live: Option<LiveHandles>,
-    /// The managed Laya classifier runtime for this config dir (D5,
-    /// §5.8 :554) — rooted at `<config_dir>/laya` (install isolation,
-    /// G4's discipline).
-    laya: Arc<LayaManager>,
-    /// The classifier status the manager drives — a fresh `Disabled`
-    /// handle; `for_engine` re-roots it to the brain's shared Arc so
-    /// the engine and any GUI attached to it see the same moves.
-    classifier_status: Arc<std::sync::RwLock<ClassifierStatus>>,
     /// The embedder status the install/select surface drives (D6) —
     /// fresh `Checking` (no live embedder yet); `for_engine` re-roots
     /// it to the brain's shared Arc.
@@ -516,8 +473,8 @@ pub struct Setup {
     /// the same baseline the owner sees.
     last_applied: Arc<std::sync::Mutex<Option<ConfigFingerprint>>>,
     /// Serialises every live-config change ([`Setup::patch_settings`],
-    /// [`Setup::reload_if_changed`], [`Setup::classifier_setup`],
-    /// [`Setup::refresh_live`], [`Setup::save_mcp_servers`]): each ends by
+    /// [`Setup::reload_if_changed`], [`Setup::refresh_live`],
+    /// [`Setup::save_mcp_servers`]): each ends by
     /// swapping `live.config` and stamping its applied fingerprint, so two
     /// writers interleaving there could leave an OLDER config live or stamp
     /// state that was never applied.
@@ -578,13 +535,8 @@ impl Setup {
                 config_dir.display()
             ))
         })?;
-        let classifier_status = Arc::new(std::sync::RwLock::new(ClassifierStatus::Disabled));
         let embedder_status_arc =
             Arc::new(std::sync::RwLock::new(EmbedderStatus::Checking));
-        let laya = Arc::new(LayaManager::with_base(
-            config_dir.join("laya"),
-            Arc::clone(&classifier_status),
-        ));
         // What is on disk right now is this Setup's applied baseline: a check
         // right after opening sees no change.
         let last_applied = Some(ConfigFingerprint::read(&config_dir));
@@ -595,8 +547,6 @@ impl Setup {
             config_dir,
             key_source: KeySource::default(),
             live: None,
-            laya,
-            classifier_status,
             embedder_status_arc,
             last_applied: Arc::new(std::sync::Mutex::new(last_applied)),
             apply_lock,
@@ -678,14 +628,6 @@ impl Setup {
         Self {
             config_dir: self.config_dir.clone(),
             key_source: self.key_source.clone(),
-            // Re-root onto the brain's shared status Arc — the engine
-            // and any GUI attached to it see the same moves; the manager
-            // still roots at `<config_dir>/laya`.
-            laya: Arc::new(LayaManager::with_base(
-                self.config_dir.join("laya"),
-                brain.classifier_status.clone(),
-            )),
-            classifier_status: brain.classifier_status.clone(),
             embedder_status_arc: brain.embedder_status.clone(),
             last_applied: Arc::clone(&self.last_applied),
             apply_lock: Arc::clone(&self.apply_lock),
@@ -699,7 +641,6 @@ impl Setup {
                 safety_mode: brain.safety_mode.clone(),
                 trace: brain.trace.clone(),
                 config: brain.config.clone(),
-                classifier_slot: Some(brain.classifier_slot.clone()),
                 // The brain wires the manager from global + project at
                 // startup; the live-apply MCP leg replays that merge, so it
                 // needs the same project file.
@@ -727,28 +668,10 @@ impl Setup {
     /// limits → the brain's shared config. Without
     /// a live engine ([`Setup::open`], a first-run flow) only the
     /// persist happens. Effective on the next request.
-    ///
-    /// The managed-CLASSIFIER flag does not ride this patch (review
-    /// round 1, finding 3): a patch carrying `laya_enabled` is
-    /// REJECTED whole with code `unsupported_patch` — the shared
-    /// validator would silently HALF-apply it (persist + config swap,
-    /// but no sidecar stop/start, no slot swap, no status). The whole
-    /// leg — flag, runtime, slot, status — lives on
-    /// [`Setup::classifier_setup`], the headless twin of the GUI's
-    /// Download button (in the GUI the flag rides `save_settings`,
-    /// which owns the full rewire leg; the GUI's two surfaces meet in
-    /// one process, the headless two in one method).
     pub async fn patch_settings(&self, patch: SettingsSaveDto) -> Result<(), EngineError> {
         // One live-config change at a time: the save, the live apply and the
         // applied-fingerprint stamp are one unit (see [`Setup::apply_lock`]).
         let _apply = self.apply_lock.lock().await;
-        if patch.laya_enabled.is_some() {
-            return Err(EngineError::unsupported_patch(
-                "laya_enabled does not ride the settings patch — use \
-                 Setup::classifier_setup(enable), which owns the flag AND the sidecar \
-                 stop/start + the live slot + the status",
-            ));
-        }
         let current = self.load_config()?;
         let new_config =
             crate::config::settings_dto::validate_and_apply_settings_patch(&current, &patch)
@@ -969,10 +892,6 @@ impl Setup {
     /// - A load error (broken TOML, a half-written file) keeps the old config
     ///   live — never a half-parsed apply — and reports the changed file(s)
     ///   plus the error.
-    /// - `[general.laya]` stays at its live value: the flag rides
-    ///   [`Setup::classifier_setup`] (sidecar stop/start, slot, status), so a
-    ///   hand edit there takes effect at the next engine start — the notice
-    ///   says so.
     ///
     /// A Setup without a live engine has nothing to apply and reports
     /// [`ReloadOutcome::Unchanged`].
@@ -1018,16 +937,6 @@ impl Setup {
                 }
             }
         };
-        let mut new_config = new_config;
-        // Keep the live Laya block (see the docs above): the runtime leg is
-        // classifier_setup's, and a brain that claims an enabled classifier it
-        // does not run would half-apply the flag.
-        let live_laya = {
-            let live_config = live.config.lock().await;
-            live_config.general.general.laya.clone()
-        };
-        let laya_changed = live_laya != new_config.general.general.laya;
-        new_config.general.general.laya = live_laya;
         // A reload applies the whole loaded file, trace limits included.
         let pending_mcp_drop = self.apply_live(live, new_config, true).await;
         self.mark_applied(disk);
@@ -1038,368 +947,7 @@ impl Setup {
         if let Some(manager) = pending_mcp_drop {
             manager.drop_connections().await;
         }
-        ReloadOutcome::Reloaded { laya_changed }
-    }
-
-    /// The managed-Laya runtime handle for this Setup's config dir
-    /// (rooted at `<config_dir>/laya` — install isolation, G4): stop
-    /// the sidecar, read the catalog + installed flags, share the
-    /// status Arc. A `for_engine` Setup drives the brain's status.
-    pub fn laya_manager(&self) -> &Arc<LayaManager> {
-        &self.laya
-    }
-
-    /// Enable or disable the managed Laya classifier runtime (§5.8
-    /// :554) — the headless twin of Settings → Classifier:
-    ///
-    /// * `enable = true`: persist `[general.laya] enabled = true` AND
-    ///   apply the flip to the LIVE config (review round 1, finding 2:
-    ///   the completing pipeline re-reads the live Arc for the
-    ///   autostart decision, so the flip must be IN it, not just on
-    ///   disk), then claim the setup guard and fire the download +
-    ///   install pipeline (uv → venv → `laya[serve]` → the English
-    ///   checkpoint). An engine-backed run autostarts the sidecar when
-    ///   the LIVE config still selects it at completion (a mid-setup
-    ///   disable wins — it flips the same Arc); a standalone Setup
-    ///   installs ONLY (nothing consumes a sidecar until an engine
-    ///   starts; the completion parks `Disabled`, and the disk keeps
-    ///   the flag for the next engine start). The returned receiver
-    ///   streams every status change as a [`SetupEvent`] tagged
-    ///   [`SetupStep::LayaRuntime`] — Installing / download fractions /
-    ///   Starting / Ready / Failed.
-    /// * `enable = false`: persist + live-apply `enabled = false`, stop
-    ///   the sidecar (a no-op when none runs), CLEAR the live
-    ///   classifier slot (the GUI leg's Disabled ⇒ no client — a stale
-    ///   handle would send calls to a dead loopback port), park the
-    ///   shared status on `Disabled`, and return a receiver carrying
-    ///   the single terminal `Done`.
-    ///
-    /// In HOSTED mode (`[general.laya] hosted_url` set) an enable only
-    /// persists + live-applies the flag and attaches the hosted client to a
-    /// live engine ([`Setup::attach_laya`]'s hosted leg): no uv, no venv, no
-    /// checkpoint download, no sidecar. The receiver carries one `Done`.
-    ///
-    /// A second enable while one runs fails fast with
-    /// `"setup_in_flight"` (the same guard the GUI's Download button
-    /// uses) — the flip still persists + live-applies first
-    /// (idempotent). The enable pipeline is network-bound — never
-    /// exercised in tests; the disable leg, the guard, and the
-    /// live-apply are.
-    pub async fn classifier_setup(
-        &self,
-        enable: bool,
-    ) -> Result<EventReceiver<SetupEvent>, EngineError> {
-        // One live-config change at a time (see [`Setup::apply_lock`]): this
-        // leg persists the flag and swaps `live.config` just like a settings
-        // save.
-        let _apply = self.apply_lock.lock().await;
-        let (tx, rx) = tokio::sync::broadcast::channel::<SetupEvent>(64);
-        // Persist the flip first — idempotent, so a concurrent second
-        // enable is harmless before the guard rejects it.
-        let mut config = self.load_config()?;
-        config.general.general.laya.enabled = enable;
-        config
-            .save_all(&self.config_dir)
-            .map_err(|e| EngineError::start_failed(format!("saving the config failed: {e}")))?;
-        // Its own save: the live-settings watcher must not reload it again.
-        self.mark_applied(self.saved_fingerprint());
-        // The LIVE apply (review round 1, finding 2): the completing
-        // pipeline + every later spawn re-reads the brain's shared Arc —
-        // a flip that only reaches disk leaves an engine-backed enable
-        // dark and lets a mid-setup disable lose its race. Applied
-        // BEFORE the guard so the contract holds even when the guard
-        // rejects (the fixture-observable red/green).
-        let live = match &self.live {
-            Some(live) => {
-                *live.config.lock().await = config.clone();
-                Some(live)
-            }
-            None => None,
-        };
-        let step = SetupStep::LayaRuntime;
-        if !enable {
-            // Disable: stop the sidecar (a no-op when none runs), clear
-            // the live classifier slot (the GUI leg's Disabled ⇒ no
-            // client — a stale handle would send calls to a dead
-            // loopback port), park the status, report completion.
-            self.laya.stop();
-            if let Some(live) = live {
-                if let Some(slot) = &live.classifier_slot {
-                    *slot.write().expect("classifier slot lock poisoned") = None;
-                }
-            }
-            *self
-                .classifier_status
-                .write()
-                .expect("classifier status lock poisoned") = ClassifierStatus::Disabled;
-            let _ = tx.send(SetupEvent::Done { step });
-            return Ok(EventReceiver { rx });
-        }
-        // Hosted mode: nothing to download or start. Attach the hosted
-        // client to a live engine (a standalone Setup only persists).
-        if let Some(url) = config
-            .general
-            .general
-            .laya
-            .hosted_target()
-            .map(str::to_string)
-        {
-            if let Some(live) = live {
-                let model = config
-                    .general
-                    .general
-                    .laya
-                    .hosted_model_or_default()
-                    .to_string();
-                self.attach_hosted(live, &url, &model);
-            }
-            let _ = tx.send(SetupEvent::Done { step });
-            return Ok(EventReceiver { rx });
-        }
-        // The guard: claimed only AFTER the persist + live apply
-        // succeeded, so a failed save never wedges it; the spawned
-        // pipeline's `end_setup` releases it.
-        if !self.laya.begin_setup() {
-            return Err(EngineError::setup_in_flight(
-                "a Laya setup is already running",
-            ));
-        }
-        // The autostart decision re-reads the LIVE config at completion
-        // (`mnemo::host::laya::spawn_setup_task`). Engine-backed: the
-        // brain's shared Arc (the flip is IN it now). Standalone:
-        // install-ONLY — nothing consumes a sidecar until an engine
-        // starts, so the spawn's view reads disabled (the completion
-        // parks `Disabled`; the disk keeps the enabled flag for the
-        // next engine start).
-        let config_arc = match live {
-            Some(live) => Arc::clone(&live.config),
-            None => {
-                config.general.general.laya.enabled = false;
-                Arc::new(tokio::sync::Mutex::new(config))
-            }
-        };
-        let slot = live.and_then(|live| live.classifier_slot.clone());
-        let sink: StatusSink = Arc::new(move |s: &ClassifierStatus| {
-            let _ = tx.send(Self::classifier_status_to_event(s, SetupStep::LayaRuntime));
-        });
-        crate::host::laya::spawn_setup_task(
-            Some(sink),
-            Arc::clone(&self.laya),
-            crate::host::laya::english_checkpoint(),
-            config_arc,
-            slot,
-        );
-        Ok(EventReceiver { rx })
-    }
-
-    /// The pure attach gate [`Setup::attach_laya`] runs — attach only
-    /// when the LIVE config selects Laya AND the English checkpoint is
-    /// already installed under `<config_dir>/laya` (first-time installs
-    /// go through [`Setup::classifier_setup`], which owns the download
-    /// pipeline AND the autostart swap). Pure by design — no port probe,
-    /// no venv, no child — so the gate is unit-testable without the
-    /// network-bound spawn leg (the discipline noted at
-    /// [`Setup::classifier_setup`]'s doc; .coding/design/mnemo2-laya.md
-    /// §4).
-    fn attach_decision(laya: &crate::config::LayaConfig, installed: bool) -> bool {
-        laya.enabled && installed
-    }
-
-    /// Attach the already-installed managed Laya runtime to the LIVE
-    /// engine — the headless twin of the app's startup attach
-    /// (main.rs:78-127): the "enabled + the checkpoint is already on
-    /// disk → attach at engine start" leg that until now existed only
-    /// in the GUI host (a headless [`Setup`] autostarted solely inside
-    /// its own install pipeline; .coding/design/mnemo2-laya.md §1).
-    ///
-    /// The gate re-reads the LIVE config (the brain's shared Arc — the
-    /// same live view [`Setup::live_laya_enabled`] serves) and requires
-    /// `[general.laya] enabled` AND `is_checkpoint_installed`
-    /// ([`Setup::attach_decision`], the offline check below).
-    ///
-    /// With the gate open, three legs follow, in order:
-    ///
-    /// - Fast attach: a shared `laya-serve` another instance already
-    ///   runs answers its health probe (`LayaManager::attach_shared` —
-    ///   one probe, at most two seconds, and only when a descriptor
-    ///   exists). A server that answers is ready by definition: the
-    ///   no-I/O client fills the live slot, the shared status goes
-    ///   `Ready`, the monitor is armed, and the port is returned.
-    /// - Cold-start attach: the shared server is live but still loading
-    ///   (another instance's cold start, loading its model). The lease
-    ///   is taken anyway, the client points at its port, the status
-    ///   parks on `Starting`, and ONE background readiness task
-    ///   (`crate::host::laya::await_shared_ready`) promotes it to
-    ///   `Ready` when it answers — and arms the monitor — falling back
-    ///   to a spawn only if that server dies.
-    /// - Otherwise today's own-server path, unchanged: allocate a free
-    ///   loopback port, fill the no-I/O client
-    ///   (`crate::host::laya::build_managed_classifier`) into the live
-    ///   slot, park the shared status on `Starting`, then fire-and-forget
-    ///   `crate::host::laya::finish_start` through this Setup's own
-    ///   manager (the caller never waits — the spawned task drives the
-    ///   status to `Ready`/`Failed`; it re-runs the shared decision under
-    ///   the spawn lock, so two instances starting at the same moment
-    ///   still end up with one server and one attach, and it re-points
-    ///   this slot when the other instance won).
-    ///
-    /// Returns the allocated port on every leg. Otherwise a NO-OP: the
-    /// slot stays `None`, the status stays `Disabled`, the return is
-    /// `None` — a disabled or not-yet-installed Laya changes nothing
-    /// (every consumer short-circuits on the empty slot; the
-    /// enabled-but-not-installed case logs the same install hint the
-    /// app's startup attach logs). A STANDALONE Setup (no engine
-    /// attached) no-ops too — nothing consumes a sidecar until an
-    /// engine starts (the install-only philosophy of
-    /// [`Setup::classifier_setup`]'s standalone arm). The gate leg
-    /// (marker/venv file stats) is offline and instant.
-    ///
-    /// HOSTED mode (`enabled` + `[general.laya] hosted_url`) comes first and
-    /// skips all of the above: the slot gets a client for the hosted
-    /// Jev-compatible service with the saved `laya-hosted` bearer key, the
-    /// status parks on `Starting`, nothing is installed or spawned, and the
-    /// return is `None` (no port — the caller keeps no manager).
-    pub async fn attach_laya(&self) -> Option<u16> {
-        let live = self.live.as_ref()?;
-        // Hosted mode (`enabled` + `hosted_url`): the hosted client fills the
-        // slot, and the checkpoint gate and the sidecar are skipped — no
-        // port, so the caller keeps no manager.
-        let hosted = {
-            let config = live.config.lock().await;
-            let laya = &config.general.general.laya;
-            laya.hosted_target()
-                .map(|url| (url.to_string(), laya.hosted_model_or_default().to_string()))
-        };
-        if let Some((url, model)) = hosted {
-            self.attach_hosted(live, &url, &model);
-            return None;
-        }
-        let checkpoint = crate::host::laya::english_checkpoint();
-        let installed = self.laya.is_checkpoint_installed(checkpoint.id);
-        let (attach, enabled) = {
-            let laya_cfg = &live.config.lock().await.general.general.laya;
-            (Self::attach_decision(laya_cfg, installed), laya_cfg.enabled)
-        };
-        if !attach {
-            // The honest startup hint (main.rs:111-118's twin): an
-            // operator with Laya enabled but never installed sees WHY
-            // the attach no-ops; a disabled config stays silent.
-            if enabled {
-                eprintln!(
-                    "info: [general.laya] is enabled but the '{}' checkpoint is \
-                     not installed — call classifier_setup(true) to install it",
-                    checkpoint.id
-                );
-            }
-            return None;
-        }
-        let models = checkpoint.id;
-        // The liveness monitor re-points this slot at a replacement server
-        // when the shared one dies.
-        self.laya
-            .provide_classifier_slot(live.classifier_slot.clone());
-        // Attach leg: only the probe of an existing descriptor costs anything.
-        let probing = Arc::clone(&self.laya);
-        let shared = tokio::task::spawn_blocking(move || probing.attach_shared(models))
-            .await
-            .unwrap_or(None);
-        let attached = match shared {
-            Some(crate::host::laya::LayaServer::Attached { port }) => Some(port),
-            Some(crate::host::laya::LayaServer::Attaching { port, pid }) => {
-                // Another instance's server is live but still loading: lease
-                // it, point the client at it, and let the background task
-                // drive Ready (falling back only if the server dies).
-                *self
-                    .classifier_status
-                    .write()
-                    .expect("classifier status lock poisoned") = ClassifierStatus::Starting;
-                let classifier = crate::host::laya::build_managed_classifier(
-                    port,
-                    Arc::clone(&self.classifier_status),
-                );
-                if let Some(slot) = &live.classifier_slot {
-                    *slot.write().expect("classifier slot lock poisoned") = classifier;
-                }
-                let manager = Arc::clone(&self.laya);
-                let slot = live.classifier_slot.clone();
-                tokio::spawn(async move {
-                    crate::host::laya::await_shared_ready(
-                        &None,
-                        manager,
-                        models,
-                        port,
-                        pid,
-                        slot,
-                        Some(checkpoint),
-                    )
-                    .await;
-                });
-                // A cold start is NOT ready: only the spawned readiness task
-                // may promote it (and arm the monitor) when it answers.
-                return Some(port);
-            }
-            // `try_attach` never spawns; this arm only keeps the match
-            // exhaustive, treating the impossible outcome as "no attach".
-            Some(crate::host::laya::LayaServer::Spawned { .. }) => None,
-            None => None,
-        };
-        if let Some(port) = attached {
-            // A shared server answered its health probe before we leased it:
-            // it is ready by definition.
-            *self
-                .classifier_status
-                .write()
-                .expect("classifier status lock poisoned") = ClassifierStatus::Ready;
-            let classifier = crate::host::laya::build_managed_classifier(
-                port,
-                Arc::clone(&self.classifier_status),
-            );
-            if let Some(slot) = &live.classifier_slot {
-                *slot.write().expect("classifier slot lock poisoned") = classifier;
-            }
-            self.laya.ensure_shared_monitor();
-            eprintln!("info: attached to the shared laya-serve on port {port}");
-            return Some(port);
-        }
-        // Today's path, unchanged: park Starting, build the no-I/O client
-        // (main.rs:96-102's twin), swap the slot, fire-and-forget the start
-        // (main.rs:816-830) — the caller never waits on the child.
-        let Some(port) = LayaManager::alloc_free_port() else {
-            eprintln!(
-                "warning: no free loopback port for the managed laya-serve; \
-                 the classifier stays disabled"
-            );
-            return None;
-        };
-        *self
-            .classifier_status
-            .write()
-            .expect("classifier status lock poisoned") = ClassifierStatus::Starting;
-        let classifier = crate::host::laya::build_managed_classifier(
-            port,
-            Arc::clone(&self.classifier_status),
-        );
-        if let Some(slot) = &live.classifier_slot {
-            *slot.write().expect("classifier slot lock poisoned") = classifier;
-        }
-        let manager = Arc::clone(&self.laya);
-        let slot = live.classifier_slot.clone();
-        tokio::spawn(async move {
-            crate::host::laya::finish_start(&None, manager, models, port, slot, Some(checkpoint))
-                .await;
-        });
-        Some(port)
-    }
-
-    /// The brain's shared CLASSIFIER SLOT Arc (D5) — the handle a host
-    /// needs to steer the live classifier lifecycle (the startup
-    /// fine-tune's hot-swap, a disable's clear) without reaching for
-    /// the brain itself. Engine-backed only: `None` on a standalone
-    /// Setup, like the other live handles.
-    pub fn classifier_slot(&self) -> Option<ClassifierSlot> {
-        self.live
-            .as_ref()
-            .and_then(|live| live.classifier_slot.clone())
+        ReloadOutcome::Reloaded
     }
 
     /// The brain's LIVE config Arc — the shared config every later
@@ -1409,54 +957,6 @@ impl Setup {
     /// `None` on a standalone Setup.
     pub fn live_config(&self) -> Option<Arc<tokio::sync::Mutex<Config>>> {
         self.live.as_ref().map(|live| Arc::clone(&live.config))
-    }
-
-    /// The LIVE view of the managed-classifier flag — the value the
-    /// runtime actually reads (the brain's shared config Arc), which
-    /// can differ from disk between a flip and the next engine save.
-    /// `None` when no engine is attached (a standalone Setup has no
-    /// live view — read [`Setup::settings`] for the disk state).
-    pub async fn live_laya_enabled(&self) -> Option<bool> {
-        match &self.live {
-            Some(live) => Some(live.config.lock().await.general.general.laya.enabled),
-            None => None,
-        }
-    }
-
-    /// Map the core's classifier status onto the setup pipeline's
-    /// event (§5.8 :554 + :588-589): install/download phases are
-    /// `Progress`, `Ready`/`Disabled` are terminal `Done`, `Failed`
-    /// carries a description.
-    fn classifier_status_to_event(s: &ClassifierStatus, step: SetupStep) -> SetupEvent {
-        match s {
-            ClassifierStatus::Disabled | ClassifierStatus::Ready => SetupEvent::Done { step },
-            ClassifierStatus::Failed => SetupEvent::Failed {
-                step,
-                error: "the managed Laya setup failed (see the log under the \
-                        config dir's laya/ tree)"
-                    .to_string(),
-            },
-            ClassifierStatus::Installing => SetupEvent::Progress {
-                step,
-                label: "installing the Laya runtime".to_string(),
-                fraction: None,
-            },
-            ClassifierStatus::Downloading { label, progress } => SetupEvent::Progress {
-                step,
-                label: format!("downloading {label}"),
-                fraction: Some(*progress),
-            },
-            ClassifierStatus::Starting => SetupEvent::Progress {
-                step,
-                label: "starting the managed sidecar".to_string(),
-                fraction: None,
-            },
-            ClassifierStatus::FineTuning { label } => SetupEvent::Progress {
-                step,
-                label: format!("fine-tuning ({label})"),
-                fraction: None,
-            },
-        }
     }
 
     /// The curated embedding-model catalog, each entry flagged
@@ -2115,158 +1615,6 @@ impl Setup {
             .has_key(&self.config_dir.join("keys.toml"), endpoint_name)
     }
 
-    /// Store (`Some`) or remove (`None`) the hosted Laya classifier's bearer
-    /// key — `keys.toml`'s fixed [`LAYA_HOSTED_KEY`] entry, written the same
-    /// way [`Setup::set_api_key`] writes endpoint keys (atomic write +
-    /// user-only permissions). WRITE-ONLY like every key: there is no getter,
-    /// only [`Setup::has_laya_hosted_key`]. A blank secret removes the key.
-    /// `Env`/`InMemory` sources refuse (host-managed).
-    ///
-    /// [`LAYA_HOSTED_KEY`]: crate::config::keys::LAYA_HOSTED_KEY
-    pub fn set_laya_hosted_key(&self, secret: Option<Secret>) -> Result<(), EngineError> {
-        let secret = secret.filter(|s| !s.expose().trim().is_empty());
-        match &self.key_source {
-            KeySource::File => {
-                let keys_path = self.config_dir.join("keys.toml");
-                // Fixed error texts: a keys.toml parse error can quote an
-                // `api_key` line, and this error reaches the IPC wire.
-                let mut store = crate::config::keys::KeyStore::load_or_default(&keys_path)
-                    .map_err(|_| EngineError::start_failed("keys.toml could not be read"))?;
-                let name = crate::config::keys::LAYA_HOSTED_KEY;
-                match secret {
-                    Some(secret) => store.insert(name.to_string(), secret.expose().trim().to_string()),
-                    None => {
-                        if !store.remove(name) {
-                            // Nothing stored: no write, no file created.
-                            return Ok(());
-                        }
-                    }
-                }
-                store
-                    .save(&keys_path)
-                    .map_err(|_| EngineError::start_failed("keys.toml could not be written"))?;
-                Ok(())
-            }
-            _ => Err(EngineError::start_failed(
-                "set_laya_hosted_key requires the File key source — Env and InMemory sources \
-                 are host-managed (inject keys at construction)",
-            )),
-        }
-    }
-
-    /// Whether a hosted Laya classifier key is available — never the value.
-    /// Only keys.toml or an explicit in-memory entry count: an `Env` source
-    /// holds the provider key for every endpoint, never the hosted one.
-    pub fn has_laya_hosted_key(&self) -> bool {
-        self.laya_hosted_key().is_some()
-    }
-
-    /// The hosted Laya key itself — crate-internal on purpose: it moves only
-    /// into the classifier client ([`LayaClassifier::with_api_key`]), never
-    /// onto a wire, a log line or an error.
-    ///
-    /// [`LayaClassifier::with_api_key`]: crate::memory::classifier::LayaClassifier::with_api_key
-    fn laya_hosted_key(&self) -> Option<String> {
-        let name = crate::config::keys::LAYA_HOSTED_KEY;
-        match &self.key_source {
-            KeySource::File => {
-                crate::config::keys::KeyStore::load_or_default(&self.config_dir.join("keys.toml"))
-                    .ok()
-                    .and_then(|store| store.get(name).map(str::to_string))
-            }
-            // The Env source is ONE variable holding the LLM provider key for
-            // every endpoint name: it must never reach a third-party
-            // classifier as its bearer key.
-            KeySource::Env(_) => None,
-            KeySource::InMemory(map) => map.get(name).cloned(),
-        }
-    }
-
-    /// The Settings connection test for a hosted Jev-compatible classifier:
-    /// ONE small `choice` question to `url` (10 s timeout) with `api_key`, or
-    /// the saved [`LAYA_HOSTED_KEY`] when none (or a blank one) is given.
-    /// `Ok(())` once an answer parsed; otherwise a short reason —
-    /// `"401 Unauthorized"`, `"timed out"`, `"connection failed"`, `"no
-    /// answer in the response"`, or the URL validation message. The reason
-    /// never carries the key. Touches no config and no live state.
-    ///
-    /// [`LAYA_HOSTED_KEY`]: crate::config::keys::LAYA_HOSTED_KEY
-    pub async fn test_laya_hosted(&self, url: &str, api_key: Option<Secret>) -> Result<(), String> {
-        let url = crate::config::LayaConfig::normalize_hosted_url(url)?
-            .ok_or_else(|| crate::config::general::HOSTED_URL_SCHEME_ERROR.to_string())?;
-        let model = self
-            .load_config()
-            .map(|c| c.general.general.laya.hosted_model_or_default().to_string())
-            .unwrap_or_else(|_| crate::config::general::DEFAULT_HOSTED_MODEL.to_string());
-        let key = match api_key.filter(|k| !k.expose().trim().is_empty()) {
-            Some(key) => Some(key.expose().to_string()),
-            None => self.laya_hosted_key(),
-        };
-        let status = Arc::new(std::sync::RwLock::new(ClassifierStatus::Disabled));
-        let client = crate::memory::classifier::LayaClassifier::new(url, status)
-            .map_err(|_| "the HTTP client could not be built".to_string())?
-            .with_api_key(key)
-            .with_model(Some(model));
-        client.probe().await
-    }
-
-    /// Fill the live classifier slot with a client for the HOSTED
-    /// Jev-compatible service at `url`, carrying the saved bearer key (none
-    /// saved = no `Authorization` header). The status parks on `Starting`;
-    /// the classifier itself flips it to `Ready`/`Failed` on its first call.
-    /// No checkpoint, no `laya-serve`, no port — and this Setup's manager
-    /// forgets the slot, so no liveness monitor can re-point it at a local
-    /// sidecar.
-    fn attach_hosted(&self, live: &LiveHandles, url: &str, model: &str) {
-        self.laya.detach();
-        let key = self.laya_hosted_key();
-        let classifier = match crate::memory::classifier::LayaClassifier::new(
-            url,
-            Arc::clone(&self.classifier_status),
-        ) {
-            Ok(client) => Some(Arc::new(
-                client.with_api_key(key).with_model(Some(model.to_string())),
-            )
-                as Arc<dyn crate::memory::classifier::Classifier>),
-            Err(_) => {
-                eprintln!("error: building the hosted Laya client failed");
-                None
-            }
-        };
-        *self
-            .classifier_status
-            .write()
-            .expect("classifier status lock poisoned") = if classifier.is_some() {
-            ClassifierStatus::Starting
-        } else {
-            ClassifierStatus::Failed
-        };
-        if let Some(slot) = &live.classifier_slot {
-            *slot.write().expect("classifier slot lock poisoned") = classifier;
-        }
-        eprintln!("info: the Laya classifier uses the hosted service at {url}");
-    }
-
-    /// Re-run the attach after the classifier BACKEND changed on a live
-    /// engine (a hosted URL or key saved, or cleared back to the managed
-    /// sidecar): clear the live slot and park `Disabled`, then
-    /// [`Setup::attach_laya`] against the LIVE config — hosted mode fills the
-    /// slot with the hosted client (returns `None`), managed mode runs the
-    /// normal attach (returns its port; the caller keeps this Setup's
-    /// manager, as at engine start). The caller stops any managed sidecar
-    /// it holds before switching to hosted. A standalone Setup no-ops.
-    pub async fn reattach_laya(&self) -> Option<u16> {
-        let live = self.live.as_ref()?;
-        if let Some(slot) = &live.classifier_slot {
-            *slot.write().expect("classifier slot lock poisoned") = None;
-        }
-        *self
-            .classifier_status
-            .write()
-            .expect("classifier status lock poisoned") = ClassifierStatus::Disabled;
-        self.attach_laya().await
-    }
-
     /// Fetch the live model list for an endpoint (§5.8 :536) — the
     /// shared credential resolution (override args first, then the
     /// saved endpoint + `keys.toml` key, then the kind-aware env
@@ -2312,20 +1660,10 @@ impl Setup {
     /// The readiness snapshot (§5.8 :562-571) for this config — and,
     /// when given, a workspace root's project facts. Pure fs + config
     /// reads; NO network calls (endpoints report `reachable: None`
-    /// until `test_endpoint` (D2) probes one). The classifier leg is
-    /// the LIVE managed-runtime status (D5): a `for_engine` Setup
-    /// shares the brain's Arc — Installing/Downloading/Starting/Ready
-    /// surface as they happen; a standalone Setup's own pipeline
-    /// moves it.
+    /// until `test_endpoint` (D2) probes one).
     pub fn status(&self, project: Option<&Path>) -> Result<SetupStatus, EngineError> {
         let config = self.load_config()?;
-        let mut status = Self::status_from_config(&self.config_dir, &config, project);
-        status.classifier = self
-            .classifier_status
-            .read()
-            .expect("classifier status lock poisoned")
-            .clone();
-        Ok(status)
+        Ok(Self::status_from_config(&self.config_dir, &config, project))
     }
 
     /// The shared status computation — the engine's start precondition
@@ -2401,17 +1739,6 @@ impl Setup {
             EmbedderStatus::Failed
         };
 
-        // The classifier leg — the STATIC approximation for callers
-        // with no live handle (the engine's start gate): enabled means
-        // calls are attempted (`ClassifierStatus::Ready`'s contract).
-        // The instance path ([`Setup::status`]) OVERRIDES this with
-        // the live managed-runtime status (D5).
-        let classifier = if general.laya.enabled {
-            ClassifierStatus::Ready
-        } else {
-            ClassifierStatus::Disabled
-        };
-
         let project = project.map(|root| ProjectReadiness {
             is_git_repo: root.join(".git").exists(),
             coding_dir: root.join(".coding").is_dir(),
@@ -2445,7 +1772,6 @@ impl Setup {
                 status,
                 semantic,
             },
-            classifier,
             project,
             missing,
         }
@@ -2486,67 +1812,6 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("keys.toml"), "[test]\napi_key = \"sk-test\"\n").unwrap();
-    }
-
-    /// `[general.laya] enabled = true` in the fixture's config.toml —
-    /// appended as the `[general.laya]` subtable `GeneralSection` nests
-    /// (general.rs:101-102). Written BEFORE `Engine::start` loads it.
-    fn enable_laya_in_config(dir: &Path) {
-        let path = dir.join("config.toml");
-        let mut text = std::fs::read_to_string(&path).expect("fixture config.toml");
-        text.push_str("\n[general.laya]\nenabled = true\n");
-        std::fs::write(&path, text).expect("writing config.toml");
-    }
-
-    /// Doctor a PRETEND-installed managed runtime under
-    /// `<config_dir>/laya` — exactly the two files
-    /// `is_checkpoint_installed` probes (the marker + the venv's
-    /// `laya-serve`, laya.rs:355-357). The fake binary is deliberately
-    /// NOT a valid executable image: even if a test ever let the
-    /// fire-and-forget start task run, the child spawn fails instantly
-    /// — no real sidecar, no network (the network-bound discipline at
-    /// [`Setup::classifier_setup`]'s doc).
-    fn doctor_installed_laya(dir: &Path) {
-        let base = dir.join("laya");
-        std::fs::create_dir_all(base.join("markers")).expect("markers dir");
-        std::fs::write(
-            base.join("markers")
-                .join(crate::host::laya::english_checkpoint().id),
-            b"installed",
-        )
-        .expect("marker file");
-        let serve = crate::host::laya::venv_bin(
-            &base.join("venv"),
-            std::env::consts::OS,
-            "laya-serve",
-        );
-        std::fs::create_dir_all(serve.parent().expect("venv bin dir")).expect("venv bin dir");
-        std::fs::write(&serve, b"not a real executable").expect("fake laya-serve");
-    }
-
-    /// The pure attach gate (design §4): attach only when the LIVE
-    /// config selects Laya AND the checkpoint is already installed —
-    /// the four combinations, unit-tested without any file or child.
-    #[test]
-    fn attach_decision_requires_enabled_and_installed() {
-        let mut laya = crate::config::LayaConfig::default();
-        assert!(
-            !Setup::attach_decision(&laya, false),
-            "disabled + not installed never attaches"
-        );
-        assert!(
-            !Setup::attach_decision(&laya, true),
-            "disabled never attaches even when installed"
-        );
-        laya.enabled = true;
-        assert!(
-            !Setup::attach_decision(&laya, false),
-            "enabled without an install never attaches (the setup leg owns that)"
-        );
-        assert!(
-            Setup::attach_decision(&laya, true),
-            "enabled + installed attaches"
-        );
     }
 
     /// D4's live-apply pin (§5.8 :540): `patch_settings` through a
@@ -2994,7 +2259,7 @@ mod tests {
         .expect("hand edit");
         assert_eq!(
             setup.reload_if_changed().await,
-            ReloadOutcome::Reloaded { laya_changed: false },
+            ReloadOutcome::Reloaded,
             "the mcp.toml edit must reload"
         );
         let live = engine.brain().config.lock().await;
@@ -3096,7 +2361,7 @@ mod tests {
         // 3. The own write must not absorb the hand edit: it still reloads.
         assert_eq!(
             setup.reload_if_changed().await,
-            ReloadOutcome::Reloaded { laya_changed: false },
+            ReloadOutcome::Reloaded,
             "the hand edit before the own save must still be applied"
         );
         let live = engine.brain().config.lock().await;
@@ -3260,9 +2525,7 @@ mod tests {
         let outcome = setup.reload_if_changed().await;
         assert_eq!(
             outcome,
-            ReloadOutcome::Reloaded {
-                laya_changed: false
-            },
+            ReloadOutcome::Reloaded,
             "the hand edit must reload"
         );
         // The live vision slot was rebuilt from the reloaded config…
@@ -3392,9 +2655,7 @@ mod tests {
         let outcome = setup.reload_if_changed().await;
         assert_eq!(
             outcome,
-            ReloadOutcome::Reloaded {
-                laya_changed: false
-            },
+            ReloadOutcome::Reloaded,
             "a keys-only edit must reload"
         );
         assert_eq!(
@@ -3405,636 +2666,32 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
-    /// A hand edit of `[general.laya]` keeps the live block: the runtime leg
-    /// (sidecar, slot, status) belongs to `classifier_setup`, so the reload
-    /// defers it and the notice says a restart is needed.
+    /// A plain reload reports `Reloaded` with the generic message: the Laya
+    /// restart notice went with the classifier's runtime leg, so nothing in
+    /// the notice names it any more.
     #[tokio::test]
-    async fn laya_hand_edit_is_deferred_to_the_next_start() {
+    async fn reload_outcome_reloaded_carries_no_laya_notice() {
         let (_root, cfg, engine) = ready_engine().await;
         let setup = Setup::open(Some(cfg.path().to_path_buf()))
             .expect("open")
             .for_engine(&engine);
-        enable_laya_in_config(cfg.path());
+        let mut text = std::fs::read_to_string(cfg.path().join("config.toml")).expect("read");
+        text.push_str("\n[general.ui]\ntheme = \"dark\"\n");
+        std::fs::write(cfg.path().join("config.toml"), text).expect("hand edit");
 
         let outcome = setup.reload_if_changed().await;
-        assert_eq!(outcome, ReloadOutcome::Reloaded { laya_changed: true });
-        assert!(
-            !engine
-                .brain()
-                .config
-                .lock()
-                .await
-                .general
-                .general
-                .laya
-                .enabled,
-            "the live Laya block never claims a runtime it does not have"
-        );
+        assert_eq!(outcome, ReloadOutcome::Reloaded, "a config edit must reload");
+        assert!(outcome.reloaded(), "the reload counts as a change");
         let notice = outcome.notice().expect("a change is reported");
-        assert!(notice.ok);
-        assert!(notice.message.contains(LAYA_RESTART_NOTICE));
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    /// The attach seam's RED-first pin (design §6 step 1): an
-    /// engine-backed Setup with `[general.laya] enabled` and the
-    /// checkpoint installed fills the brain's live slot and parks the
-    /// spawn request (`Starting`) — the headless twin of the GUI's
-    /// startup attach (main.rs:78-127). Before the change this test
-    /// ran RED: the slot stayed `None` (no attach path existed — the
-    /// Setup autostarted only inside the install pipeline). No real
-    /// sidecar ever runs here: the fire-and-forget task cannot run
-    /// before the test's first await after the call (the assertions
-    /// are synchronous), and the doctored binary is an invalid image
-    /// anyway.
-    #[tokio::test]
-    async fn attach_laya_enabled_and_installed_fills_the_live_slot() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        enable_laya_in_config(cfg.path());
-        doctor_installed_laya(cfg.path());
-        let engine = Engine::start(EngineOptions {
-            workspace: Workspace::new(root.path()),
-            config_dir: Some(cfg.path().to_path_buf()),
-            permissions: PermissionPolicy::OverridePermissions,
-            memory: MemoryBackend::Sqlite { path: None },
-            index_codegraph: false,
-            require_git: false,
-            auto_install_embedder: false,
-        })
-        .await
-        .expect("a ready config starts");
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        let port = setup.attach_laya().await;
-        assert!(
-            port.is_some(),
-            "enabled + installed attaches — a loopback port was allocated"
+        assert_eq!(
+            notice.message, RELOADED_NOTICE,
+            "the generic reload message, verbatim"
         );
-        // classifier_slot() hands out the brain's OWN slot Arc…
-        let slot = setup
-            .classifier_slot()
-            .expect("engine-backed: the slot handle");
-        let brain = engine.brain();
         assert!(
-            Arc::ptr_eq(&slot, &brain.classifier_slot),
-            "classifier_slot() re-roots onto the brain's Arc"
-        );
-        // …and the fill happened before the fire-and-forget spawn: the
-        // slot holds the managed client.
-        assert!(
-            slot.read().expect("classifier slot lock").is_some(),
-            "the live classifier slot is filled"
-        );
-        // The spawn request is parked on the shared status (Starting →
-        // Ready/Failed later, driven by the spawned task).
-        assert!(matches!(
-            *brain
-                .classifier_status
-                .read()
-                .expect("classifier status lock"),
-            ClassifierStatus::Starting
-        ));
-        // live_config() hands out the brain's live config Arc.
-        let live_cfg = setup
-            .live_config()
-            .expect("engine-backed: the live config");
-        assert!(
-            Arc::ptr_eq(&live_cfg, &brain.config),
-            "live_config() re-roots onto the brain's Arc"
+            !notice.message.to_lowercase().contains("laya"),
+            "the notice names nothing that was removed: {}",
+            notice.message
         );
         engine.shutdown().await.expect("shutdown");
-    }
-
-    /// Regression (attachLayaReadyOnColdStart): a LIVE shared server that has
-    /// not answered yet leaves attach_laya at Starting. The single spawned
-    /// readiness task owns the later Ready promotion and monitor arming; the
-    /// Attached-only block must not run for this arm.
-    #[tokio::test]
-    async fn attach_laya_cold_start_stays_starting_with_one_readiness_wait() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        enable_laya_in_config(cfg.path());
-        doctor_installed_laya(cfg.path());
-        // Hold the port without answering: connect succeeds, but both the
-        // health probe and the readiness request time out. This pid is the
-        // live test process, so try_attach sees a live same-model server.
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let pid = std::process::id();
-        crate::host::shared_service::write_service(
-            &crate::host::shared_service::service_dir(cfg.path(), "laya"),
-            &crate::host::shared_service::ServiceInfo {
-                pid,
-                port,
-                token: String::new(),
-                version: "test".into(),
-                started_ms: crate::host::shared_service::now_ms(),
-                created: crate::process_tree::process_creation_id(pid).unwrap_or_default(),
-                models: vec!["english".into()],
-            },
-        )
-        .unwrap();
-        let engine = Engine::start(EngineOptions {
-            workspace: Workspace::new(root.path()),
-            config_dir: Some(cfg.path().to_path_buf()),
-            permissions: PermissionPolicy::OverridePermissions,
-            memory: MemoryBackend::Sqlite { path: None },
-            index_codegraph: false,
-            require_git: false,
-            auto_install_embedder: false,
-        })
-        .await
-        .expect("a ready config starts");
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        assert_eq!(setup.attach_laya().await, Some(port));
-        assert_eq!(
-            *setup
-                .classifier_status
-                .read()
-                .expect("classifier status lock"),
-            ClassifierStatus::Starting,
-            "a still-loading shared server must not be marked Ready"
-        );
-        assert!(
-            !setup.laya.is_monitor_running(),
-            "the readiness task arms the monitor only after the server answers"
-        );
-        // Wait for the one spawned readiness task to enter; a silent server
-        // cannot promote the status, and no second wait is spawned by a fake
-        // Ready monitor/recovery cycle.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while setup.laya.shared_ready_task_count() == 0 && tokio::time::Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            setup.laya.shared_ready_task_count(),
-            1,
-            "exactly one shared readiness task must be spawned"
-        );
-        assert_eq!(
-            *setup
-                .classifier_status
-                .read()
-                .expect("classifier status lock"),
-            ClassifierStatus::Starting
-        );
-        assert!(!setup.laya.is_monitor_running());
-        engine.shutdown().await.expect("shutdown");
-        drop(listener);
-    }
-
-    /// Design §3's "disabled changes nothing" pin: an ABSENT
-    /// `[general.laya]` section (the default) leaves the slot `None`
-    /// and the status `Disabled` — even with the runtime installed on
-    /// disk.
-    #[tokio::test]
-    async fn attach_laya_disabled_is_a_no_op() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        doctor_installed_laya(cfg.path());
-        let engine = Engine::start(EngineOptions {
-            workspace: Workspace::new(root.path()),
-            config_dir: Some(cfg.path().to_path_buf()),
-            permissions: PermissionPolicy::OverridePermissions,
-            memory: MemoryBackend::Sqlite { path: None },
-            index_codegraph: false,
-            require_git: false,
-            auto_install_embedder: false,
-        })
-        .await
-        .expect("a ready config starts");
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        assert!(
-            setup.attach_laya().await.is_none(),
-            "disabled never attaches"
-        );
-        let slot = setup
-            .classifier_slot()
-            .expect("engine-backed: the slot handle");
-        assert!(
-            slot.read().expect("classifier slot lock").is_none(),
-            "the slot is untouched"
-        );
-        assert!(matches!(
-            *engine
-                .brain()
-                .classifier_status
-                .read()
-                .expect("classifier status lock"),
-            ClassifierStatus::Disabled
-        ));
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    /// Design §3's "enabled but not installed" pin: the gate requires
-    /// `is_checkpoint_installed`, so an enabled config with NO install
-    /// under `<config_dir>/laya` no-ops the same way — the install leg
-    /// (classifier_setup) owns that path.
-    #[tokio::test]
-    async fn attach_laya_not_installed_is_a_no_op() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        enable_laya_in_config(cfg.path());
-        let engine = Engine::start(EngineOptions {
-            workspace: Workspace::new(root.path()),
-            config_dir: Some(cfg.path().to_path_buf()),
-            permissions: PermissionPolicy::OverridePermissions,
-            memory: MemoryBackend::Sqlite { path: None },
-            index_codegraph: false,
-            require_git: false,
-            auto_install_embedder: false,
-        })
-        .await
-        .expect("a ready config starts");
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        assert!(
-            setup.attach_laya().await.is_none(),
-            "enabled without an install never attaches"
-        );
-        let slot = setup
-            .classifier_slot()
-            .expect("engine-backed: the slot handle");
-        assert!(
-            slot.read().expect("classifier slot lock").is_none(),
-            "the slot is untouched"
-        );
-        assert!(matches!(
-            *engine
-                .brain()
-                .classifier_status
-                .read()
-                .expect("classifier status lock"),
-            ClassifierStatus::Disabled
-        ));
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    /// A STANDALONE Setup (no engine attached) exposes no live handles
-    /// and attaches nothing — nothing consumes a sidecar before an
-    /// engine starts (the install-only philosophy of
-    /// classifier_setup's standalone arm).
-    #[tokio::test]
-    async fn attach_laya_on_a_standalone_setup_is_a_no_op() {
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        enable_laya_in_config(cfg.path());
-        doctor_installed_laya(cfg.path());
-        let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-        assert!(
-            setup.classifier_slot().is_none(),
-            "no engine — no slot handle"
-        );
-        assert!(
-            setup.live_config().is_none(),
-            "no engine — no live config"
-        );
-        assert!(
-            setup.attach_laya().await.is_none(),
-            "a standalone Setup attaches nothing"
-        );
-    }
-
-    /// A one-shot `127.0.0.1:0` HTTP stub for the hosted classifier: answers
-    /// the first request with `status` + `body` and records that request's
-    /// `Authorization` header (`Some("")` when it carried none).
-    async fn hosted_stub(
-        status: u16,
-        body: &'static str,
-    ) -> (String, Arc<std::sync::Mutex<Option<String>>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind stub");
-        let addr = listener.local_addr().expect("stub addr");
-        let seen = Arc::new(std::sync::Mutex::new(None));
-        let recorded = Arc::clone(&seen);
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = socket.read(&mut chunk).await.expect("read head");
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let head_end = buf
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map_or(buf.len(), |p| p + 4);
-            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-            let length: usize = head
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|v| v.trim().parse().ok())
-                })
-                .unwrap_or(0);
-            while buf.len() < head_end + length {
-                let n = socket.read(&mut chunk).await.expect("read body");
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let auth = head
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.trim()
-                        .eq_ignore_ascii_case("authorization")
-                        .then(|| value.trim().to_string())
-                })
-                .unwrap_or_default();
-            *recorded.lock().expect("stub lock") = Some(auth);
-            let response = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.expect("write");
-            let _ = socket.shutdown().await;
-        });
-        (format!("http://{addr}"), seen)
-    }
-
-    fn set_hosted_laya_in_config(dir: &Path, enabled: bool, url: &str) {
-        let path = dir.join("config.toml");
-        let mut text = std::fs::read_to_string(&path).expect("fixture config.toml");
-        text.push_str(&format!(
-            "\n[general.laya]\nenabled = {enabled}\nhosted_url = \"{url}\"\n"
-        ));
-        std::fs::write(&path, text).expect("writing config.toml");
-    }
-
-    async fn start_engine(root: &Path, cfg: &Path) -> Engine {
-        Engine::start(EngineOptions {
-            workspace: Workspace::new(root),
-            config_dir: Some(cfg.to_path_buf()),
-            permissions: PermissionPolicy::OverridePermissions,
-            memory: MemoryBackend::Sqlite { path: None },
-            index_codegraph: false,
-            require_git: false,
-            auto_install_embedder: false,
-        })
-        .await
-        .expect("a ready config starts")
-    }
-
-    /// Nothing of the managed runtime exists under `<config_dir>/laya`: no
-    /// uv, no venv `laya-serve`, no shared-service descriptor.
-    fn assert_no_managed_runtime(setup: &Setup) {
-        let manager = setup.laya_manager();
-        assert!(!manager.uv_path().exists(), "uv was never downloaded");
-        assert!(!manager.laya_serve_path().exists(), "no laya-serve installed");
-        assert!(!manager.service_dir().exists(), "no laya-serve was started");
-        assert!(!manager.is_checkpoint_installed("english"));
-    }
-
-    #[tokio::test]
-    async fn attach_laya_hosted_fills_slot_without_sidecar() {
-        let (url, seen) = hosted_stub(
-            200,
-            r#"{"answers":{"question":{"choice":"trivial","confidence":0.9}}}"#,
-        )
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        set_hosted_laya_in_config(cfg.path(), true, &url);
-        let standalone = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-        standalone
-            .set_laya_hosted_key(Some(Secret::new("k1")))
-            .expect("save the key");
-        assert!(standalone.has_laya_hosted_key());
-        let engine = start_engine(root.path(), cfg.path()).await;
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-
-        assert_eq!(setup.attach_laya().await, None, "hosted mode has no port");
-        assert_eq!(
-            *setup.classifier_status.read().expect("status lock"),
-            ClassifierStatus::Starting
-        );
-        let classifier = setup
-            .classifier_slot()
-            .expect("engine-backed")
-            .read()
-            .expect("slot lock")
-            .clone()
-            .expect("the hosted client fills the slot");
-        let question = crate::memory::classifier::Question::Choice {
-            instructions: "How hard is this task?".into(),
-            criteria: std::collections::BTreeMap::from([
-                ("trivial".to_string(), "a one-line fix".to_string()),
-                ("high".to_string(), "a redesign".to_string()),
-            ]),
-        };
-        let answer = classifier.classify("fix a typo", &question).await;
-        assert!(answer.is_some(), "the stub's answer parses");
-        assert_eq!(
-            seen.lock().expect("stub lock").as_deref(),
-            Some("Bearer k1"),
-            "the call reached the hosted stub with the saved key"
-        );
-        assert_eq!(
-            *setup.classifier_status.read().expect("status lock"),
-            ClassifierStatus::Ready
-        );
-        assert_no_managed_runtime(&setup);
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn attach_laya_hosted_without_a_key_still_attaches() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        set_hosted_laya_in_config(cfg.path(), true, "http://127.0.0.1:9");
-        let engine = start_engine(root.path(), cfg.path()).await;
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        assert!(!setup.has_laya_hosted_key());
-        assert_eq!(setup.attach_laya().await, None);
-        assert!(setup
-            .classifier_slot()
-            .expect("engine-backed")
-            .read()
-            .expect("slot lock")
-            .is_some());
-        assert_no_managed_runtime(&setup);
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn classifier_setup_hosted_does_not_download() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        set_hosted_laya_in_config(cfg.path(), false, "http://127.0.0.1:9");
-        let engine = start_engine(root.path(), cfg.path()).await;
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-
-        let mut events = setup.classifier_setup(true).await.expect("enable");
-        let first = events.recv().await.expect("one event");
-        assert!(
-            matches!(first, SetupEvent::Done { step: SetupStep::LayaRuntime }),
-            "hosted mode completes at once: {first:?}"
-        );
-        // No pipeline claimed the per-manager setup guard.
-        assert!(setup.laya.begin_setup(), "no download pipeline ran");
-        let saved = Config::load(cfg.path()).expect("load");
-        assert!(saved.general.general.laya.enabled, "the flag persisted");
-        assert_eq!(
-            saved.general.general.laya.hosted_url.as_deref(),
-            Some("http://127.0.0.1:9")
-        );
-        assert!(
-            setup
-                .classifier_slot()
-                .expect("engine-backed")
-                .read()
-                .expect("slot lock")
-                .is_some(),
-            "the hosted client is attached to the live engine"
-        );
-        assert_no_managed_runtime(&setup);
-
-        // A standalone Setup only persists.
-        let standalone = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-        let mut events = standalone.classifier_setup(true).await.expect("enable");
-        assert!(matches!(
-            events.recv().await.expect("one event"),
-            SetupEvent::Done { .. }
-        ));
-        assert!(standalone.laya.begin_setup(), "no download pipeline ran");
-        assert_no_managed_runtime(&standalone);
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn reattach_laya_switches_from_hosted_back_to_managed() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        set_hosted_laya_in_config(cfg.path(), true, "http://127.0.0.1:9");
-        let engine = start_engine(root.path(), cfg.path()).await;
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        assert_eq!(setup.attach_laya().await, None);
-        let slot = setup.classifier_slot().expect("engine-backed");
-        assert!(slot.read().expect("slot lock").is_some());
-
-        // Clearing the URL through the settings patch reaches the live config;
-        // the re-attach then runs the managed gate, which (nothing installed)
-        // leaves the slot empty instead of keeping the hosted client.
-        setup
-            .patch_settings(SettingsSaveDto {
-                laya_hosted_url: Some(String::new()),
-                ..SettingsSaveDto::default()
-            })
-            .await
-            .expect("patch");
-        assert_eq!(
-            engine.brain().config.lock().await.general.general.laya.hosted_url,
-            None
-        );
-        assert_eq!(setup.reattach_laya().await, None);
-        assert!(slot.read().expect("slot lock").is_none(), "no stale hosted client");
-        assert_eq!(
-            *setup.classifier_status.read().expect("status lock"),
-            ClassifierStatus::Disabled
-        );
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn env_key_source_never_reaches_the_hosted_classifier() {
-        // The Env source is ONE variable holding the provider key for every
-        // endpoint name: the hosted classifier must not receive it.
-        let var = "MNEMO_TEST_ENV_KEY_SOURCE_D8810C85";
-        std::env::set_var(var, "provider-secret");
-        let (url, seen) = hosted_stub(
-            200,
-            r#"{"answers":{"question":{"choice":"trivial","confidence":0.9}}}"#,
-        )
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        set_hosted_laya_in_config(cfg.path(), true, &url);
-        let engine = start_engine(root.path(), cfg.path()).await;
-        let setup = Setup::open(Some(cfg.path().to_path_buf()))
-            .expect("open")
-            .with_key_source(KeySource::Env(var.to_string()))
-            .for_engine(&engine);
-        assert!(!setup.has_laya_hosted_key(), "hosted_key_set stays false");
-        assert_eq!(setup.attach_laya().await, None);
-        let classifier = setup
-            .classifier_slot()
-            .expect("engine-backed")
-            .read()
-            .expect("slot lock")
-            .clone()
-            .expect("hosted client");
-        let question = crate::memory::classifier::Question::Choice {
-            instructions: "How hard?".into(),
-            criteria: std::collections::BTreeMap::from([
-                ("trivial".to_string(), "small".to_string()),
-                ("high".to_string(), "big".to_string()),
-            ]),
-        };
-        assert!(classifier.classify("x", &question).await.is_some());
-        assert_eq!(
-            seen.lock().expect("stub lock").as_deref(),
-            Some(""),
-            "no Authorization header"
-        );
-
-        // The connection test without a key sends none either.
-        let (url, seen) = hosted_stub(
-            200,
-            r#"{"answers":{"question":{"choice":"check","confidence":0.9}}}"#,
-        )
-        .await;
-        assert_eq!(setup.test_laya_hosted(&url, None).await, Ok(()));
-        assert_eq!(seen.lock().expect("stub lock").as_deref(), Some(""));
-        std::env::remove_var(var);
-        engine.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn laya_hosted_key_is_write_only_and_blank_removes_it() {
-        let cfg = tempfile::tempdir().unwrap();
-        write_ready_config(cfg.path());
-        let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-        setup
-            .set_laya_hosted_key(Some(Secret::new(" k1 ")))
-            .expect("save");
-        assert!(setup.has_laya_hosted_key());
-        assert_eq!(setup.laya_hosted_key().as_deref(), Some("k1"), "trimmed");
-        setup
-            .set_laya_hosted_key(Some(Secret::new("  ")))
-            .expect("blank removes");
-        assert!(!setup.has_laya_hosted_key());
-        setup.set_laya_hosted_key(None).expect("removing nothing is fine");
     }
 }

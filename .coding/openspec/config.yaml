@@ -254,9 +254,86 @@ governed_files:
     - mnemo2/src/lib/trace.ts
   # settings-dialog — .coding/openspec/specs/settings-dialog/spec.md:
   #   the dialog's page switching, closing guard and unsaved-state handling.
-  #   The settings engine it drives is also config-files' subject; that
-  #   capability does not exist yet, so the file is governed here until it
-  #   cross-references it.
+  #   The settings engine it drives is also config-files' subject, but
+  #   config-files cross-references this capability instead of governing the
+  #   same file twice, so settingsEngine.ts stays governed here.
   settings-dialog:
     - mnemo2/src/components/SettingsDialog.svelte
     - mnemo2/src/lib/settingsEngine.ts
+  # plan-cards — .coding/openspec/specs/plan-cards/spec.md:
+  #   "A plan card is the plan file, not a summary", "The expanded card adds
+  #   what the card leaves out", "A complete plan shows no open step", "A step
+  #   names the worker stamped on it", "The Plan tab lists open plans first,
+  #   closed plans behind a disclosure", "The board follows the host's board
+  #   event, not a poller", and "The worker's Plan tab shows the plan and the
+  #   specs it changes". plan-board owns the plan file, the plan tools and the
+  #   spec-impact gate; backlog owns the ideas column's content; project-lifecycle
+  #   owns the saved column widths and layout.
+  plan-cards:
+    - mnemo2/src/components/PlansView.svelte
+    - mnemo2/src/components/PlanTab.svelte
+    - mnemo2/src/components/WorkerPlanTab.svelte
+    - mnemo2/src/lib/boardEngine.ts
+    - mnemo2/src/lib/boardState.ts
+    - mnemo2/src/lib/planDocument.ts
+  # backlog — .coding/openspec/specs/backlog/spec.md:
+  #   the idea file and the Backlog tab: source-of-truth-per-write, the status
+  #   transitions, tombstones, the detail bar, the plan chip, the Plan this
+  #   handoff, and the tab's edit/reorder/defer/finish actions. The data file
+  #   .coding/backlog.jsonl is named in the spec text only — it is live project
+  #   state, not a source file a plan should be gated on.
+  backlog:
+    - src/app/backlog.rs
+    - src/app/tool/workflow/backlog.rs
+    - src-tauri/src/mnemo2/backlog.rs
+    - mnemo2/src/components/BacklogSection.svelte
+    - mnemo2/src/lib/backlog.ts
+  # config-files — .coding/openspec/specs/config-files/spec.md:
+  #   the settings files' formats, the DTO, the staged whole-file save and the
+  #   live reload, plus the OpenSpec capability config an edit must not damage.
+  #   src/config/mod.rs and src/config/endpoints.rs are already tier-ladder's
+  #   (serialized configuration writes, the ladder), so config-files
+  #   cross-references tier-ladder instead of governing them again; the same
+  #   goes for mnemo2/src/lib/settingsEngine.ts, which stays settings-dialog's.
+  config-files:
+    - src/config/settings_dto.rs
+    - src/config/patch.rs
+    - src/config/general.rs
+    - src/config/keys.rs
+    - src/config/mcp.rs
+    - src/config/projects.rs
+    - src/host/config_watcher.rs
+    - src-tauri/src/mnemo2/model_settings.rs
+    - mnemo2/src/lib/settingsReload.ts
+    - mnemo2/src/lib/routingSettings.ts
+    - docs/CONFIGURATION.md
+  # project-lifecycle — .coding/openspec/specs/project-lifecycle/spec.md:
+  #   opening/creating/switching a project, the write-if-missing scaffold, eager
+  #   store seeding, the unavailable/conflict reports, the remembered workbench
+  #   layout, and the checkpoint-never-on-main rule. The Workbench tabs' own
+  #   content belongs to the capabilities that own each tab (plan-cards,
+  #   llm-trace, memory-store, code-index).
+  #
+  #   src/project/git_ops.rs stays UNGOVERNED here on purpose: its checkpoint and
+  #   branch helpers are shared merge plumbing (the team merge path uses them
+  #   too), too broad to gate from this capability — batch 3's merge-gate decides
+  #   who owns it. The worktree pool's fallback and placement
+  #   (src-tauri/src/mnemo2/team/fallback_worktree.rs, team/placement.rs) belong
+  #   to agent-workers.
+  project-lifecycle:
+    - src/project/mod.rs
+    - src/project/agent_md.rs
+    - src/project/scaffold.rs
+    - src/project/skills_seed.rs
+    - src/app/project.rs
+    - src/app/scaffold.rs
+    - src/app/worktrees.rs
+    - src-tauri/src/mnemo2/project.rs
+    - src-tauri/src/mnemo2/workbench.rs
+    - mnemo2/src/components/StartScreen.svelte
+    - mnemo2/src/components/ProjectPage.svelte
+    - mnemo2/src/components/Workbench.svelte
+    - mnemo2/src/lib/projectEngine.ts
+    - mnemo2/src/lib/workbenchEngine.ts
+    - mnemo2/src/lib/store.ts
+    - mnemo2/src/lib/store/preferences.ts

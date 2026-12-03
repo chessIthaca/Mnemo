@@ -68,13 +68,9 @@ use super::failure_triage::{read_rows, triage_question, FailureClass};
 /// dissenting neighbor from ever reaching the threshold.
 pub const KNN_K: usize = 5;
 
-/// How the overlay reaches the app's LIVE embedder: a fresh snapshot per
-/// classification, so a Settings-driven or background embedder swap (the
-/// bundled-model load) flows into the overlay with no rewire of its own.
-/// The app passes a closure over the memory store's shared embedder slot
-/// (mirroring the `MemoryStore::now` closure pattern); tests pass closures
-/// over stub embedders.
-pub type EmbedderGetter = Arc<dyn Fn() -> Arc<dyn Embedder> + Send + Sync>;
+// How the overlay reaches the app's LIVE embedder (see
+// [`super::training::EmbedderGetter`]), shared with the other kNN overlays.
+pub use super::training::EmbedderGetter;
 
 /// The local kNN overlay classifier over the failure-triage training log.
 ///

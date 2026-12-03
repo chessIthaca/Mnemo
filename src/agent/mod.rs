@@ -37,6 +37,9 @@
 //! - [`route_question`] — the shared Laya routing question (three neutral
 //!   labels, folding, per-count gates) plus the canonical tool-call signature
 //!   and the strike counter the nudge paths share.
+//! - [`training`] — the kNN training-log plumbing (`~/.mnemo/laya/training/`):
+//!   the log directory, the best-effort JSONL append, the turn id and the
+//!   live-embedder getter the kNN overlays share.
 //! - [`ask_user_args`] — the `ask_user` argument parse (kernel-owned, 2b.3:
 //!   dispatch parses without importing the app's tool module; the app's
 //!   `AskUserTool` reads it back, app→kernel).
@@ -65,6 +68,7 @@ pub mod route_question;
 pub mod steering_stats;
 pub mod step_lanes;
 pub mod step_verify;
+pub mod training;
 pub mod workflow_handle; // 2b.3: the kernel-neutral workflow handle
 
 mod dispatch;

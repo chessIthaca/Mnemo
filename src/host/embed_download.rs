@@ -249,7 +249,7 @@ fn cache_dir_progress(cache_dir: &Path, model_id: &str, size_mb: usize) -> f64 {
         return 0.0;
     };
     let model_dir = cache_dir.join(subdir);
-    let bytes = crate::host::laya::dir_size(&model_dir);
+    let bytes = crate::host::util::dir_size(&model_dir);
     let expected = (size_mb as u64).saturating_mul(1024 * 1024);
     if expected == 0 {
         return 0.0;

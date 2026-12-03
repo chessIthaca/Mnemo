@@ -4,7 +4,7 @@
 
 #![deny(warnings)]
 
-//! Laya's routing decisions travelling with the repository and the installer.
+//! The routing decisions travelling with the repository and the installer.
 //!
 //! The dispatch routing log only grows on the machine that wrote its rows. A
 //! project that keeps a `.coding/laya/` folder carries a verbatim copy of its

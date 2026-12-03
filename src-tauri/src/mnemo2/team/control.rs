@@ -1220,9 +1220,9 @@ impl TeamRuntime {
     /// route before and after, in every routing mode: a hand-moved model is
     /// always a learning (decided 2026-11-04). It repoints the record's
     /// tier at the destination tier (`None` for a custom model) and clears
-    /// a pending nudge (the nudge was answered by a hand, not by Laya). A
-    /// same-tier switch logs with `from_tier == to_tier` and never counts
-    /// as an override; an effort-only change logs nothing.
+    /// a pending nudge (the nudge was answered by a hand, not by the routing
+    /// hint). A same-tier switch logs with `from_tier == to_tier` and never
+    /// counts as an override; an effort-only change logs nothing.
     pub async fn change_model(
         &self,
         worker_id: &str,

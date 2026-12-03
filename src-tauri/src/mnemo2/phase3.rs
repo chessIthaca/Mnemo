@@ -608,8 +608,8 @@ pub async fn require_clean(git: &dyn Git, root: &Path, label: &str) -> Result<()
 /// The bookkeeping the lead keeps in the project: plan files
 /// (`.coding/plans/`), the closing team review reports
 /// (`.coding/reviews/`), memory knowledge records (`.coding/knowledge/`),
-/// OpenSpec current-state specs and archives (`.coding/openspec/`), Laya's
-/// dispatch routing learnings bundle (`.coding/laya/`), and the backlog
+/// OpenSpec current-state specs and archives (`.coding/openspec/`), the
+/// routing learnings bundle (`.coding/laya/`), and the backlog
 /// (`.coding/backlog.jsonl`, which the Plans tab, the recurring-finding
 /// proposals and the background mutation sweep append to at any time, with
 /// the `.coding/backlog.tmp` its store writes before the rename), all

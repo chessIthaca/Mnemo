@@ -9,11 +9,11 @@
 //! The host is a small detached console binary (`mnemo-models`, built next
 //! to `mnemo2-mcp`) that serves `POST /v1/embed` and `GET /health` on
 //! `127.0.0.1` behind a bearer token. Instances lease it through
-//! [`crate::host::shared_service`] under `<config>/run/models/`, exactly
-//! like the shared `laya-serve`: the first instance spawns it under the
-//! spawn lock and publishes the descriptor, the others attach after a
-//! health check. The idle exit is built into the host itself — no watchdog
-//! process: the serve loop counts [`shared_service::live_leases`] quanta
+//! [`crate::host::shared_service`] under `<config>/run/models/`: the first
+//! instance spawns it under the spawn lock and publishes the descriptor, the
+//! others attach after a health check. The idle exit is built into the host
+//! itself — no watchdog process: the serve loop counts
+//! [`shared_service::live_leases`] quanta
 //! and returns once no live lease has existed for the idle budget, so a
 //! crash of every instance never leaves it running forever.
 //!

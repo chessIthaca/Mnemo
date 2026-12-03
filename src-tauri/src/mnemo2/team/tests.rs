@@ -7437,7 +7437,7 @@ const TEST_MAX_RETRIES: usize = 5;
 
 /// Three failing tool calls in a row nudge the lead once — and only
 /// once, even when the streak keeps failing (design §4.6). The nudge
-/// fires at Laya's strike limit (3); the worker itself now runs on to
+/// fires at the strike limit (3); the worker itself now runs on to
 /// the doom-guard cap (TEST_MAX_RETRIES, plan 865249fd) before it
 /// lands Failed.
 #[tokio::test]
@@ -8001,7 +8001,7 @@ async fn stopped_after_failure_logs_nudge_ignored_once() {
 }
 
 /// Plan 865249fd: the strike nudge to the lead still fires at the 3rd
-/// failing call (Laya's limit stays 3), but the raised doom-guard cap
+/// failing call (the strike limit stays 3), but the raised doom-guard cap
 /// (TEST_MAX_RETRIES) lets the worker keep running — 3 failures then a
 /// success finishes the turn normally instead of landing Failed.
 #[tokio::test]
@@ -8341,8 +8341,8 @@ async fn ignored_nudge_is_logged_at_merge() {
             lead_tier: Some("routine".into()),
             routed_by: "lead".into(),
             ran_tier: Some("routine".into()),
-            // Laya nudged difficult while the worker sat on average, and
-            // no reroute ever took it.
+            // The routing hint nudged difficult while the worker sat on average,
+            // and no reroute ever took it.
             nudged: Some("high".into()),
         });
         provision_agent_worktree(
@@ -8510,7 +8510,7 @@ async fn nudges_off_disables_strike_and_review_nudges() {
 }
 
 /// Review R1: a routing-settings save must reach a team that is already
-/// open. The Laya page's Save and the eval's Apply share
+/// open. The Tiers page's Save and the eval's Apply share
 /// `apply_routing_settings`, which writes the table and then reloads the
 /// live team — no restart, no unrelated model-settings save.
 #[tokio::test]
@@ -16438,7 +16438,7 @@ async fn agent_tier_is_ignored_without_an_external_lead() {
         assert!(fixture.team.live.lock().await.get("agenttier04").is_some());
 
         // IPC dispatches (the Control Room form) never take the agent path,
-        // even when Laya clears the agent tier while a lead is attached.
+        // even when the kNN hint clears the agent tier while a lead is attached.
         fixture.team.shutdown().await;
         let fixture = agent_fixture(
             RoutingMode::Auto,
@@ -16452,7 +16452,7 @@ async fn agent_tier_is_ignored_without_an_external_lead() {
         let (record, _) = fixture
             .team
             .dispatch_on_plan(
-                "the control-room brief with enough implementation detail for Laya to classify this step".into(),
+                "the control-room brief with enough implementation detail for the routing hint to classify this step".into(),
                 None,
                 None,
                 Some("agenttier05".into()),
@@ -16470,7 +16470,7 @@ async fn agent_tier_is_ignored_without_an_external_lead() {
         assert_eq!(
             record.model.as_deref(),
             Some("test/scripted-difficult"),
-            "Laya cleared high and the worker runs on its model"
+            "the hint cleared high and the worker runs on its model"
         );
         assert!(fixture.team.live.lock().await.get("agenttier05").is_some());
         fixture.team.shutdown().await;
@@ -16491,7 +16491,7 @@ async fn knn_auto_into_an_agent_tier_hands_it_to_the_lead() {
         .await;
         assert!(fixture.team.attach_external_lead());
         let request = DispatchRequest {
-            brief: "auto-routed brief with enough implementation detail for Laya to classify this step".into(),
+            brief: "auto-routed brief with enough implementation detail for the routing hint to classify this step".into(),
             tier: None,
             model: None,
             reasoning_effort: None,
@@ -16514,7 +16514,7 @@ async fn knn_auto_into_an_agent_tier_hands_it_to_the_lead() {
         assert_eq!(
             record.claude_agent.as_deref(),
             Some("opus"),
-            "Laya's cleared tier hands the step to the lead's agent: {record:?}"
+            "the cleared hint tier hands the step to the lead's agent: {record:?}"
         );
         assert_eq!(record.tier.as_deref(), Some("high"));
         assert!(fixture.team.live.lock().await.get("layaagnt01").is_none());
@@ -16541,7 +16541,7 @@ async fn auto_fallback_into_an_agent_tier_hands_it_to_the_lead() {
         assert!(fixture.team.attach_external_lead());
         let mut request = agent_dispatch_request(
             &fixture.plan_id,
-            "Auto has no cleared Laya decision, so its fallback tier settles the dispatch",
+            "Auto has no cleared routing decision, so its fallback tier settles the dispatch",
             "agenttier12",
         );
         request.tier = None;

@@ -558,11 +558,6 @@ pub struct AgentLoop {
     /// doubled caps. In-memory and live-session scoped — the durable
     /// `spend_events` ledger backs the per-plan cost report.
     pub(crate) plan_spend: std::sync::Mutex<budget::PlanSpend>,
-    /// A failed-cycle retry flagged by `note_lane_escalation`: applied to the
-    /// step that runs next by the budget gate — the flag bridges the sync
-    /// triage sites, which cannot lock the async workflow to learn the live
-    /// step.
-    pub(crate) pending_lane_retry: std::sync::atomic::AtomicBool,
     /// The attribution stamped for the next spend row (backlog a25a5323):
     /// which plan/step/lane the coming request belongs to and why the model
     /// runs (route/retry/escalate/default). Consumed once by the usage site
@@ -1115,7 +1110,6 @@ impl AgentLoop {
             failure_triage: None,
             budget: Arc::new(RwLock::new(BudgetConfig::default())),
             plan_spend: std::sync::Mutex::new(budget::PlanSpend::default()),
-            pending_lane_retry: std::sync::atomic::AtomicBool::new(false),
             spend_attribution: std::sync::Mutex::new(None),
             // 2c.1/G1: the bare-loop default carries the kernel's EXPLICIT
             // coding default (never a silent assembly; the factory may
@@ -1315,19 +1309,6 @@ impl AgentLoop {
         f(&mut guard)
     }
 
-    /// Flag a failed-cycle retry for the next budget gate (see
-    /// [`note_lane_escalation`](Self::note_lane_escalation)).
-    pub(crate) fn set_pending_lane_retry(&self) {
-        self.pending_lane_retry
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Consume the pending lane-retry flag (true exactly once per flag).
-    pub(crate) fn take_pending_lane_retry(&self) -> bool {
-        self.pending_lane_retry
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Stamp the attribution for the next spend row (consumed once by the
     /// usage site, so every row carries the decision that priced it).
     pub(crate) fn set_spend_attribution(&self, attr: budget::SpendAttribution) {
@@ -1351,23 +1332,6 @@ impl AgentLoop {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
-    }
-
-    /// Record a confident failure-triage verdict (backlog ad56c7bd). A
-    /// `permanent` or `flaky_test` verdict means the current attempt failed a
-    /// cycle, which the budget layer counts as a retry. Other classes
-    /// (transient, needs_user) change nothing here.
-    pub fn note_lane_escalation(&self, class: failure_triage::FailureClass) {
-        if !matches!(
-            class,
-            failure_triage::FailureClass::Permanent | failure_triage::FailureClass::FlakyTest
-        ) {
-            return;
-        }
-        // The budget layer (backlog a25a5323) counts this failed cycle as a
-        // lane retry at the next gate: the flag bridges the sync triage sites
-        // (which cannot lock the async workflow to learn the live step).
-        self.set_pending_lane_retry();
     }
 
     /// The failure-triage gate this loop was built with (`None` when triage is

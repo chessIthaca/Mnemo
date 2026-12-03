@@ -13,6 +13,14 @@ gets GitHub release notes; the installers are built by
 
 - Background mutation sweep: after every merge Mnemo2 sweeps the merged change with `cargo mutants` in a low-priority background job that yields to check runs, survives restarts and files what the changed modules' nearby tests do not catch as one "likely untested" backlog item per merge — off unless `.coding/checks.toml` `[mutation]` has a `sweep` command.
 
+### Removed
+
+- The Laya classifier and everything it drove: the downloaded `laya-serve` sidecar, the managed-runtime install and the hosted Jev mode, the classifier settings and its check, memory auto-typing, tool-choice steering, failure triage with its kNN overlay, kernel per-turn routing and the dispatch drift nudge. On start Mnemo deletes the old download, its training logs and `~/.mnemo/run/laya`, keeping `laya/training/dispatch_routing.jsonl` and `laya/training/learnings_imports.json`. Old `[general.laya]` and `[general.routing]` config tables are ignored on load and dropped on the next save.
+
+### Changed
+
+- The lead picks every worker's tier. `tier: "auto"` uses a hint learned from past finished steps (a kNN vote over the finished routing log), else the fallback tier; a cleared hint never overrides an explicit tier and shows as one `Routing hint:` line. Settings → Tiers shows the Routing hint block, and every dispatch, outcome and reroute is logged in every routing mode, so the hint keeps learning with hints hidden.
+
 ## [2.10.0] — 2026-11-26
 
 Worker hosts, so Mnemo workers (and Claude Code workers) run on a second Windows or Mac computer.

@@ -726,7 +726,6 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
                 workspace_root: root.clone(),
                 state_dir: state.clone(),
                 config_dir: hub_config.clone(),
-                classifier: None,
                 routing_log_path: Some(state.join("dispatch_routing.jsonl")),
                 slots: Some(2),
                 models: vec![LeadModel {

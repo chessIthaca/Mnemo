@@ -2143,7 +2143,6 @@ async fn open_saved_test_team(
         workspace_root: root.to_path_buf(),
         state_dir: state.to_path_buf(),
         config_dir: config.to_path_buf(),
-        classifier: None,
         routing_log_path: Some(state.join("dispatch_routing.jsonl")),
         slots: Some(2),
         models: Vec::new(),
@@ -6644,7 +6643,6 @@ async fn report_streak_team_on(
         workspace_root: root.path().to_path_buf(),
         state_dir: state.path().to_path_buf(),
         config_dir: config.path().to_path_buf(),
-        classifier: None,
         routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
         slots: Some(2),
         models: Vec::new(),
@@ -7157,7 +7155,6 @@ async fn nudge_fixture_on(
         workspace_root: root.path().to_path_buf(),
         state_dir: state.path().to_path_buf(),
         config_dir: config.path().to_path_buf(),
-        classifier: None,
         routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
         slots: Some(2),
         models: Vec::new(),
@@ -11797,7 +11794,7 @@ async fn auto_escalation_skips_an_unavailable_model() {
 /// The worker a usage-limited failure left Failed (shadow mode, so nothing
 /// resumed it), with its failed generation.
 async fn usage_limited_failed_worker() -> (RoutingFixture, broadcast::Receiver<BoardSignal>, u64) {
-    // nudge_fixture's shadow settings and classifier, on the fake.
+    // nudge_fixture's shadow settings and routing answer, on the fake.
     let (fixture, notices) = nudge_fixture_on(
         TestGit::fake(),
         crate::mnemo2::dispatch_routing::RoutingSettings {
@@ -14828,7 +14825,6 @@ async fn scripted_proof_fixture(
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: config.path().to_path_buf(),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(2),
             models: Vec::new(),

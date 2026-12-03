@@ -378,40 +378,9 @@ pub enum SessionRoutingRow {
     },
 }
 
-/// A unique-enough id joining one turn's decision and outcome rows
-/// (`<unix-millis>-<agent_id>`).
-pub fn new_turn_id(agent_id: &str) -> String {
-    format!("{}-{agent_id}", now_millis())
-}
-
-/// Append one row to `path` (JSONL). Best-effort by design: a log write
-/// failure is swallowed -- training data must never fail a turn.
-pub fn append_row<T: Serialize>(path: &Path, row: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Ok(line) = serde_json::to_string(row) else {
-        return;
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
-    }
-}
-
-/// Unix milliseconds now (0 when the clock is before the epoch -- a log
-/// timestamp must never panic). Public so the turn stamps its decision and
-/// outcome rows from the same clock.
-pub fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+// The turn id, JSONL append and millisecond clock the routing log is built
+// on, shared with the other kNN corpora (see [`super::training`]).
+pub use super::training::{append_row, new_turn_id, now_millis};
 
 /// The shared pre-prompt routing gate: the app runtime's ONE classifier slot
 /// (the same `Arc` the other Laya consumers hold), read at turn start.

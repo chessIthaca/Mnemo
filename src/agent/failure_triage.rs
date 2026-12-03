@@ -43,7 +43,6 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::global_config_dir;
 use crate::memory::classifier::{Answer, Classifier, Question};
 use super::failure_triage_knn::KnnClassifier;
 
@@ -683,10 +682,9 @@ pub fn log_failure_at(
     }
 }
 
-/// The training log's home: `~/.mnemo/laya/training/`.
-pub fn training_log_dir() -> PathBuf {
-    global_config_dir().join("laya").join("training")
-}
+// The training log's home, shared with the other kNN corpora (see
+// [`super::training::training_log_dir`]).
+pub use super::training::training_log_dir;
 
 /// The training log file: `~/.mnemo/laya/training/failure_triage.jsonl`.
 pub fn training_log_path() -> PathBuf {

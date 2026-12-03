@@ -73,8 +73,8 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
 
-use super::failure_triage_knn::EmbedderGetter;
 use super::route_question::OfferedLabels;
+use super::training::EmbedderGetter;
 use crate::config::endpoints::TierLadder;
 
 /// How many logged neighbours vote. With an inclusive 0.80 gate a 5-neighbour

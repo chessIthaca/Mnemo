@@ -212,7 +212,6 @@ const ALLOW_COUNTS: &[(&str, usize)] = &[
     ("src-tauri/src/mnemo2/team/dispatch.rs", 3),
     ("src-tauri/src/mnemo2/team/pump.rs", 1),
     ("src-tauri/src/mnemo2/team/spawn.rs", 1),
-    ("src/agent/failure_triage.rs", 2),
     // A prose mention inside the rendered reviewer prompt (a multi-line
     // string literal, so the line-scoped string check cannot see it); kept in
     // the baseline because removing it never fails, it only asks to lower the

@@ -1550,7 +1550,7 @@ high = "high"
 
     use std::path::Path;
 
-    use mnemo::agent::failure_triage_knn::EmbedderGetter;
+    use mnemo::EmbedderGetter;
     use mnemo::agent::route_knn::RouteKnn;
     use mnemo::memory::embedder::Embedder;
 

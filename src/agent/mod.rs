@@ -23,11 +23,6 @@
 //!   reference instead of re-sending the snippet — and an ALL-elided set
 //!   renders one sentinel line instead of N references (backlog c68a8c3b).
 //! - [`dispatch`] — tool-call dispatch, the approval gate, provider retry.
-//! - [`failure_triage`] — the Laya classifier's failure-classification
-//!   decision layer (classes, confidence gate, auto-retry policy, the
-//!   training log).
-//! - [`failure_triage_knn`] — the kNN overlay for failure triage (online
-//!   learning from the training log, independent of the laya-serve sidecar).
 //! - [`route_question`] — the shared routing choice question over four
 //!   neutral labels (folding), plus the canonical tool-call signature and
 //!   the strike counter the nudge paths share.
@@ -50,8 +45,6 @@ pub mod budget;
 pub mod optimizer;
 pub mod context;
 pub mod factory;
-pub mod failure_triage;
-pub mod failure_triage_knn;
 pub mod prompt;
 pub mod policy;
 pub mod review_scope;

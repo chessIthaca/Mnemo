@@ -483,3 +483,99 @@ governed_files:
     - src/agent/recall_delta.rs
     - src/memory/knowledge_index.rs
     - src/host/memory_watcher.rs
+  # token-economy — .coding/openspec/specs/token-economy/spec.md:
+  #   what keeps a turn inside the context window and what is reported as saved:
+  #   the fill-rate compaction trigger, the raise ladder, idle compaction, the
+  #   bounds on a tool result and on a command's output, the per-plan budget caps,
+  #   and the Cost and Savings surfaces. The prices, window sizes and optimizer
+  #   switches themselves are settings-dialog's and config-files' (tier-ladder
+  #   reads them), the wire-level caps are llm-providers', the trace row is
+  #   llm-trace's, the recall delta is memory-search's and the result archive is
+  #   tool-suite's; this capability cross-references all of them.
+  token-economy:
+    - src/agent/context.rs
+    - src/agent/budget.rs
+    - src/tool/agent/shell_filter.rs
+    - src/tool/agent/output_compactor.rs
+    - src-tauri/src/mnemo2/insights.rs
+    - src-tauri/src/mnemo2/usage.rs
+    - mnemo2/src/components/ContextRing.svelte
+    - mnemo2/src/components/CostView.svelte
+    - mnemo2/src/components/SavingsPage.svelte
+    - mnemo2/src/lib/cost.ts
+    - mnemo2/src/lib/usage.ts
+    - mnemo2/src/lib/agentUsage.ts
+  # instance-host — .coding/openspec/specs/instance-host/spec.md:
+  #   machine-wide coexistence of several instances: the per-instance WebView2
+  #   profile, the same-project marker, the shared models host and its lease, the
+  #   shared sccache server, the file-lock diagnosis, the hang watchdog, the
+  #   Settings > Machine limit and the instances overview with its quit command.
+  #   check-runs owns the heavy-command slot gate (src/host/machine_slots.rs) and
+  #   merge-gate owns the stuck-checkout cleanup; both are cross-referenced, not
+  #   governed again. The section save machinery is config-files'.
+  instance-host:
+    - src/host/shared_service.rs
+    - src/host/models_host.rs
+    - src/host/sccache.rs
+    - src-tauri/src/instance_marker.rs
+    - src-tauri/src/watchdog.rs
+    - src-tauri/src/webview_udf.rs
+    - src-tauri/src/mnemo2/instances.rs
+    - src-tauri/src/mnemo2/lock_holders.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/quit.rs
+    - mnemo2/src/components/MachinePage.svelte
+    - mnemo2/src/components/InstancesPanel.svelte
+    - mnemo2/src/lib/instances.ts
+  # agent-workers — .coding/openspec/specs/agent-workers/spec.md:
+  #   the agent-worker code itself: the shipped plugin and helper, the one stdio
+  #   MCP bridge, the helper's instance lookup, the transcript every run is read
+  #   from and shown as, the fold-back of an agent that ran outside its pool, and
+  #   the placement decision. team/agent_watch.rs is this capability's anchor —
+  #   the transcript watcher implements "An agent worker's run is read from its
+  #   transcript", so the spec gate must fire on it. tier-ladder (which tier runs
+  #   as a Claude Code agent), external-lead (the derived phase, the turn-end
+  #   follow, the hand-back and the finish), worker-brief and dispatch-routing are
+  #   cross-referenced, not governed again.
+  agent-workers:
+    - src-tauri/src/mnemo2/claude_code.rs
+    - src-tauri/src/mnemo2/team/agent_watch.rs
+    - src-tauri/src/mnemo2/team/agent_log.rs
+    - src-tauri/src/mnemo2/team/placement.rs
+    - src-tauri/src/mnemo2/team/fallback_worktree.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/serve.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/instance.rs
+    - mnemo2/src/components/ClaudeCodePage.svelte
+    - mnemo2/src/components/AgentRunTime.svelte
+    - mnemo2/src/components/WorkerAgentLine.svelte
+    - mnemo2/src/lib/claudeCode.ts
+  # remote-workers — .coding/openspec/specs/remote-workers/spec.md:
+  #   the hub and the node link: the pairing gate and the one hub lock, the
+  #   authenticated frame protocol and its call timeouts, keyless model calls and
+  #   the mirrored catalog, the routed memory, the bundle transfer and checkout
+  #   reservation, the Worker hosts page and the node command.
+  #   team/tests/remote_tests.rs is named here as well as matched by
+  #   dispatch-routing's team/tests glob, because the link, bundle and
+  #   branch-survival behaviour is pinned in it. dispatch-routing (placement and
+  #   host state), agent-workers (the session on a host), merge-gate (the merge
+  #   once fetched) and memory-store are cross-referenced.
+  remote-workers:
+    - src/remote/mod.rs
+    - src/remote/link.rs
+    - src/remote/wire.rs
+    - src/remote/auth.rs
+    - src/remote/hub.rs
+    - src/remote/node.rs
+    - src/remote/pairing.rs
+    - src/remote/catalog.rs
+    - src/remote/llm.rs
+    - src/remote/memory.rs
+    - src/remote/repo.rs
+    - src-tauri/src/mnemo2/remote_hub.rs
+    - src-tauri/src/mnemo2/team/remote.rs
+    - src-tauri/src/mnemo2/team/claude_node.rs
+    - src-tauri/src/mnemo2/team/tests/remote_tests.rs
+    - src-tauri/mnemo2-app/src/node/mod.rs
+    - src-tauri/mnemo2-app/src/bin/mnemo2-node.rs
+    - mnemo2/src/components/WorkerHostsPage.svelte
+    - mnemo2/src/lib/workerHosts.ts
+    - mnemo2/src/lib/workerHost.ts

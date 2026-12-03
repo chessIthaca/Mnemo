@@ -151,7 +151,7 @@ fn word_count(text: &str) -> usize {
 }
 
 /// Cap the classified text at [`TEXT_MAX_CHARS`] chars without splitting a
-/// multi-byte character (the same rule as `model_routing::cap_task_text`).
+/// multi-byte character (the cap the old per-turn router used).
 fn cap_text(text: &str) -> String {
     if text.chars().count() > TEXT_MAX_CHARS {
         text.chars().take(TEXT_MAX_CHARS).collect()
@@ -1313,7 +1313,7 @@ high = "high"
         let path = dir.path().join("dispatch_routing.jsonl");
         let rows = rows();
         for row in &rows {
-            mnemo::agent::model_routing::append_row(&path, row);
+            mnemo::model_routing::append_row(&path, row);
         }
 
         let text = std::fs::read_to_string(&path).expect("log");
@@ -1504,11 +1504,11 @@ high = "high"
         for name in ["plain", "with-revert"] {
             let path = dir.path().join(name).join("dispatch_routing.jsonl");
             std::fs::create_dir_all(path.parent().expect("parent")).expect("log dir");
-            mnemo::agent::model_routing::append_row(&path, &route);
-            mnemo::agent::model_routing::append_row(&path, &outcome);
+            mnemo::model_routing::append_row(&path, &route);
+            mnemo::model_routing::append_row(&path, &outcome);
             paths.push(path);
         }
-        mnemo::agent::model_routing::append_row(&paths[1], &reverted);
+        mnemo::model_routing::append_row(&paths[1], &reverted);
         let plain = overlay(paths[0].parent().expect("dir"), Arc::new(TokenEmbedder::new()));
         let reverted_knn = overlay(paths[1].parent().expect("dir"), Arc::new(TokenEmbedder::new()));
         assert_eq!(plain.indexed_rows().await, 1, "the fixture indexes one worker");

@@ -14,7 +14,6 @@ use std::sync::{Arc, RwLock};
 
 use super::budget;
 use super::failure_triage;
-use super::model_routing;
 use crate::config::{BudgetConfig, SafetyMode};
 use crate::error::Result;
 use crate::memory::MemoryStoreTrait;
@@ -34,72 +33,6 @@ pub(crate) type ExplicitProvider =
 /// mutex.
 pub(crate) type ServedEffective =
     std::sync::Mutex<Option<(String, Option<String>, Option<String>)>>;
-
-/// The once-per-session first-prompt routing lifecycle.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RouteOnce {
-    /// No classifiable first prompt has been handled yet.
-    Pending,
-    /// The first prompt was classified; later prompts may only nudge.
-    Settled {
-        /// Laya's answer, when it returned a choice.
-        label: Option<String>,
-        /// The calibrated confidence of that answer.
-        confidence: Option<f64>,
-        /// The model spec installed by an enforced route, if any.
-        model: Option<String>,
-    },
-    /// Routing is permanently off for this session incarnation.
-    Off {
-        /// `too_short`, `offline`, `resumed`, `manual`, or `ended`.
-        reason: &'static str,
-    },
-}
-
-/// All route-once lifecycle fields whose transitions must be atomic with a
-/// manual pick, Clear, or a first-classification commit. One std mutex protects
-/// the complete state; detached drift tasks clone only its `Arc` and lock for
-/// the final nudge claim, never across an await.
-#[derive(Debug)]
-pub(crate) struct RouteSessionState {
-    /// The first-prompt lifecycle.
-    pub(crate) route_once: RouteOnce,
-    /// Invalidates classification/drift answers from an earlier incarnation.
-    pub(crate) epoch: u64,
-    /// Whether the one permitted post-route suggestion has been emitted.
-    pub(crate) nudge_sent: bool,
-    /// The outstanding nudge's target, retained for `nudge_ignored`.
-    pub(crate) nudge_to_label: Option<String>,
-}
-
-impl RouteSessionState {
-    fn new() -> Self {
-        Self {
-            route_once: RouteOnce::Pending,
-            epoch: 0,
-            nudge_sent: false,
-            nudge_to_label: None,
-        }
-    }
-}
-
-/// Everything needed to publish a claimed nudge synchronously while the
-/// route-state lock is still held. Owned so a detached drift task can carry it.
-pub(crate) struct NudgeNotice {
-    /// Agent receiving the notice and owning the log row.
-    pub(crate) agent_id: crate::runtime::AgentId,
-    /// `drift`, `tool_failures`, or `repeat_failure`.
-    pub(crate) reason: &'static str,
-    /// Human-readable model suggestion.
-    pub(crate) text: String,
-    /// Session log destination, when a routing gate is attached.
-    pub(crate) log_path: Option<std::path::PathBuf>,
-    /// Bounded event channel; publication uses `try_send`, never `.await`.
-    pub(crate) fanin_tx: tokio::sync::mpsc::Sender<(
-        crate::runtime::AgentId,
-        crate::runtime::AgentEvent,
-    )>,
-}
 
 /// Per-session state extracted from [`AgentLoop`] (A2: reduce the loop's field
 /// count). Holds the memory session id + the prompt-token cache heuristic.
@@ -470,10 +403,6 @@ pub struct AgentLoop {
     /// not silently undo an explicit per-agent choice) — but see
     /// [`pinned_state`](Self::pinned_state) for where it yields.
     pub(crate) explicit_provider: ExplicitProvider,
-    /// Whether `explicit_provider` / `pending_swap` belongs to Laya rather
-    /// than the human picker. External provider changes clear ONLY this pin;
-    /// a human pin keeps its historical global-swap dormancy semantics.
-    routed_pin: std::sync::Mutex<bool>,
     /// The workflow state the picker pin was first SERVED in — the pin's
     /// scope. Lazily stamped by [`resolve_turn_provider`](Self::resolve_turn_provider)
     /// (the pin exists the moment the picker acts; the state is recorded at
@@ -618,15 +547,6 @@ pub struct AgentLoop {
     /// in tests / when the Laya foundation is not wired — those sites then
     /// keep their pre-classifier behavior byte-for-byte.
     pub(crate) failure_triage: Option<failure_triage::FailureTriageHandle>,
-    /// The optional pre-prompt routing gate (the Laya classifier's
-    /// task-complexity consumer, `[general.laya] routing`, backlog 091e694d):
-    /// the SAME shared classifier slot the other Laya consumers read. `None`
-    /// in tests / when the Laya foundation is not wired -- the turn then never
-    /// classifies, and model selection is byte-identical to today. The opt-in
-    /// flag and the `[general.routing]` threshold / `enforce` are read from the
-    /// live config by the model resolver per turn, so no flag mirror is needed
-    /// here.
-    pub(crate) routing: Option<model_routing::RoutingGate>,
     /// The budget layer's live config (backlog a25a5323, the cost-saving
     /// chain's budget item): the plan-step gate reads it at every boundary.
     /// Disabled by default — the gate then no-ops byte-identically. Shared
@@ -660,18 +580,9 @@ pub struct AgentLoop {
     /// conversation messages only, and a model switch rebuilds the head,
     /// so the task survives both byte-for-byte. `None` = ordinary session.
     pub(crate) pinned_task: std::sync::RwLock<Option<String>>,
-    /// Plan 2ba2168a step 1: a session opted out of per-turn routing at
-    /// spawn — it never enters the per-turn router, so its turns are never
-    /// classified and no routing.jsonl rows are written for them (Mnemo2
-    /// routes once at dispatch instead). `false` = the kernel routing gate
-    /// is in force.
+    /// No-op since the Laya removal; kept for API compatibility (the spawn
+    /// path still stamps it, nothing gates on it).
     pub(crate) skip_turn_routing: std::sync::atomic::AtomicBool,
-    /// The per-turn route lifecycle, epoch, and nudge claim under ONE lock.
-    pub(crate) route_session: Arc<std::sync::Mutex<RouteSessionState>>,
-    /// Consecutive failed-or-repeated tool calls behind a stuck nudge.
-    pub(crate) strikes: std::sync::Mutex<super::route_question::Strikes>,
-    /// The previous signature, used only to choose the stuck-nudge wording.
-    pub(crate) last_route_tool_signature: std::sync::Mutex<Option<String>>,
 }
 
 /// Holds either a live, mtime-checked constitution source or a static value.
@@ -1187,7 +1098,6 @@ impl AgentLoop {
             fill_rate: 0.5,
             forced_model: std::sync::Mutex::new(None),
             explicit_provider: Arc::new(RwLock::new(None)),
-            routed_pin: std::sync::Mutex::new(false),
             pinned_state: std::sync::Mutex::new(None),
             fallback_endpoints: Arc::new(RwLock::new(std::collections::HashMap::new())),
             pending_swap: Arc::new(std::sync::Mutex::new(None)),
@@ -1203,7 +1113,6 @@ impl AgentLoop {
             plans_dir: std::path::PathBuf::new(),
             root_spec: None,
             failure_triage: None,
-            routing: None,
             budget: Arc::new(RwLock::new(BudgetConfig::default())),
             plan_spend: std::sync::Mutex::new(budget::PlanSpend::default()),
             pending_lane_retry: std::sync::atomic::AtomicBool::new(false),
@@ -1218,14 +1127,10 @@ impl AgentLoop {
             // session's task (`set_pinned_task`) — every constructor starts
             // pinned-free.
             pinned_task: std::sync::RwLock::new(None),
-            // Plan 2ba2168a step 1: false until the spawn path opts the
-            // session out (`set_skip_turn_routing`) — every constructor
-            // starts with both routing gates (per-turn router and per-step
-            // lane) in force.
+            // No-op since the Laya removal (plan d834ee41): false until the
+            // spawn path stamps it via `set_skip_turn_routing`; nothing gates
+            // on it any more.
             skip_turn_routing: std::sync::atomic::AtomicBool::new(false),
-            route_session: Arc::new(std::sync::Mutex::new(RouteSessionState::new())),
-            strikes: std::sync::Mutex::new(super::route_question::Strikes::new(3)),
-            last_route_tool_signature: std::sync::Mutex::new(None),
         }
     }
 
@@ -1293,11 +1198,10 @@ impl AgentLoop {
             .clone()
     }
 
-    /// Stamp the loop's per-turn-routing skip (plan 2ba2168a step 1) —
-    /// called ONCE by the spawn path post-build (pre-registration, before
-    /// any turn can run, so no request can race the stamp). `true` marks a
-    /// session that routes once at dispatch (Mnemo2 workers and leads) and
-    /// never enters the per-turn router; `false` keeps that gate in force.
+    /// No-op since the Laya removal; kept for API compatibility.
+    ///
+    /// The spawn path still stamps the flag before the first turn; nothing
+    /// gates on it any more.
     pub fn set_skip_turn_routing(&self, skip: bool) {
         self.skip_turn_routing
             .store(skip, std::sync::atomic::Ordering::Relaxed);
@@ -1388,301 +1292,6 @@ impl AgentLoop {
     pub fn with_failure_triage(mut self, handle: failure_triage::FailureTriageHandle) -> Self {
         self.failure_triage = Some(handle);
         self
-    }
-
-    /// Attach the pre-prompt routing gate (the Laya classifier's
-    /// task-complexity consumer, `[general.laya] routing`, backlog 091e694d).
-    /// The gate carries the shared classifier slot; the opt-in flag and the
-    /// `[general.routing]` threshold / `enforce` ride the live config the
-    /// model resolver reads per turn, so a Settings save needs no rebuild.
-    /// Returns `self` for chaining. Wired by
-    /// [`AgentLoopFactory`](crate::agent::factory::AgentLoopFactory); `None`
-    /// in tests that don't exercise routing.
-    pub fn with_routing_gate(mut self, gate: model_routing::RoutingGate) -> Self {
-        self.routing = Some(gate);
-        self
-    }
-
-    /// Return a snapshot of this session's first-prompt routing state.
-    pub fn route_once(&self) -> RouteOnce {
-        self.route_once_with_epoch().0
-    }
-
-    /// Snapshot the lifecycle and its epoch from the same critical section.
-    pub(crate) fn route_once_with_epoch(&self) -> (RouteOnce, u64) {
-        let state = self
-            .route_session
-            .lock()
-            .expect("route-session lock poisoned");
-        (state.route_once.clone(), state.epoch)
-    }
-
-    /// Whether the live `[general.laya] routing` opt-in currently exposes a
-    /// first-prompt policy FOR THIS LOOP. Subagents and sessions that opted out
-    /// of turn routing (Mnemo2 leads/workers route at dispatch) must not write
-    /// per-turn routing session rows from an external model change.
-    pub fn session_routing_enabled(&self) -> bool {
-        !self.is_subagent()
-            && !self.skip_turn_routing()
-            && self
-                .model_resolver
-                .as_ref()
-                .and_then(|resolver| resolver.routing_policy())
-                .is_some()
-    }
-
-    /// Transition to manual in one critical section. With `only_if_active`, an
-    /// already Off/ended session is left untouched and returns `None`, which
-    /// prevents duplicate reroutes when two external surfaces race.
-    fn transition_to_manual_inner(
-        &self,
-        only_if_active: bool,
-    ) -> Option<(Option<String>, bool)> {
-        let (previous, nudged) = {
-            let mut state = self
-                .route_session
-                .lock()
-                .expect("route-session lock poisoned");
-            if only_if_active
-                && !matches!(
-                    state.route_once,
-                    RouteOnce::Pending | RouteOnce::Settled { .. }
-                )
-            {
-                return None;
-            }
-            let previous = match &state.route_once {
-                RouteOnce::Settled { model, .. } => model.clone(),
-                _ => None,
-            };
-            let nudged = state.nudge_sent;
-            state.route_once = RouteOnce::Off { reason: "manual" };
-            state.epoch = state.epoch.wrapping_add(1);
-            state.nudge_sent = false;
-            state.nudge_to_label = None;
-            (previous, nudged)
-        };
-        self.strikes.lock().expect("route strikes lock poisoned").reset();
-        *self
-            .last_route_tool_signature
-            .lock()
-            .expect("last tool signature lock poisoned") = None;
-        Some((previous, nudged))
-    }
-
-    fn transition_to_manual(&self) -> (Option<String>, bool) {
-        self.transition_to_manual_inner(false)
-            .unwrap_or((None, false))
-    }
-
-    /// Record a human model pick without appending a reroute row. Used by the
-    /// race tests and by callers that only need the previous routed model.
-    pub fn note_manual_model_choice(&self, _to: &str) -> Option<String> {
-        self.transition_to_manual().0
-    }
-
-    /// Mark a human pick and append its reroute row through the SAME kernel
-    /// path used by IPC and tests. Routing-off or already-final picks remain
-    /// byte-identical. Returns `(previously routed model, nudge outstanding)`.
-    pub fn record_manual_model_choice(&self, to: &str) -> (Option<String>, bool) {
-        if !self.session_routing_enabled() {
-            return (None, false);
-        }
-        let Some((from, nudged)) = self.transition_to_manual_inner(true) else {
-            return (None, false);
-        };
-        self.append_session_routing_row(&model_routing::SessionRoutingRow::Reroute {
-            ts: model_routing::now_millis(),
-            agent_id: self.agent_id().unwrap_or(0).to_string(),
-            from: from.clone(),
-            to: to.to_string(),
-            nudged,
-        });
-        (from, nudged)
-    }
-
-
-    /// Whether a routing nudge is currently awaiting a human response.
-    pub fn routing_nudged(&self) -> bool {
-        self.route_session
-            .lock()
-            .expect("route-session lock poisoned")
-            .nudge_sent
-    }
-
-    /// Append one route-once event to this loop's redirected session log.
-    /// Logging is best-effort and never changes the model pick.
-    pub fn append_session_routing_row(&self, row: &model_routing::SessionRoutingRow) {
-        if let Some(gate) = &self.routing {
-            model_routing::append_row(gate.session_log_path(), row);
-        }
-    }
-
-    /// Atomically return any outstanding nudge and restore the initial route
-    /// state. A drift claim either wins first and is returned for logging, or
-    /// loses to the epoch/Pending transition and can never be lost between two
-    /// separate locks.
-    pub(crate) fn clear_route_session(&self) -> Option<String> {
-        let outstanding = {
-            let mut state = self
-                .route_session
-                .lock()
-                .expect("route-session lock poisoned");
-            let outstanding = if state.nudge_sent {
-                state.nudge_to_label.take()
-            } else {
-                state.nudge_to_label = None;
-                None
-            };
-            state.route_once = RouteOnce::Pending;
-            state.epoch = state.epoch.wrapping_add(1);
-            state.nudge_sent = false;
-            outstanding
-        };
-        self.strikes.lock().expect("route strikes lock poisoned").reset();
-        *self
-            .last_route_tool_signature
-            .lock()
-            .expect("last tool signature lock poisoned") = None;
-        outstanding
-    }
-
-    /// Atomically invalidate all in-flight drift work and return any nudge
-    /// still outstanding at session termination. Off prevents a new claim;
-    /// the epoch bump rejects a task that snapshotted the old Settled state.
-    pub(crate) fn end_route_session(&self) -> Option<String> {
-        let mut state = self
-            .route_session
-            .lock()
-            .expect("route-session lock poisoned");
-        let outstanding = if state.nudge_sent {
-            state.nudge_to_label.take()
-        } else {
-            state.nudge_to_label = None;
-            None
-        };
-        state.route_once = RouteOnce::Off { reason: "ended" };
-        state.epoch = state.epoch.wrapping_add(1);
-        state.nudge_sent = false;
-        outstanding
-    }
-
-    /// Mark a resumed session as ineligible for first-prompt routing.
-    pub(crate) fn mark_route_once_resumed(&self) {
-        let mut state = self
-            .route_session
-            .lock()
-            .expect("route-session lock poisoned");
-        state.route_once = RouteOnce::Off { reason: "resumed" };
-        state.epoch = state.epoch.wrapping_add(1);
-        state.nudge_sent = false;
-        state.nudge_to_label = None;
-    }
-
-    /// Validate and claim a nudge while the caller holds `route_session`.
-    fn claim_nudge_locked(
-        state: &mut RouteSessionState,
-        to_label: &str,
-        expected_epoch: Option<u64>,
-    ) -> bool {
-        if (super::route_question::tier_for_label(to_label).is_none()
-            && to_label != model_routing::RouteTarget::Escalate.label())
-            || !matches!(state.route_once, RouteOnce::Settled { .. })
-            || expected_epoch.is_some_and(|epoch| epoch != state.epoch)
-            || state.nudge_sent
-        {
-            return false;
-        }
-        state.nudge_sent = true;
-        state.nudge_to_label = Some(to_label.to_string());
-        true
-    }
-
-    /// Test-only bare claim used to race the state linearization point without
-    /// constructing a notice. Production nudges use `claim_and_publish_nudge`.
-    #[cfg(test)]
-    pub(crate) fn claim_nudge(
-        session: &Arc<std::sync::Mutex<RouteSessionState>>,
-        to_label: &str,
-        expected_epoch: Option<u64>,
-    ) -> bool {
-        let mut state = session.lock().expect("route-session lock poisoned");
-        Self::claim_nudge_locked(&mut state, to_label, expected_epoch)
-    }
-
-    /// Claim and publish a nudge without ever consuming it unobservably.
-    ///
-    /// Capacity is reserved BEFORE the critical section, so a full channel
-    /// waits instead of dropping the notice; a CLOSED channel publishes
-    /// nothing, so the nudge is left unclaimed for a later attempt. Once the
-    /// permit is held, the claim, the synchronous row append and the
-    /// infallible `Permit::send` all happen inside one critical section — no
-    /// await is ever held under the route-state lock.
-    pub(crate) async fn claim_and_publish_nudge(
-        session: &Arc<std::sync::Mutex<RouteSessionState>>,
-        to_label: &str,
-        expected_epoch: Option<u64>,
-        publication: NudgeNotice,
-    ) -> bool {
-        let NudgeNotice {
-            agent_id,
-            reason,
-            text,
-            log_path,
-            fanin_tx,
-        } = publication;
-        // Reserve capacity OUTSIDE the lock. A full channel therefore WAITS
-        // instead of silencing the one nudge the session may ever send; a
-        // CLOSED channel returns early so nothing is claimed or logged.
-        let Ok(permit) = fanin_tx.reserve().await else {
-            return false;
-        };
-        let mut state = session.lock().expect("route-session lock poisoned");
-        if !Self::claim_nudge_locked(&mut state, to_label, expected_epoch) {
-            drop(permit);
-            return false;
-        }
-        if let Some(path) = log_path {
-            model_routing::append_row(
-                &path,
-                &model_routing::SessionRoutingRow::Nudge {
-                    ts: model_routing::now_millis(),
-                    agent_id: agent_id.to_string(),
-                    reason: reason.to_string(),
-                    to_label: to_label.to_string(),
-                },
-            );
-        }
-        // The reserved permit cannot fail, so the claim just taken is always
-        // observable. `send` is synchronous: no await under the lock.
-        permit.send((
-            agent_id,
-            crate::runtime::AgentEvent::RoutingNotice {
-                kind: "nudge".to_string(),
-                text,
-            },
-        ));
-        true
-    }
-
-    /// Append the nudge returned by [`clear_route_session`](Self::clear_route_session)
-    /// or [`end_route_session`](Self::end_route_session). Those methods consume
-    /// the outstanding claim atomically, so this shared row helper is called at
-    /// most once for clear-then-end and repeated termination cleanup alike.
-    pub(crate) fn log_nudge_ignored(
-        &self,
-        agent_id: crate::runtime::AgentId,
-        outstanding: Option<String>,
-    ) {
-        if let Some(to_label) = outstanding {
-            self.append_session_routing_row(
-                &model_routing::SessionRoutingRow::NudgeIgnored {
-                    ts: model_routing::now_millis(),
-                    agent_id: agent_id.to_string(),
-                    to_label,
-                },
-            );
-        }
     }
 
     /// Attach the live `[general.budget]` config (backlog a25a5323). Wired by
@@ -2205,8 +1814,6 @@ impl AgentLoop {
     ///    until a configured `[models.*]` model takes over (2026-12-20) —
     ///    with nothing configured for the new state the pin keeps serving.
     ///    A human pin is never deleted by a global swap; it goes dormant.
-    ///    Laya's routed pin is the exception: an external provider change
-    ///    clears it in `note_external_model_change` so the human model serves.
     /// 3. **Forced model** — when [`forced_model`](Self::forced_model) is set
     ///    (a `spawn_agent` call passed a `model` argument), it's used
     ///    directly — the subagent/state resolution chain is skipped.
@@ -2226,31 +1833,9 @@ impl AgentLoop {
     /// (`skill_start`/`skill_end`, or a state transition from any workflow
     /// tool) switches the next request within the same turn to the
     /// configured per-context model. See [`AgentLoop::run_turn`].
-    ///
-    /// This variant threads no routing decision; use
-    /// [`resolve_turn_provider_routed`](Self::resolve_turn_provider_routed)
-    /// for the turn's pre-prompt routing arm (backlog 091e694d).
     pub(crate) async fn resolve_turn_provider(
         &self,
         skill_name: Option<&str>,
-    ) -> Option<(Arc<dyn LlmClient>, super::context::ContextManager)> {
-        self.resolve_turn_provider_routed(skill_name, None).await
-    }
-
-    /// [`resolve_turn_provider`](Self::resolve_turn_provider) with the turn's
-    /// pre-prompt ROUTING decision threaded in (backlog 091e694d).
-    ///
-    /// `route` is `Some` only when the turn's classification cleared the
-    /// confidence gate AND enforcement is on. The arm sits BELOW the three
-    /// explicit-pin arms above (a skill, the picker pin, a forced model keep
-    /// their model) and ABOVE the state/subagent chain it replaces: a routed
-    /// target that is unset, dangling, or refused by
-    /// [`resolve_routed`](crate::model_resolver::ModelResolver::resolve_routed)
-    /// falls through to that chain, unchanged.
-    pub(crate) async fn resolve_turn_provider_routed(
-        &self,
-        skill_name: Option<&str>,
-        route: Option<model_routing::RouteTarget>,
     ) -> Option<(Arc<dyn LlmClient>, super::context::ContextManager)> {
         // 1. Configured skill override beats everything — including the
         // picker pin. Skill runs are deliberate context switches that carry
@@ -2438,38 +2023,6 @@ impl AgentLoop {
             return None;
         };
         let is_subagent = self.is_subagent();
-        // Pre-prompt ROUTING (backlog 091e694d): a confident classification of
-        // this turn's task text may run it on the configured cheap / capable
-        // target instead of the state/subagent chain below. The explicit-pin
-        // arms above already returned, and `resolve_routed` refuses the skill,
-        // subagent and bug-fixing contexts itself -- so an arm that did not
-        // fire cannot smuggle routing past an explicit choice. Unset, dangling
-        // or refused -> `None` -> the chain below runs exactly as before.
-        if let Some(target) = route {
-            // 2b.3: the live route comes from the policy consult — the
-            // state/skill/kind derivation lives app-side.
-            let ctx = crate::model_resolver::ModelContext {
-                route: self.policy().route().await,
-                is_subagent,
-            };
-            if let Some(model_ref) = resolver.resolve_routed(target, ctx) {
-                // Same endpoint stickiness as every other arm: a recorded 429
-                // fallback reroutes the ENDPOINT of this model, never the
-                // routed model choice itself.
-                let model_ref = self.sticky_endpoint(&model_ref).unwrap_or(model_ref);
-                let built = resolver.build_turn_provider(&model_ref, self.fill_rate);
-                // Record the effective model so the UI reports what actually
-                // ran (the routed target beats the state/subagent chain).
-                self.set_resolved_model(built.as_ref().map(|(p, _)| p.model().to_string()));
-                self.set_resolved_provider(
-                    built.as_ref().map(|(p, _)| p.provider_name().to_string()),
-                );
-                self.set_resolved_effort(
-                    built.as_ref().and_then(|_| resolver.display_effort_for(&model_ref)),
-                );
-                return built;
-            }
-        }
         let model_ref = resolver.resolve(crate::model_resolver::ModelContext {
             route: self.policy().route().await,
             is_subagent,
@@ -2718,17 +2271,6 @@ impl AgentLoop {
             .clone()
     }
 
-    /// The live provider's `endpoint/model` spec (or its bare model for test
-    /// doubles without an endpoint name).
-    pub fn current_model_spec(&self) -> String {
-        let provider = self.provider();
-        if provider.provider_name().is_empty() {
-            provider.model().to_string()
-        } else {
-            format!("{}/{}", provider.provider_name(), provider.model())
-        }
-    }
-
     /// A handle to the context manager, for manual compaction (`/compact`).
     /// Clones the `ContextManager` (cheap — two `usize`s) so the caller can
     /// call `summarize_with_interrupt` without holding the lock. The clone
@@ -2765,61 +2307,13 @@ impl AgentLoop {
     /// [`set_explicit_provider`] for where it yields to a configured
     /// `[models.*]` slot on a workflow-state change. Plain `set_provider`
     /// remains the *default* slot swap (factory rebuilds, global console
-    /// switches) and never creates a pin; it clears Laya's prior routed pin so
-    /// the external default can serve.
+    /// switches) and never creates a pin.
     pub fn set_provider(
         &self,
         provider: Arc<dyn LlmClient>,
         context_manager: super::context::ContextManager,
     ) {
-        let new_spec = Self::provider_spec(provider.as_ref());
-        let _ = self.note_external_model_change(&new_spec);
         self.set_provider_internal(provider, context_manager);
-    }
-
-    fn provider_spec(provider: &dyn LlmClient) -> String {
-        if provider.provider_name().is_empty() {
-            provider.model().to_string()
-        } else {
-            format!("{}/{}", provider.provider_name(), provider.model())
-        }
-    }
-
-    /// External provider changes are human model choices only when routing is
-    /// active and the spec actually changes. The reroute is recorded BEFORE
-    /// the new provider is installed; every such change also clears Laya's
-    /// explicit pin so the external model can really serve.
-    fn note_external_model_change(&self, new_spec: &str) -> (Option<String>, bool) {
-        let outcome = if self.current_model_spec() != new_spec && self.session_routing_enabled() {
-            self.record_manual_model_choice(new_spec)
-        } else {
-            (None, false)
-        };
-        self.clear_routed_pin();
-        outcome
-    }
-
-    fn clear_routed_pin(&self) {
-        let routed = std::mem::take(
-            &mut *self
-                .routed_pin
-                .lock()
-                .expect("routed-pin lock poisoned"),
-        );
-        if routed {
-            *self
-                .explicit_provider
-                .write()
-                .expect("explicit_provider lock poisoned") = None;
-            *self
-                .pinned_state
-                .lock()
-                .expect("pinned_state lock poisoned") = None;
-            *self
-                .pending_swap
-                .lock()
-                .expect("pending_swap lock poisoned") = None;
-        }
     }
 
     /// Internal default-provider swap: never a human routing decision.
@@ -2961,46 +2455,19 @@ impl AgentLoop {
         provider: Arc<dyn LlmClient>,
         context_manager: super::context::ContextManager,
     ) {
-        let new_spec = Self::provider_spec(provider.as_ref());
-        let _ = self.note_external_model_change(&new_spec);
-        self.set_explicit_provider_internal(provider, context_manager, false);
+        self.set_explicit_provider_internal(provider, context_manager);
     }
 
-    /// Install an explicit pin without treating it as an external model pick.
-    /// `routed` distinguishes Laya's clearable pin from the human picker's.
+    /// Install an explicit pin for this agent, from the per-agent picker.
     fn set_explicit_provider_internal(
         &self,
         provider: Arc<dyn LlmClient>,
         context_manager: super::context::ContextManager,
-        routed: bool,
     ) {
-        *self
-            .routed_pin
-            .lock()
-            .expect("routed-pin lock poisoned") = routed;
         *self
             .pinned_state
             .lock()
             .expect("pinned_state lock poisoned") = None;
-        if routed {
-            // First-prompt routing NEVER defers: a pending routed swap could
-            // complete after a later manual pick and reinstall Laya's model.
-            debug_assert!(
-                !self.swap_needs_compaction(&context_manager),
-                "pin_routed_provider must not be called when compaction is needed"
-            );
-            self.set_provider_internal(provider.clone(), context_manager.clone());
-            *self
-                .pending_swap
-                .lock()
-                .expect("pending_swap lock poisoned") = None;
-            *self
-                .explicit_provider
-                .write()
-                .expect("explicit_provider lock poisoned") =
-                Some((provider, context_manager));
-            return;
-        }
         if self.swap_needs_compaction(&context_manager) {
             *self
                 .pending_swap
@@ -3021,16 +2488,6 @@ impl AgentLoop {
             .explicit_provider
             .write()
             .expect("explicit_provider lock poisoned") = Some((provider, context_manager));
-    }
-
-    /// The ONLY provider-pin path used by Laya's first-prompt commit. It must
-    /// not count as an external manual choice or emit a reroute row.
-    pub(crate) fn pin_routed_provider(
-        &self,
-        provider: Arc<dyn LlmClient>,
-        context_manager: super::context::ContextManager,
-    ) {
-        self.set_explicit_provider_internal(provider, context_manager, true);
     }
 
     /// Whether a deferred provider swap is pending (set by

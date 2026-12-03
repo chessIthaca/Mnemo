@@ -8,9 +8,9 @@
 //! the dispatch log it writes. [`RouteKnn`] closes that gap: it embeds the
 //! labelled dispatch corpus with the app's shared embedder, retrieves the K
 //! nearest labelled rows for the incoming routing text, and returns a majority
-//! vote whose vote share is the answer's confidence. A dispatch asks this
-//! overlay before Laya; a cold index, a below-threshold vote or an embedder
-//! failure leaves the answer to Laya.
+//! vote whose vote share is the answer's confidence. The vote is only a hint:
+//! a cold index, a below-threshold vote or an embedder failure gives no hint,
+//! and the dispatch runs at the lead's tier or the fallback tier.
 //!
 //! # Which rows are labels
 //!

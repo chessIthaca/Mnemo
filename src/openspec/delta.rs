@@ -4,10 +4,12 @@
 
 //! OpenSpec requirement deltas and archive-order application.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{Requirement, Spec};
+use super::{Requirement, Scenario, Spec};
 
 /// A set of OpenSpec changes for one capability.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +188,258 @@ pub fn apply(spec: Option<&Spec>, delta: &Delta) -> Result<Spec, DeltaConflict> 
         result.add_requirement(requirement.clone());
     }
     Ok(result)
+}
+
+/// The archive context a closing plan stamps onto the requirements it changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// Closing date, `YYYY-MM-DD`.
+    pub date: String,
+    /// The closed plan's id.
+    pub plan_id: String,
+    /// The closed plan's title, rendered verbatim inside double quotes.
+    pub plan_title: String,
+    /// Link to the archived change, relative to a capability's `spec.md`.
+    pub archive_link: String,
+}
+
+/// Apply a delta and record the change in the current-state specification.
+///
+/// This is the closing path: it runs the same operations in the same
+/// RENAMED, REMOVED, MODIFIED, ADDED order as [`apply`] but fills each touched
+/// requirement's reasoning and revision history. `why` and `decisions` come
+/// from the delta (an empty one keeps the old value), History gains one dated
+/// line naming the plan and the archived change, and a removed requirement
+/// moves to the `## Removed Requirements` section instead of disappearing.
+///
+/// The returned requirements are the pre-change blocks of every MODIFIED,
+/// REMOVED or RENAMED entry, in document order and once each, for the
+/// archive's `previous.md`. `why` is never required here: plans already on the
+/// board keep closing, and only the plan tools ask for a reason.
+pub fn apply_recorded(
+    spec: Option<&Spec>,
+    delta: &Delta,
+    provenance: &Provenance,
+) -> Result<(Spec, Vec<Requirement>), DeltaConflict> {
+    let mut result = match spec {
+        Some(spec) => {
+            if capability_key(spec.capability()) != capability_key(&delta.capability) {
+                return Err(DeltaConflict::CapabilityMismatch {
+                    delta: delta.capability.clone(),
+                    spec: spec.capability().to_string(),
+                });
+            }
+            spec.clone()
+        }
+        None => Spec::new(delta.capability.clone()),
+    };
+    let mut previous: Vec<Requirement> = Vec::new();
+    // Names already snapshotted in this delta, so a requirement renamed and
+    // then modified is recorded once, under the name it had before the rename.
+    let mut recorded: HashSet<String> = HashSet::new();
+
+    for rename in &delta.renamed {
+        let line = history_line(provenance, "renamed", &format!("from {}", rename.from));
+        // A close retried after a partial write re-applies this delta to the
+        // spec it already changed. This plan's own History line on the target
+        // name means the rename is already recorded: appending it again would
+        // duplicate it, and the intermediate text is not a pre-change block.
+        if recorded_on(&result, &rename.to, &line) {
+            continue;
+        }
+        require_exists(&result, DeltaOperation::Renamed, &rename.from)?;
+        if result.requirement(&rename.to).is_some() {
+            return Err(DeltaConflict::ExistingRequirement {
+                operation: DeltaOperation::Renamed,
+                capability: delta.capability.clone(),
+                requirement: rename.to.clone(),
+            });
+        }
+        let before = existing(&result, &rename.from);
+        record_once(&mut previous, &mut recorded, &before);
+        let mut renamed = before;
+        renamed.name = rename.to.clone();
+        renamed.original = None;
+        renamed.history.push(line);
+        result.rename_requirement(&rename.from, &rename.to);
+        result.replace_requirement(&rename.to, renamed);
+        recorded.insert(rename.to.clone());
+    }
+    for removed in &delta.removed {
+        require_exists(&result, DeltaOperation::Removed, &removed.requirement)?;
+        if removed.reason.trim().is_empty() {
+            return Err(DeltaConflict::MissingRemovalReason {
+                requirement: removed.requirement.clone(),
+            });
+        }
+        let before = existing(&result, &removed.requirement);
+        record_once(&mut previous, &mut recorded, &before);
+        result.remove_requirement(&removed.requirement);
+        result.add_removed_requirement(&removed_entry(provenance, &before, removed.reason.trim()));
+    }
+    for requirement in &delta.modified {
+        let note = if requirement.change.trim().is_empty() {
+            "text and scenarios replaced"
+        } else {
+            requirement.change.trim()
+        };
+        let line = history_line(provenance, "modified", note);
+        // Already applied by an earlier, partially written close: its History
+        // line is the last one AND the requirement already carries this
+        // delta's rule and scenarios. The line alone never proves it — two
+        // MODIFIED deltas of one plan with the same change note build the same
+        // line — so the text is compared too, and a real second revision still
+        // appends its own line.
+        if already_applied(&result, requirement, &line) {
+            continue;
+        }
+        require_exists(&result, DeltaOperation::Modified, &requirement.name)?;
+        validate_requirement(DeltaOperation::Modified, requirement)?;
+        let before = existing(&result, &requirement.name);
+        record_once(&mut previous, &mut recorded, &before);
+        let mut replacement = requirement.clone();
+        if replacement.why.trim().is_empty() {
+            replacement.why = before.why.clone();
+        }
+        if replacement.decisions.is_empty() {
+            replacement.decisions = before.decisions.clone();
+        }
+        replacement.history = before.history.clone();
+        replacement.history.push(line);
+        replacement.original = None;
+        result.replace_requirement(&requirement.name, replacement);
+    }
+    for requirement in &delta.added {
+        if result.requirement(&requirement.name).is_some() {
+            return Err(DeltaConflict::ExistingRequirement {
+                operation: DeltaOperation::Added,
+                capability: delta.capability.clone(),
+                requirement: requirement.name.clone(),
+            });
+        }
+        validate_requirement(DeltaOperation::Added, requirement)?;
+        let mut added = requirement.clone();
+        added.history = vec![history_line(provenance, "added", requirement.change.trim())];
+        added.original = None;
+        result.add_requirement(added);
+    }
+    Ok((result, previous))
+}
+
+/// One History line: date · operation · plan id and title · note · change link.
+///
+/// The plan title is rendered verbatim and the note is omitted when it is
+/// empty; the archived change is always linked last.
+fn history_line(provenance: &Provenance, operation: &str, note: &str) -> String {
+    let mut line = format!(
+        "- {} · {} · plan {} \"{}\"",
+        provenance.date, operation, provenance.plan_id, provenance.plan_title
+    );
+    let note = note.trim();
+    if !note.is_empty() {
+        line.push_str(" · ");
+        line.push_str(note);
+    }
+    line.push_str(" · [change](");
+    line.push_str(&provenance.archive_link);
+    line.push(')');
+    line
+}
+
+/// One `## Removed Requirements` entry: the reason line, then the
+/// requirement's last Why and History blocks verbatim.
+fn removed_entry(provenance: &Provenance, requirement: &Requirement, reason: &str) -> String {
+    let mut out = format!(
+        "### {}\nRemoved {} by plan {} \"{}\": {reason} · [change]({})",
+        requirement.name,
+        provenance.date,
+        provenance.plan_id,
+        provenance.plan_title,
+        provenance.archive_link
+    );
+    out.push('\n');
+    out.push_str(&requirement.render_why_block());
+    out.push_str(&requirement.render_history_block());
+    out
+}
+
+/// A requirement already checked to exist, cloned for its pre-change block.
+fn existing(spec: &Spec, name: &str) -> Requirement {
+    spec.requirement(name)
+        .cloned()
+        .expect("a requirement checked to exist")
+}
+
+/// Whether this plan's History line is already the last one on `name` — the
+/// mark of a rename an earlier, partially written close already applied. A
+/// real second rename has a different `from`, so its line differs.
+fn recorded_on(spec: &Spec, name: &str, line: &str) -> bool {
+    spec.requirement(name)
+        .and_then(|requirement| requirement.history.last())
+        .is_some_and(|last| last == line)
+}
+
+/// Whether a MODIFIED entry is already in `spec`: its History line is the last
+/// one and the requirement already carries the delta's text, scenarios, why
+/// and decisions.
+///
+/// The line alone is not enough — two MODIFIED deltas in one plan with the
+/// same (or empty) change note build the same line — so every field the
+/// operation writes is compared before it is treated as already applied. An
+/// empty delta `why`/`decisions` means "keep the current value", which the
+/// apply reproduces unchanged, so it never blocks the comparison; a non-empty
+/// one must already be in place, or the delta's reasoning would be skipped.
+fn already_applied(spec: &Spec, requirement: &Requirement, line: &str) -> bool {
+    let Some(current) = spec.requirement(&requirement.name) else {
+        return false;
+    };
+    if !current.history.last().is_some_and(|last| last == line) {
+        return false;
+    }
+    if current.text.trim() != requirement.text.trim()
+        || !same_scenarios(&current.scenarios, &requirement.scenarios)
+    {
+        return false;
+    }
+    if !requirement.why.trim().is_empty() && current.why.trim() != requirement.why.trim() {
+        return false;
+    }
+    if !requirement.decisions.is_empty() && !same_values(&current.decisions, &requirement.decisions) {
+        return false;
+    }
+    true
+}
+
+/// Whether two scenario lists describe the same WHEN, THEN and AND bullets.
+fn same_scenarios(current: &[Scenario], next: &[Scenario]) -> bool {
+    current.len() == next.len()
+        && current.iter().zip(next).all(|(current, next)| {
+            current.name.trim() == next.name.trim()
+                && same_values(&current.when, &next.when)
+                && same_values(&current.then, &next.then)
+                && same_values(&current.and, &next.and)
+        })
+}
+
+/// Whether two value lists (bullets, decisions) hold the same trimmed values,
+/// in order.
+fn same_values(current: &[String], next: &[String]) -> bool {
+    current.len() == next.len()
+        && current
+            .iter()
+            .zip(next)
+            .all(|(current, next)| current.trim() == next.trim())
+}
+
+/// Snapshot a requirement's pre-change block once per delta.
+fn record_once(
+    previous: &mut Vec<Requirement>,
+    recorded: &mut HashSet<String>,
+    requirement: &Requirement,
+) {
+    if recorded.insert(requirement.name.clone()) {
+        previous.push(requirement.clone());
+    }
 }
 
 fn capability_key(value: &str) -> String {
@@ -573,5 +827,397 @@ mod tests {
         );
         assert_eq!(second.matches(BETA_BLOCK).count(), 1, "{second}");
         assert_eq!(second.matches(GAMMA_BLOCK).count(), 1, "{second}");
+    }
+
+    /// The archive context a closing plan stamps onto the requirements.
+    fn provenance() -> Provenance {
+        Provenance {
+            date: "2026-12-03".to_string(),
+            plan_id: "d834ee41".to_string(),
+            plan_title: "Remove Laya from Mnemo".to_string(),
+            archive_link: "../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/"
+                .to_string(),
+        }
+    }
+
+    const HISTORY_LINK: &str =
+        "[change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/)";
+
+    /// A live spec whose one editable requirement already carries Why,
+    /// Decisions and History.
+    const RECORDED_BASE: &str = "# dispatch-routing\n\n## Purpose\nRouting behavior.\n\n## Requirements\n\n### Requirement: Keep me\nThe system SHALL keep the contract.\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n\n### Requirement: Modify me\nThe system SHALL preserve the contract.\n\n**Why:** The old rule kept the contract stable.\n\n**Decisions:**\n- Keep the requirement small\n\n**History:**\n- 2026-11-01 · added · plan aaaa1111 \"First cut\" · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n";
+
+    #[test]
+    fn apply_recorded_added_writes_why_and_one_history_line() {
+        let mut change = delta();
+        let mut added = requirement("Added requirement");
+        added.why = "A rule without a reason cannot be judged.".to_string();
+        added.decisions = vec!["Keep it small".to_string()];
+        added.change = "first cut".to_string();
+        change.added.push(added);
+        change.added.push(requirement("Bare requirement"));
+
+        let (result, previous) = apply_recorded(None, &change, &provenance()).unwrap();
+        assert!(previous.is_empty());
+        let recorded = result.requirement("Added requirement").unwrap();
+        assert_eq!(recorded.why, "A rule without a reason cannot be judged.");
+        assert_eq!(recorded.decisions, ["Keep it small"]);
+        assert_eq!(
+            recorded.history,
+            [format!(
+                "- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · first cut · {HISTORY_LINK}"
+            )]
+        );
+        // Without a change note the History line omits that field.
+        assert_eq!(
+            result.requirement("Bare requirement").unwrap().history,
+            [format!(
+                "- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · {HISTORY_LINK}"
+            )]
+        );
+        let rendered = result.render();
+        assert_eq!(rendered.matches("**History:**").count(), 2, "{rendered}");
+        assert!(
+            rendered.contains("**Why:** A rule without a reason cannot be judged."),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn apply_recorded_modified_appends_history_and_keeps_old_why_when_empty() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        let mut change = delta();
+        let mut modified = requirement("Modify me");
+        modified.text = "The system MUST preserve the contract, revision two.".to_string();
+        modified.change = "tightened the rule".to_string();
+        change.modified.push(modified);
+
+        let (result, previous) = apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        let recorded = result.requirement("Modify me").unwrap();
+        assert_eq!(recorded.why, "The old rule kept the contract stable.");
+        assert_eq!(recorded.decisions, ["Keep the requirement small"]);
+        assert_eq!(
+            recorded.history,
+            [
+                "- 2026-11-01 · added · plan aaaa1111 \"First cut\" · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)",
+                "- 2026-12-03 · modified · plan d834ee41 \"Remove Laya from Mnemo\" · tightened the rule · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/)"
+            ]
+        );
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0].name, "Modify me");
+        assert!(
+            previous[0]
+                .render()
+                .contains("**Why:** The old rule kept the contract stable."),
+            "the pre-change block keeps its old text"
+        );
+
+        // An empty change note falls back to the fixed note.
+        let mut again = delta();
+        let mut modified = requirement("Modify me");
+        modified.text = "The system MUST preserve the contract, revision three.".to_string();
+        again.modified.push(modified);
+        let (result, _) = apply_recorded(Some(&result), &again, &provenance()).unwrap();
+        assert_eq!(
+            result.requirement("Modify me").unwrap().history[2],
+            "- 2026-12-03 · modified · plan d834ee41 \"Remove Laya from Mnemo\" · text and scenarios replaced · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/)"
+        );
+        // The canonical renderer keeps exactly one blank line between blocks.
+        let rendered = result.render();
+        assert!(!rendered.contains("\n\n\n"), "{rendered}");
+    }
+
+    #[test]
+    fn apply_recorded_renamed_records_the_old_name() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        let mut change = delta();
+        change.renamed.push(RenamedRequirement {
+            from: "Modify me".to_string(),
+            to: "Renamed requirement".to_string(),
+        });
+
+        let (result, previous) = apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        let recorded = result.requirement("Renamed requirement").unwrap();
+        assert_eq!(
+            recorded.history[1],
+            "- 2026-12-03 · renamed · plan d834ee41 \"Remove Laya from Mnemo\" · from Modify me · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/)"
+        );
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0].name, "Modify me");
+        // Recording the rename drops the verbatim block, so the new History
+        // line renders instead of the untouched original.
+        assert!(recorded.original.is_none());
+        assert!(result
+            .render()
+            .contains("### Requirement: Renamed requirement"));
+    }
+
+    #[test]
+    fn removed_requirement_moves_to_removed_section_with_reason_and_history() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        let mut change = delta();
+        change.removed.push(RemovedRequirement {
+            requirement: "Modify me".to_string(),
+            reason: "The behavior was retired.".to_string(),
+        });
+
+        let (result, previous) = apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        assert!(result.requirement("Modify me").is_none());
+        let rendered = result.render();
+        assert!(rendered.contains("## Removed Requirements"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "### Modify me\nRemoved 2026-12-03 by plan d834ee41 \"Remove Laya from Mnemo\": The behavior was retired. · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("**Why:** The old rule kept the contract stable."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- 2026-11-01 · added · plan aaaa1111 \"First cut\""),
+            "{rendered}"
+        );
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0].name, "Modify me");
+
+        // The ledger is an ordinary extra section: the parser keeps it and its
+        // entries stay out of the requirements.
+        let reparsed = Spec::parse(&rendered).unwrap();
+        assert!(reparsed.requirement("Modify me").is_none());
+        assert_eq!(reparsed.render(), rendered);
+
+        // A later close appends to the existing section.
+        let mut again = delta();
+        again.removed.push(RemovedRequirement {
+            requirement: "Keep me".to_string(),
+            reason: "Also retired.".to_string(),
+        });
+        let (result, _) = apply_recorded(Some(&reparsed), &again, &provenance()).unwrap();
+        let twice = result.render();
+        assert_eq!(twice.matches("## Removed Requirements").count(), 1, "{twice}");
+        assert!(twice.contains("### Keep me\nRemoved "), "{twice}");
+    }
+
+    /// A requirement whose Decisions bullet and History line both wrap.
+    const WRAPPED_BASE: &str = "# dispatch-routing\n\n## Purpose\nRouting behavior.\n\n## Requirements\n\n### Requirement: Modify me\nThe system SHALL preserve the contract.\n\n**Why:** The old rule kept the contract stable.\n\n**Decisions:**\n- Keep the requirement small,\n  which keeps the review short onto a second line\n\n**History:**\n- 2026-11-01 · added · plan aaaa1111 \"First cut\" · a note that wraps\n  onto a second line as a wrapped tail · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n";
+
+    #[test]
+    fn wrapped_decision_and_history_bullets_survive_a_modify() {
+        let original = Spec::parse(WRAPPED_BASE).unwrap();
+        let before = &original.requirements()[0];
+        assert_eq!(
+            before.decisions,
+            ["Keep the requirement small,\n  which keeps the review short onto a second line"]
+        );
+        assert_eq!(
+            before.history,
+            ["- 2026-11-01 · added · plan aaaa1111 \"First cut\" · a note that wraps\n  onto a second line as a wrapped tail · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)"]
+        );
+
+        // A MODIFIED close whose why and decisions are empty keeps the old
+        // blocks, wrapped continuation lines included.
+        let mut change = delta();
+        let mut modified = requirement("Modify me");
+        modified.text = "The system MUST preserve the contract, revision two.".to_string();
+        modified.change = "tightened the rule".to_string();
+        change.modified.push(modified);
+        let (result, _) = apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        let recorded = result.requirement("Modify me").unwrap();
+        assert_eq!(recorded.decisions, before.decisions);
+        assert_eq!(recorded.history[0], before.history[0]);
+        let rendered = result.render();
+        assert!(rendered.contains("onto a second line"), "{rendered}");
+        assert!(rendered.contains("wrapped tail"), "{rendered}");
+        // The continuation keeps its indentation and parses back unchanged.
+        assert!(
+            rendered.contains("\n  which keeps the review short onto a second line\n"),
+            "{rendered}"
+        );
+        let reparsed = Spec::parse(&rendered).unwrap();
+        let reparsed = reparsed.requirement("Modify me").unwrap();
+        assert_eq!(reparsed.decisions, recorded.decisions);
+        assert_eq!(reparsed.history, recorded.history);
+    }
+
+    #[test]
+    fn retried_close_after_partial_write_adds_no_second_history_line() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        let mut change = delta();
+        let mut modified = requirement("Modify me");
+        modified.text = "The system MUST preserve the contract, revision two.".to_string();
+        modified.change = "tightened the rule".to_string();
+        change.modified.push(modified);
+
+        let (applied, first_previous) =
+            apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        assert_eq!(first_previous.len(), 1);
+        // The retry sees the already-changed spec: no second History line and
+        // no snapshot of the intermediate text.
+        let (retried, second_previous) =
+            apply_recorded(Some(&applied), &change, &provenance()).unwrap();
+        assert!(
+            second_previous.is_empty(),
+            "a retried close records no previous snapshot"
+        );
+        let history = &retried.requirement("Modify me").unwrap().history;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|line| line.contains("· modified ·"))
+                .count(),
+            1,
+            "{history:?}"
+        );
+        assert_eq!(retried.render(), applied.render());
+    }
+
+    #[test]
+    fn retried_rename_adds_no_second_history_line() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        let mut change = delta();
+        change.renamed.push(RenamedRequirement {
+            from: "Modify me".to_string(),
+            to: "Renamed requirement".to_string(),
+        });
+
+        let (applied, first_previous) =
+            apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        assert_eq!(first_previous.len(), 1);
+        let (retried, second_previous) =
+            apply_recorded(Some(&applied), &change, &provenance()).unwrap();
+        assert!(second_previous.is_empty(), "no intermediate snapshot");
+        let history = &retried.requirement("Renamed requirement").unwrap().history;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|line| line.contains("· renamed ·"))
+                .count(),
+            1,
+            "{history:?}"
+        );
+        assert_eq!(retried.render(), applied.render());
+    }
+
+    #[test]
+    fn second_modify_changing_only_why_applies() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        // Both deltas carry the same text, scenarios and note, so they build
+        // the same History line and only the reasoning differs.
+        let mut first = delta();
+        let mut first_requirement = requirement("Modify me");
+        first_requirement.text = "The system MUST preserve the contract, revision two.".to_string();
+        first_requirement.why = "The first reason.".to_string();
+        first_requirement.decisions = vec!["First decision".to_string()];
+        first_requirement.change = "same note".to_string();
+        first.modified.push(first_requirement);
+        let mut second = delta();
+        let mut second_requirement = requirement("Modify me");
+        second_requirement.text = "The system MUST preserve the contract, revision two.".to_string();
+        second_requirement.why = "A better reason the first delta could not state.".to_string();
+        second_requirement.decisions = vec!["First decision".to_string()];
+        second_requirement.change = "same note".to_string();
+        second.modified.push(second_requirement);
+
+        let (applied, _) = apply_recorded(Some(&original), &first, &provenance()).unwrap();
+        let (result, previous) = apply_recorded(Some(&applied), &second, &provenance()).unwrap();
+        let recorded = result.requirement("Modify me").unwrap();
+        assert_eq!(
+            recorded.why,
+            "A better reason the first delta could not state."
+        );
+        assert_eq!(
+            recorded
+                .history
+                .iter()
+                .filter(|line| line.contains("· modified ·"))
+                .count(),
+            2,
+            "{:?}",
+            recorded.history
+        );
+        assert_eq!(previous.len(), 1, "the second revision is a real change");
+
+        // A third delta that changes only the decisions applies too.
+        let mut third = delta();
+        let mut third_requirement = requirement("Modify me");
+        third_requirement.text = "The system MUST preserve the contract, revision two.".to_string();
+        third_requirement.why = "A better reason the first delta could not state.".to_string();
+        third_requirement.decisions = vec!["Second decision".to_string()];
+        third_requirement.change = "same note".to_string();
+        third.modified.push(third_requirement);
+        let (result, _) = apply_recorded(Some(&result), &third, &provenance()).unwrap();
+        let recorded = result.requirement("Modify me").unwrap();
+        assert_eq!(recorded.decisions, ["Second decision"]);
+        assert_eq!(
+            recorded
+                .history
+                .iter()
+                .filter(|line| line.contains("· modified ·"))
+                .count(),
+            3,
+            "{:?}",
+            recorded.history
+        );
+    }
+
+    /// A History block whose first line is not a bullet.
+    const PRE_BULLET_HISTORY_BASE: &str = "# dispatch-routing\n\n## Purpose\nRouting behavior.\n\n## Requirements\n\n### Requirement: Modify me\nThe system SHALL preserve the contract.\n\n**History:**\n  backfilled from the old ledger\n- 2026-11-01 · added · plan aaaa1111 \"First cut\" · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n";
+
+    #[test]
+    fn history_line_before_the_first_bullet_survives_a_modify() {
+        let original = Spec::parse(PRE_BULLET_HISTORY_BASE).unwrap();
+        let before = &original.requirements()[0];
+        assert_eq!(before.history[0], "  backfilled from the old ledger");
+        assert_eq!(before.history.len(), 2);
+
+        let mut change = delta();
+        let mut modified = requirement("Modify me");
+        modified.text = "The system MUST preserve the contract, revision two.".to_string();
+        change.modified.push(modified);
+        let (result, _) = apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        let rendered = result.render();
+        // The non-bullet line keeps its indentation and its place before the
+        // first bullet, byte for byte.
+        assert!(
+            rendered.contains("\n**History:**\n  backfilled from the old ledger\n- 2026-11-01 · added"),
+            "{rendered}"
+        );
+        let reparsed = Spec::parse(&rendered).unwrap();
+        assert_eq!(
+            reparsed.requirement("Modify me").unwrap().history[0],
+            "  backfilled from the old ledger"
+        );
+    }
+
+    #[test]
+    fn history_line_keeps_a_quoted_title_verbatim() {
+        let provenance = Provenance {
+            date: "2026-12-03".to_string(),
+            plan_id: "d834ee41".to_string(),
+            plan_title: "Say \"yes\" to the middle dot · and more".to_string(),
+            archive_link: "../../changes/archive/x/".to_string(),
+        };
+        assert_eq!(
+            history_line(&provenance, "added", ""),
+            "- 2026-12-03 · added · plan d834ee41 \"Say \"yes\" to the middle dot · and more\" · [change](../../changes/archive/x/)"
+        );
+    }
+
+    #[test]
+    fn delta_json_accepts_why_decisions_change_and_ignores_history() {
+        let json = r#"{"capability":"dispatch-routing","added":[{"requirement":"Labels","text":"The system SHALL store labels.","why":"A missing label skews the kNN.","decisions":["Keep it small"],"change":"first cut","history":["- forged line"],"scenarios":[{"name":"Store","when":["a label is written"],"then":["it is stored"]}]}]}"#;
+        let change: Delta = serde_json::from_str(json).unwrap();
+        let requirement = &change.added[0];
+        assert_eq!(requirement.why, "A missing label skews the kNN.");
+        assert_eq!(requirement.decisions, ["Keep it small"]);
+        assert_eq!(requirement.change, "first cut");
+        assert!(
+            requirement.history.is_empty(),
+            "a delta can never supply history"
+        );
+        let text = serde_json::to_string(&change).unwrap();
+        assert!(!text.contains("history"), "{text}");
     }
 }

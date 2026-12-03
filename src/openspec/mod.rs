@@ -14,6 +14,7 @@ mod spec;
 
 pub use capability::{Capability, CapabilityError};
 pub use delta::{
-    apply, Delta, DeltaConflict, DeltaOperation, RemovedRequirement, RenamedRequirement,
+    apply, apply_recorded, Delta, DeltaConflict, DeltaOperation, Provenance, RemovedRequirement,
+    RenamedRequirement,
 };
 pub use spec::{Requirement, Scenario, Spec, SpecError};

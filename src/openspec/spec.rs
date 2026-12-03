@@ -3,6 +3,14 @@
 // See LICENSE in the repository root.
 
 //! Parser and renderer for OpenSpec `spec.md` files.
+//!
+//! A requirement is its normative text plus optional `**Why:**`,
+//! `**Decisions:**` and `**History:**` blocks, in that order, between the text
+//! and the first scenario. Only the normative part is [`Requirement::text`];
+//! the reasoning and revision history come from `why`, `decisions` and
+//! `history`. Removed requirements stay visible with their reason and history
+//! in a trailing `## Removed Requirements` section, an ordinary extra section
+//! the parser keeps verbatim.
 
 use std::collections::HashSet;
 
@@ -31,8 +39,27 @@ pub struct Requirement {
     #[serde(rename = "requirement", alias = "name")]
     pub name: String,
     /// Normative prose, which must contain SHALL or MUST when used in a delta.
+    ///
+    /// Everything before the first `**Why:**`, `**Decisions:**` or
+    /// `**History:**` label, so the SHALL check, the memory indexer and the
+    /// Memory tab keep reading only the rule.
     #[serde(default)]
     pub text: String,
+    /// Why the rule exists: the problem it solves, the alternatives rejected.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    /// The decisions that shaped the rule, one per line, as free text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    /// Raw `- ` History lines, oldest first. Read from `spec.md` only.
+    ///
+    /// The parser never interprets a line; a delta cannot supply history
+    /// because only the closing path appends to it.
+    #[serde(skip)]
+    pub history: Vec<String>,
+    /// One-line note describing a delta's change, used for its History entry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub change: String,
     /// Acceptance scenarios belonging to the requirement.
     #[serde(default)]
     pub scenarios: Vec<Scenario>,
@@ -40,6 +67,15 @@ pub struct Requirement {
     #[serde(skip)]
     pub(crate) original: Option<String>,
 }
+
+/// Label line opening a requirement's Why block.
+const WHY_LABEL: &str = "**Why:**";
+/// Label line opening a requirement's Decisions block.
+const DECISIONS_LABEL: &str = "**Decisions:**";
+/// Label line opening a requirement's History block.
+const HISTORY_LABEL: &str = "**History:**";
+/// Heading of the trailing section that keeps removed requirements visible.
+const REMOVED_SECTION: &str = "## Removed Requirements";
 
 /// One OpenSpec scenario. `AND` bullets are retained in their own list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,14 +300,51 @@ impl Spec {
         self.requirements.push(requirement);
         self.original = None;
     }
+
+    /// Append one entry to the `## Removed Requirements` section, creating it
+    /// at the end of the document when the capability has none yet.
+    ///
+    /// The section is an ordinary extra `##` section, kept verbatim by the
+    /// parser, so a removed requirement stays visible with its reason, its
+    /// last Why and its History instead of disappearing from the spec.
+    pub(crate) fn add_removed_requirement(&mut self, entry: &str) {
+        let entry = entry.trim_end();
+        match self
+            .extra_sections
+            .iter()
+            .position(|section| is_removed_section(section))
+        {
+            Some(index) => {
+                let section = self.extra_sections[index].trim_end().to_string();
+                self.extra_sections[index] = format!("{section}\n\n{entry}\n");
+            }
+            None => self
+                .extra_sections
+                .push(format!("{REMOVED_SECTION}\n\n{entry}\n")),
+        }
+        self.original = None;
+    }
+}
+
+/// Whether an unknown `##` section is the removed-requirements ledger.
+fn is_removed_section(section: &str) -> bool {
+    section.lines().next().map(str::trim_end) == Some(REMOVED_SECTION)
 }
 
 impl Requirement {
     /// Construct a requirement for an ADDED or MODIFIED delta.
+    ///
+    /// A delta carries the requirement's rule and scenarios; its `why`,
+    /// `decisions` and `change` are set by the caller, and its `history` is
+    /// always empty because the closing path owns the History block.
     pub fn new(name: impl Into<String>, text: impl Into<String>, scenarios: Vec<Scenario>) -> Self {
         Self {
             name: name.into(),
             text: text.into(),
+            why: String::new(),
+            decisions: Vec::new(),
+            history: Vec::new(),
+            change: String::new(),
             scenarios,
             original: None,
         }
@@ -282,11 +355,58 @@ impl Requirement {
         let first_scenario = lines
             .iter()
             .position(|line| line.text.starts_with("#### Scenario: "));
-        let text_end = first_scenario
+        // The labelled blocks may only precede the first scenario; a label
+        // anywhere else belongs to scenario prose and is not interpreted.
+        let limit = first_scenario.unwrap_or(lines.len());
+        let why_label = (0..limit).find(|&index| lines[index].text.starts_with(WHY_LABEL));
+        let decisions_label = (0..limit).find(|&index| lines[index].text.starts_with(DECISIONS_LABEL));
+        let history_label = (0..limit).find(|&index| lines[index].text.starts_with(HISTORY_LABEL));
+        let mut label_starts: Vec<usize> = [why_label, decisions_label, history_label]
+            .into_iter()
+            .flatten()
+            .collect();
+        label_starts.sort_unstable();
+        let text_end = label_starts
+            .first()
+            .copied()
+            .or(first_scenario)
             .map(|index| lines[index].start)
             .unwrap_or(original.len());
+        // A block runs from its label line to the next label line or the first
+        // scenario, so the blank lines between paragraphs stay inside it.
+        let block_end = |label: usize| {
+            label_starts
+                .iter()
+                .copied()
+                .find(|&index| index > label)
+                .or(first_scenario)
+                .unwrap_or(lines.len())
+        };
+        // The block starts after the `### Requirement:` heading line.
         let body_start = lines.first().map(|line| line.end).unwrap_or(0);
         let text = original[body_start..text_end].trim().to_string();
+        let why = why_label
+            .map(|label| labelled_text(&lines, label, block_end(label), WHY_LABEL))
+            .unwrap_or_default();
+        let decisions: Vec<String> = decisions_label
+            .map(|label| {
+                lines[label + 1..block_end(label)]
+                    .iter()
+                    .filter_map(|line| line.text.strip_prefix("- "))
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let history: Vec<String> = history_label
+            .map(|label| {
+                lines[label + 1..block_end(label)]
+                    .iter()
+                    .filter(|line| line.text.starts_with("- "))
+                    .map(|line| line.text.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut scenarios = Vec::new();
         if let Some(first) = first_scenario {
             for (relative, line) in lines[first..].iter().enumerate() {
@@ -308,6 +428,10 @@ impl Requirement {
         Self {
             name: name.to_string(),
             text,
+            why,
+            decisions,
+            history,
+            change: String::new(),
             scenarios,
             original: Some(original.to_string()),
         }
@@ -330,6 +454,12 @@ impl Requirement {
     }
 
     /// Render one requirement block in canonical OpenSpec form.
+    ///
+    /// The rule comes first, then the Why, Decisions and History blocks in
+    /// that order (`render_reasoning`), then the scenarios. A block that is
+    /// empty is omitted, so a requirement without labels renders exactly as it
+    /// did before they existed. A requirement that kept its `original` still
+    /// renders verbatim.
     pub fn render(&self) -> String {
         if let Some(original) = &self.original {
             return original.clone();
@@ -339,9 +469,74 @@ impl Requirement {
             out.push_str(self.text.trim());
             out.push('\n');
         }
+        out.push_str(&self.render_reasoning());
         for scenario in &self.scenarios {
             out.push('\n');
             out.push_str(&scenario.render());
+        }
+        out
+    }
+
+    /// Why, Decisions and History blocks in canonical form, in that order.
+    ///
+    /// Each non-empty block starts with the blank line that separates it from
+    /// the previous one; callers reuse the individual blocks when a place needs
+    /// only some of them (the removed-requirements ledger keeps Why and
+    /// History but not Decisions).
+    pub(crate) fn render_reasoning(&self) -> String {
+        [
+            self.render_why_block(),
+            self.render_decisions_block(),
+            self.render_history_block(),
+        ]
+        .concat()
+    }
+
+    /// The `**Why:**` block, or an empty string when the requirement has none.
+    pub(crate) fn render_why_block(&self) -> String {
+        let why = self.why.trim();
+        if why.is_empty() {
+            String::new()
+        } else {
+            format!("\n{WHY_LABEL} {why}\n")
+        }
+    }
+
+    /// The `**Decisions:**` block, or an empty string without decisions.
+    pub(crate) fn render_decisions_block(&self) -> String {
+        let decisions: Vec<&str> = self
+            .decisions
+            .iter()
+            .map(|decision| decision.trim())
+            .filter(|decision| !decision.is_empty())
+            .collect();
+        if decisions.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("\n{DECISIONS_LABEL}\n");
+        for decision in decisions {
+            out.push_str("- ");
+            out.push_str(decision);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The `**History:**` block, each stored line kept as it was written.
+    pub(crate) fn render_history_block(&self) -> String {
+        let history: Vec<&str> = self
+            .history
+            .iter()
+            .map(|line| line.trim_end())
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if history.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("\n{HISTORY_LABEL}\n");
+        for line in history {
+            out.push_str(line);
+            out.push('\n');
         }
         out
     }
@@ -452,6 +647,18 @@ fn markdown_lines(text: &str) -> Vec<MarkdownLine<'_>> {
     lines
 }
 
+/// Text of one labelled block: what follows the label on its own line, then
+/// every line up to `end`, with the paragraphs and their blank lines intact.
+fn labelled_text(lines: &[MarkdownLine<'_>], label: usize, end: usize, name: &str) -> String {
+    let mut value = String::new();
+    value.push_str(lines[label].text.strip_prefix(name).unwrap_or("").trim());
+    for line in &lines[label + 1..end] {
+        value.push('\n');
+        value.push_str(line.text);
+    }
+    value.trim().to_string()
+}
+
 #[derive(Debug)]
 struct Section {
     start: usize,
@@ -509,6 +716,82 @@ mod tests {
             ["team_status shows the destination tier"]
         );
         assert_eq!(spec.render(), REALISTIC);
+    }
+
+    /// A requirement written before Why, Decisions and History existed.
+    const UNLABELLED: &str = "# Dispatch routing\n\n## Purpose\nHow Mnemo2 picks a worker's tier at dispatch.\n\n## Requirements\n\n### Requirement: Labels\nThe system SHALL store labels.\n\n#### Scenario: Store\n- **WHEN** a label is written\n- **THEN** it is stored\n";
+
+    /// The same requirement with all three labelled blocks.
+    const LABELLED: &str = "# Dispatch routing\n\n## Purpose\nHow Mnemo2 picks a worker's tier at dispatch.\n\n## Requirements\n\n### Requirement: Labels\nThe system SHALL store labels.\n\n**Why:** A missing label silently skews the kNN.\n\nLabels live on the dispatch path because a background sweep was rejected for its delay.\n\n**Decisions:**\n- Keep the label write on the dispatch path\n- Name a DECISION memory record by title\n\n**History:**\n- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · first cut · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)\n\n#### Scenario: Store\n- **WHEN** a label is written\n- **THEN** it is stored\n";
+
+    #[test]
+    fn requirement_without_labels_round_trips_byte_identical() {
+        let spec = Spec::parse(UNLABELLED).unwrap();
+        let requirement = &spec.requirements()[0];
+        assert_eq!(requirement.text, "The system SHALL store labels.");
+        assert_eq!(requirement.why, "");
+        assert!(requirement.decisions.is_empty());
+        assert!(requirement.history.is_empty());
+        assert_eq!(spec.render(), UNLABELLED);
+    }
+
+    #[test]
+    fn labelled_blocks_parse_into_their_fields_and_text_stays_normative() {
+        let spec = Spec::parse(LABELLED).unwrap();
+        let requirement = &spec.requirements()[0];
+        // The rule stays the normative part only: the SHALL check, the memory
+        // indexer and the Memory tab never see the reasoning.
+        assert_eq!(requirement.text, "The system SHALL store labels.");
+        assert_eq!(
+            requirement.why,
+            "A missing label silently skews the kNN.\n\nLabels live on the dispatch path because a background sweep was rejected for its delay."
+        );
+        assert_eq!(
+            requirement.decisions,
+            [
+                "Keep the label write on the dispatch path",
+                "Name a DECISION memory record by title"
+            ]
+        );
+        assert_eq!(
+            requirement.history,
+            [
+                "- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · first cut · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)"
+            ]
+        );
+        // A parsed spec keeps its bytes, labels included.
+        assert_eq!(spec.render(), LABELLED);
+    }
+
+    #[test]
+    fn canonical_render_places_reasoning_between_text_and_scenarios() {
+        let mut requirement = Requirement::new(
+            "Labels",
+            "The system SHALL store labels.",
+            vec![Scenario::new(
+                "Store",
+                vec!["a label is written".to_string()],
+                vec!["it is stored".to_string()],
+                vec![],
+            )],
+        );
+        requirement.why = "A missing label silently skews the kNN.".to_string();
+        requirement.decisions = vec!["Keep the label write on the dispatch path".to_string()];
+        requirement.history = vec![
+            "- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)".to_string(),
+        ];
+        let rendered = requirement.render();
+        assert_eq!(
+            rendered,
+            "### Requirement: Labels\nThe system SHALL store labels.\n\n**Why:** A missing label silently skews the kNN.\n\n**Decisions:**\n- Keep the label write on the dispatch path\n\n**History:**\n- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)\n\n#### Scenario: Store\n- **WHEN** a label is written\n- **THEN** it is stored\n"
+        );
+        // Canonical output parses back into the same fields.
+        let reparsed = Requirement::parse_block("Labels", &rendered);
+        assert_eq!(reparsed.text, requirement.text);
+        assert_eq!(reparsed.why, requirement.why);
+        assert_eq!(reparsed.decisions, requirement.decisions);
+        assert_eq!(reparsed.history, requirement.history);
+        assert_eq!(reparsed.scenarios, requirement.scenarios);
     }
 
     #[test]

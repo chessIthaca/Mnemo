@@ -29,9 +29,9 @@ use super::budget;
 use super::context::{self, TokenAccounting};
 use super::failure_triage;
 use super::loop_impl::{AgentLoop, TurnOutcome};
-use super::model_routing;
 use super::prompt;
 use super::recall_delta::DeltaDecision;
+use super::training;
 use super::StopReason;
 use super::MAX_BAD_JSON_RETRIES;
 use super::MAX_RETRIES;
@@ -419,7 +419,7 @@ impl AgentLoop {
 
         // The budget layer's turn identity (backlog a25a5323): minted once
         // per turn, stamped on every spend row this turn writes.
-        state.spend_turn_id = Some(model_routing::new_turn_id(&agent_id.to_string()));
+        state.spend_turn_id = Some(training::new_turn_id(&agent_id.to_string()));
 
         loop {
             // A swap deferred mid-run (a smaller-context model pick) is
@@ -546,7 +546,7 @@ impl AgentLoop {
                 let turn_id = state
                     .spend_turn_id
                     .clone()
-                    .unwrap_or_else(|| model_routing::new_turn_id(&agent_id.to_string()));
+                    .unwrap_or_else(|| training::new_turn_id(&agent_id.to_string()));
                 self.set_spend_attribution(budget::SpendAttribution {
                     plan_id: plan_id.clone(),
                     turn_id,
@@ -1198,7 +1198,7 @@ impl AgentLoop {
             .send((
                 agent_id,
                 AgentEvent::UserQuestion {
-                    question_id: format!("budget-{}", model_routing::new_turn_id("budget")),
+                    question_id: format!("budget-{}", training::new_turn_id("budget")),
                     question: hit.question(),
                     options: vec![
                         crate::runtime::QuestionOption {

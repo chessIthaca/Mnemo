@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE in the repository root.
 
-//! The shared Laya routing question (plan 2ba2168a, design §4.3).
+//! The shared routing choice question over four neutral labels, plus the
+//! strike counters the worker pump and the turn loop share (plan 2ba2168a,
+//! design §4.3).
 //!
-//! Both routing surfaces — Mnemo2's per-dispatch tier choice and the
-//! kernel's once-per-session route — ask Laya the SAME calibrated choice
-//! question over four neutral labels:
+//! The four labels are:
 //!
 //! - [`LABEL_TRIVIAL`] — a mechanical edit ([`DESCRIBE_TRIVIAL`]);
 //! - [`LABEL_ROUTINE`] — specified implementation work ([`DESCRIBE_ROUTINE`]);
@@ -17,14 +17,13 @@
 //!
 //! The labels are deliberately neutral English — never model-quality
 //! adjectives, and never the harder tier ids they map onto (`medium` /
-//! `high`; see [`tier_for_label`]) — because laya-router found that model- or
-//! tier-shaped names skew the checkpoint; they are also never yes/no-ish
-//! words (see `Question::Choice`'s docs in `crate::memory::classifier`). The
-//! text is **byte-stable**: the eval that calibrates the gates (design §4.8)
-//! and both consumers must ask byte-identical questions, so changing one of
-//! these constants means re-running that eval.
+//! `high`; see [`tier_for_label`]) — because model- or tier-shaped names skew
+//! a choice answer; they are also never yes/no-ish words (see
+//! `Question::Choice`'s docs in `crate::memory::classifier`). The text is
+//! **byte-stable**: every consumer must ask byte-identical questions, so
+//! changing one of these constants means re-running their evals.
 //!
-//! # Folding, and the per-count gate
+//! # Folding
 //!
 //! A consumer offers a label only when it has somewhere to route it
 //! ([`OfferedLabels`]). An un-offered label's description is folded into the
@@ -36,25 +35,18 @@
 //! question at all ([`route_question`] returns `None`): there is nothing to
 //! choose between.
 //!
-//! The gate depends on how many labels the question offered:
-//! [`DEFAULT_MIN_CONFIDENCE_4`] for four, [`DEFAULT_MIN_CONFIDENCE_3`] for
-//! three, [`DEFAULT_MIN_CONFIDENCE_2`] for two ([`default_min_confidence`]).
-//! All three defaults are provisional until the eval sets this checkpoint's
-//! measured values.
+//! # Strikes
 //!
-//! # Nudge support
-//!
-//! A routed session is never switched after it starts; it may only be nudged
-//! once when the work visibly goes sideways. [`call_signature`] is the
-//! canonical fingerprint of one tool call (name + arguments, with JSON key
-//! order and the provider's call ids ignored) and [`Strikes`] counts
-//! consecutive failed or repeated calls, firing exactly once per streak when
-//! the count reaches its limit. Both live here so Mnemo2's worker pump and
-//! the kernel's turn loop share one definition.
+//! [`call_signature`] is the canonical fingerprint of one tool call (name +
+//! arguments, with JSON key order and the provider's call ids ignored) and
+//! [`Strikes`] counts consecutive failed or repeated calls, firing exactly
+//! once per streak when the count reaches its limit — the "this session looks
+//! stuck" nudge. Both live here so Mnemo2's worker pump and the kernel's turn
+//! loop share one definition.
 
 use std::collections::BTreeMap;
 
-use crate::memory::classifier::{Answer, Question};
+use crate::memory::classifier::Question;
 use crate::tool::ToolResult;
 
 use super::dispatch::EDIT_GATE_MARK;
@@ -75,8 +67,8 @@ pub const LABEL_INVOLVED: &str = "involved";
 /// open design decision.
 pub const LABEL_HARD: &str = "hard";
 
-/// The question shown to Laya. One shared string, so both routing surfaces
-/// ask byte-identical questions.
+/// The question a routing consumer asks for a step. One shared string, so
+/// every routing surface asks a byte-identical question.
 pub const ROUTE_INSTRUCTIONS: &str =
     "How demanding is this task for a coding agent that has the full spec in front of it?";
 
@@ -108,7 +100,7 @@ pub const DEFAULT_MIN_CONFIDENCE_3: f64 = 0.475;
 pub const DEFAULT_MIN_CONFIDENCE_2: f64 = 0.60;
 
 /// The four labels in ascending difficulty order, each with the description
-/// Laya reads for it.
+/// the question shows for it.
 const LABEL_LADDER: [(&str, &str); 4] = [
     (LABEL_TRIVIAL, DESCRIBE_TRIVIAL),
     (LABEL_ROUTINE, DESCRIBE_ROUTINE),
@@ -217,43 +209,6 @@ fn fold_target(label: &str, offered: OfferedLabels) -> Option<&'static str> {
         .map(|(candidate, _)| candidate)
 }
 
-/// The default gate for an offered-label count, one gate per count: four
-/// labels use [`DEFAULT_MIN_CONFIDENCE_4`], three [`DEFAULT_MIN_CONFIDENCE_3`],
-/// every other count the stricter two-label gate
-/// [`DEFAULT_MIN_CONFIDENCE_2`] (callers only pass 2, 3 or 4 —
-/// [`route_question`] returns `None` below two).
-pub fn default_min_confidence(labels: usize) -> f64 {
-    match labels {
-        4 => DEFAULT_MIN_CONFIDENCE_4,
-        3 => DEFAULT_MIN_CONFIDENCE_3,
-        _ => DEFAULT_MIN_CONFIDENCE_2,
-    }
-}
-
-/// The confidence a routing gate reads from one Laya answer: for a choice,
-/// the largest per-option probability when the backend reported a
-/// distribution, else the pick's own calibrated [`Answer::confidence`];
-/// every other primitive keeps its [`Answer::confidence`] as-is.
-///
-/// A live `/v1/systemone` choice answer carries both numbers at once: the
-/// top value of the `probabilities` map — Laya's `answer_confidence` —
-/// which the routing gates ([`DEFAULT_MIN_CONFIDENCE_4`] /
-/// [`DEFAULT_MIN_CONFIDENCE_3`] / [`DEFAULT_MIN_CONFIDENCE_2`]) are
-/// calibrated for, and the lower,
-/// margin-like `confidence` on the pick. Routing gates on the top
-/// probability; other consumers (failure triage, memory auto-typing, tool
-/// choice) are calibrated on [`Answer::confidence`] and keep reading that.
-pub fn answer_confidence(answer: &Answer) -> f64 {
-    match answer {
-        Answer::Choice { confidence, probabilities, .. } => probabilities
-            .values()
-            .copied()
-            .max_by(|a, b| a.total_cmp(b))
-            .unwrap_or(*confidence),
-        other => other.confidence(),
-    }
-}
-
 /// The label one level harder, if offered (`trivial` → `routine` →
 /// `involved` → `hard`), skipping un-offered labels. `None` for
 /// [`LABEL_HARD`], an unknown label, or when nothing harder is offered.
@@ -266,10 +221,10 @@ pub fn label_above(label: &str, offered: OfferedLabels) -> Option<&'static str> 
         .map(|(candidate, _)| candidate)
 }
 
-/// The tier id a Laya label routes to (design §3.1): `trivial` → `trivial`,
+/// The tier id a routing label maps to (design §3.1): `trivial` → `trivial`,
 /// `routine` → `routine`, `involved` → `medium`, `hard` → `high`. `None` for
 /// anything else — `escalate` has no label (it is never a first pick, so
-/// neither Laya nor the kNN is ever offered it) and unknown strings do not
+/// no routing surface is ever offered it) and unknown strings do not
 /// route. This is the ONLY label↔tier mapping in the codebase (interface
 /// contract, 2026-11-04): consumers map through it, never around it.
 pub fn tier_for_label(label: &str) -> Option<&'static str> {
@@ -286,10 +241,10 @@ pub fn tier_for_label(label: &str) -> Option<&'static str> {
     }
 }
 
-/// The Laya label offered for a tier id — the inverse of [`tier_for_label`]:
+/// The routing label for a tier id — the inverse of [`tier_for_label`]:
 /// `trivial` → `trivial`, `routine` → `routine`, `medium` → `involved`,
-/// `high` → `hard`. `None` for `escalate` (never offered to Laya or the
-/// kNN) and for unknown ids.
+/// `high` → `hard`. `None` for `escalate` (never offered to either routing
+/// surface) and for unknown ids.
 pub fn label_for_tier(tier_id: &str) -> Option<&'static str> {
     if tier_id == "trivial" {
         Some(LABEL_TRIVIAL)
@@ -550,15 +505,13 @@ mod tests {
     }
 
     #[test]
-    fn default_min_confidence_by_label_count() {
-        assert_eq!(default_min_confidence(4), DEFAULT_MIN_CONFIDENCE_4);
-        assert_eq!(default_min_confidence(3), DEFAULT_MIN_CONFIDENCE_3);
-        assert_eq!(default_min_confidence(2), DEFAULT_MIN_CONFIDENCE_2);
-        // All three are provisional (design §5.1): pin the shipped values so
-        // the eval that replaces them is a deliberate edit.
-        assert_eq!(DEFAULT_MIN_CONFIDENCE_4, 0.40);
-        assert_eq!(DEFAULT_MIN_CONFIDENCE_3, 0.475);
-        assert_eq!(DEFAULT_MIN_CONFIDENCE_2, 0.60);
+    fn label_ladder_is_the_four_labels_in_order() {
+        // The ladder is the one place label order lives: folding and
+        // `label_above` walk it, so its order must stay trivial → hard.
+        assert_eq!(
+            LABEL_LADDER.map(|(label, _)| label),
+            [LABEL_TRIVIAL, LABEL_ROUTINE, LABEL_INVOLVED, LABEL_HARD],
+        );
     }
 
     #[test]
@@ -598,7 +551,7 @@ mod tests {
             assert_eq!(label_for_tier(tier), Some(label));
         }
         // `escalate` has no label in either direction: it is never a first
-        // pick, so Laya and the kNN are never offered it.
+        // pick, so no routing surface is ever offered it.
         assert_eq!(label_for_tier("escalate"), None);
         assert_eq!(tier_for_label("escalate"), None);
         // Legacy ids and unknown strings do not map.
@@ -606,49 +559,6 @@ mod tests {
             assert_eq!(tier_for_label(stray), None);
             assert_eq!(label_for_tier(stray), None);
         }
-    }
-
-    #[test]
-    fn answer_confidence_reads_the_top_probability() {
-        // The live `/v1/systemone` shape: the pick's `confidence` is a lower,
-        // margin-like score while the top option's probability is the number
-        // the gates are calibrated on.
-        let answer = Answer::Choice {
-            label: LABEL_HARD.to_string(),
-            confidence: 0.6742,
-            probabilities: BTreeMap::from([
-                (LABEL_TRIVIAL.to_string(), 0.0328),
-                (LABEL_ROUTINE.to_string(), 0.0559),
-                (LABEL_HARD.to_string(), 0.9113),
-            ]),
-        };
-        assert!((answer_confidence(&answer) - 0.9113).abs() < 1e-9);
-
-        // The maximum may sit on any option, not the pick alone.
-        let answered = Answer::Choice {
-            label: LABEL_ROUTINE.to_string(),
-            confidence: 0.42,
-            probabilities: BTreeMap::from([
-                (LABEL_TRIVIAL.to_string(), 0.91),
-                (LABEL_ROUTINE.to_string(), 0.05),
-                (LABEL_HARD.to_string(), 0.04),
-            ]),
-        };
-        assert!((answer_confidence(&answered) - 0.91).abs() < 1e-9);
-
-        // An empty distribution falls back to the pick's own confidence.
-        let bare = Answer::Choice {
-            label: LABEL_HARD.to_string(),
-            confidence: 0.6742,
-            probabilities: BTreeMap::new(),
-        };
-        assert!((answer_confidence(&bare) - 0.6742).abs() < 1e-9);
-
-        // Other primitives keep their calibrated confidence.
-        let scored = Answer::Score { value: 2.0, confidence: 0.42 };
-        assert!((answer_confidence(&scored) - 0.42).abs() < 1e-9);
-        let noul = Answer::NoUl { probability: 0.7 };
-        assert!((answer_confidence(&noul) - 0.7).abs() < 1e-9);
     }
 
     #[test]

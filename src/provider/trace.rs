@@ -197,7 +197,7 @@ pub struct TraceAttribution {
     pub plan_id: Option<String>,
     /// The plan step (1-based), when known.
     pub plan_step: Option<u32>,
-    /// The existing turn id (`model_routing::new_turn_id`) — groups a
+    /// The existing turn id (`training::new_turn_id`) — groups a
     /// turn's requests and tool phases. `None` for between-turn calls.
     pub turn_id: Option<String>,
     /// Why the call was made.

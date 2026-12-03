@@ -28,12 +28,9 @@
 //!   training log).
 //! - [`failure_triage_knn`] — the kNN overlay for failure triage (online
 //!   learning from the training log, independent of the laya-serve sidecar).
-//! - [`model_routing`] — the Laya classifier's pre-prompt model-routing
-//!   decision layer (task complexity -> cheap/capable target, confidence-
-//!   gated and shadow-first, plus the routing training log).
-//! - [`route_question`] — the shared Laya routing question (three neutral
-//!   labels, folding, per-count gates) plus the canonical tool-call signature
-//!   and the strike counter the nudge paths share.
+//! - [`route_question`] — the shared routing choice question over four
+//!   neutral labels (folding), plus the canonical tool-call signature and
+//!   the strike counter the nudge paths share.
 //! - [`training`] — the kNN training-log plumbing (`~/.mnemo/laya/training/`):
 //!   the log directory, the best-effort JSONL append, the turn id and the
 //!   live-embedder getter the kNN overlays share.
@@ -55,7 +52,6 @@ pub mod context;
 pub mod factory;
 pub mod failure_triage;
 pub mod failure_triage_knn;
-pub mod model_routing;
 pub mod prompt;
 pub mod policy;
 pub mod review_scope;

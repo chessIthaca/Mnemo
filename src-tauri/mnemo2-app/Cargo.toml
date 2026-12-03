@@ -72,8 +72,7 @@ path = "src/bin/mnemo2-node.rs"
 [[example]]
 name = "mnemo2_route_eval"
 path = "examples/mnemo2_route_eval.rs"
-# Its pure flag/Settings resolution carries unit tests; run them with the
-# workspace tests.
+# Its flag parsing carries unit tests; run them with the workspace tests.
 test = true
 
 [[example]]

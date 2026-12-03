@@ -35,9 +35,8 @@ pub(crate) mod notice_tag;
 /// `.coding/design/mnemo2-laya-routing.md` §4.2–§4.8).
 pub mod dispatch_routing;
 
-/// The routing eval's core (corpora, threshold table, `route_eval.json`) —
-/// shared by the `mnemo2-app` package's `mnemo2_route_eval` example CLI and
-/// the Laya page's Run-eval button.
+/// The routing eval's core (the dispatch log's proven cases and the kNN /
+/// lead-tier report) — used by the mnemo2-app package's mnemo2_route_eval example.
 pub mod route_eval;
 
 /// The memory recall eval's core (the hand-written question set, `score_run`,

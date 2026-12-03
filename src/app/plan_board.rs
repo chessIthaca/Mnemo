@@ -477,7 +477,6 @@ impl PlanBoard {
             no_spec_impact,
         };
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
-        self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         std::fs::create_dir_all(&self.plans_dir).map_err(|e| e.to_string())?;
         self.save_plan(&id, &plan, &entry)?;
         let view = board_plan(&entry, &plan);

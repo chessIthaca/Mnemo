@@ -324,7 +324,7 @@ snapshot and every fix: `.coding/analysis/2026-09-29-github-security-defects.md`
   (backlog c439dda0); a
   query targeting semantic memory (a glob under `.coding/knowledge`/
   `.coding/reviews` or a typed `SPEC:`/`DECISION:`/`BUG:`/`PLAN:`/`HOW:`/
-  `REVIEW:` prefix) delegates to `memory_search` the same way. With the
+  `REVIEW:` prefix) delegates to `memory_search` the same way. (Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) With the
   opt-in `[general.laya] steer_tool_choice` flag on and a confident answer,
   the Laya classifier picks that route itself — SYMBOL / TEXT / MEMORY —
   instead of the shape heuristics (below threshold, and whenever Laya is
@@ -956,7 +956,7 @@ and a provider swap reset it to 1.0. In-loop trigger checks read
 `effective_limit()` (the raised limit), not `effective_summarize_at()` (the
 base dial).
 
-**Pre-prompt model routing (2027-01, backlog 091e694d).** Item 2 of the Laya chain: the routing lever classifies each main-agent turn's task text ONCE — at `run_turn`'s head, before the first request is built — as `trivial` vs `architectural` (one calibrated `Question::Choice`; the text is capped at `ROUTING_TEXT_MAX_CHARS` = 2 000 chars) and, only with the `[general.laya] routing` opt-in on, enforcement on (`[general.routing] enforce`), a confident answer and a configured target, runs the turn on it. `RouteTarget::{Cheap,Capable}`, `RoutingDecision`, the question, the log rows and the gate live in `src/agent/model_routing.rs`; the arm sits in `AgentLoop::resolve_turn_provider_routed` (src/agent/loop_impl.rs) BELOW the three explicit-pin arms (skill, picker pin, forced model) and ABOVE the state/subagent chain it replaces — `resolve_turn_provider` is the plain wrapper that passes no route — and `ModelResolver::resolve_routed` (src/model_resolver.rs) is the single guard that refuses the skill, subagent and bug-fixing contexts, so an arm that did not fire cannot smuggle routing past an explicit choice and an unset, dangling or refused target falls through to the chain unchanged. The classifier handle is the app runtime's ONE shared slot, read through `RoutingGate` (which also owns the log path — `RoutingGate::with_log_path` is the test seam, `routing_log_path()` = `~/.mnemo/laya/training/routing.jsonl`, beside the failure-triage log); the opt-in flag, threshold and mode ride the LIVE config, read per turn by `ModelResolver::routing_policy`, so a Settings save lands on the next turn with no rewire and no flag mirror. Shadow-first is the contract: with `enforce: false` every classified turn writes a decision row (at turn start) and an outcome row (from `TurnRoute`'s `Drop` — the one hook every exit path of the turn runs, `?` unwind included) without touching the model. Invariants: below-threshold, no-answer, unknown-label and unset-or-dangling-target all keep today's model; subagents, reviewers and compaction summaries are never routed; exactly one classification per turn, never per iteration; every classifier and log call is best-effort and can never fail a turn. Covered by 7 turn-level tests in src/agent/tests.rs (the enforcement path red-checked by neutralizing the arm), 8 unit tests in src/agent/model_routing.rs and 5 in src/model_resolver.rs.
+(Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) **Pre-prompt model routing (2027-01, backlog 091e694d).** Item 2 of the Laya chain: the routing lever classifies each main-agent turn's task text ONCE — at `run_turn`'s head, before the first request is built — as `trivial` vs `architectural` (one calibrated `Question::Choice`; the text is capped at `ROUTING_TEXT_MAX_CHARS` = 2 000 chars) and, only with the `[general.laya] routing` opt-in on, enforcement on (`[general.routing] enforce`), a confident answer and a configured target, runs the turn on it. `RouteTarget::{Cheap,Capable}`, `RoutingDecision`, the question, the log rows and the gate live in `src/agent/model_routing.rs`; the arm sits in `AgentLoop::resolve_turn_provider_routed` (src/agent/loop_impl.rs) BELOW the three explicit-pin arms (skill, picker pin, forced model) and ABOVE the state/subagent chain it replaces — `resolve_turn_provider` is the plain wrapper that passes no route — and `ModelResolver::resolve_routed` (src/model_resolver.rs) is the single guard that refuses the skill, subagent and bug-fixing contexts, so an arm that did not fire cannot smuggle routing past an explicit choice and an unset, dangling or refused target falls through to the chain unchanged. The classifier handle is the app runtime's ONE shared slot, read through `RoutingGate` (which also owns the log path — `RoutingGate::with_log_path` is the test seam, `routing_log_path()` = `~/.mnemo/laya/training/routing.jsonl`, beside the failure-triage log); the opt-in flag, threshold and mode ride the LIVE config, read per turn by `ModelResolver::routing_policy`, so a Settings save lands on the next turn with no rewire and no flag mirror. Shadow-first is the contract: with `enforce: false` every classified turn writes a decision row (at turn start) and an outcome row (from `TurnRoute`'s `Drop` — the one hook every exit path of the turn runs, `?` unwind included) without touching the model. Invariants: below-threshold, no-answer, unknown-label and unset-or-dangling-target all keep today's model; subagents, reviewers and compaction summaries are never routed; exactly one classification per turn, never per iteration; every classifier and log call is best-effort and can never fail a turn. Covered by 7 turn-level tests in src/agent/tests.rs (the enforcement path red-checked by neutralizing the arm), 8 unit tests in src/agent/model_routing.rs and 5 in src/model_resolver.rs.
 
 **Escalation lane ladder (2027-01, backlog ad56c7bd).** The step-granular twin of the pre-prompt decision, and the first consumer of the compound reflex call: at every iteration boundary `AgentLoop::step_lane_target` (src/agent/turn.rs) snapshots the live plan step and asks the reflex question set ONCE per step per attempt, then resolves the lane the answer selects — `small` → `RouteTarget::Cheap`, plus the new `Medium` / `High` / `Escalate` rungs — against `[general.routing] lane_medium` / `lane_high` / `escalate`, USER-CHOSEN optional targets (unset or dangling falls through to the step's configured model; the ladder never invents a model id — the local-only costsaving draft's hardcoded ladder is deliberately not copied). The pure decision logic lives in `src/agent/step_lanes.rs` (`LaneRung`, `rung_from_decision` — complexity picks the rung and an `escalate` ACTION overrides it —, `state_text`, `LaneState` + `needs_classify`, and the routing rows), so `Fresh` / `Reuse` / `ReClassify` is unit-testable without a loop: the memo re-uses a decision for the same plan id + step (keyed by the plan's ID, NEVER its title — a repeated agent-generated title must not leak a decision across plans) and re-classifies only after a failed cycle — the `AgentLoop::note_lane_escalation` epoch bump, wired at all four confident failure-triage verdict sites (tool dispatch, bad-JSON repair, provider retry, the runtime turn attempt), never on a first attempt's behalf. A decided rung composes OVER the turn-level route for that iteration (`lane.or(route)` at `resolve_iteration_provider`'s call site), so the switch rides the existing per-iteration resolver and surfaces as `AgentEvent::ModelChanged` with no new code; `RouteDecisionRow` grew `lane` + `step_index` (serde-defaulted, so old corpus rows still parse) and a decided state also writes the reflex corpus row, joined by `turn_id`. Invariants: the reflex flag AND the routing flag gate the whole path (zero classifier calls otherwise), shadow-first under the same `[general.routing] enforce` switch (decision logged, model never switched), every miss keeps the configured model, and `[models.reviewing]` stays reviewer-spawn-only. Covered by 5 loop-level tests in src/agent/tests.rs (enforcement + announcement, shadow, both flags off, unset target), 8 in src/agent/step_lanes.rs, and the config/DTO/resolver round-trips.
 
@@ -1340,7 +1340,7 @@ These capabilities are implemented and shipped but were not in the original
 PLAN.md scope. They are documented here so the PRD reflects the shipped
 product.
 
-- **Opt-in Laya classifier foundation** (`src/memory/classifier.rs`, mirrored
+- (Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) **Opt-in Laya classifier foundation** (`src/memory/classifier.rs`, mirrored
   `build_classifier` in `src/provider/client_factory.rs`) — a `Classifier`
   trait beside `Embedder` plus a Laya HTTP backend (`POST /v1/systemone`) for
   fast, calibrated "System 1" decisions. Disabled by default: with Laya off (or
@@ -1350,7 +1350,7 @@ product.
   carries the toggle, endpoint URL, install hints, and live status (2027-01-16,
   backlog bb54bdcc; the consumer features — memory typing (shipped), model
   routing, tool steering, failure triage — each confidence-gated).
-- **Managed Laya runtime** (`src-tauri/src/ipc/laya.rs`) — embedding-parity
+- (Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) **Managed Laya runtime** (`src-tauri/src/ipc/laya.rs`) — embedding-parity
   UX for the classifier: Settings → Classifier downloads a self-contained
   runtime (uv binary + virtualenv + `laya[serve]` + checkpoint, ~0.8–1 GB
   plus the checkpoint, under the app config dir) with live progress, and
@@ -1358,7 +1358,7 @@ product.
   stops the `laya-serve` sidecar on 127.0.0.1 (startup hook + save-driven
   rewire + app-exit stop). No command line, no Python prerequisites;
   external mode (user-run endpoint) is preserved.
-- **Laya memory auto-typing** (`src/memory/auto_typing.rs`) — the
+- (Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) **Laya memory auto-typing** (`src/memory/auto_typing.rs`) — the
   classifier's first consumer: at `memory_write` time a choice question
   over the six typed prefixes may correct the writer's prefix when the
   calibrated confidence clears 0.80; a low-confidence or missing answer
@@ -1371,7 +1371,7 @@ product.
   labeled set `seed_dataset` builds from `.coding/knowledge/` (covers
   SPEC/DECISION/BUG/HOW; PLAN/REVIEW ride untrained until those corpora
   can seed them — follow-up) (backlog a147b63c).
-- **Laya failure triage + startup fine-tune** (`src/agent/failure_triage.rs`,
+- (Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) **Laya failure triage + startup fine-tune** (`src/agent/failure_triage.rs`,
   `src-tauri/src/ipc/finetune.rs`) — the classifier's second consumer: at
   every failure-handling site (the tool-execution cap + bad-JSON repair loop
   in `src/agent/turn.rs` and BOTH provider retry layers — the inner
@@ -1397,7 +1397,7 @@ product.
   dispositions are retrievable without a restart). All three flags are
   separate opt-ins (default off); disabled behavior is byte-identical
   (backlog 1a4049c1; the overlay is item 4b, backlog 057f7a34).
-- **Laya reflex — the compound decision call** (`src/agent/reflex.rs`, backlog
+- (Removed 2026-12: Laya is no longer part of Mnemo; see CHANGELOG.) **Laya reflex — the compound decision call** (`src/agent/reflex.rs`, backlog
   a8495cc1, item 1 of the cost-saving chain) — ONE multi-question `systemone`
   request instead of one round-trip per question: `Classifier::classify_many`
   (a trait method whose DEFAULT loops the single-question ask, so every

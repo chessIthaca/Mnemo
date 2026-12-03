@@ -26,15 +26,14 @@ governed_files:
     - src-tauri/src/mnemo2/team/merge.rs
     - src-tauri/src/mnemo2/team/deletion.rs
     - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/tests/*_tests.rs
     - src-tauri/src/mnemo2/dispatch_routing.rs
     - src-tauri/src/mnemo2/route_eval.rs
-    - src-tauri/src/mnemo2/laya_settings.rs
+    - src-tauri/src/mnemo2/routing_settings.rs
     - src-tauri/mnemo2-app/examples/mnemo2_route_eval.rs
     - src/agent/route_question.rs
     - src/agent/route_knn.rs
-    - src/agent/model_routing.rs
-    - src/agent/failure_triage.rs
-    - src/agent/failure_triage_knn.rs
+    - src/agent/training.rs
   # external-lead — .coding/openspec/specs/external-lead/spec.md:
   #   "Tool calls attach the external lead" / "A closing helper keeps the
   #   lead while another helper led" / "Idle external leads are released" —
@@ -62,10 +61,11 @@ governed_files:
     - src-tauri/src/mnemo2/team/merge.rs
     - src-tauri/src/mnemo2/team/deletion.rs
     - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/tests/*_tests.rs
   # tier-ladder — .coding/openspec/specs/tier-ladder/spec.md:
-  #   "Five fixed tiers" (escalate never offered to Laya/kNN; team_dispatch
-  #   refuses it for fresh work — src-tauri/src/mnemo2/team/dispatch.rs and
-  #   team/routing.rs),
+  #   "Five fixed tiers" (escalate never offered to the kNN routing hint;
+  #   team_dispatch refuses it for fresh work —
+  #   src-tauri/src/mnemo2/team/dispatch.rs and team/routing.rs),
   #   "Empty tiers fold down" and "Retired tier ids" (TIER_IDS, escalation,
   #   convert_old_id — src/config/endpoints.rs), "Serialized configuration
   #   writes" (the config.write.lock — src/config/mod.rs), "One Tiers page"
@@ -91,6 +91,7 @@ governed_files:
     - src-tauri/src/mnemo2/team/merge.rs
     - src-tauri/src/mnemo2/team/deletion.rs
     - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/tests/*_tests.rs
     - mnemo2/src/components/TiersPage.svelte
   # worker-brief — .coding/openspec/specs/worker-brief/spec.md:
   #   "Workers get the whole plan at dispatch" — PlanBoard::brief_for in
@@ -120,6 +121,7 @@ governed_files:
     - src-tauri/src/mnemo2/team/merge.rs
     - src-tauri/src/mnemo2/team/deletion.rs
     - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/tests/*_tests.rs
   # plan-board — born with plan a707e9fa's spec delta (the spec-impact gate
   # requirement): the plan board and its plan_create/plan_update tools,
   # plus the openspec machinery the gate itself reads (audit follow-up:

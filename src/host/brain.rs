@@ -453,6 +453,7 @@ pub(crate) fn wire_brain(
             _ => (embedder, pending_download, pending_load),
         };
 
+    // G8 (§5.9.8 :726-728): the Rust-only INJECTED store — overrides the
     // backend wiring entirely (the serde enum stays the wire). No own
     // concrete store is opened: the agent funnel (the tools, recall +
     // consolidation + capture) talks to the injected instance, while the

@@ -5,7 +5,7 @@
 //! The budget layer's PURE logic (backlog a25a5323, the cost-saving chain's
 //! fourth item): the per-plan spend counters, the cap gate, and the per-plan
 //! cost-report renderer — no channels, no config plumbing, no loop, so every
-//! rule below is unit-testable alone (the [`super::step_lanes`] precedent).
+//! rule below is unit-testable alone.
 //!
 //! The caps are deterministic and the model can never override them: the gate
 //! runs in the harness at the plan-step boundary and a reached cap PAUSES the

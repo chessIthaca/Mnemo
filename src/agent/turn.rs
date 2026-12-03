@@ -31,8 +31,6 @@ use super::context::{self, TokenAccounting};
 use super::failure_triage;
 use super::loop_impl::{AgentLoop, TurnOutcome};
 use super::model_routing;
-use super::reflex::{ReflexAction, ReflexDecisionRow, ReflexOutcome};
-use super::step_lanes::{self, ClassifyHow, LaneState};
 use super::prompt;
 use super::recall_delta::DeltaDecision;
 use super::StopReason;
@@ -269,7 +267,7 @@ pub(crate) struct TurnState {
     route: Option<TurnRoute>,
     /// The budget layer's turn identity (backlog a25a5323): one id per turn,
     /// stamped on every spend row the turn writes, joining the ledger with
-    /// the routing/reflex logs' turn ids.
+    /// the routing log's turn ids.
     spend_turn_id: Option<String>,
 }
 
@@ -570,11 +568,6 @@ impl AgentLoop {
 
             // The provider + context manager for THIS iteration's request
             // (re-resolved every iteration — see resolve_iteration_provider).
-            // The escalation-lane target (backlog ad56c7bd) composes OVER the
-            // turn-level pre-prompt route for this iteration only: the lane
-            // decision is step-granular (more specific), and `state.route`
-            // keeps feeding the turn-level outcome rows untouched.
-            let lane_target = self.step_lane_target(agent_id).await;
             // Budget-layer reads (backlog a25a5323), once per iteration: the
             // live plan scope feeds the cap gate AND the spend ledger (rows
             // are written regardless of the budget flag — it gates only the
@@ -626,13 +619,9 @@ impl AgentLoop {
                     plan_id: plan_id.clone(),
                     turn_id,
                     step_index: *step_index,
-                    lane: lane_target.map(|t| t.label().to_string()),
+                    lane: None,
                     reason: if retry_pending {
                         budget::BudgetReason::Retry
-                    } else if matches!(lane_target, Some(model_routing::RouteTarget::Escalate)) {
-                        budget::BudgetReason::Escalate
-                    } else if lane_target.is_some() {
-                        budget::BudgetReason::Route
                     } else {
                         budget::BudgetReason::Default
                     },
@@ -646,7 +635,7 @@ impl AgentLoop {
             }
             let (provider, context_manager) = self
                 .resolve_iteration_provider(
-                    lane_target.or(state.route.as_ref().and_then(|r| r.target)),
+                    state.route.as_ref().and_then(|r| r.target),
                     fanin_tx,
                     agent_id,
                 )
@@ -1253,8 +1242,8 @@ impl AgentLoop {
     /// shared slot, the `[general.laya] routing` opt-in is on (the resolver's
     /// live policy), and the conversation has a user message to classify. A
     /// session that routes once at dispatch (`skip_turn_routing`, set by
-    /// Mnemo2 for its lead and workers) enters neither this per-turn router
-    /// nor the per-step reflex lane. The decision row is written here; the
+    /// Mnemo2 for its lead and workers) never enters this per-turn router.
+    /// The decision row is written here; the
     /// outcome row is written by the returned state's `Drop`.
     ///
     /// `None` -- no new first-prompt row -- when routing is settled/off, any
@@ -1622,176 +1611,6 @@ impl AgentLoop {
         resolver.resolve_routed(target, ctx)
     }
 
-    /// The escalation-lane route target for the plan step the agent is on now
-    /// (backlog ad56c7bd) — ONE compound-reflex call per step per attempt.
-    ///
-    /// A session that routes once at dispatch (`skip_turn_routing`, set by
-    /// Mnemo2 for its lead and workers) enters neither the per-turn router
-    /// nor this lane. Every miss keeps the iteration's pre-existing model:
-    /// no handle, the reflex flag off, a session routed once at dispatch,
-    /// a spawned agent, no live routing policy, no active step, a
-    /// below-gate / malformed / unknown-label answer, and an unset or
-    /// dangling `[general.routing]` lane target all return `None` (the
-    /// resolver's own fall-through is the last guard). Shadow mode
-    /// (`enforce` off) classifies and logs but returns `None` — the ladder
-    /// is validated on the corpus before it may ever switch a model. Rows
-    /// are written best-effort; a log failure never fails the turn.
-    async fn step_lane_target(&self, agent_id: AgentId) -> Option<model_routing::RouteTarget> {
-        // Fast exits, cheapest first: no handle, flag off, a session routed
-        // once at dispatch, a spawned agent, or no live routing policy ->
-        // ZERO classifier calls, byte-identical.
-        let handle = self.reflex.as_ref()?;
-        if !handle.is_enabled() {
-            return None;
-        }
-        // A session that routes once at dispatch (skip_turn_routing — set
-        // by Mnemo2 for its lead and workers) enters neither the per-turn
-        // router nor this lane.
-        if self
-            .skip_turn_routing
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
-        if self.is_subagent() {
-            return None;
-        }
-        let policy = self.model_resolver.as_ref()?.routing_policy()?;
-        // The live step, via the neutral handle (2b.3 — the guard lives
-        // app-side); the plan's IDENTITY
-        // is its id, never its title -- agent-generated titles repeat, and the
-        // memo must never serve a new plan a decision made for its
-        // predecessor (ad56c7bd review finding L1).
-        let (plan_id, step_index, step_text) = self.workflow.lane_step_snapshot().await?;
-        let epoch = self
-            .escalation_epoch
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // The memo: the same step under the same epoch is never asked twice.
-        let how = {
-            let memo = self.lane_state.lock().ok()?;
-            step_lanes::needs_classify(memo.as_ref(), &plan_id, step_index, epoch)
-        };
-        if how == ClassifyHow::Reuse {
-            let memo = self.lane_state.lock().ok()?;
-            return memo.as_ref().and_then(|s| s.effective_target());
-        }
-        // A re-classification (a failed cycle re-armed the ladder) names the
-        // verdict in the state text; a first attempt never sees one.
-        let failure = match how {
-            ClassifyHow::ReClassify => self.lane_failure.lock().ok().and_then(|f| f.clone()),
-            ClassifyHow::Fresh | ClassifyHow::Reuse => None,
-        };
-        let state_text = step_lanes::state_text(&step_text, failure.as_deref());
-        let outcome = handle.decide(&state_text).await;
-        let shadow = !policy.enforce;
-        let agent = agent_id.to_string();
-        let turn_id = model_routing::new_turn_id(&agent);
-        let log_path = self.routing.as_ref().map(|g| g.log_path().to_path_buf());
-        match &outcome {
-            ReflexOutcome::Decided { decision } => {
-                let rung = step_lanes::rung_from_decision(decision);
-                let target = rung.to_route_target();
-                // Shadow never selects a model; enforce resolves NOW so the
-                // row can name it and the miss below can be memoized.
-                let routed = if shadow {
-                    None
-                } else {
-                    self.resolve_routed_model(target).await
-                };
-                // The budget layer counts this arm (backlog a25a5323): an
-                // ENFORCED Escalate-rung decision — once per decision, never
-                // per memo reuse (a long step must not multiply its count),
-                // and never in shadow (shadow routes nothing).
-                if !shadow
-                    && routed.is_some()
-                    && matches!(&target, model_routing::RouteTarget::Escalate)
-                {
-                    self.with_plan_spend(|spend| {
-                        spend.note_plan(&plan_id);
-                        spend.note_escalation();
-                    });
-                }
-                // The decision half of the fine-tuning corpus, joined to the
-                // routing row below by `turn_id`.
-                handle.log_decision(&ReflexDecisionRow::new(
-                    &turn_id,
-                    &agent,
-                    &state_text,
-                    decision,
-                ));
-                if let Some(path) = &log_path {
-                    model_routing::append_row(
-                        path,
-                        &step_lanes::decided_row(
-                            &turn_id,
-                            &agent,
-                            step_index,
-                            decision,
-                            &state_text,
-                            shadow,
-                            routed.as_ref(),
-                        ),
-                    );
-                }
-                let mut state =
-                    LaneState::decided(plan_id, step_index, decision, shadow, epoch);
-                // Memoize the miss (the pre-prompt contract): a rung whose
-                // target is unset or dangling is not armed at all.
-                if routed.is_none() {
-                    state.target = None;
-                }
-                if let Ok(mut memo) = self.lane_state.lock() {
-                    *memo = Some(state);
-                }
-                // Harness-run deterministic verify (the cost-saving chain's
-                // verification item): a decided `verify` action re-runs the
-                // configured checks harness-side and stashes the compact
-                // evidence note for the next request's volatile tail. This is
-                // EVIDENCE, not routing — it fires regardless of shadow /
-                // enforce, and the model never sees the decision itself.
-                // (`retry` / `escalate` need no code here: the escalate
-                // action already overrides the rung and a classified failure
-                // already re-arms the ladder — shipped with backlog ad56c7bd.)
-                if matches!(&decision.action, ReflexAction::Verify) {
-                    if let Some(verify) = self.step_verify.as_ref() {
-                        if let Some((command, outcome)) = verify.run_checks().await {
-                            self.set_verify_note(verify.evidence_note(&command, &outcome));
-                        }
-                    }
-                }
-                routed.is_some().then_some(target)
-            }
-            ReflexOutcome::Fallback { reason } => {
-                // A no-answer writes nothing (the pre-prompt contract); the
-                // other reasons are the calibration signal.
-                if step_lanes::fallback_is_loggable(reason) {
-                    if let Some(path) = &log_path {
-                        model_routing::append_row(
-                            path,
-                            &step_lanes::fallback_row(
-                                &turn_id,
-                                &agent,
-                                step_index,
-                                reason,
-                                &state_text,
-                                shadow,
-                            ),
-                        );
-                    }
-                }
-                if let Ok(mut memo) = self.lane_state.lock() {
-                    *memo = Some(LaneState::fallback(
-                        plan_id,
-                        step_index,
-                        reason,
-                        shadow,
-                        epoch,
-                    ));
-                }
-                None
-            }
-        }
-    }
 
     /// The deterministic budget gate (backlog a25a5323, the cost-saving
     /// chain's budget item): called at every plan-step boundary, after the
@@ -4380,14 +4199,6 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // so the cached conversation prefix is never touched. A `None` nudge
         // leaves the tail byte-identical to its pre-lever form.
         crate::agent::optimizer::append_nudge(&mut volatile_tail, nudge);
-        // Harness-run deterministic verify (the cost-saving chain's
-        // verification item): a decided `action=verify` reflex call stashed a
-        // one-shot evidence note — it rides the volatile tail exactly like
-        // the lever-7 nudge (drained here, so it is delivered once and the
-        // cached prefix is never touched; an empty slot leaves the tail
-        // byte-identical).
-        let verify_note = self.take_verify_note();
-        crate::agent::optimizer::append_nudge(&mut volatile_tail, verify_note.as_deref());
         if tail_as_user {
             messages.push(Message::user_text(volatile_tail));
             messages.push(Message::user_text(prompt::CONTEXT_FOOTER));
@@ -6544,17 +6355,5 @@ mod turn_helper_tests {
         assert_eq!(denial.finish_reason, FinishReason::Stop);
         assert!(denial.text.is_empty(), "a budget stop produces no text");
         assert_eq!(denial.tool_calls_made, 0);
-    }
-
-    /// An agent with no live plan is not a step lane: `step_lane_target`
-    /// reports `None`, so the turn routes nothing and the step ladder is
-    /// never consulted (plan 518f76dc review C §3 row 8).
-    #[tokio::test]
-    async fn turn_step_lane_target_returns_none_for_a_non_lane_agent() {
-        let agent = test_loop();
-        assert!(
-            agent.step_lane_target(7).await.is_none(),
-            "no live plan step means no lane target"
-        );
     }
 }

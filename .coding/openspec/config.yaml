@@ -417,3 +417,69 @@ governed_files:
     - mnemo2/src/components/ReviewEvidence.svelte
     - mnemo2/src/lib/review.ts
     - docs/REVIEW-POLICY.md
+  # lead-session — .coding/openspec/specs/lead-session/spec.md:
+  #   the lead's own conversation: the persisted transcript and its project
+  #   identity, the one event channel with its session generation and snapshot
+  #   resync, the prompt that becomes a steer while a turn runs, the per-call tool
+  #   card, and the model/compact/new-conversation switches with their rollback.
+  #   src-tauri/src/mnemo2/runtime.rs is the anchor — the capability's central
+  #   requirements (persistence, the event stream, the steer, the switches) are
+  #   implemented there. The team side (team.rs, ledger.rs) and the shared store
+  #   (mnemo2/src/lib/store.ts) belong to their own capabilities.
+  lead-session:
+    - src-tauri/src/mnemo2/runtime.rs
+    - mnemo2/src/lib/leadState.ts
+    - mnemo2/src/lib/leadEngine.ts
+    - mnemo2/src/components/LeadChat.svelte
+  # llm-providers — .coding/openspec/specs/llm-providers/spec.md:
+  #   the streamed-response accumulator, the repetition guard, the per-vendor
+  #   reasoning policy, strict-schema normalization, both vendor adapters'
+  #   mapping onto the shared event stream, and the bounded provider trace.
+  #   src/provider/trace.rs is governed here; the Trace tab that reads those
+  #   records stays llm-trace's, and llm-trace cross-references this capability.
+  #   The vendor adapters are governed because an adapter break is a silent
+  #   behaviour break: a tool failure reported as a success and an SSE event name
+  #   split across a network chunk have both shipped from there.
+  #   src/model_resolver.rs, src/provider/client_factory.rs and
+  #   src/provider/models.rs stay UNGOVERNED on purpose, decided by plan
+  #   af28001d's batch 4: per-turn model resolution is the config/routing seam and
+  #   no requirement here fires on it.
+  llm-providers:
+    - src/provider/stream.rs
+    - src/provider/policy.rs
+    - src/provider/strict.rs
+    - src/provider/trace.rs
+    - src/provider/anthropic.rs
+    - src/provider/openai/*.rs
+  # command-safety — .coding/openspec/specs/command-safety/spec.md:
+  #   the approval decision order (mode, rules, never-auto), the rule shapes and
+  #   their file, the Safety page, and the bounds on a shell call and a background
+  #   job. src/agent/approval.rs is the anchor: its needs_approval and
+  #   is_project_scoped decide every gated call.
+  #   The shell's output filtering (src/tool/agent/shell_filter.rs) stays
+  #   token-economy's (batch 5). The SafetyMode enum and the [git] core_operations
+  #   default (src/config/general.rs) stay config-files', and the dispatch call
+  #   site (src/agent/dispatch.rs) stays the agent loop's — both cross-referenced,
+  #   not governed again.
+  command-safety:
+    - src/agent/approval.rs
+    - src/safety_rules.rs
+    - src/tool/agent/shell.rs
+    - src/tool/agent/jobs.rs
+    - src-tauri/src/mnemo2/safety_settings.rs
+    - mnemo2/src/components/SafetyPage.svelte
+    - mnemo2/src/lib/safetySettings.ts
+  # memory-search — .coding/openspec/specs/memory-search/spec.md:
+  #   the one read tool and its two modes, what a hit's labels mean, the page cap,
+  #   the recall-delta cache, the generated knowledge index and the live watcher.
+  #   src/tool/memory/retrieval.rs is the anchor — the tool itself. Storage,
+  #   consolidation and strength (src/memory/*.rs, src/tool/memory/mod.rs) stay
+  #   memory-store's, and the code tools stay code-search's; both are
+  #   cross-referenced. src/memory/indexer/*.rs is memory-store's subject by its
+  #   own comment but is UNGOVERNED today — left as is by batch 4, which does not
+  #   edit another capability's block.
+  memory-search:
+    - src/tool/memory/retrieval.rs
+    - src/agent/recall_delta.rs
+    - src/memory/knowledge_index.rs
+    - src/host/memory_watcher.rs

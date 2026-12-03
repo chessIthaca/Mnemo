@@ -96,9 +96,6 @@ pub fn rewire_vision_embedder(targets: &RewireTargets, cfg: &Config) {
         // The kNN overlay flag: the gate consults the overlay before
         // the shared slot while this is on.
         factory.set_failure_triage_knn_enabled(laya_cfg.failure_triage_knn);
-        // Reflex (backlog a8495cc1): the escalation lane ladder reads
-        // the flag at each plan-step boundary.
-        factory.set_reflex_enabled(laya_cfg.reflex);
         // Token-optimizer levers ([general.optimizer]): every
         // lever-bearing tool reads the shared config per call.
         factory.set_optimizer_config(cfg.general.general.optimizer.clone());

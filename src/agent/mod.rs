@@ -31,9 +31,6 @@
 //! - [`model_routing`] — the Laya classifier's pre-prompt model-routing
 //!   decision layer (task complexity -> cheap/capable target, confidence-
 //!   gated and shadow-first, plus the routing training log).
-//! - [`reflex`] — the Laya classifier's compound REFLEX decision layer (one
-//!   typed complexity/action/risk decision per systemone request,
-//!   confidence-gated, plus the shadow training log).
 //! - [`route_question`] — the shared Laya routing question (three neutral
 //!   labels, folding, per-count gates) plus the canonical tool-call signature
 //!   and the strike counter the nudge paths share.
@@ -61,12 +58,10 @@ pub mod failure_triage_knn;
 pub mod model_routing;
 pub mod prompt;
 pub mod policy;
-pub mod reflex;
 pub mod review_scope;
 pub mod route_knn;
 pub mod route_question;
 pub mod steering_stats;
-pub mod step_lanes;
 pub mod step_verify;
 pub mod training;
 pub mod workflow_handle; // 2b.3: the kernel-neutral workflow handle

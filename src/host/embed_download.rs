@@ -431,7 +431,7 @@ pub fn spawn_download(
 
         // Stop the progress poller BEFORE propagating a failure: a
         // panicked build must not leak the poller clobbering the
-        // status every 500 ms (the laya pipeline's rule).
+        // status every 500 ms (the download pipeline's rule).
         poll_handle.abort();
 
         match result {

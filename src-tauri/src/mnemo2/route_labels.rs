@@ -6,10 +6,10 @@
 //! (plan d4d7605c, step 3).
 //!
 //! The kNN overlay only learns from rows of
-//! `~/.mnemo/laya/training/dispatch_routing.jsonl`, and the Laya model never
-//! fine-tunes (0.3.20 has no such surface), so the corpus grows two ways beside
-//! real outcomes: a strong model judging step texts that carry no outcome
-//! (origin `judged`) and made-up specs for the thin tiers (origin `synthetic`).
+//! `~/.mnemo/laya/training/dispatch_routing.jsonl` — there is no model to
+//! fine-tune — so the corpus grows two ways beside real outcomes: a strong
+//! model judging step texts that carry no outcome (origin `judged`) and
+//! made-up specs for the thin tiers (origin `synthetic`).
 //! This module is both ends of that pipeline and nothing else — the judging
 //! itself is a Claude Code agent reading an exported file, never new
 //! LLM-calling code.

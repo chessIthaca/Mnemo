@@ -1149,7 +1149,7 @@ mod tests {
         // tells the lead to record a bug plan's regression test by its bare
         // name — never a file path, module prefix or note in parentheses.
         // Bumped 2026-12-02 (plan d834ee41 step 4a): the auto-typing sentence
-        // left MEMORY_RECORDS with Laya — memory_write never retypes a title.
+        // left MEMORY_RECORDS — memory_write never retypes a title.
         const GOLDEN_HEAD: &str =
             "len=14037|sha256=76ad78b17e2e38d9f7970acf154c43acdcf47f7ec10735ea258eb9b293ff2f4f";
         for marker in [

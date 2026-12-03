@@ -646,7 +646,7 @@ impl TeamRuntime {
                 if let Err(error) =
                     crate::mnemo2::laya_learnings::export_project_learnings(&log, &root)
                 {
-                    eprintln!("mnemo2: could not refresh the Laya learnings: {error}");
+                    eprintln!("mnemo2: could not refresh the routing learnings: {error}");
                 }
             });
         }
@@ -841,7 +841,7 @@ impl TeamRuntime {
         .await;
         self.persist().await?;
         let record = self.worker(worker_id).await?;
-        // The revert is a quality signal about the merge, not a Laya routing
+        // The revert is a quality signal about the merge, not a routing
         // decision, so it is logged in every routing mode: the quality report
         // pairs it with the worker's `outcome` row by `worker_id` (plan
         // dac2028d). Appended after the record is saved, so the row never

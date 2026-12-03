@@ -4,11 +4,12 @@
 
 //! The kNN overlay for dispatch routing — online learning with no fine-tune.
 //!
-//! Laya 0.3.20 has no fine-tune surface, so a served backend never learns from
-//! the dispatch log it writes. [`RouteKnn`] closes that gap: it embeds the
-//! labelled dispatch corpus with the app's shared embedder, retrieves the K
-//! nearest labelled rows for the incoming routing text, and returns a majority
-//! vote whose vote share is the answer's confidence. The vote is only a hint:
+//! The dispatch log is the only training surface: there is no model to
+//! fine-tune and no served backend to ask. [`RouteKnn`] learns from the log
+//! directly — it embeds the labelled dispatch corpus with the app's shared
+//! embedder, retrieves the K nearest labelled rows for the incoming routing
+//! text, and returns a majority vote whose vote share is the answer's
+//! confidence. The vote is only a hint:
 //! a cold index, a below-threshold vote or an embedder failure gives no hint,
 //! and the dispatch runs at the lead's tier or the fallback tier.
 //!
@@ -21,7 +22,7 @@
 //! - a `lead_reroute` / `user_reroute` row's `to_tier` (a hand model change is
 //!   a learning, even when routing is off) — `custom` is not a tier;
 //! - a `lead_override` row's `lead_tier` (the lead chose another tier than
-//!   Laya's);
+//!   the hint did);
 //! - a `label_import` row's `tier` (a judged or synthetic label, plan
 //!   d4d7605c) — imported training data, never a real label and never an
 //!   evaluation case.
@@ -59,11 +60,12 @@
 //! A refresh can embed a whole cold log, which may outlast a dispatch's
 //! classification timeout. [`RouteKnn::classify`] therefore never waits for
 //! one: it starts (or joins) a background refresh and votes on the index as it
-//! stands now. A cold or still-building index answers `None`, so Laya always
-//! gets the remaining dispatch budget; the completed build is published for
-//! the next dispatch. [`RouteKnn::indexed_rows`] and
-//! [`RouteKnn::classify_excluding`] are the synchronous seams for the
-//! offline eval and tests, which may wait for a build.
+//! stands now. A cold or still-building index answers `None`, which gives no
+//! hint, so the dispatch runs at the lead's tier or the fallback tier; the
+//! completed build is published for the next dispatch.
+//! [`RouteKnn::indexed_rows`] and [`RouteKnn::classify_excluding`] are the
+//! synchronous seams for the offline eval and tests, which may wait for a
+//! build.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1149,7 +1151,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedder_failure_falls_back_to_laya() {
+    async fn embedder_failure_gives_no_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dispatch_routing.jsonl");
         let embedder = Arc::new(TokenEmbedder::new());

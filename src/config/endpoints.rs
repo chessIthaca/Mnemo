@@ -45,7 +45,7 @@ pub struct Tier {
     pub id: String,
     /// Editable display name.
     pub name: String,
-    /// Editable routing definition. Laya's fixed question never incorporates it.
+    /// Editable routing definition. The routing hint never reads it.
     pub definition: String,
     /// Ordered `endpoint/model` specs; the first is the tier's default model.
     #[serde(default)]
@@ -136,7 +136,7 @@ impl TierLadder {
         self.tiers.iter().find(|tier| tier.id == id)
     }
 
-    /// The four rungs Laya and the kNN may pick; escalation is never a first pick.
+    /// The four rungs the routing hint may pick; escalation is never a first pick.
     pub fn pickable(&self) -> Vec<&Tier> {
         self.tiers
             .iter()

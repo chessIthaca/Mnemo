@@ -195,7 +195,10 @@ governed_files:
   #   "MCP hooks and permissions are enforced where the server runs" (the
   #   app-side Claude Code server), "load_tools reveals a group on the next
   #   message", and "A result names the next hop" (the contract helper and
-  #   graph_search's next pointer).
+  #   graph_search's next pointer). The search tools (src/tool/agent/search.rs,
+  #   search_read.rs) belong to code-search and are governed there; find_code.rs
+  #   has no requirement in either spec, so no tool-suite gate fires on a change
+  #   to it.
   tool-suite:
     - src/tool/agent/file_edit.rs
     - src/tool/agent/file_write.rs
@@ -206,9 +209,6 @@ governed_files:
     - src/tool/agent/read_registry.rs
     - src/tool/agent/convert_line_endings.rs
     - src/tool/agent/line_endings.rs
-    - src/tool/agent/search.rs
-    - src/tool/agent/search_read.rs
-    - src/tool/agent/find_code.rs
     - src/tool/agent/expand_result.rs
     - src/tool/agent/tool_contract.rs
     - src/tool/agent/load_tools.rs

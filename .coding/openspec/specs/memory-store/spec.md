@@ -178,7 +178,7 @@ At startup the integrity sweep SHALL scan recall-eligible records and quarantine
 - Quarantine is reversible history with the same semantics as supersession, never a delete (src/memory/integrity.rs:5-20).
 
 **History:**
-- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · src/memory/integrity.rs (the 2027-01-14 session's corruption class)
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · src/memory/integrity.rs (the corrupted-digest failure class)
 
 #### Scenario: A truncated digest
 - **WHEN** the startup sweep finds a digest cut mid-token

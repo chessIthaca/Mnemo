@@ -80,10 +80,10 @@ Every tool-role message SHALL be constructed by the one constructor that sets th
 **Why:** A tool result is what the model reads to decide its next move, so a failed call that looks successful teaches it to build on a file it never wrote. The constructor is the only place the role is set so that "what kind of message is this" and "did the tool fail" cannot drift apart, and marking not-run results as errors keeps silence from reading as success. Reporting a tool turn as done when no result arrived is the same mistake one layer up, which is why a stream without its final delta still reports tool calls.
 
 **Decisions:**
-- The only `role: Role::Tool` literal sits inside `Message::tool_result`, the flag defaults to false, and a stream whose `message_delta` never arrived reports `FinishReason::ToolCalls` unless an explicit stop reason says otherwise (SPEC record 2027-01-11, tool-failure truth).
+- The only `role: Role::Tool` literal sits inside `Message::tool_result`, the flag defaults to false, and a stream whose `message_delta` never arrived reports `FinishReason::ToolCalls` unless an explicit stop reason says otherwise (SPEC record "tool-failure truth on the wire" — Message.tool_is_error invariant, plan 49f53bf5).
 
 **History:**
-- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · SPEC record 2027-01-11 "tool-failure truth on the wire" and plan 49f53bf5
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · SPEC record "tool-failure truth on the wire — Message.tool_is_error invariant + stop_reason inference" (plan 49f53bf5, commit 302612e)
 
 #### Scenario: A tool that fails
 - **WHEN** a tool returns a failure
@@ -216,10 +216,10 @@ A `graph_search` result with matches SHALL carry a `next` field holding the exac
 **Why:** A search result that names the symbol but leaves the caller to re-type the id invites a mis-copied id and a wasted call; carrying the exact next call turns the chain into one hop. The shared empty-call sentence exists because hand-copied blocks drift: seven tools that each describe "you must pass an id" in their own words drift apart, and the model cannot learn the rule if it is stated seven ways.
 
 **Decisions:**
-- Tools with required fields build their empty-call text from `tool_contract::contract`, and graph hits carry `next` while a miss does not (SPEC record 2027-01-11, plan aff95a51).
+- Tools with required fields build their empty-call text from `tool_contract::contract`, and graph hits carry `next` while a miss does not (SPEC record "tool_contract helper + graph_search next chaining pointer", plan aff95a51).
 
 **History:**
-- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · SPEC record 2027-01-11 "tool_contract helper + graph_search `next` chaining" and plan aff95a51
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · SPEC record "tool_contract helper + graph_search `next` chaining" (plan aff95a51, commit 260d1f5)
 
 #### Scenario: A matched search
 - **WHEN** `graph_search` returns at least one hit

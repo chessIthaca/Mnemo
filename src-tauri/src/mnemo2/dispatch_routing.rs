@@ -1125,7 +1125,7 @@ high = "high"
             tier: Some("routine".into()),
             confidence: 0.62,
             probabilities,
-            threshold: route_question::DEFAULT_MIN_CONFIDENCE_3,
+            threshold: 0.475,
             cleared: true,
             lead_tier: Some("auto".into()),
             ran_tier: Some("routine".into()),

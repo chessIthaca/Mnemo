@@ -439,8 +439,8 @@ mod unix_tests {
     /// Regression (the v2.7.0 macOS release build): a child that has exited
     /// but that its parent has not reaped yet is a ZOMBIE, and `ps -p` still
     /// lists it — so the shared services' liveness polls reported a killed
-    /// server (the watchdog test's stub, a crashed shared laya-serve) as
-    /// alive forever. pid_alive must treat a zombie as dead.
+    /// server (a crashed service stub) as alive forever. pid_alive must treat a
+    /// zombie as dead.
     #[test]
     fn pid_alive_treats_a_zombie_as_dead() {
         let mut child = Command::new("/bin/sh")

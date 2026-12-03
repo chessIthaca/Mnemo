@@ -26,8 +26,10 @@ pub fn exe_name(os: &str, name: &str) -> String {
 
 /// Recursively sum file sizes under a dir (0 if missing) — the same
 /// sampling primitive the embedder downloads use (one impl in the host
-/// layer).
-pub(crate) fn dir_size(path: &Path) -> u64 {
+/// layer). `pub` like its siblings: with `laya.rs` gone no non-`embeddings`
+/// caller exists, and a `pub(crate)` helper would be dead code in a
+/// default-feature build.
+pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {

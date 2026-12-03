@@ -117,10 +117,9 @@ pub mod run_file;
 /// project, its workers and today's cost, probed over the run files.
 pub mod instances;
 
-/// The Laya decision-model settings commands (status, setup, disable,
-/// save) — the backend of the Settings dialog's Laya page (plan
-/// e02de747).
-pub mod laya_settings;
+/// Settings > Tiers: the top control, the `[routing]` snapshot and the
+/// routing log summary.
+pub mod routing_settings;
 
 /// The automatic Laya check (plan 8106337a): the routing eval the app runs by itself, plus its Check-again command.
 pub mod laya_check;
@@ -747,17 +746,11 @@ pub fn run() {
             ipc::lead_open,
             ipc::laya_learnings_offers,
             ipc::laya_learnings_decide,
-            laya_settings::laya_status,
-            laya_settings::routing_settings_status,
-            laya_settings::routing_log_summary,
+            routing_settings::routing_settings_status,
+            routing_settings::routing_log_summary,
             laya_check::laya_check_start,
-            laya_settings::laya_setup,
-            laya_settings::laya_disable,
-            laya_settings::save_laya_settings,
-            laya_settings::save_laya_hosted,
-            laya_settings::laya_test_hosted,
-            laya_settings::tiers_top_control_status,
-            laya_settings::save_tiers_top_control,
+            routing_settings::tiers_top_control_status,
+            routing_settings::save_tiers_top_control,
             specs_settings::specs_status,
             specs_settings::read_capability_spec,
             specs_settings::list_schemas,
@@ -941,11 +934,6 @@ pub fn run() {
                     }
                     shutdown_progress.set(ShutdownStep::StoppingRuntimes);
                     state.shutdown().await;
-                    // A settings-installed sidecar that no lead adopted at
-                    // its pipeline's end lives only in laya_settings'
-                    // static hold — a static is never dropped, so stop it
-                    // explicitly here (review finding heldManagerOrphan).
-                    laya_settings::stop_held_manager();
                     shutdown_progress.set(ShutdownStep::ClosingBrowser);
                     let _ = browser.close().await;
                 };

@@ -36,6 +36,7 @@ use reqwest::Client;
 
 use crate::config::{global_config_dir, LayaConfig};
 use crate::host::shared_service::{self, LeaseGuard, ServiceInfo};
+use crate::host::util::{dir_size, exe_name, hide_console_window};
 use crate::memory::classifier::{Classifier, ClassifierSlot, ClassifierStatus, LayaClassifier};
 use crate::process_tree::KillOnCloseJob;
 
@@ -183,15 +184,6 @@ pub fn uv_asset_name(os: &str, arch: &str) -> Option<&'static str> {
     })
 }
 
-/// `name.exe` on Windows, `name` elsewhere.
-pub fn exe_name(os: &str, name: &str) -> String {
-    if os == "windows" {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    }
-}
-
 /// Path of `tool` inside a venv (`Scripts\tool.exe` on Windows, `bin/tool`
 /// elsewhere).
 pub fn venv_bin(venv: &Path, os: &str, tool: &str) -> PathBuf {
@@ -247,37 +239,7 @@ pub fn progress_fraction(bytes: u64, size_mb: u64) -> f64 {
     (bytes as f64 / expected as f64).clamp(0.0, 0.99)
 }
 
-/// Recursively sum file sizes under a dir (0 if missing) — the same
-/// sampling primitive the embedder downloads use (D6's `embed_download`
-/// shares it: one impl in the host layer).
-pub(crate) fn dir_size(path: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total += dir_size(&p);
-            } else if let Ok(meta) = entry.metadata() {
-                total += meta.len();
-            }
-        }
-    }
-    total
-}
-
-/// On Windows, keep the child from flashing a console window; a no-op
-/// elsewhere (per-platform branch, not a platform assumption). Shared by
-/// the fine-tune child spawns in the app.
-pub fn hide_console_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = cmd;
-}// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // LayaManager
 // ---------------------------------------------------------------------------
 
@@ -2595,16 +2557,6 @@ mod tests {
         .unwrap();
         std::fs::write(manager.laya_serve_path(), b"stub").unwrap();
         assert!(manager.is_checkpoint_installed("english"));
-    }
-
-    #[test]
-    fn dir_size_sums_nested_files_and_tolerates_missing_dirs() {
-        assert_eq!(dir_size(Path::new("/nonexistent-mnemo-test")), 0);
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.bin"), vec![0u8; 1024]).unwrap();
-        std::fs::create_dir(dir.path().join("nested")).unwrap();
-        std::fs::write(dir.path().join("nested").join("b.bin"), vec![0u8; 2048]).unwrap();
-        assert_eq!(dir_size(dir.path()), 1024 + 2048);
     }
 
     /// Kill the complete fake-server tree before the manager's regular stop,

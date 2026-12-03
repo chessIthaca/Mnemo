@@ -588,7 +588,7 @@ pub fn host_binary_lookup(config_dir: &Path) -> Option<PathBuf> {
         let path = PathBuf::from(value);
         return path.is_file().then_some(path);
     }
-    let name = crate::host::laya::exe_name(std::env::consts::OS, "mnemo-models");
+    let name = crate::host::util::exe_name(std::env::consts::OS, "mnemo-models");
     let current = std::env::current_exe().ok()?;
     let sibling = current.parent()?.join(&name);
     if sibling.is_file() {
@@ -1225,7 +1225,7 @@ mod tests {
                 .stderr(Stdio::null());
             // No console flash for stubs either — the same discipline as the
             // real spawns (see shared_service::detach).
-            crate::host::laya::hide_console_window(&mut command);
+            crate::host::util::hide_console_window(&mut command);
             Self(command.spawn().expect("start the stub instance"))
         }
 

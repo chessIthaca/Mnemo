@@ -507,7 +507,7 @@ pub fn kill_service_tree(pid: u32, created: &str) -> bool {
 /// `name.exe` on Windows, `name` elsewhere — the installed-binary naming the
 /// host layer shares with the Laya launcher.
 fn exe_name(name: &str) -> String {
-    crate::host::laya::exe_name(std::env::consts::OS, name)
+    crate::host::util::exe_name(std::env::consts::OS, name)
 }
 
 /// The installed `mnemo2-mcp` binary the watchdog runs as.

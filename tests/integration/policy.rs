@@ -166,6 +166,10 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
         "CREATE_NO_WINDOW and taskkill for a server that outlives its spawner",
     ),
     (
+        "src/host/util.rs",
+        "hidden console for detached children",
+    ),
+    (
         "src/process_tree.rs",
         "Windows Job Objects for process-tree ownership",
     ),

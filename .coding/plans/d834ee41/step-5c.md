@@ -57,6 +57,12 @@ Files and edits:
 4. tests/integration/policy.rs (161-164): delete the `("src/host/laya.rs", "Job Objects, CREATE_NO_WINDOW, process-tree kill")` entry.
 5. tests/eval/find_code_questions.json: replace the `await_shared_ready`/src/host/laya.rs entry with one targeting `RouteKnn` in src/agent/route_knn.rs. Keep at least 25 entries.
 6. Fix stale doc references to laya.rs or the classifier in comments that the compiler links. Search for `laya::` and `classifier::` in doc links.
+7. Remove the shared_service watchdog. 5a left it in place because laya.rs still used it, so it goes here together with laya.rs. In src/host/shared_service.rs:
+   - Delete WATCHDOG_POLL and WATCHDOG_IDLE, the private `exe_name` wrapper, watchdog_binary, watchdog_args, spawn_detached, run_watchdog, run_watchdog_command and is_service_dir, plus the watchdog tests.
+   - KEEP every must-keep shared_service item listed above, including kill_service_tree, kill_detached_tree and detach. Keep the test helpers only if kept tests use them.
+   - Reword the module docs and any ServiceInfo or SPAWN_LOCK_WAIT docs that mention the watchdog. Drop imports that become unused.
+   - In src-tauri/mnemo2-app/src/mnemo2_mcp.rs, delete the `"laya-watchdog"` arm and its comment. It must go in the same commit as run_watchdog_command.
+8. Trim src/agent/route_question.rs, per the plan decision of 2026-12-03. Delete the leftovers that no longer have any caller in the workspace: `route_question`, `is_offered`, `fold_target`, `ROUTE_INSTRUCTIONS`, the `DESCRIBE_*` constants, `LABEL_LADDER` and its test, and `DEFAULT_MIN_CONFIDENCE_*`. Before each deletion, check with graph_context or git grep that no caller is left in src or src-tauri. Keep everything on the must-keep route_question list.
 
 Rules: no behaviour change; this removes dead code only.
 

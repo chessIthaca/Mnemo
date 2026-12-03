@@ -380,19 +380,34 @@ fn recorded_on(spec: &Spec, name: &str, line: &str) -> bool {
 }
 
 /// Whether a MODIFIED entry is already in `spec`: its History line is the last
-/// one and the requirement already carries the delta's text and scenarios.
+/// one and the requirement already carries the delta's text, scenarios, why
+/// and decisions.
 ///
 /// The line alone is not enough — two MODIFIED deltas in one plan with the
-/// same (or empty) change note build the same line — so the rule and its
-/// scenarios are compared field by field before the operation is treated as
-/// already applied.
+/// same (or empty) change note build the same line — so every field the
+/// operation writes is compared before it is treated as already applied. An
+/// empty delta `why`/`decisions` means "keep the current value", which the
+/// apply reproduces unchanged, so it never blocks the comparison; a non-empty
+/// one must already be in place, or the delta's reasoning would be skipped.
 fn already_applied(spec: &Spec, requirement: &Requirement, line: &str) -> bool {
     let Some(current) = spec.requirement(&requirement.name) else {
         return false;
     };
-    current.history.last().is_some_and(|last| last == line)
-        && current.text.trim() == requirement.text.trim()
-        && same_scenarios(&current.scenarios, &requirement.scenarios)
+    if !current.history.last().is_some_and(|last| last == line) {
+        return false;
+    }
+    if current.text.trim() != requirement.text.trim()
+        || !same_scenarios(&current.scenarios, &requirement.scenarios)
+    {
+        return false;
+    }
+    if !requirement.why.trim().is_empty() && current.why.trim() != requirement.why.trim() {
+        return false;
+    }
+    if !requirement.decisions.is_empty() && !same_values(&current.decisions, &requirement.decisions) {
+        return false;
+    }
+    true
 }
 
 /// Whether two scenario lists describe the same WHEN, THEN and AND bullets.
@@ -400,14 +415,15 @@ fn same_scenarios(current: &[Scenario], next: &[Scenario]) -> bool {
     current.len() == next.len()
         && current.iter().zip(next).all(|(current, next)| {
             current.name.trim() == next.name.trim()
-                && same_bullets(&current.when, &next.when)
-                && same_bullets(&current.then, &next.then)
-                && same_bullets(&current.and, &next.and)
+                && same_values(&current.when, &next.when)
+                && same_values(&current.then, &next.then)
+                && same_values(&current.and, &next.and)
         })
 }
 
-/// Whether two bullet lists hold the same trimmed values, in order.
-fn same_bullets(current: &[String], next: &[String]) -> bool {
+/// Whether two value lists (bullets, decisions) hold the same trimmed values,
+/// in order.
+fn same_values(current: &[String], next: &[String]) -> bool {
     current.len() == next.len()
         && current
             .iter()
@@ -1082,6 +1098,97 @@ mod tests {
             "{history:?}"
         );
         assert_eq!(retried.render(), applied.render());
+    }
+
+    #[test]
+    fn second_modify_changing_only_why_applies() {
+        let original = Spec::parse(RECORDED_BASE).unwrap();
+        // Both deltas carry the same text, scenarios and note, so they build
+        // the same History line and only the reasoning differs.
+        let mut first = delta();
+        let mut first_requirement = requirement("Modify me");
+        first_requirement.text = "The system MUST preserve the contract, revision two.".to_string();
+        first_requirement.why = "The first reason.".to_string();
+        first_requirement.decisions = vec!["First decision".to_string()];
+        first_requirement.change = "same note".to_string();
+        first.modified.push(first_requirement);
+        let mut second = delta();
+        let mut second_requirement = requirement("Modify me");
+        second_requirement.text = "The system MUST preserve the contract, revision two.".to_string();
+        second_requirement.why = "A better reason the first delta could not state.".to_string();
+        second_requirement.decisions = vec!["First decision".to_string()];
+        second_requirement.change = "same note".to_string();
+        second.modified.push(second_requirement);
+
+        let (applied, _) = apply_recorded(Some(&original), &first, &provenance()).unwrap();
+        let (result, previous) = apply_recorded(Some(&applied), &second, &provenance()).unwrap();
+        let recorded = result.requirement("Modify me").unwrap();
+        assert_eq!(
+            recorded.why,
+            "A better reason the first delta could not state."
+        );
+        assert_eq!(
+            recorded
+                .history
+                .iter()
+                .filter(|line| line.contains("· modified ·"))
+                .count(),
+            2,
+            "{:?}",
+            recorded.history
+        );
+        assert_eq!(previous.len(), 1, "the second revision is a real change");
+
+        // A third delta that changes only the decisions applies too.
+        let mut third = delta();
+        let mut third_requirement = requirement("Modify me");
+        third_requirement.text = "The system MUST preserve the contract, revision two.".to_string();
+        third_requirement.why = "A better reason the first delta could not state.".to_string();
+        third_requirement.decisions = vec!["Second decision".to_string()];
+        third_requirement.change = "same note".to_string();
+        third.modified.push(third_requirement);
+        let (result, _) = apply_recorded(Some(&result), &third, &provenance()).unwrap();
+        let recorded = result.requirement("Modify me").unwrap();
+        assert_eq!(recorded.decisions, ["Second decision"]);
+        assert_eq!(
+            recorded
+                .history
+                .iter()
+                .filter(|line| line.contains("· modified ·"))
+                .count(),
+            3,
+            "{:?}",
+            recorded.history
+        );
+    }
+
+    /// A History block whose first line is not a bullet.
+    const PRE_BULLET_HISTORY_BASE: &str = "# dispatch-routing\n\n## Purpose\nRouting behavior.\n\n## Requirements\n\n### Requirement: Modify me\nThe system SHALL preserve the contract.\n\n**History:**\n  backfilled from the old ledger\n- 2026-11-01 · added · plan aaaa1111 \"First cut\" · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n";
+
+    #[test]
+    fn history_line_before_the_first_bullet_survives_a_modify() {
+        let original = Spec::parse(PRE_BULLET_HISTORY_BASE).unwrap();
+        let before = &original.requirements()[0];
+        assert_eq!(before.history[0], "  backfilled from the old ledger");
+        assert_eq!(before.history.len(), 2);
+
+        let mut change = delta();
+        let mut modified = requirement("Modify me");
+        modified.text = "The system MUST preserve the contract, revision two.".to_string();
+        change.modified.push(modified);
+        let (result, _) = apply_recorded(Some(&original), &change, &provenance()).unwrap();
+        let rendered = result.render();
+        // The non-bullet line keeps its indentation and its place before the
+        // first bullet, byte for byte.
+        assert!(
+            rendered.contains("\n**History:**\n  backfilled from the old ledger\n- 2026-11-01 · added"),
+            "{rendered}"
+        );
+        let reparsed = Spec::parse(&rendered).unwrap();
+        assert_eq!(
+            reparsed.requirement("Modify me").unwrap().history[0],
+            "  backfilled from the old ledger"
+        );
     }
 
     #[test]

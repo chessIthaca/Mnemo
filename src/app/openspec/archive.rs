@@ -189,14 +189,17 @@ pub(crate) fn prepare_close(
     })
     .map_err(|error| format!("could not render OpenSpec archive metadata: {error}"))?;
 
-    let mut writes = Vec::new();
+    // Archive files first, live specs after. A crash between the two then
+    // leaves the old spec.md in place, so a retried close applies the delta
+    // again and the archive still gets its snapshot; the other order loses
+    // previous.md, because the retry's idempotence guards skip it.
+    let mut writes = archive_files;
     for (capability, spec) in specs {
         writes.push(PreparedWrite {
             path: specs_dir.join(capability).join("spec.md"),
             contents: spec.render(),
         });
     }
-    writes.extend(archive_files);
     Ok(PreparedOpenSpecClose {
         writes,
         marker: Some(PreparedWrite {
@@ -667,6 +670,61 @@ mod tests {
             "{previous}"
         );
         assert!(!previous.contains("revision two"), "{previous}");
+    }
+
+    #[test]
+    fn previous_md_is_written_before_the_live_spec() {
+        let dir = openspec_dir_with_current_spec();
+        let resolved = Schema::resolve(dir.path(), None).unwrap();
+        let plan = PlanFile::new(
+            "Remove Laya from Mnemo",
+            "goal",
+            "context",
+            vec!["step".to_string()],
+        );
+        let prepared = prepare_close(
+            dir.path(),
+            "d834ee41",
+            &plan,
+            &resolved,
+            &[modified_delta()],
+            &BTreeMap::new(),
+            "2026-12-03",
+        )
+        .unwrap();
+
+        let previous = prepared
+            .writes
+            .iter()
+            .position(|write| write.path.ends_with("previous.md"))
+            .expect("previous.md is staged");
+        let live = prepared
+            .writes
+            .iter()
+            .position(|write| {
+                write.path
+                    == dir
+                        .path()
+                        .join("specs")
+                        .join("dispatch-routing")
+                        .join("spec.md")
+            })
+            .expect("the live spec is staged");
+        assert!(
+            previous < live,
+            "previous.md must be written before the live spec"
+        );
+        // Every file ahead of the live spec belongs to the archive, and the
+        // marker stays outside the ordered writes because it is written last.
+        let archive = dir.path().join("changes").join("archive");
+        for write in &prepared.writes[..live] {
+            assert!(
+                write.path.starts_with(&archive),
+                "not an archive file: {:?}",
+                write.path
+            );
+        }
+        assert!(prepared.marker.is_some());
     }
 
     #[test]

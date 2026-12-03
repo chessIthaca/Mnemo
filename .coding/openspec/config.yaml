@@ -142,3 +142,121 @@ governed_files:
     - src/tool/agent/search_read.rs
     - src/codegraph/walk.rs
     - src/codegraph/mod.rs
+  # regression-proof — .coding/openspec/specs/regression-proof/spec.md:
+  #   "A defect fix carries a test that fails without the fix" (the red check
+  #   and its reversal in team/proof.rs and team/proving.rs, plus the proof
+  #   tests), "Checks are recorded on the tip they ran on", "One rerun
+  #   separates a flake from a failure" (the team check runner), "The
+  #   mutation run is off by default and a sweep never blocks a merge"
+  #   (mutation_sweep.rs and the [mutation] table of .coding/checks.toml),
+  #   "The build is warning-free and #[allow] does not grow" (the policy
+  #   ratchets), and "A step-boundary verify hands the model evidence, not a
+  #   gate" (src/agent/step_verify.rs).
+  regression-proof:
+    - src-tauri/src/mnemo2/team/proof.rs
+    - src-tauri/src/mnemo2/team/proving.rs
+    - src-tauri/src/mnemo2/team/mutation_sweep.rs
+    - src-tauri/src/mnemo2/team/tests/proof_tests.rs
+    - src/agent/step_verify.rs
+    - tests/integration/policy.rs
+    - .coding/checks.toml
+  # memory-store — .coding/openspec/specs/memory-store/spec.md:
+  #   "Typed records are files and the database is a rebuildable index" and
+  #   "Startup reconciles by delete-to-rebuild" (the indexer and store),
+  #   "A knowledge record has a fixed id, format and write path"
+  #   (knowledge.rs), "A contradicted fact is superseded, never deleted" and
+  #   "A semantic claim without evidence is marked unconfirmed"
+  #   (src/tool/memory/mod.rs), "Sessions consolidate into episodic summaries
+  #   and facts into semantic records", "Strength decays and recall ranks by
+  #   it", "A malformed record is quarantined, not deleted", "The memory
+  #   check reports drift and edits no record", and "The Memory tab's upkeep
+  #   runs one at a time and stream progress"
+  #   (src-tauri/src/mnemo2/memory_maintenance.rs).
+  memory-store:
+    - src/memory/mod.rs
+    - src/memory/types.rs
+    - src/memory/schema.rs
+    - src/memory/knowledge.rs
+    - src/memory/consolidation.rs
+    - src/memory/strength.rs
+    - src/memory/maintenance.rs
+    - src/memory/integrity.rs
+    - src/memory/health.rs
+    - src/memory/finish_capture.rs
+    - src/tool/memory/mod.rs
+    - src-tauri/src/mnemo2/memory_maintenance.rs
+  # tool-suite — .coding/openspec/specs/tool-suite/spec.md:
+  #   "A read mints a receipt and an edit on a stale read is refused" and "A
+  #   batched edit is all-or-nothing" (file tools, read registry, edit ops),
+  #   "A result too large to show is archived and named" (expand_result),
+  #   "A failed tool is reported as failed" (the tool-result message and the
+  #   provider's error flag), "A tool result routes to its call", "The git
+  #   tool's write subcommands always ask", "MCP trust is approval-only",
+  #   "MCP hooks and permissions are enforced where the server runs" (the
+  #   app-side Claude Code server), "load_tools reveals a group on the next
+  #   message", and "A result names the next hop" (the contract helper and
+  #   graph_search's next pointer).
+  tool-suite:
+    - src/tool/agent/file_edit.rs
+    - src/tool/agent/file_write.rs
+    - src/tool/agent/read_files.rs
+    - src/tool/agent/multi_edit.rs
+    - src/tool/agent/edit_ops.rs
+    - src/tool/agent/read_cache.rs
+    - src/tool/agent/read_registry.rs
+    - src/tool/agent/convert_line_endings.rs
+    - src/tool/agent/line_endings.rs
+    - src/tool/agent/search.rs
+    - src/tool/agent/search_read.rs
+    - src/tool/agent/find_code.rs
+    - src/tool/agent/expand_result.rs
+    - src/tool/agent/tool_contract.rs
+    - src/tool/agent/load_tools.rs
+    - src/tool/agent/git.rs
+    - src/tool/agent/git_read.rs
+    - src/tool/agent/git_diff.rs
+    - src/tool/agent/spawn_agent.rs
+    - src/mcp/mod.rs
+    - src/mcp/tool.rs
+    - src/mcp/oauth.rs
+    - src-tauri/src/mnemo2/mcp_server.rs
+    - src-tauri/src/mnemo2/mcp_settings.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/permissions.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/hooks.rs
+    - mnemo2/src/components/McpPage.svelte
+    - mnemo2/src/lib/mcpSettings.ts
+  # code-index — .coding/openspec/specs/code-index/spec.md:
+  #   "The Graph tab warns while the code index rebuilds and reloads when the
+  #   pass ends", "Indexing runs in parallel waves over a reused parser",
+  #   "A first index shows progress on project open", "A symbol query answers
+  #   from the index, not a file scan", and "The graph survives a restart and
+  #   re-derives on drift". code-search owns the search tools and the
+  #   oversize-file note over the same walk.
+  code-index:
+    - src/codegraph/mod.rs
+    - src/codegraph/extract.rs
+    - src/codegraph/walk.rs
+    - src/codegraph/store.rs
+    - src/codegraph/query.rs
+    - src/codegraph/watcher.rs
+    - src-tauri/src/mnemo2/graph.rs
+    - src-tauri/src/mnemo2/graph_overview.rs
+    - src-tauri/src/mnemo2/indexing.rs
+    - mnemo2/src/components/GraphView.svelte
+    - mnemo2/src/lib/graph.ts
+    - mnemo2/src/lib/indexingEngine.ts
+  # llm-trace — .coding/openspec/specs/llm-trace/spec.md:
+  #   the trace record and the Trace tab's views. The provider-side trace
+  #   recording (src/provider/trace.rs) stays governed by llm-providers.
+  llm-trace:
+    - src-tauri/src/mnemo2/trace_view.rs
+    - mnemo2/src/components/TraceView.svelte
+    - mnemo2/src/lib/trace.ts
+  # settings-dialog — .coding/openspec/specs/settings-dialog/spec.md:
+  #   the dialog's page switching, closing guard and unsaved-state handling.
+  #   The settings engine it drives is also config-files' subject; that
+  #   capability does not exist yet, so the file is governed here until it
+  #   cross-references it.
+  settings-dialog:
+    - mnemo2/src/components/SettingsDialog.svelte
+    - mnemo2/src/lib/settingsEngine.ts

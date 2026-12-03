@@ -390,22 +390,11 @@ impl Requirement {
             .unwrap_or_default();
         let decisions: Vec<String> = decisions_label
             .map(|label| {
-                lines[label + 1..block_end(label)]
-                    .iter()
-                    .filter_map(|line| line.text.strip_prefix("- "))
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .collect()
+                bullet_entries(&lines, label, block_end(label), DECISIONS_LABEL, false)
             })
             .unwrap_or_default();
         let history: Vec<String> = history_label
-            .map(|label| {
-                lines[label + 1..block_end(label)]
-                    .iter()
-                    .filter(|line| line.text.starts_with("- "))
-                    .map(|line| line.text.to_string())
-                    .collect()
-            })
+            .map(|label| bullet_entries(&lines, label, block_end(label), HISTORY_LABEL, true))
             .unwrap_or_default();
         let mut scenarios = Vec::new();
         if let Some(first) = first_scenario {
@@ -645,6 +634,48 @@ fn markdown_lines(text: &str) -> Vec<MarkdownLine<'_>> {
         });
     }
     lines
+}
+
+/// Entries of a `- ` block: one per bullet, each keeping the non-blank lines
+/// that follow it (a wrapped bullet's continuation) as part of the entry,
+/// verbatim including their indentation.
+///
+/// `keep_bullet` decides whether the `- ` marker stays in the entry: History
+/// is kept as raw lines, Decisions as the payload after the marker. A
+/// non-blank line before the first bullet opens an entry of its own, so no
+/// line of the block is ever dropped.
+fn bullet_entries(
+    lines: &[MarkdownLine<'_>],
+    label: usize,
+    end: usize,
+    name: &str,
+    keep_bullet: bool,
+) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let head = lines[label].text.strip_prefix(name).unwrap_or("").trim();
+    if !head.is_empty() {
+        entries.push(head.to_string());
+    }
+    for line in &lines[label + 1..end] {
+        if let Some(value) = line.text.strip_prefix("- ") {
+            // An empty Decisions bullet carries nothing and is dropped, as it
+            // always was; History keeps the raw line either way.
+            if keep_bullet {
+                entries.push(line.text.to_string());
+            } else if !value.trim().is_empty() {
+                entries.push(value.trim().to_string());
+            }
+        } else if !line.text.trim().is_empty() {
+            match entries.last_mut() {
+                Some(entry) => {
+                    entry.push('\n');
+                    entry.push_str(line.text);
+                }
+                None => entries.push(line.text.to_string()),
+            }
+        }
+    }
+    entries
 }
 
 /// Text of one labelled block: what follows the label on its own line, then

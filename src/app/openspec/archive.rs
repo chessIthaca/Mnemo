@@ -139,6 +139,13 @@ pub(crate) fn prepare_close(
             .or_insert_with(|| delta.clone());
     }
 
+    // A schema that does not archive the specs artifact archives no delta
+    // spec.md either, so it gets no previous.md: both answer to the same flag.
+    let archives_specs = resolved
+        .schema
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.id == "specs");
     let mut archive_files = Vec::new();
     for artifact in &resolved.schema.artifacts {
         if artifact.id == "specs" {
@@ -168,7 +175,7 @@ pub(crate) fn prepare_close(
     // stays recoverable: the pre-change blocks of this plan, one file per
     // capability that modified, removed or renamed a requirement.
     for (capability, previous) in &replaced {
-        if previous.is_empty() {
+        if !archives_specs || previous.is_empty() {
             continue;
         }
         archive_files.push(PreparedWrite {
@@ -567,6 +574,56 @@ mod tests {
             "{previous}"
         );
         assert!(previous.contains("The system SHALL keep the new rule."), "{previous}");
+    }
+
+    #[test]
+    fn close_without_a_specs_artifact_archives_no_previous_md() {
+        let dir = openspec_dir_with_current_spec();
+        // A custom schema whose only artifact is the proposal: it archives no
+        // delta spec.md, so it must archive no previous.md either.
+        let schema_dir = dir.path().join("schemas").join("research");
+        std::fs::create_dir_all(schema_dir.join("templates")).unwrap();
+        std::fs::write(
+            schema_dir.join("schema.yaml"),
+            "name: research\nversion: 1\nartifacts:\n  - id: proposal\n    generates: proposal.md\n    template: proposal.md\n",
+        )
+        .unwrap();
+        std::fs::write(schema_dir.join("templates").join("proposal.md"), "# Proposal\n").unwrap();
+        let resolved = Schema::resolve(dir.path(), Some("research@1")).unwrap();
+        let plan = PlanFile::new(
+            "Remove Laya from Mnemo",
+            "goal",
+            "context",
+            vec!["step".to_string()],
+        );
+        prepare_close(
+            dir.path(),
+            "d834ee41",
+            &plan,
+            &resolved,
+            &[modified_delta()],
+            &BTreeMap::new(),
+            "2026-12-03",
+        )
+        .unwrap()
+        .write()
+        .unwrap();
+
+        let archive = archive_dir(dir.path());
+        assert!(archive.join("proposal.md").is_file());
+        assert!(
+            !archive.join("specs").exists(),
+            "a schema without the specs artifact archives no spec files"
+        );
+        // The live spec is still updated with the recorded revision.
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(spec.contains("· modified ·"), "{spec}");
     }
 
     #[test]

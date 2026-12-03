@@ -51,7 +51,7 @@ Creating a new project SHALL create its `.coding/memory.db` with the schema appl
 **Why:** The first session after switching is the moment the user judges the product, and a store created on first use makes that session start with empty semantic and source search — the symptom PLAN 30f91ae9 was written for. Seeding at creation moves the cost to the moment the user is already waiting for a new project to appear, and the progress forwarding keeps a large first index from looking like a hang. Idempotence matters because creation and open share the seeding path.
 
 **History:**
-- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole project" · PLAN 30f91ae9 "New-project eager store seeding"; `Project::seed_stores` in `src/app/project.rs:202-250`
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · PLAN 30f91ae9 "New-project eager store seeding"; `Project::seed_stores` in `src/app/project.rs:202-250`
 
 #### Scenario: Creating a project
 - **WHEN** the user creates a project from the Start screen

@@ -6382,10 +6382,10 @@
     },
     {
       "id": "af28001d",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796282946277,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796289445656,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-af28001d-20261203-091725.md",
       "abandon_reason": null,
       "spec_deltas": [
         {

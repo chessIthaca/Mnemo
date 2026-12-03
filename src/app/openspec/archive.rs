@@ -4,7 +4,7 @@
 
 //! Prepare and write the OpenSpec changes archived by a closing board plan.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -12,7 +12,7 @@ use serde_norway::Value;
 
 use super::schema::ResolvedSchema;
 use crate::app::workflow::PlanFile;
-use crate::openspec::{apply, Delta, Requirement, Spec};
+use crate::openspec::{apply_recorded, Delta, Provenance, Requirement, Spec};
 
 /// One file whose complete contents are ready to be written.
 struct PreparedWrite {
@@ -87,8 +87,30 @@ pub(crate) fn prepare_close(
     }
 
     let specs_dir = openspec_dir.join("specs");
+    let archive_dir = openspec_dir
+        .join("changes")
+        .join("archive")
+        .join(format!("{date}-{}", archive_slug(plan_id, &plan.title)));
+    // Every History line of this close links to the same archive folder, and
+    // the link is relative to the capability's `specs/<capability>/spec.md`.
+    let provenance = Provenance {
+        date: date.to_string(),
+        plan_id: plan_id.to_string(),
+        plan_title: plan.title.clone(),
+        archive_link: format!(
+            "../../changes/archive/{}/",
+            archive_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+    };
     let mut specs: BTreeMap<String, Spec> = BTreeMap::new();
     let mut archived_deltas: BTreeMap<String, Delta> = BTreeMap::new();
+    // The pre-change requirements of each capability, in the order their first
+    // snapshot was taken, for the archive's `previous.md`.
+    let mut replaced: BTreeMap<String, Vec<Requirement>> = BTreeMap::new();
+    let mut recorded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for delta in deltas {
         validate_capability(&delta.capability)?;
         let capability = delta.capability.clone();
@@ -96,22 +118,34 @@ pub(crate) fn prepare_close(
             Some(spec) => Some(spec.clone()),
             None => load_current_spec(&specs_dir, &capability)?,
         };
-        let merged = apply(current.as_ref(), delta).map_err(|error| {
-            format!(
-                "cannot close plan {plan_id}: OpenSpec delta for capability '{capability}' no longer applies: {error}. Fix the plan's spec changes with plan_update, then retry the close."
-            )
-        })?;
+        let (merged, previous) = apply_recorded(current.as_ref(), delta, &provenance).map_err(
+            |error| {
+                format!(
+                    "cannot close plan {plan_id}: OpenSpec delta for capability '{capability}' no longer applies: {error}. Fix the plan's spec changes with plan_update, then retry the close."
+                )
+            },
+        )?;
         specs.insert(capability.clone(), merged);
+        let names = recorded.entry(capability.clone()).or_default();
+        let blocks = replaced.entry(capability.clone()).or_default();
+        for requirement in previous {
+            if names.insert(requirement.name.clone()) {
+                blocks.push(requirement);
+            }
+        }
         archived_deltas
             .entry(capability.clone())
             .and_modify(|combined| extend_delta(combined, delta))
             .or_insert_with(|| delta.clone());
     }
 
-    let archive_dir = openspec_dir
-        .join("changes")
-        .join("archive")
-        .join(format!("{date}-{}", archive_slug(plan_id, &plan.title)));
+    // A schema that does not archive the specs artifact archives no delta
+    // spec.md either, so it gets no previous.md: both answer to the same flag.
+    let archives_specs = resolved
+        .schema
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.id == "specs");
     let mut archive_files = Vec::new();
     for artifact in &resolved.schema.artifacts {
         if artifact.id == "specs" {
@@ -137,20 +171,35 @@ pub(crate) fn prepare_close(
             contents,
         });
     }
+    // Each History line links to this folder, so every revision's old text
+    // stays recoverable: the pre-change blocks of this plan, one file per
+    // capability that modified, removed or renamed a requirement.
+    for (capability, previous) in &replaced {
+        if !archives_specs || previous.is_empty() {
+            continue;
+        }
+        archive_files.push(PreparedWrite {
+            path: archive_dir.join("specs").join(capability).join("previous.md"),
+            contents: render_previous(capability, plan_id, previous),
+        });
+    }
     let marker = serde_norway::to_string(&ArchiveMetadata {
         schema: &resolved.schema.name,
         mnemo_plan: plan_id,
     })
     .map_err(|error| format!("could not render OpenSpec archive metadata: {error}"))?;
 
-    let mut writes = Vec::new();
+    // Archive files first, live specs after. A crash between the two then
+    // leaves the old spec.md in place, so a retried close applies the delta
+    // again and the archive still gets its snapshot; the other order loses
+    // previous.md, because the retry's idempotence guards skip it.
+    let mut writes = archive_files;
     for (capability, spec) in specs {
         writes.push(PreparedWrite {
             path: specs_dir.join(capability).join("spec.md"),
             contents: spec.render(),
         });
     }
-    writes.extend(archive_files);
     Ok(PreparedOpenSpecClose {
         writes,
         marker: Some(PreparedWrite {
@@ -298,6 +347,19 @@ fn push_requirements(out: &mut String, operation: &str, requirements: &[Requirem
     }
 }
 
+/// Render `<archive>/specs/<capability>/previous.md`: the pre-change blocks of
+/// every requirement this plan modified, removed or renamed, so a History link
+/// leads to the exact text it replaced.
+fn render_previous(capability: &str, plan_id: &str, requirements: &[Requirement]) -> String {
+    let mut out = format!("# {capability}: text before plan {plan_id}\n");
+    for requirement in requirements {
+        out.push('\n');
+        out.push_str(requirement.render().trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 fn with_final_newline(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -331,5 +393,379 @@ fn archive_slug(plan_id: &str, title: &str) -> String {
         plan_id.to_string()
     } else {
         format!("{plan_id}-{title_slug}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::openspec::schema::Schema;
+    use crate::openspec::{Requirement, Scenario};
+
+    /// A live capability spec whose editable requirement already carries Why
+    /// and one History line.
+    const CURRENT_SPEC: &str = "# dispatch-routing\n\n## Purpose\nRouting behavior.\n\n## Requirements\n\n### Requirement: Keep me\nThe system SHALL keep the contract.\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n\n### Requirement: Modify me\nThe system SHALL preserve the contract.\n\n**Why:** The old rule kept the contract stable.\n\n**History:**\n- 2026-11-01 · added · plan aaaa1111 \"First cut\" · [change](../../changes/archive/2026-11-01-aaaa1111-first-cut/)\n\n#### Scenario: Contract exercised\n- **WHEN** the contract is exercised\n- **THEN** the behavior is observable\n";
+
+    fn openspec_dir_with_current_spec() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let capability_dir = dir.path().join("specs").join("dispatch-routing");
+        std::fs::create_dir_all(&capability_dir).unwrap();
+        std::fs::write(capability_dir.join("spec.md"), CURRENT_SPEC).unwrap();
+        dir
+    }
+
+    fn modified_delta() -> Delta {
+        let mut delta = Delta {
+            capability: "dispatch-routing".to_string(),
+            ..Delta::default()
+        };
+        delta.modified.push(Requirement::new(
+            "Modify me",
+            "The system MUST preserve the contract, revision two.",
+            vec![Scenario::new(
+                "Contract exercised",
+                vec!["the contract is exercised".to_string()],
+                vec!["the behavior is observable".to_string()],
+                vec![],
+            )],
+        ));
+        delta
+    }
+
+    fn close(openspec_dir: &Path, deltas: &[Delta]) {
+        let resolved = Schema::resolve(openspec_dir, None).unwrap();
+        let plan = PlanFile::new(
+            "Remove Laya from Mnemo",
+            "goal",
+            "context",
+            vec!["step".to_string()],
+        );
+        prepare_close(
+            openspec_dir,
+            "d834ee41",
+            &plan,
+            &resolved,
+            deltas,
+            &BTreeMap::new(),
+            "2026-12-03",
+        )
+        .unwrap()
+        .write()
+        .unwrap();
+    }
+
+    /// The one archive folder this close created.
+    fn archive_dir(openspec_dir: &Path) -> PathBuf {
+        let mut folders: Vec<PathBuf> =
+            std::fs::read_dir(openspec_dir.join("changes").join("archive"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+        assert_eq!(folders.len(), 1, "{folders:?}");
+        folders.remove(0)
+    }
+
+    #[test]
+    fn close_writes_previous_md_with_the_replaced_block() {
+        let dir = openspec_dir_with_current_spec();
+        close(dir.path(), &[modified_delta()]);
+        let previous = std::fs::read_to_string(
+            archive_dir(dir.path())
+                .join("specs")
+                .join("dispatch-routing")
+                .join("previous.md"),
+        )
+        .unwrap();
+        assert!(
+            previous.starts_with("# dispatch-routing: text before plan d834ee41\n\n"),
+            "{previous}"
+        );
+        assert!(previous.contains("### Requirement: Modify me\n"), "{previous}");
+        assert!(
+            previous.contains("The system SHALL preserve the contract."),
+            "{previous}"
+        );
+        assert!(
+            previous.contains("**Why:** The old rule kept the contract stable."),
+            "{previous}"
+        );
+        assert!(
+            previous.contains("- 2026-11-01 · added · plan aaaa1111 \"First cut\""),
+            "{previous}"
+        );
+        // Only requirements this plan changed are archived.
+        assert!(!previous.contains("### Requirement: Keep me"), "{previous}");
+    }
+
+    #[test]
+    fn close_applies_two_deltas_for_one_capability_in_order() {
+        let dir = openspec_dir_with_current_spec();
+        // First delta: revise the existing requirement and add a new one.
+        let mut first = modified_delta();
+        let mut added = Requirement::new(
+            "Fresh requirement",
+            "The system SHALL keep the new rule.",
+            vec![Scenario::new(
+                "Fresh used",
+                vec!["the new rule is used".to_string()],
+                vec!["it is kept".to_string()],
+                vec![],
+            )],
+        );
+        added.why = "The new rule needs a reason.".to_string();
+        added.change = "added fresh".to_string();
+        first.added.push(added);
+        // Second delta: revise both again.
+        let mut second = modified_delta();
+        second.modified[0].text = "The system MUST preserve the contract, revision three.".to_string();
+        second.modified[0].change = "revised again".to_string();
+        let mut fresh = Requirement::new(
+            "Fresh requirement",
+            "The system MUST keep the revised rule.",
+            vec![Scenario::new(
+                "Fresh used",
+                vec!["the new rule is used".to_string()],
+                vec!["it is kept".to_string()],
+                vec![],
+            )],
+        );
+        fresh.change = "tightened fresh".to_string();
+        second.modified.push(fresh);
+
+        close(dir.path(), &[first, second]);
+
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        // Both deltas land, in the order the plan carried them.
+        let modified_lines: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.contains("· modified ·"))
+            .collect();
+        assert_eq!(modified_lines.len(), 3, "{spec}");
+        assert!(modified_lines[0].contains("text and scenarios replaced"), "{spec}");
+        assert!(modified_lines[1].contains("revised again"), "{spec}");
+        assert!(modified_lines[2].contains("tightened fresh"), "{spec}");
+        // Added-then-modified keeps the add's History line and its why.
+        assert!(
+            spec.contains("- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · added fresh ·"),
+            "{spec}"
+        );
+        assert!(spec.contains("**Why:** The new rule needs a reason."), "{spec}");
+
+        // previous.md records each requirement once, from its first snapshot:
+        // the pre-plan text of "Modify me" and the added text of "Fresh
+        // requirement", never the intermediate revision.
+        let previous = std::fs::read_to_string(
+            archive_dir(dir.path())
+                .join("specs")
+                .join("dispatch-routing")
+                .join("previous.md"),
+        )
+        .unwrap();
+        assert_eq!(previous.matches("### Requirement: Modify me").count(), 1, "{previous}");
+        assert!(previous.contains("The system SHALL preserve the contract."), "{previous}");
+        assert!(!previous.contains("revision three"), "{previous}");
+        assert_eq!(
+            previous.matches("### Requirement: Fresh requirement").count(),
+            1,
+            "{previous}"
+        );
+        assert!(previous.contains("The system SHALL keep the new rule."), "{previous}");
+    }
+
+    #[test]
+    fn close_without_a_specs_artifact_archives_no_previous_md() {
+        let dir = openspec_dir_with_current_spec();
+        // A custom schema whose only artifact is the proposal: it archives no
+        // delta spec.md, so it must archive no previous.md either.
+        let schema_dir = dir.path().join("schemas").join("research");
+        std::fs::create_dir_all(schema_dir.join("templates")).unwrap();
+        std::fs::write(
+            schema_dir.join("schema.yaml"),
+            "name: research\nversion: 1\nartifacts:\n  - id: proposal\n    generates: proposal.md\n    template: proposal.md\n",
+        )
+        .unwrap();
+        std::fs::write(schema_dir.join("templates").join("proposal.md"), "# Proposal\n").unwrap();
+        let resolved = Schema::resolve(dir.path(), Some("research@1")).unwrap();
+        let plan = PlanFile::new(
+            "Remove Laya from Mnemo",
+            "goal",
+            "context",
+            vec!["step".to_string()],
+        );
+        prepare_close(
+            dir.path(),
+            "d834ee41",
+            &plan,
+            &resolved,
+            &[modified_delta()],
+            &BTreeMap::new(),
+            "2026-12-03",
+        )
+        .unwrap()
+        .write()
+        .unwrap();
+
+        let archive = archive_dir(dir.path());
+        assert!(archive.join("proposal.md").is_file());
+        assert!(
+            !archive.join("specs").exists(),
+            "a schema without the specs artifact archives no spec files"
+        );
+        // The live spec is still updated with the recorded revision.
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(spec.contains("· modified ·"), "{spec}");
+    }
+
+    #[test]
+    fn two_modifies_of_one_requirement_in_one_plan_both_apply() {
+        let dir = openspec_dir_with_current_spec();
+        // Both deltas carry the same empty change note, so their History lines
+        // are identical and only the text tells the two revisions apart.
+        let first = modified_delta();
+        let mut second = modified_delta();
+        second.modified[0].text =
+            "The system MUST preserve the contract, revision three.".to_string();
+        close(dir.path(), &[first, second]);
+
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(spec.contains("revision three"), "{spec}");
+        assert!(!spec.contains("revision two"), "{spec}");
+        assert_eq!(spec.matches("· modified ·").count(), 2, "{spec}");
+
+        // previous.md still holds the pre-plan block once, not the
+        // intermediate revision.
+        let previous = std::fs::read_to_string(
+            archive_dir(dir.path())
+                .join("specs")
+                .join("dispatch-routing")
+                .join("previous.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            previous.matches("### Requirement: Modify me").count(),
+            1,
+            "{previous}"
+        );
+        assert!(
+            previous.contains("The system SHALL preserve the contract."),
+            "{previous}"
+        );
+        assert!(!previous.contains("revision two"), "{previous}");
+    }
+
+    #[test]
+    fn previous_md_is_written_before_the_live_spec() {
+        let dir = openspec_dir_with_current_spec();
+        let resolved = Schema::resolve(dir.path(), None).unwrap();
+        let plan = PlanFile::new(
+            "Remove Laya from Mnemo",
+            "goal",
+            "context",
+            vec!["step".to_string()],
+        );
+        let prepared = prepare_close(
+            dir.path(),
+            "d834ee41",
+            &plan,
+            &resolved,
+            &[modified_delta()],
+            &BTreeMap::new(),
+            "2026-12-03",
+        )
+        .unwrap();
+
+        let previous = prepared
+            .writes
+            .iter()
+            .position(|write| write.path.ends_with("previous.md"))
+            .expect("previous.md is staged");
+        let live = prepared
+            .writes
+            .iter()
+            .position(|write| {
+                write.path
+                    == dir
+                        .path()
+                        .join("specs")
+                        .join("dispatch-routing")
+                        .join("spec.md")
+            })
+            .expect("the live spec is staged");
+        assert!(
+            previous < live,
+            "previous.md must be written before the live spec"
+        );
+        // Every file ahead of the live spec belongs to the archive, and the
+        // marker stays outside the ordered writes because it is written last.
+        let archive = dir.path().join("changes").join("archive");
+        for write in &prepared.writes[..live] {
+            assert!(
+                write.path.starts_with(&archive),
+                "not an archive file: {:?}",
+                write.path
+            );
+        }
+        assert!(prepared.marker.is_some());
+    }
+
+    #[test]
+    fn close_history_link_points_at_the_archive_dir() {
+        let dir = openspec_dir_with_current_spec();
+        close(dir.path(), &[modified_delta()]);
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        let archive_name = archive_dir(dir.path())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(archive_name, "2026-12-03-d834ee41-remove-laya-from-mnemo");
+        assert!(
+            spec.contains(&format!(
+                "· modified · plan d834ee41 \"Remove Laya from Mnemo\" · text and scenarios replaced · [change](../../changes/archive/{archive_name}/)"
+            )),
+            "{spec}"
+        );
+        // The linked folder exists and holds the text this revision replaced.
+        assert!(dir
+            .path()
+            .join("changes")
+            .join("archive")
+            .join(&archive_name)
+            .join("specs")
+            .join("dispatch-routing")
+            .join("previous.md")
+            .is_file());
+        // The old History line survives and the canonical render adds no
+        // doubled blank lines.
+        assert!(
+            spec.contains("- 2026-11-01 · added · plan aaaa1111 \"First cut\""),
+            "{spec}"
+        );
+        assert!(!spec.contains("\n\n\n"), "{spec}");
     }
 }

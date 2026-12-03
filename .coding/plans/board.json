@@ -6480,6 +6480,28 @@
       ],
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "a7fd9b84",
+      "status": "closed",
+      "created_at_ms": 1796290114569,
+      "closed_at_ms": 1796290670858,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a7fd9b84-20261203-093750.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only the gate's file mapping in config.yaml changes (config.yaml itself is not governed), and the plan_board.rs edit removes an identical repeated pure validation call — no specified behavior of plan-board or worker-brief changes."
+    },
+    {
+      "id": "0993bfcd",
+      "status": "open",
+      "created_at_ms": 1796303479183,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Window refresh timing for agent workers; no OpenSpec requirement describes how often Mission Control resyncs."
     }
   ]
 }

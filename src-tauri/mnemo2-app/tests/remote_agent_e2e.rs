@@ -733,7 +733,6 @@ impl Rig {
                 workspace_root: root.clone(),
                 state_dir: state,
                 config_dir: hub_config,
-                classifier: None,
                 routing_log_path: Some(base.join("routing.jsonl")),
                 slots: Some(2),
                 models: vec![LeadModel {

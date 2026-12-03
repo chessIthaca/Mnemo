@@ -347,7 +347,6 @@ pub(super) async fn open_test_team(root: &Path, state: &Path, config: &Path) -> 
         workspace_root: root.to_path_buf(),
         state_dir: state.to_path_buf(),
         config_dir: config.to_path_buf(),
-        classifier: None,
         routing_log_path: Some(state.join("dispatch_routing.jsonl")),
         slots: Some(2),
         models: Vec::new(),

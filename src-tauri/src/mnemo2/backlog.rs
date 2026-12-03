@@ -850,7 +850,6 @@ mod tests {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: config.path().to_path_buf(),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: Vec::new(),

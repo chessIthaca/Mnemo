@@ -23,7 +23,6 @@ use mnemo::headless::{
 };
 use mnemo::EmbedderGetter;
 use mnemo::RouteKnn;
-use mnemo::memory::classifier::ClassifierSlot;
 use mnemo::project::git_seam::Git;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
@@ -392,8 +391,6 @@ pub struct TeamRuntimeOptions {
     pub state_dir: PathBuf,
     /// The lead's config directory, which holds Mnemo2's `mnemo2.toml`.
     pub config_dir: PathBuf,
-    /// The engine's live Laya classifier slot, shared with every session.
-    pub classifier: Option<ClassifierSlot>,
     /// Test-only routing-log override; production uses the global training log.
     pub routing_log_path: Option<PathBuf>,
     /// Explicit cap override; `None` restores the saved cap or the default.

@@ -72,7 +72,6 @@ use crate::tool::agent::{
     web_fetch::WebFetchTool,
     write_review_report::WriteReviewReportTool,
 };
-use super::failure_triage::FailureTriageHandle;
 use crate::tool::memory::retrieval::MemorySearchTool;
 use crate::tool::memory::{
     MemoryAmendTool, MemoryConsolidateTool, MemoryDeleteTool,
@@ -336,12 +335,6 @@ pub struct AgentLoopFactory {
     /// LLM at call time (currently `memory_consolidate`) see Settings swaps on
     /// their next call without rebuilding the registry. Mirrors `vision`.
     provider_slot: Arc<SwappableProvider>,
-    /// The shared Laya failure-triage gate (backlog 1a4049c1) — `None` until
-    /// the IPC layer wires it via `with_failure_triage` (the SAME shared
-    /// classifier slot + the `failure_triage` flag mirror). Attached to every
-    /// loop built after the call, so the tool-dispatch and provider retry
-    /// layers read it at failure time.
-    failure_triage: Option<FailureTriageHandle>,
     /// An optional spawner that lets an agent start background agents (the
     /// `spawn_agent` tool). `None` until the IPC layer wires it in via
     /// `set_spawner` — the tool is then omitted from the registry. Behind an
@@ -659,10 +652,6 @@ impl AgentLoopFactory {
             staleness_log: crate::index_staleness::StalenessLog::global(),
             background_tasks: crate::runtime::agent::BackgroundTasks::default(),
             mcp: None,
-            // No failure-triage gate at construction either — wired via
-            // `with_failure_triage` (backlog 1a4049c1). Until then every
-            // failure-handling site keeps its pre-classifier behavior.
-            failure_triage: None,
             // No tool-surface selection at construction (2c.2/G2): every
             // kernel group registers — today's exact registration order.
             // The Engine (3a) supplies per-agent selections at spawn.
@@ -687,40 +676,6 @@ impl AgentLoopFactory {
     pub fn with_tool_selection(mut self, selection: ToolSelection) -> Self {
         self.tool_selection = Some(selection);
         self
-    }
-
-    /// Wire the shared Laya failure-triage gate (backlog 1a4049c1): every
-    /// agent loop built after this call carries the handle, whose shared
-    /// classifier slot + `[general.laya] failure_triage` flag mirror are read
-    /// at FAILURE time — so a Settings save needs no rebuild. When not wired,
-    /// every failure-handling site keeps its pre-classifier behavior.
-    pub fn with_failure_triage(mut self, handle: FailureTriageHandle) -> Self {
-        self.failure_triage = Some(handle);
-        self
-    }
-
-    /// Flip the failure-triage enable flag on the shared gate — the Settings
-    /// save path (rewire) calls this so the toggle reaches already-built
-    /// loops with no rebuild.
-    pub fn set_failure_triage_enabled(&self, on: bool) {
-        if let Some(handle) = &self.failure_triage {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Flip the kNN overlay's enable flag on the shared gate — the Settings
-    /// save path (rewire) calls this after `[general.laya]
-    /// failure_triage_knn` changes, so the toggle reaches already-built
-    /// loops with no rebuild. No-op when no gate is wired (the overlay is
-    /// then absent and the pre-classifier behavior stands).
-    pub fn set_failure_triage_knn_enabled(&self, on: bool) {
-        if let Some(handle) = &self.failure_triage {
-            handle
-                .knn_enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// The shared MCP manager, when wired (the IPC layer's Settings/Test
@@ -1320,16 +1275,6 @@ impl AgentLoopFactory {
         // Store the root spec on the loop so subagents spawned by this
         // agent inherit the same root (spawn_agent_shared reads it).
         agent = agent.with_root_spec(root.cloned());
-
-        // Attach the failure-triage gate (backlog 1a4049c1): the loop's
-        // tool-dispatch site and both provider retry layers read the shared
-        // classifier slot + the `[general.laya] failure_triage` flag at
-        // failure time, so a Settings save lands on the next failure with no
-        // registry or loop rebuild.
-        if let Some(handle) = &self.failure_triage {
-            agent = agent.with_failure_triage(handle.clone());
-        }
-
 
         // The budget layer (backlog a25a5323): every loop reads the shared
         // live `[general.budget]` config at its plan-step gates — a Settings

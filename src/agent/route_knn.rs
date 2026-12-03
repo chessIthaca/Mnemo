@@ -5,13 +5,12 @@
 //! The kNN overlay for dispatch routing — online learning with no fine-tune.
 //!
 //! Laya 0.3.20 has no fine-tune surface, so a served backend never learns from
-//! the dispatch log it writes. [`RouteKnn`] closes that gap the same way
-//! [`KnnClassifier`](super::failure_triage_knn::KnnClassifier) does for failure
-//! triage: it embeds the labelled dispatch corpus with the app's shared
-//! embedder, retrieves the K nearest labelled rows for the incoming routing
-//! text, and returns a majority vote whose vote share is the answer's
-//! confidence. A dispatch asks this overlay before Laya; a cold index, a
-//! below-threshold vote or an embedder failure leaves the answer to Laya.
+//! the dispatch log it writes. [`RouteKnn`] closes that gap: it embeds the
+//! labelled dispatch corpus with the app's shared embedder, retrieves the K
+//! nearest labelled rows for the incoming routing text, and returns a majority
+//! vote whose vote share is the answer's confidence. A dispatch asks this
+//! overlay before Laya; a cold index, a below-threshold vote or an embedder
+//! failure leaves the answer to Laya.
 //!
 //! # Which rows are labels
 //!

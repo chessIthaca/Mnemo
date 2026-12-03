@@ -517,44 +517,6 @@ pub(crate) fn wire_brain(
         }
     };
 
-    // The failure-triage gate (backlog 1a4049c1): the SAME shared classifier
-    // slot plus the `[general.laya] failure_triage` flag mirror. The factory
-    // hands it to every loop it builds; the loop's dispatch site and both
-    // provider retry layers read both at failure time, and a Settings save
-    // flips the flag via `set_failure_triage_enabled` (no rebuild).
-    //
-    // The opt-in kNN overlay (item 4b, `failure_triage_knn`): a local
-    // classifier over the failure-triage training log, consulted by the
-    // gate BEFORE the shared slot while its flag is on. Its embedder
-    // getter reads the store's LIVE shared embedder slot per
-    // classification (a background bundled-model load or a
-    // Settings-driven embedder swap flows in — the index re-embeds on
-    // the model-id change), and its index tracks the training-log FILE,
-    // so dispositions appended by any writer are picked up on the next
-    // classification — genuinely online, no retraining, no `laya-serve`.
-    // Lazy by construction: with the flag off nothing is ever read or
-    // embedded. Constructed AFTER the store so the getter can capture a
-    // store clone.
-    let failure_triage_handle = crate::agent::failure_triage::FailureTriageHandle::new(
-        classifier_slot.clone(),
-        Arc::new(std::sync::atomic::AtomicBool::new(
-            config.general.general.laya.failure_triage,
-        )),
-    );
-    let failure_triage_handle = if let Some(store_for_knn) = store.clone() {
-        failure_triage_handle.with_knn(
-            Arc::new(crate::agent::failure_triage_knn::KnnClassifier::new(
-                Arc::new(move || store_for_knn.embedder_handle()),
-                crate::agent::failure_triage::training_log_path(),
-            )),
-            config.general.general.laya.failure_triage_knn,
-        )
-    } else {
-        // 3b.1 (D1): no store → no kNN overlay (its embedder getter is
-        // store-backed); the failure-triage flag mirror still works.
-        failure_triage_handle
-    };
-
     // Install the [memory] retrieval knobs (decay, caps, digest budgets) from
     // the loaded config — recall + memory_write read the store's snapshot per
     // call. Settings saves update it via rewire_vision_embedder_and_classifier.
@@ -1214,13 +1176,7 @@ pub(crate) fn wire_brain(
     // Wire the machine-wide heavy-command slots ([general.machine]): the limit
     // and the slot directory are read per command by shell / run_checks / jobs /
     // step_verify, so a Settings save lands on the next heavy command.
-    .with_machine_config(machine_config, machine_dir)
-    // Wire the shared Laya failure-triage gate (backlog 1a4049c1): every loop
-    // the factory builds carries the classifier slot + flag, so the
-    // tool-dispatch auto-retry and both provider retry layers act on
-    // confident classifications — and a Settings save flips the flag live via
-    // `set_failure_triage_enabled` (no rebuild).
-    .with_failure_triage(failure_triage_handle);
+    .with_machine_config(machine_config, machine_dir);
     // Share the headless debug browser with the IPC layer (Browser tab) —
     // 3a.1 (D1): only on the browser feature; the factory's `with_browser`
     // is equally gated, and the bare build simply has no browser to share.

@@ -61,7 +61,7 @@ pub type ReembedFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Rebuild the live vision client from `cfg` and install it (the
 /// factory's vision slot) + push the factory's live toggles (the
-/// classifier flags, the optimizer/verify/budget configs — every
+/// optimizer/verify/budget configs — every
 /// consumer reads them at call time, so a save lands on the next
 /// request with no registry rebuild). Absent handles no-op
 /// (startup-error fallback).
@@ -71,9 +71,6 @@ pub type ReembedFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 /// in [`rewire_memory_embedder`], which the caller runs on a blocking
 /// thread.
 ///
-/// The managed-classifier leg is NOT here (it stays app-side until job
-/// 4 D5 moves the Laya core); the factory toggles that mirror the
-/// `[general.laya]` FLAGS are — they read config, never the runtime.
 pub fn rewire_vision_embedder(targets: &RewireTargets, cfg: &Config) {
     if let Some(factory) = &targets.factory {
         let vision = build_vision_client(cfg);
@@ -89,13 +86,6 @@ pub fn rewire_vision_embedder(targets: &RewireTargets, cfg: &Config) {
         // The factory's live toggles (moved from the app's rewire):
         // every consumer reads its flag/config at call time, so a save
         // lands on the very next call — no restart, no rebuild.
-        let laya_cfg = &cfg.general.general.laya;
-        // Failure triage (backlog 1a4049c1): the loop's dispatch site +
-        // both provider retry layers read the flag at failure time.
-        factory.set_failure_triage_enabled(laya_cfg.failure_triage);
-        // The kNN overlay flag: the gate consults the overlay before
-        // the shared slot while this is on.
-        factory.set_failure_triage_knn_enabled(laya_cfg.failure_triage_knn);
         // Token-optimizer levers ([general.optimizer]): every
         // lever-bearing tool reads the shared config per call.
         factory.set_optimizer_config(cfg.general.general.optimizer.clone());

@@ -62,7 +62,6 @@ pub use crate::agent::approval::needs_approval;
 pub use crate::agent::EDIT_GATE_MARK;
 pub use crate::agent::context::ContextManager;
 pub use crate::agent::factory::AgentLoopFactory;
-pub use crate::agent::failure_triage::{read_rows, training_log_path, FailureLogRow};
 pub use crate::agent::training as model_routing;
 pub use crate::agent::policy::{AgentPolicyFactory, PermissionPolicy, RouteKey};
 pub use crate::agent::route_knn::{text_sha256, RouteKnn};

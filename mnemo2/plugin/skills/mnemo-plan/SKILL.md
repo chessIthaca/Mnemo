@@ -65,7 +65,27 @@ Only for really complicated work, where you cannot write the spec without substa
 
 The project's current-state specs are OpenSpec files in `.coding/openspec/specs/<capability>/spec.md`: a purpose, then requirements with SHALL/MUST text and WHEN/THEN scenarios. `memory_search` finds their requirements, so search before planning a change to behaviour a spec already covers.
 
-- `spec_deltas` on `plan_create` and `plan_update`: the requirements this plan changes, per `capability` — `added`, `modified`, `removed` (with a `reason`) and `renamed` (`from`/`to`). Added and modified requirements carry their SHALL/MUST `text` and one or more `scenarios` with `name`, `when`, `then` and optional `and`. Spec changes are encouraged, not required: a plan touching a specced capability without changing its requirements is still created, and the result adds a "Spec reminder" naming the spec. The delta scenarios count as the plan's acceptance scenarios, so they also satisfy the high-risk requirement above.
+- `spec_deltas` on `plan_create` and `plan_update`: the requirements this plan changes, per `capability` — `added`, `modified`, `removed` (with a `reason`) and `renamed` (`from`/`to`). Added and modified requirements carry their SHALL/MUST `text` and one or more `scenarios` with `name`, `when`, `then` and optional `and`, plus **the reason the rule exists**: `why` (at least 40 characters: the problem it solves and the alternatives you rejected — the tool refuses an added or modified requirement without it), `decisions` (the decisions that shaped the rule, one per entry) and `change` (a one-line note that becomes the requirement's History entry). Renamed and removed deltas need no `why`. Spec changes are encouraged, not required: a plan touching a specced capability without changing its requirements is still created, and the result adds a "Spec reminder" naming the spec. A plan that changes no specified behavior declares that with `spec_impact` `{none: true, reason}` — the same object on both tools, and on `plan_update` it exempts the steps that call adds. The delta scenarios count as the plan's acceptance scenarios, so they also satisfy the high-risk requirement above.
+- Write the why for the next reader, not for the reviewer: what breaks without the rule, and which alternative you rejected. A requirement renders in `spec.md` as the SHALL text, then the labelled blocks, then the scenarios:
+
+  ```markdown
+  ### Requirement: Settings survive a restart
+  The system SHALL persist every changed setting within one second.
+
+  **Why:** A user loses work when a crash discards a change made minutes earlier; writing on every keystroke was rejected as too slow.
+
+  **Decisions:**
+  - Debounce writes to 500 ms and flush on window close.
+
+  **History:**
+  - 2026-12-03 · modified · plan d834ee41 "Remove Laya from Mnemo" · writes are debounced · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo/)
+
+  #### Scenario: A slider change survives a restart
+  - **WHEN** the user moves a slider
+  - **THEN** the value is still set after a restart
+  ```
+
+- At close the three blocks are maintained for you: `why` and `decisions` come from the delta (the old ones when the delta leaves them empty), History gains one dated line per change plus the archive link, a removed requirement moves to `## Removed Requirements` with its reason and History, and the replaced block of every modified, removed or renamed requirement is kept in the archive's `specs/<capability>/previous.md`.
 - Schemas: the built-in `spec-driven` needs nothing beyond the fields above. A project on a custom schema can require extra artifacts; put each one's markdown in `sections`, keyed by its artifact id. A refusal prints that artifact's template and rules. `team_dispatch` is refused until the schema's `apply` requirements are present.
 - Closing: at close the plan's spec changes are merged into `.coding/openspec/specs/<capability>/spec.md` and archived under `.coding/openspec/changes/archive/<date>-<slug>/` beside the plan's proposal, design and tasks. A change that no longer applies to the current spec blocks the close; correct it with `plan_update`, then tick the last step again.
 

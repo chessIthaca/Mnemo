@@ -87,13 +87,16 @@ fn spec_deltas_schema() -> serde_json::Value {
         "properties": {
             "requirement": {"type": "string"},
             "text": {"type": "string", "description": "Normative text containing SHALL or MUST."},
+            "why": {"type": "string", "description": "Why the rule exists: the problem it solves and the alternatives rejected. Required for an added or modified requirement, at least 40 characters."},
+            "decisions": {"type": "array", "items": {"type": "string"}, "description": "The decisions that shaped the rule, one per entry. Kept in the requirement's Decisions block."},
+            "change": {"type": "string", "description": "A one-line note for the requirement's History entry when the plan closes: what this plan changed. Not rendered anywhere else."},
             "scenarios": {"type": "array", "items": scenario}
         },
         "required": ["requirement", "text", "scenarios"]
     });
     json!({
         "type": "array",
-        "description": "OpenSpec changes for capabilities under .coding/openspec/specs/. Required when the plan's steps touch a capability's governed files (.coding/openspec/config.yaml governed_files). Deltas are validated against the current spec and earlier deltas on the same plan; their scenarios also serve as acceptance scenarios.",
+        "description": "OpenSpec changes for capabilities under .coding/openspec/specs/. Required when the plan's steps touch a capability's governed files (.coding/openspec/config.yaml governed_files). Deltas are validated against the current spec and earlier deltas on the same plan; their scenarios also serve as acceptance scenarios. An added or modified requirement needs a `why` of at least 40 characters and may carry `decisions` and a one-line `change` note; a renamed or removed one needs neither.",
         "items": {
             "type": "object",
             "properties": {
@@ -126,6 +129,49 @@ fn spec_deltas_schema() -> serde_json::Value {
             "required": ["capability"]
         }
     })
+}
+
+/// JSON schema for the explicit no-spec-impact declaration shared by
+/// `plan_create` and `plan_update`.
+fn spec_impact_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "none": {"type": "boolean", "description": "True declares this call adds no specified behavior."},
+            "reason": {"type": "string", "description": "Why no spec delta is needed; required when none is true."}
+        },
+        "required": ["none", "reason"],
+        "description": "Explicit no-spec-impact declaration: exempts the steps this call adds from the spec-impact gate that otherwise requires a spec delta for every capability whose governed files they touch."
+    })
+}
+
+/// The minimum length of a delta requirement's `why`, in characters.
+const WHY_MIN_CHARS: usize = 40;
+
+/// One refusal line per added or modified requirement whose `why` is missing
+/// or shorter than [`WHY_MIN_CHARS`] characters.
+///
+/// The plan tools are the enforcement point: a plan already on the board is
+/// never re-validated and closing never requires a why, so only the call's own
+/// new deltas are checked. Renamed and removed deltas never need a why.
+fn missing_why(deltas: &[Delta]) -> Option<String> {
+    let mut issues = Vec::new();
+    for delta in deltas {
+        for requirement in delta.added.iter().chain(delta.modified.iter()) {
+            if requirement.why.trim().chars().count() >= WHY_MIN_CHARS {
+                continue;
+            }
+            issues.push(format!(
+                "spec delta for '{}': requirement '{}' needs a `why` of at least {WHY_MIN_CHARS} characters: the problem it solves and the alternatives rejected",
+                delta.capability, requirement.name
+            ));
+        }
+    }
+    if issues.is_empty() {
+        None
+    } else {
+        Some(issues.join("\n"))
+    }
 }
 
 // ── advisory spec notes ───────────────────────────────────────────────────
@@ -250,8 +296,11 @@ impl Tool for PlanCreateTool {
               dispatch on this plan requires at least one. OpenSpec `spec_deltas` are checked \
               against .coding/openspec/specs/ and REQUIRED when the steps touch a capability's \
               governed files (.coding/openspec/config.yaml `governed_files`) — plan_create \
-              refuses without one; delta scenarios also count as acceptance scenarios. A plan \
-              that changes no specified behavior declares that explicitly with `spec_impact`. \
+             refuses without one; delta scenarios also count as acceptance scenarios. An added \
+             or modified requirement needs a `why` of at least 40 characters (the problem it \
+             solves and the alternatives rejected), may carry `decisions`, and takes a one-line \
+             `change` note for its History entry. A plan that changes no specified behavior \
+             declares that explicitly with `spec_impact`. \
              When the plan fulfils a backlog idea handed over with Plan this, pass its \
              `backlog_id` to mark the item done with this plan (an unknown id only warns). \
              Delegate each step with team_dispatch(plan_id, step, ...). The plan stays on disk after it closes.",
@@ -269,7 +318,7 @@ impl Tool for PlanCreateTool {
                     "spec_deltas": spec_deltas_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id. The schema's refusal names any required section and supplies its template and rules."},
                     "backlog_id": {"type": "string", "description": "The id of the backlog item this plan fulfils (the id a Plan this notice named). The item is marked done with this plan's id and title; an unknown id is only a warning."},
-                    "spec_impact": {"type": "object", "properties": {"none": {"type": "boolean", "description": "True declares this plan changes no specified behavior."}, "reason": {"type": "string", "description": "Why no spec delta is needed; required when none is true."}}, "required": ["none", "reason"], "description": "Explicit no-spec-impact declaration: exempts the plan from the spec-impact gate that otherwise requires a spec delta for every capability whose governed files the steps touch."}
+                    "spec_impact": spec_impact_schema(),
                 },
                 "required": ["title", "goal", "context", "steps"]
             }),
@@ -289,6 +338,9 @@ impl Tool for PlanCreateTool {
             Ok(k) => k,
             Err(e) => return ToolResult::error(e),
         };
+        if let Some(missing) = missing_why(&args.spec_deltas) {
+            return ToolResult::error(missing);
+        }
         let query = match &args.bug {
             Some(bug) => format!("{} {} {bug}", args.title, args.goal),
             None => format!("{} {}", args.title, args.goal),
@@ -396,6 +448,8 @@ struct UpdateArgs {
     landed_design: bool,
     #[serde(default)]
     sections: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    spec_impact: Option<SpecImpact>,
 }
 
 /// `plan_update` — record decisions and extend an open plan.
@@ -432,7 +486,10 @@ impl Tool for PlanUpdateTool {
              it), add steps, add observable acceptance scenarios (required before a \
               review_risk='high' dispatch), append OpenSpec `spec_deltas` (required when the \
               added steps touch a capability's governed files — the same gate as plan_create — \
-              checked against .coding/openspec/specs/ and this plan's earlier deltas), record a \
+              checked against .coding/openspec/specs/ and this plan's earlier deltas; an added \
+             or modified requirement needs a `why` of at least 40 characters and may carry \
+             `decisions` and a one-line `change` note), declare `spec_impact` none with a \
+              reason when the steps added here change no specified behavior, record a \
              bug_fixing plan's regression test, or flag a feature-scale fix with landed_design \
              (closing then needs a \"Landed design\" context paragraph).",
             json!({
@@ -448,6 +505,7 @@ impl Tool for PlanUpdateTool {
                     "regression_test": {"type": "string", "description": "The regression test's bare name exactly as written in the source: the test function name (for example retry_stops_after_three_attempts) or, for a string-titled test, the exact it()/test()/describe() title. No file path, module path (a::b::) or note in parentheses: the plan cannot close until this exact name is found in the code."},
                     "landed_design": {"type": "boolean"},
                     "spec_deltas": spec_deltas_schema(),
+                    "spec_impact": spec_impact_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id; an empty string removes an optional section."}
                 },
                 "required": ["plan_id"]
@@ -464,6 +522,9 @@ impl Tool for PlanUpdateTool {
             Ok(a) => a,
             Err(e) => return e,
         };
+        if let Some(missing) = missing_why(&args.spec_deltas) {
+            return ToolResult::error(missing);
+        }
         // Steps this call adds are the plan's tail; their numbers are the
         // plan's own 1-based numbers, so the advisory note can name them.
         let added = args
@@ -481,6 +542,9 @@ impl Tool for PlanUpdateTool {
             spec_deltas: args.spec_deltas,
             regression_test: args.regression_test,
             landed_design: args.landed_design,
+            no_spec_impact: args
+                .spec_impact
+                .and_then(|impact| impact.none.then_some(impact.reason)),
         };
         match self
             .board
@@ -881,6 +945,11 @@ mod tests {
         res.data.unwrap()["id"].as_str().unwrap().to_string()
     }
 
+    /// A `why` long enough for the plan tools' 40-character gate.
+    const GOOD_WHY: &str = "Without this rule a malformed override file silently discards every \
+        default, so a user loses settings they rely on; rejecting the whole file was the \
+        alternative and it was too harsh.";
+
     /// A step that satisfies every spec check: 60+ words (step alone), a named test, and
     /// a done checklist (signatures dropped from the advisory).
     fn full_spec_step() -> String {
@@ -1271,6 +1340,7 @@ mod tests {
                     "added": [{
                         "requirement": "Defaults survive",
                         "text": "The system SHALL preserve every default.",
+                        "why": GOOD_WHY,
                         "scenarios": [{
                             "name": "Empty overrides",
                             "when": ["the override file is empty"],
@@ -1285,6 +1355,166 @@ mod tests {
         assert!(!with_delta.output.contains("Spec reminder"), "{}", with_delta.output);
         let data = with_delta.data.unwrap();
         assert_eq!(data["spec_deltas"][0]["capability"], "config");
+    }
+
+    #[tokio::test]
+    async fn plan_create_refuses_a_delta_without_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let refusal = "spec delta for 'config': requirement 'Defaults survive' needs a `why` of at least 40 characters: the problem it solves and the alternatives rejected";
+        for why in [None, Some("Too short.")] {
+            let mut requirement = json!({
+                "requirement": "Defaults survive",
+                "text": "The system SHALL preserve every default.",
+                "scenarios": [{
+                    "name": "Empty overrides",
+                    "when": ["the override file is empty"],
+                    "then": ["every default remains visible"],
+                    "and": []
+                }]
+            });
+            if let Some(why) = why {
+                requirement["why"] = json!(why);
+            }
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Config spec change",
+                    "goal": "Specify configuration loading",
+                    "context": "Why: configuration behavior needs an explicit durable contract. Verify: cargo test --lib config.",
+                    "steps": [full_spec_step()],
+                    "spec_deltas": [{"capability": "config", "added": [requirement]}]
+                }))
+                .await;
+            assert!(!res.success, "{} {:?}", res.output, why);
+            assert!(res.output.contains(refusal), "{} {:?}", res.output, why);
+        }
+        assert!(!dir.path().join("plans").exists(), "a refused plan writes nothing");
+    }
+
+    #[tokio::test]
+    async fn plan_update_refuses_a_modified_requirement_without_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let res = PlanUpdateTool::new(board.clone())
+            .execute(json!({
+                "plan_id": id,
+                "spec_deltas": [{
+                    "capability": "config",
+                    "modified": [{
+                        "requirement": "Defaults survive",
+                        "text": "The system SHALL preserve every default across restarts.",
+                        "scenarios": [{
+                            "name": "Empty overrides",
+                            "when": ["the override file is empty"],
+                            "then": ["every default remains visible"],
+                            "and": []
+                        }]
+                    }]
+                }]
+            }))
+            .await;
+        assert!(!res.success, "{}", res.output);
+        assert!(
+            res.output.contains(
+                "spec delta for 'config': requirement 'Defaults survive' needs a `why` of at least 40 characters"
+            ),
+            "{}",
+            res.output
+        );
+        assert!(
+            board.get(&id).unwrap().spec_deltas.is_empty(),
+            "the refused delta was not recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_update_spec_impact_exempts_added_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("openspec")).unwrap();
+        std::fs::write(
+            dir.path().join("openspec/config.yaml"),
+            "governed_files:\n  config:\n    - src/config.rs\n",
+        )
+        .unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let step = "**Wire the loader** — call `load` from src/config.rs and run cargo test --lib config.";
+        let refused = PlanUpdateTool::new(board.clone())
+            .execute(json!({"plan_id": id, "add_steps": [step]}))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("governed by the 'config' capability"),
+            "{}",
+            refused.output
+        );
+
+        let reason = "Only wiring an existing loader; no specified behavior changes.";
+        let exempt = PlanUpdateTool::new(board.clone())
+            .execute(json!({
+                "plan_id": id,
+                "add_steps": [step],
+                "spec_impact": {"none": true, "reason": reason}
+            }))
+            .await;
+        assert!(exempt.success, "{}", exempt.output);
+        let plan = board.get(&id).unwrap();
+        assert_eq!(plan.steps.len(), 3, "the step was added");
+        assert_eq!(plan.no_spec_impact.as_deref(), Some(reason));
+        let text = std::fs::read_to_string(dir.path().join("plans").join(format!("{id}.md")))
+            .unwrap();
+        assert!(
+            text.contains(&format!("no spec impact: {reason}")),
+            "the declaration is recorded as a decision in the plan's Decisions: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_create_accepts_why_decisions_and_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_dir = dir.path().join("openspec").join("specs").join("config");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::write(
+            spec_dir.join("spec.md"),
+            crate::openspec::Spec::new("config").render(),
+        )
+        .unwrap();
+        let board = board(dir.path());
+        let res = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Config spec change",
+                "goal": "Specify configuration loading",
+                "context": "Why: configuration behavior needs an explicit durable contract. Verify: cargo test --lib config.",
+                "steps": [full_spec_step()],
+                "spec_deltas": [{
+                    "capability": "config",
+                    "added": [{
+                        "requirement": "Defaults survive",
+                        "text": "The system SHALL preserve every default.",
+                        "why": GOOD_WHY,
+                        "decisions": ["Keep the defaults in code rather than in a shipped file."],
+                        "change": "made the default-preservation rule explicit",
+                        "scenarios": [{
+                            "name": "Empty overrides",
+                            "when": ["the override file is empty"],
+                            "then": ["every default remains visible"],
+                            "and": []
+                        }]
+                    }]
+                }]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        let id = res.data.as_ref().unwrap()["id"].as_str().unwrap().to_string();
+        let text = std::fs::read_to_string(dir.path().join("plans").join(format!("{id}.md")))
+            .unwrap();
+        assert!(text.contains("**Why:**"), "{text}");
+        assert!(text.contains("**Decisions:**"), "{text}");
+        assert!(
+            text.contains("- Keep the defaults in code rather than in a shipped file."),
+            "{text}"
+        );
     }
 
     #[tokio::test]

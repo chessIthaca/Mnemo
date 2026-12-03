@@ -3948,6 +3948,7 @@ mod tests {
             "added": [{
                 "requirement": "Gate the routing table",
                 "text": "The system SHALL gate the routing table.",
+                "why": "Without this rule a routing change lands with no spec to check it against.",
                 "scenarios": [{
                     "name": "Gated table",
                     "when": ["a plan's steps touch the routing table"],
@@ -4031,6 +4032,7 @@ mod tests {
                         "added": [{
                             "requirement": "Extend the gate",
                             "text": "The system SHALL extend the gate.",
+                            "why": "Later steps change specified behavior, so the rule is stated with them.",
                             "scenarios": [{
                                 "name": "Extended gate",
                                 "when": ["a step is added after creation"],
@@ -4064,6 +4066,7 @@ mod tests {
             "added": [{
                 "requirement": "Fresh requirement",
                 "text": "The system SHALL declare its files.",
+                "why": "A capability without declared files escapes the spec gate forever.",
                 "scenarios": [{
                     "name": "Declared files",
                     "when": ["a new capability is born"],

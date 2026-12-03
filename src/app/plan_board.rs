@@ -164,6 +164,10 @@ pub struct PlanEdit {
     /// Declare the fix feature-scale (the close then needs a "Landed design"
     /// context amendment).
     pub landed_design: bool,
+    /// Declare that the steps this edit adds change no specified behavior: the
+    /// reason exempts them from the spec-impact gate that otherwise demands a
+    /// delta for every capability whose governed files they touch.
+    pub no_spec_impact: Option<String>,
 }
 
 /// The close nudge shown when an attached external lead closed an
@@ -552,6 +556,18 @@ impl PlanBoard {
             }
         }
         let added_steps = clean_steps(&edit.add_steps);
+        // A plan_update may declare no spec impact for the steps it adds,
+        // exactly as plan_create does: the reason exempts those steps from
+        // the governed-file gate below and is recorded as a decision.
+        let no_spec_impact = match edit.no_spec_impact.as_deref().map(str::trim) {
+            Some("") => {
+                return Err("the no-spec-impact declaration needs a reason".to_string());
+            }
+            declared => declared.map(str::to_string),
+        };
+        if let Some(reason) = &no_spec_impact {
+            entry.no_spec_impact = Some(reason.clone());
+        }
         if !edit.spec_deltas.is_empty() || !added_steps.is_empty() {
             let mut combined = entry.spec_deltas.clone();
             combined.extend(edit.spec_deltas.iter().cloned());
@@ -577,6 +593,12 @@ impl PlanBoard {
         }
         let acceptance_changed =
             add_scenarios(&mut plan, edit.add_acceptance.iter().chain(&lifted));
+        if let Some(reason) = &no_spec_impact {
+            push_line(
+                &mut plan.decisions,
+                format!("- {}: no spec impact: {reason}", today()),
+            );
+        }
         if let Some(decision) = edit.decision.as_deref().map(collapse_whitespace) {
             if !decision.is_empty() {
                 push_line(&mut plan.decisions, format!("- {}: {decision}", today()));
@@ -613,7 +635,7 @@ impl PlanBoard {
         entry.spec_deltas.append(&mut edit.spec_deltas);
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         self.save_plan(id, &plan, &entry)?;
-        if deltas_changed || sections_changed {
+        if deltas_changed || sections_changed || no_spec_impact.is_some() {
             let mut board = self.load_board()?;
             let stored = board
                 .plans
@@ -622,6 +644,7 @@ impl PlanBoard {
                 .ok_or_else(|| unknown(id))?;
             stored.spec_deltas = entry.spec_deltas.clone();
             stored.sections = entry.sections.clone();
+            stored.no_spec_impact = entry.no_spec_impact.clone();
             self.save_board(&board)?;
         }
         let view = board_plan(&entry, &plan);

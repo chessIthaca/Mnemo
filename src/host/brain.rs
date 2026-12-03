@@ -555,13 +555,6 @@ pub(crate) fn wire_brain(
         failure_triage_handle
     };
 
-    // The pre-prompt routing gate (backlog 091e694d): the SAME shared
-    // classifier slot. The `[general.laya] routing` opt-in and the
-    // `[general.routing]` threshold / enforce are read from the live config
-    // by the model resolver per turn, so this gate carries no flag mirror and
-    // a Settings save needs no rewire.
-    let routing_gate = crate::agent::model_routing::RoutingGate::new(classifier_slot.clone());
-
     // Install the [memory] retrieval knobs (decay, caps, digest budgets) from
     // the loaded config — recall + memory_write read the store's snapshot per
     // call. Settings saves update it via rewire_vision_embedder_and_classifier.
@@ -1227,12 +1220,7 @@ pub(crate) fn wire_brain(
     // tool-dispatch auto-retry and both provider retry layers act on
     // confident classifications — and a Settings save flips the flag live via
     // `set_failure_triage_enabled` (no rebuild).
-    .with_failure_triage(failure_triage_handle)
-    // Wire the shared Laya pre-prompt routing gate (backlog 091e694d): every
-    // loop the factory builds reads the classifier slot at turn start; the
-    // opt-in flag + the [general.routing] threshold/enforce ride the live
-    // config the resolver reads per turn (no rebuild, no flag mirror).
-    .with_routing_gate(routing_gate);
+    .with_failure_triage(failure_triage_handle);
     // Share the headless debug browser with the IPC layer (Browser tab) —
     // 3a.1 (D1): only on the browser feature; the factory's `with_browser`
     // is equally gated, and the bare build simply has no browser to share.

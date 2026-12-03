@@ -30,9 +30,11 @@ pub mod remote_hub;
 /// dropped at delivery.
 pub(crate) mod notice_tag;
 
-/// Laya's dispatch-time routing decision: the classified text, the shared
-/// gate, and the dispatch routing log's rows (design
-/// `.coding/design/mnemo2-laya-routing.md` §4.2–§4.8).
+/// The one-time removal of the retired Laya classifier's files at start.
+pub(crate) mod laya_cleanup;
+
+/// The dispatch-time routing hint (kNN over past outcomes) and the dispatch
+/// routing log's rows.
 pub mod dispatch_routing;
 
 /// The routing eval's core (the dispatch log's proven cases and the kNN /
@@ -722,6 +724,25 @@ pub fn run() {
                 },
                 Err(error) => {
                     eprintln!("mnemo2: could not install the Claude Code plugin: {error}")
+                }
+            });
+            // Remove the retired Laya classifier's files once, off the main thread
+            // (plan d834ee41). The managed runtime lived under the machine-global
+            // home, the run leases under the resolved config dir; clean both when
+            // MNEMO_HOME makes them differ.
+            let mut cleanup_roots = vec![config_dir.clone()];
+            if let Some(home) = mnemo::training_log_dir().parent().and_then(|laya| laya.parent()) {
+                if home != config_dir.as_path() {
+                    cleanup_roots.push(home.to_path_buf());
+                }
+            }
+            std::thread::spawn(move || {
+                let removed: usize = cleanup_roots
+                    .iter()
+                    .map(|root| laya_cleanup::cleanup_laya_artifacts(root))
+                    .sum();
+                if removed > 0 {
+                    eprintln!("mnemo2: removed {removed} leftover classifier files");
                 }
             });
             Ok(())

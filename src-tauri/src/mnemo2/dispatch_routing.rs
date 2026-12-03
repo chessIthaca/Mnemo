@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE in the repository root.
 
-//! Mnemo2's dispatch-time routing hint (plan 2ba2168a, design
-//! `.coding/design/mnemo2-laya-routing.md` §4.2–§4.8).
+//! Mnemo2's dispatch-time routing hint (plan 2ba2168a): a kNN vote over past
+//! outcomes, and the routing log it learns from.
 //!
 //! At `team_dispatch` — before a worker is provisioned — the hint votes over
 //! the labelled dispatch log: `trivial`, `routine`, `involved` or `hard`, which
@@ -17,9 +17,6 @@
 //! - **Text** ([`routing_text`]): the step's text (a `- [ ] N. ` checkbox
 //!   prefix stripped) plus the lead's brief, capped at [`TEXT_MAX_CHARS`]. A
 //!   step under [`MIN_WORDS`] words carries no routing signal and gets no hint.
-//! - **Question and gates** ([`routing_question`], [`threshold_for`]): the
-//!   kernel question over the offered labels, and the per-label-count
-//!   confidence gate kept for the legacy rows and the calibration tests.
 //! - **Decision** ([`classify_dispatch`]): one [`DispatchRoutingDecision`] from
 //!   the kNN overlay over the log, carried verbatim even when it clears
 //!   nothing.
@@ -40,7 +37,6 @@ use mnemo::route_question;
 use mnemo::training_log_dir;
 use mnemo::RouteKnn;
 use mnemo::config::endpoints::TierLadder;
-use mnemo::memory::classifier::Question;
 
 /// Fewest words (step text plus brief) a dispatch must have to be classified.
 /// A shorter spec is not a better routing signal than the lead's own tier.
@@ -99,15 +95,6 @@ fn label_for_tier(tier: &str) -> Option<&'static str> {
     route_question::label_for_tier(tier)
 }
 
-/// The shared choice question a dispatch's hint answers: the kernel's question
-/// over the offered labels, with un-offered labels folded.
-///
-/// `None` when fewer than two labels are offered — there is nothing to choose
-/// between, so a dispatch skips the hint (`skip: "one_tier"` in the log).
-pub fn routing_question(enabled: EnabledTiers) -> Option<Question> {
-    route_question::route_question(enabled.offered())
-}
-
 /// The text a dispatch's hint reads: the step's own text (a leading
 /// `- [ ] N. ` or `- [x] N. ` checkbox prefix stripped), a blank line, then
 /// the lead's brief — capped at [`TEXT_MAX_CHARS`] chars (char-safe).
@@ -157,20 +144,6 @@ fn cap_text(text: &str) -> String {
         text.chars().take(TEXT_MAX_CHARS).collect()
     } else {
         text.to_string()
-    }
-}
-
-/// The confidence gate for a question offering `labels` labels: the
-/// four-label gate for the full ladder, the three-label gate for three,
-/// the stricter two-label gate otherwise (`route_question::route_question`
-/// never asks with fewer than two).
-pub fn threshold_for(labels: usize, cfg: &RoutingSettings) -> f64 {
-    if labels >= 4 {
-        cfg.min_confidence_4
-    } else if labels >= 3 {
-        cfg.min_confidence_3
-    } else {
-        cfg.min_confidence_2
     }
 }
 
@@ -244,23 +217,14 @@ pub async fn classify_dispatch(
     })
 }
 
-/// Mnemo2's `[routing]` settings block (design §4.9): the mode, the legacy
-/// per-label-count gates, the share gate and cold-start floor of the kNN hint,
-/// the auto-mode fallback tier, the nudge switch and the minimum word count.
+/// Mnemo2's `[routing]` settings block: the mode, the kNN hint's share gate and
+/// cold-start floor, the `auto` fallback tier, the nudge switch, the minimum
+/// word count, the cost notice and the agent hand-back minutes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutingSettings {
     /// Whether the routing hint line is shown (default [`RoutingMode::Off`]).
     pub mode: RoutingMode,
-    /// The gate for the four-label question the full ladder asks. Retired with
-    /// the Laya classifier; kept so old `[routing]` tables still load.
-    pub min_confidence_4: f64,
-    /// The gate for a three-label question. Retired with the Laya classifier;
-    /// kept so old `[routing]` tables still load.
-    pub min_confidence_3: f64,
-    /// The gate for a two-label question. Retired with the Laya classifier;
-    /// kept so old `[routing]` tables still load.
-    pub min_confidence_2: f64,
     /// The hint answers only when its winning tier holds at least this share of
     /// the K nearest votes (default 0.80).
     pub knn_min_share: f64,
@@ -287,9 +251,6 @@ impl Default for RoutingSettings {
     fn default() -> Self {
         Self {
             mode: RoutingMode::Off,
-            min_confidence_4: route_question::DEFAULT_MIN_CONFIDENCE_4,
-            min_confidence_3: route_question::DEFAULT_MIN_CONFIDENCE_3,
-            min_confidence_2: route_question::DEFAULT_MIN_CONFIDENCE_2,
             knn_min_share: 0.80,
             knn_min_rows: 30,
             fallback_tier: "routine".to_string(),
@@ -514,7 +475,6 @@ pub enum DispatchRoutingRow {
         #[serde(default)]
         probabilities: BTreeMap<String, f64>,
         /// The gate the answer was compared against: `knn_min_share`.
-        /// Historically Laya's per-label-count confidence gate.
         threshold: f64,
         /// Whether the answer cleared the gate.
         cleared: bool,
@@ -593,7 +553,7 @@ pub enum DispatchRoutingRow {
         review_rounds: u32,
         /// Fix rounds the worker had at the time.
         fix_rounds: u32,
-        /// Whether a Laya nudge preceded the reroute.
+        /// Whether a routing nudge preceded the reroute.
         nudged: bool,
     },
     /// A mission-control `change_model` moved a worker to another tier.
@@ -620,10 +580,11 @@ pub enum DispatchRoutingRow {
         review_rounds: u32,
         /// Fix rounds the worker had at the time.
         fix_rounds: u32,
-        /// Whether a Laya nudge preceded the reroute.
+        /// Whether a routing nudge preceded the reroute.
         nudged: bool,
     },
-    /// Laya suggested a tier change to the lead (never applied automatically).
+    /// The routing hint suggested a tier change to the lead (never applied
+    /// automatically).
     Nudge {
         /// Unix milliseconds when the nudge was sent.
         ts: u64,
@@ -884,8 +845,7 @@ mod tests {
         std::fs::write(&path, "[ui]\ncompact = true\n").expect("existing settings");
         let settings = RoutingSettings {
             mode: RoutingMode::Auto,
-            min_confidence_4: 0.42,
-            min_confidence_3: 0.51,
+            knn_min_share: 0.9,
             fallback_tier: "trivial".into(),
             ..RoutingSettings::default()
         };
@@ -896,21 +856,6 @@ mod tests {
         )
         .expect("valid TOML");
         assert_eq!(saved["ui"]["compact"], toml::Value::Boolean(true));
-    }
-
-    #[test]
-    fn gates_follow_the_label_count() {
-        let cfg = RoutingSettings {
-            min_confidence_4: 0.40,
-            min_confidence_3: 0.45,
-            min_confidence_2: 0.60,
-            ..RoutingSettings::default()
-        };
-        // The full ladder asks the four-label question; three and two labels
-        // use their own gates.
-        assert_eq!(threshold_for(4, &cfg), cfg.min_confidence_4);
-        assert_eq!(threshold_for(3, &cfg), cfg.min_confidence_3);
-        assert_eq!(threshold_for(2, &cfg), cfg.min_confidence_2);
     }
 
     #[test]
@@ -1095,28 +1040,6 @@ high = "high"
         }
     }
 
-    #[test]
-    fn routing_question_uses_the_kernel_question() {
-        for bits in 0..16 {
-            let tiers = enabled(
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-            );
-            let ours = routing_question(tiers);
-            let kernel = route_question::route_question(tiers.offered());
-            assert_eq!(ours, kernel, "bits: {bits}");
-            // Byte for byte, not just semantically equal: dispatch and the
-            // kernel's own gate must send the backend identical bytes.
-            assert_eq!(
-                serde_json::to_string(&ours).expect("ours"),
-                serde_json::to_string(&kernel).expect("kernel"),
-                "bits: {bits}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn one_enabled_tier_has_no_hint() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1127,7 +1050,6 @@ high = "high"
             enabled(false, false, true, false),
             enabled(false, false, false, true),
         ] {
-            assert!(routing_question(tiers).is_none(), "{tiers:?}");
             assert!(
                 classify_dispatch(
                     &knn,
@@ -1450,7 +1372,7 @@ high = "high"
     }
 
     /// Every reader of the log treats a `reverted` row as a non-label: one
-    /// reverted row leaves the eval cases, the Laya page summary and the kNN
+    /// reverted row leaves the eval cases, the Tiers page summary and the kNN
     /// index byte-for-byte the same (plan dac2028d).
     #[tokio::test]
     async fn training_readers_ignore_reverted_rows() {
@@ -1480,7 +1402,7 @@ high = "high"
             revert_commit: "c0ffee01".into(),
         };
 
-        // The offline eval and the Laya page summary.
+        // The offline eval and the Tiers page summary.
         let labelled = vec![route.clone(), outcome.clone()];
         let cases = crate::mnemo2::route_eval::outcome_cases(&labelled);
         assert_eq!(cases.len(), 1, "the fixture yields one labelled case");
@@ -1864,6 +1786,24 @@ high = "high"
             }
             other => panic!("not a route row: {other:?}"),
         }
+    }
+
+    #[test]
+    fn old_min_confidence_keys_load_and_drop_on_save() {
+        let config = tempfile::tempdir().expect("config dir");
+        let path = routing_settings_path(config.path());
+        std::fs::write(
+            &path,
+            "[routing]\nmode = \"shadow\"\nmin_confidence_4 = 0.42\nmin_confidence_3 = 0.5\nmin_confidence_2 = 0.6\nknn_min_share = 0.85\n",
+        )
+        .expect("old settings");
+        let settings = load_routing_settings(config.path());
+        assert_eq!(settings.mode, RoutingMode::Shadow, "the old keys do not reset the table");
+        assert!((settings.knn_min_share - 0.85).abs() < 1e-9);
+        save_routing_settings(config.path(), &settings).expect("save");
+        let saved = std::fs::read_to_string(&path).expect("read back");
+        assert!(!saved.contains("min_confidence"), "{saved}");
+        assert_eq!(load_routing_settings(config.path()), settings);
     }
 
     #[test]

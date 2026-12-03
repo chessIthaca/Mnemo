@@ -121,9 +121,6 @@ pub mod instances;
 /// routing log summary.
 pub mod routing_settings;
 
-/// The automatic Laya check (plan 8106337a): the routing eval the app runs by itself, plus its Check-again command.
-pub mod laya_check;
-
 /// The Safety settings commands (approval mode + the project's safety
 /// rules) — the backend of the Settings dialog's Safety page (plan
 /// f1bd54e5).
@@ -748,7 +745,6 @@ pub fn run() {
             ipc::laya_learnings_decide,
             routing_settings::routing_settings_status,
             routing_settings::routing_log_summary,
-            laya_check::laya_check_start,
             routing_settings::tiers_top_control_status,
             routing_settings::save_tiers_top_control,
             specs_settings::specs_status,

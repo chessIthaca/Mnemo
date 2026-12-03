@@ -36,6 +36,12 @@
 //!   the name's split words, the enclosing type and the body excerpt,
 //!   plan d3336a8a step 15) and need one re-parse — their
 //!   rows cannot be re-derived in place.
+//! - `cg_oversize` — one row per source file over the index size cap
+//!   ([`crate::tool::agent::search::SEARCH_MAX_FILE_BYTES`], plan
+//!   f62b8b5b): the index pass's size partition records the oversize
+//!   paths its 1 MB guard skips, so the search tools' index-served
+//!   queries can scan exactly those files — no silent miss, no per-query
+//!   tree walk. Rewritten whole by each index pass when the set changed.
 //!
 //! The DB is a derivable cache (gitignored, rebuilt from source on startup),
 //! so the schema is applied idempotently with `CREATE TABLE IF NOT EXISTS`
@@ -166,6 +172,15 @@ pub fn apply_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS cg_extract_meta (
             path    TEXT PRIMARY KEY,
             version INTEGER NOT NULL
+        );
+
+        -- Files over the index size cap (plan f62b8b5b): the index
+        -- pass's size partition records every source file its 1 MB
+        -- guard skips, so the search tools' index-served queries can
+        -- scan exactly those files instead of missing them — never a
+        -- per-query tree walk. Rewritten whole when the set changed.
+        CREATE TABLE IF NOT EXISTS cg_oversize (
+            path TEXT PRIMARY KEY
         );
         "#,
     )?;

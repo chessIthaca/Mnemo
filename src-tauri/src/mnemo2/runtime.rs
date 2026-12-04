@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use mnemo::app::plan_board::PlanBoard;
 use mnemo::app::policy_factory::WorkflowPolicyFactory;
-use mnemo::config::{Config, SafetyMode};
+use mnemo::config::{Config, ModelRef, SafetyMode};
 use mnemo::headless::{
     AgentPlan, AgentSession, ConfigWatcher, Engine, EngineOptions, EventReceiver, MemoryBackend,
     PendingInteraction, ReloadNotice, SessionCommand, SessionEvent, SessionId, SpawnOptions,
@@ -658,13 +658,13 @@ impl LeadRuntime {
     }
 
     /// The plan-board tools (`plan_create`, `plan_update`, `plan_show`,
-    /// `plan_list`, `plan_step_done`, `plan_abandon`) over this lead's board,
-    /// for an external lead that has no engine session to carry them. Empty
-    /// until the engine has started.
+    /// `plan_list`, `plan_step_done`, `plan_spec_finding`, `plan_abandon`)
+    /// over this lead's board, for an external lead that has no engine session
+    /// to carry them. Empty until the engine has started.
     pub(crate) fn board_tools(&self) -> Vec<Box<dyn mnemo::tool::Tool>> {
         use mnemo::app::tool::workflow::board::{
-            PlanAbandonTool, PlanCreateTool, PlanListTool, PlanShowTool, PlanStepDoneTool,
-            PlanUpdateTool,
+            PlanAbandonTool, PlanCreateTool, PlanListTool, PlanShowTool, PlanSpecFindingTool,
+            PlanStepDoneTool, PlanUpdateTool,
         };
 
         let Some(board) = self.board_handle() else {
@@ -677,6 +677,7 @@ impl LeadRuntime {
             Box::new(PlanShowTool::new(board.clone())),
             Box::new(PlanListTool::new(board.clone())),
             Box::new(PlanStepDoneTool::new(board.clone(), ledger)),
+            Box::new(PlanSpecFindingTool::new(board.clone())),
             Box::new(PlanAbandonTool::new(board)),
         ]
     }
@@ -1298,6 +1299,21 @@ impl LeadRuntime {
             .unwrap_or_else(mnemo::project::git_seam::cli_git);
         let mut board = PlanBoard::new(plans_dir.clone(), reviews_dir)
             .with_committer(Arc::new(mnemo::app::openspec::GitSpecCommitter(git)));
+        // The cheap half of the close-time drift pass: the first tier model
+        // from `trivial` down that resolves to a client on this host. Without
+        // that the close runs the deterministic stale-status check alone.
+        match drift_client(&self.config_dir, &engine) {
+            Some((spec, client)) => {
+                eprintln!("mnemo2: spec drift checker uses {spec}");
+                board = board.with_drift_checker(Arc::new(
+                    mnemo::app::openspec::drift::LlmDriftChecker::new(client),
+                ));
+            }
+            None => eprintln!(
+                "mnemo2: no spec drift checker wired (no configured tier model resolves); the \
+                 close runs the deterministic check only"
+            ),
+        }
         if let Some(memory) = engine.memory_store_handle() {
             board = board.with_memory(memory);
         }
@@ -2073,6 +2089,45 @@ fn tiers_of(config_dir: &Path) -> mnemo::headless::TiersDto {
     mnemo::headless::Setup::open(Some(config_dir.to_path_buf()))
         .and_then(|setup| setup.tiers())
         .unwrap_or_default()
+}
+
+/// The cheap-model client the close-time drift pass asks, with the tier spec
+/// it came from.
+///
+/// Walks the first three rungs in ladder order — `trivial`, then `routine`,
+/// then `medium` — like the team's own folding, and takes each tier's first
+/// model. `None` when no configured tier model resolves to a client on this
+/// host, which leaves the close on the deterministic check alone.
+fn drift_client(config_dir: &Path, engine: &Engine) -> Option<(String, Arc<dyn LlmClient>)> {
+    let tiers = tiers_of(config_dir);
+    for id in ["trivial", "routine", "medium"] {
+        let Some(tier) = tiers.tiers.iter().find(|tier| tier.id == id) else {
+            continue;
+        };
+        let Some(spec) = tier.models.first() else {
+            continue;
+        };
+        let Some(model) = model_ref_from_spec(spec) else {
+            continue;
+        };
+        if let Some(client) = engine.model_client(&model) {
+            return Some((spec.clone(), client));
+        }
+    }
+    None
+}
+
+/// Split an `endpoint/model` tier spec into a model reference.
+fn model_ref_from_spec(spec: &str) -> Option<ModelRef> {
+    let (endpoint, model) = spec.split_once('/')?;
+    if endpoint.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some(ModelRef {
+        endpoint: endpoint.to_string(),
+        model: model.to_string(),
+        reasoning_effort: None,
+    })
 }
 
 /// Configured model prices for team telemetry.

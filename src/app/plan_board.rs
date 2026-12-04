@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
 use crate::app::openspec::archive::{self, SpecEdit};
+use crate::app::openspec::drift::{run_drift, DriftInput, DriftKind, SpecDriftChecker};
 use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
 use crate::app::openspec::SpecCommitter;
@@ -106,6 +107,10 @@ pub struct BoardPlan {
     /// OpenSpec prose edits this plan carries, applied at close.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_edits: Vec<SpecEdit>,
+    /// Close-time drift findings on this plan's merged specs; an open one
+    /// blocks the close until the lead fixes or waives it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_findings: Vec<SpecFinding>,
     /// The plan's context paragraph (why, constraints, intent).
     pub context: String,
     /// OpenSpec schema reference captured when the plan was created.
@@ -214,6 +219,66 @@ fn default_schema_reference() -> String {
     "spec-driven@1".to_string()
 }
 
+/// Where a close-time spec drift finding stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    /// Still blocks the plan's close.
+    Open,
+    /// The lead removed the quoted text from the merged spec.
+    Fixed,
+    /// The lead accepted the finding with a written reason.
+    Waived,
+}
+
+impl FindingStatus {
+    /// The lowercase token the tools and the board show.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Fixed => "fixed",
+            Self::Waived => "waived",
+        }
+    }
+}
+
+/// One close-time drift finding on a plan's merged spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecFinding {
+    /// The finding's short id: `d1`, `d2`, … unique per plan.
+    pub id: String,
+    /// What kind of drift it is.
+    pub kind: DriftKind,
+    /// The capability whose `spec.md` carries it.
+    pub capability: String,
+    /// The quoted text, verbatim from the merged spec.
+    pub excerpt: String,
+    /// One sentence saying why the plan's changes contradict it.
+    pub explanation: String,
+    /// Where the finding stands.
+    pub status: FindingStatus,
+    /// The lead's reason: the waiver's, or the one recorded for a fix.
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl SpecFinding {
+    /// The plain-words name of the finding's kind.
+    pub fn kind_words(&self) -> &'static str {
+        drift_kind_words(self.kind)
+    }
+}
+
+/// The plain-words name of a drift kind, for the close notice and the tools.
+fn drift_kind_words(kind: DriftKind) -> &'static str {
+    match kind {
+        DriftKind::StaleStatement => "stale statement",
+        DriftKind::ConflictingRequirements => "conflicting requirements",
+        DriftKind::AnsweredQuestion => "answered question",
+        DriftKind::ChangedRow => "changed table row",
+    }
+}
+
 /// One `board.json` row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BoardEntry {
@@ -231,6 +296,12 @@ struct BoardEntry {
     /// OpenSpec prose sections this plan replaces at close.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spec_edits: Vec<SpecEdit>,
+    /// The close-time drift findings on this plan's merged specs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spec_findings: Vec<SpecFinding>,
+    /// The hash of the deltas and edits the last drift pass ran over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift_hash: Option<String>,
     /// The schema selected at creation; later config changes do not replace it.
     #[serde(default = "default_schema_reference")]
     schema: String,
@@ -277,6 +348,9 @@ pub struct PlanBoard {
     /// Commits the spec files a close writes; `None` in tests and old callers,
     /// which then write the files and leave them for the lead to commit.
     committer: Option<Arc<dyn SpecCommitter>>,
+    /// The optional cheap-model half of the close-time drift pass; `None`
+    /// leaves the deterministic heuristic alone, which is the rule in tests.
+    drift_checker: Option<Arc<dyn SpecDriftChecker>>,
     lock: Mutex<()>,
 }
 
@@ -293,6 +367,7 @@ impl PlanBoard {
             external_lead_attached: AtomicBool::new(false),
             edit_observer: Mutex::new(None),
             committer: None,
+            drift_checker: None,
             lock: Mutex::new(()),
         }
     }
@@ -305,6 +380,247 @@ impl PlanBoard {
     pub fn with_committer(mut self, committer: Arc<dyn SpecCommitter>) -> Self {
         self.committer = Some(committer);
         self
+    }
+
+    /// Wire the cheap model the close-time drift pass asks after the
+    /// deterministic stale-status check.
+    ///
+    /// Without it a close runs the heuristic alone; a model failure never
+    /// blocks a close either way.
+    pub fn with_drift_checker(mut self, checker: Arc<dyn SpecDriftChecker>) -> Self {
+        self.drift_checker = Some(checker);
+        self
+    }
+
+    /// Resolve one close-time spec drift finding.
+    ///
+    /// `fixed` is accepted only when the finding's quoted text is gone from
+    /// the capability's merged spec; `waived` needs a reason of at least ten
+    /// characters. Either way the resolution is recorded as a plan decision.
+    pub async fn resolve_spec_finding(
+        &self,
+        plan_id: &str,
+        finding_id: &str,
+        status: FindingStatus,
+        reason: &str,
+    ) -> Result<String, String> {
+        if status == FindingStatus::Open {
+            return Err("a finding is resolved as 'fixed' or 'waived', not reopened".to_string());
+        }
+        let reason = collapse_whitespace(reason);
+        if status == FindingStatus::Waived && reason.chars().count() < 10 {
+            return Err(format!(
+                "waiving spec drift {finding_id} needs a reason of at least 10 characters"
+            ));
+        }
+        let finding = {
+            let _guard = self.guard();
+            let board = self.load_board()?;
+            let entry = board
+                .plans
+                .iter()
+                .find(|entry| entry.id == plan_id)
+                .ok_or_else(|| unknown(plan_id))?;
+            entry
+                .spec_findings
+                .iter()
+                .find(|finding| finding.id == finding_id)
+                .cloned()
+                .ok_or_else(|| format!("plan {plan_id} has no spec finding '{finding_id}'"))?
+        };
+        if status == FindingStatus::Fixed {
+            let merged = {
+                let _guard = self.guard();
+                let board = self.load_board()?;
+                let entry = board
+                    .plans
+                    .iter()
+                    .find(|entry| entry.id == plan_id)
+                    .ok_or_else(|| unknown(plan_id))?;
+                self.merged_spec_texts(entry)?
+            };
+            if let Some(text) = merged.get(&finding.capability) {
+                if text.contains(&finding.excerpt) {
+                    return Err(format!(
+                        "the excerpt still appears in {}'s merged spec",
+                        finding.capability
+                    ));
+                }
+            }
+        }
+        // A fix needs no prose of its own, but the decisions line still says
+        // what happened rather than ending in an empty tail.
+        let recorded = if reason.is_empty() {
+            "the excerpt is gone from the merged spec".to_string()
+        } else {
+            reason
+        };
+        let note = format!("spec drift {finding_id} {}: {recorded}", status.as_str());
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let mut plan = self.load_plan(plan_id)?;
+        let entry = board
+            .plans
+            .iter_mut()
+            .find(|entry| entry.id == plan_id)
+            .ok_or_else(|| unknown(plan_id))?;
+        let Some(slot) = entry
+            .spec_findings
+            .iter_mut()
+            .find(|finding| finding.id == finding_id)
+        else {
+            return Err(format!("plan {plan_id} has no spec finding '{finding_id}'"));
+        };
+        slot.status = status;
+        slot.reason = recorded.clone();
+        push_line(&mut plan.decisions, format!("- {}: {note}", today()));
+        self.save_plan(plan_id, &plan, entry)?;
+        self.save_board(&board)?;
+        Ok(format!(
+            "Spec drift {finding_id} on plan {plan_id} is {}: {recorded}.",
+            status.as_str()
+        ))
+    }
+
+    /// Run the close-time drift pass over the plan's merged specs.
+    ///
+    /// Runs only while the plan is open, has spec changes, and is not already
+    /// archived, and only when the deltas and edits changed since the last
+    /// pass (their hash is what the entry remembers). Findings already on the
+    /// entry — resolved or open, matched by capability and excerpt — are never
+    /// re-added. No lock is held across the model await: the merged texts are
+    /// prepared under the guard, checked outside it, and merged back in.
+    async fn drift_gate(&self, id: &str) -> Result<Vec<String>, String> {
+        let (hash, inputs) = {
+            let _guard = self.guard();
+            let board = self.load_board()?;
+            let Some(entry) = board.plans.iter().find(|entry| entry.id == id) else {
+                return Err(unknown(id));
+            };
+            if entry.status != BoardStatus::Open
+                || (entry.spec_deltas.is_empty() && entry.spec_edits.is_empty())
+            {
+                return Ok(Vec::new());
+            }
+            let openspec_dir = self.openspec_dir();
+            if archive::already_archived(&openspec_dir, id) {
+                return Ok(Vec::new());
+            }
+            let hash = drift_hash(entry);
+            if entry.drift_hash.as_deref() == Some(hash.as_str()) {
+                return Ok(open_finding_reasons(entry, id));
+            }
+            let plan = self.load_plan(id)?;
+            let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+            let prepared = archive::prepare_close(
+                &openspec_dir,
+                id,
+                &plan,
+                &resolved,
+                Self::spec_changes_of(entry),
+                &entry.sections,
+                &today(),
+            )?;
+            let inputs = prepared
+                .merged
+                .iter()
+                .map(|(capability, before, after, lines)| DriftInput {
+                    capability: capability.trim().to_string(),
+                    before: before.clone(),
+                    after: after.clone(),
+                    plan_id: id.to_string(),
+                    plan_title: plan.title.clone(),
+                    changes: lines.clone(),
+                })
+                .collect::<Vec<_>>();
+            (hash, inputs)
+        };
+        let mut items = Vec::new();
+        for input in &inputs {
+            items.extend(run_drift(self.drift_checker.as_deref(), input).await);
+        }
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let Some(entry) = board.plans.iter_mut().find(|entry| entry.id == id) else {
+            return Err(unknown(id));
+        };
+        if entry.status != BoardStatus::Open {
+            return Ok(Vec::new());
+        }
+        let mut next = entry
+            .spec_findings
+            .iter()
+            .filter_map(|finding| finding.id.strip_prefix('d')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for item in items {
+            if entry
+                .spec_findings
+                .iter()
+                .any(|known| known.capability == item.capability && known.excerpt == item.excerpt)
+            {
+                continue;
+            }
+            entry.spec_findings.push(SpecFinding {
+                id: format!("d{next}"),
+                kind: item.kind,
+                capability: item.capability,
+                excerpt: item.excerpt,
+                explanation: item.explanation,
+                status: FindingStatus::Open,
+                reason: String::new(),
+            });
+            next += 1;
+        }
+        entry.drift_hash = Some(hash);
+        let reasons = open_finding_reasons(entry, id);
+        self.save_board(&board)?;
+        Ok(reasons)
+    }
+
+    /// The merged text of every capability this plan's close would write; for
+    /// an already archived plan, the text already on disk.
+    fn merged_spec_texts(&self, entry: &BoardEntry) -> Result<BTreeMap<String, String>, String> {
+        let openspec_dir = self.openspec_dir();
+        let mut out = BTreeMap::new();
+        if entry.spec_deltas.is_empty() && entry.spec_edits.is_empty() {
+            return Ok(out);
+        }
+        if !archive::already_archived(&openspec_dir, &entry.id) {
+            let plan = self.load_plan(&entry.id)?;
+            let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+            let prepared = archive::prepare_close(
+                &openspec_dir,
+                &entry.id,
+                &plan,
+                &resolved,
+                Self::spec_changes_of(entry),
+                &entry.sections,
+                &today(),
+            )?;
+            for (capability, _, after, _) in prepared.merged {
+                out.insert(capability.trim().to_string(), after);
+            }
+            return Ok(out);
+        }
+        let touched: BTreeSet<String> = entry
+            .spec_deltas
+            .iter()
+            .map(|delta| delta.capability.trim().to_string())
+            .chain(
+                entry
+                    .spec_edits
+                    .iter()
+                    .map(|edit| edit.capability.trim().to_string()),
+            )
+            .collect();
+        for capability in touched {
+            if let Some(text) = self.capability_spec(&capability)? {
+                out.insert(capability, text);
+            }
+        }
+        Ok(out)
     }
 
     /// Wire the memory store the PLAN:/BUG: capture on close writes to.
@@ -578,6 +894,8 @@ impl PlanBoard {
             abandon_reason: None,
             spec_deltas: draft.spec_deltas,
             spec_edits: draft.spec_edits,
+            spec_findings: Vec::new(),
+            drift_hash: None,
             schema: resolved.schema.reference(),
             sections,
             no_spec_impact,
@@ -1180,6 +1498,17 @@ impl PlanBoard {
             return CloseOutcome::Blocked {
                 reasons: vec!["no reviews directory is configured".to_string()],
             };
+        }
+        // The close-time drift pass runs on the merged specs before anything
+        // is written: prose this plan just contradicted blocks the close.
+        match self.drift_gate(id).await {
+            Ok(reasons) if reasons.is_empty() => {}
+            Ok(reasons) => return CloseOutcome::Blocked { reasons },
+            Err(reason) => {
+                return CloseOutcome::Blocked {
+                    reasons: vec![reason],
+                }
+            }
         }
         // (a) Under the lock: apply the spec changes and write the files.
         let spec_close = {
@@ -1867,6 +2196,17 @@ impl PlanBoard {
         }
     }
 
+    /// The plan's spec changes as the close applies them.
+    ///
+    /// Exactly one place builds this, so a field added to
+    /// [`archive::SpecChanges`] (the declared spec edits) is set in one place.
+    fn spec_changes_of(entry: &BoardEntry) -> archive::SpecChanges<'_> {
+        archive::SpecChanges {
+            deltas: &entry.spec_deltas,
+            edits: &entry.spec_edits,
+        }
+    }
+
     /// Under the lock: apply the plan's spec changes and write every file.
     ///
     /// The inner `Err` carries the report of a plan another call already
@@ -1907,10 +2247,7 @@ impl PlanBoard {
             id,
             &plan,
             &resolved,
-            archive::SpecChanges {
-                deltas: &entry.spec_deltas,
-                edits: &entry.spec_edits,
-            },
+            Self::spec_changes_of(entry),
             &entry.sections,
             &today(),
         )?;
@@ -2101,6 +2438,7 @@ fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
         report_path: entry.report_path.clone(),
         spec_deltas: entry.spec_deltas.clone(),
         spec_edits: entry.spec_edits.clone(),
+        spec_findings: entry.spec_findings.clone(),
         context: plan.context.clone(),
         schema: entry.schema.clone(),
         sections: entry.sections.clone(),
@@ -2155,6 +2493,44 @@ fn spec_change_lines(entry: &BoardEntry, plan_id: &str) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// A stable hash of the plan's spec changes, so the drift pass re-runs only
+/// when the deltas or edits changed since the last pass.
+fn drift_hash(entry: &BoardEntry) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let payload = serde_json::to_vec(&(&entry.spec_deltas, &entry.spec_edits)).unwrap_or_default();
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// One blocked-close reason per open drift finding, naming the remedy.
+fn open_finding_reasons(entry: &BoardEntry, plan_id: &str) -> Vec<String> {
+    entry
+        .spec_findings
+        .iter()
+        .filter(|finding| finding.status == FindingStatus::Open)
+        .map(|finding| {
+            format!(
+                "spec drift {} ({}, {}): \"{}\" — {}. Fix it with plan_update spec_edits, then \
+                 plan_spec_finding plan_id={plan_id} finding_id={} status=fixed; or waive it with \
+                 plan_spec_finding plan_id={plan_id} finding_id={} status=waived and a reason",
+                finding.id,
+                finding.capability,
+                finding.kind_words(),
+                finding.excerpt,
+                finding.explanation,
+                finding.id,
+                finding.id
+            )
+        })
+        .collect()
 }
 
 /// A path relative to `repo_root`, with `/` separators.
@@ -4868,6 +5244,265 @@ mod tests {
                     ..dens_draft()
                 })
                 .unwrap();
+        }
+    }
+
+    mod step7_tests {
+        use super::*;
+        use async_trait::async_trait;
+        use crate::app::openspec::drift::DriftItem;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// A scripted drift checker: counts its runs and returns a fixed answer.
+        struct CountingDrift {
+            calls: AtomicUsize,
+            outcome: std::result::Result<Vec<DriftItem>, String>,
+        }
+
+        impl CountingDrift {
+            fn silent() -> Arc<Self> {
+                Arc::new(Self {
+                    calls: AtomicUsize::new(0),
+                    outcome: Ok(Vec::new()),
+                })
+            }
+
+            fn failing() -> Arc<Self> {
+                Arc::new(Self {
+                    calls: AtomicUsize::new(0),
+                    outcome: Err("the cheap model is down".to_string()),
+                })
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl SpecDriftChecker for CountingDrift {
+            async fn check(&self, _input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.outcome.clone()
+            }
+        }
+
+        /// A capability spec whose Purpose carries `purpose`.
+        fn spec_with_purpose(dir: &Path, capability: &str, purpose: &str) {
+            let folder = repo_openspec(dir).join("specs").join(capability);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut spec = Spec::new(capability);
+            spec.replace_section("Purpose", purpose)
+                .expect("set the purpose");
+            std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+            declare_governed_for(dir, &[capability]);
+        }
+
+        /// The board for the monsters checkout whose Purpose says the work is
+        /// not built yet, and a one-step plan that adds a monsters requirement.
+        fn monsters_board(dir: &Path) -> PlanBoard {
+            spec_with_purpose(dir, "monsters", "Monsters are not built yet.");
+            repo_board(dir)
+        }
+
+        fn monsters_plan(board: &PlanBoard) -> BoardPlan {
+            let plan = board
+                .create(PlanDraft {
+                    spec_deltas: vec![added_delta("monsters", "Dens spawn")],
+                    steps: vec!["**Spawn dens** — add dens.rs".to_string()],
+                    ..draft("Drift gate")
+                })
+                .unwrap();
+            complete_steps(board, &plan.id);
+            plan
+        }
+
+        #[tokio::test]
+        async fn stale_not_built_sentence_blocks_close() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            let CloseOutcome::Blocked { reasons } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the stale Purpose sentence blocks the close");
+            };
+            let drift = reasons
+                .iter()
+                .find(|reason| reason.contains("spec drift d1"))
+                .unwrap_or_else(|| panic!("a d1 drift reason: {reasons:?}"));
+            assert!(drift.contains("monsters"), "{drift}");
+            assert!(drift.contains("stale statement"), "{drift}");
+            assert!(drift.contains("Monsters are not built yet."), "{drift}");
+            assert!(drift.contains("plan_spec_finding"), "{drift}");
+            // Nothing was written and the plan is still open.
+            assert_eq!(board.get(&plan.id).unwrap().status, BoardStatus::Open);
+            assert!(!repo_openspec(dir.path()).join("changes").exists());
+        }
+
+        #[tokio::test]
+        async fn fixed_finding_requires_the_excerpt_gone() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Blocked { .. }
+            ));
+
+            // The quoted sentence is still in the merged spec: a fix is refused.
+            let error = board
+                .resolve_spec_finding(&plan.id, "d1", FindingStatus::Fixed, "")
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("still appears in monsters's merged spec"),
+                "{error}"
+            );
+
+            // A Purpose edit through the plan removes it; then the fix is accepted.
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_edits: vec![SpecEdit {
+                            capability: "monsters".to_string(),
+                            section: "Purpose".to_string(),
+                            text: "Monsters spawn in dens.".to_string(),
+                            change: "drop the not-built-yet note".to_string(),
+                        }],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+            board
+                .resolve_spec_finding(&plan.id, "d1", FindingStatus::Fixed, "")
+                .await
+                .expect("the excerpt is gone, so the fix is accepted");
+
+            let CloseOutcome::Closed { .. } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the resolved finding no longer blocks the close");
+            };
+            let spec = read_spec(dir.path(), "monsters");
+            assert!(spec.contains("Monsters spawn in dens."), "{spec}");
+            assert!(!spec.contains("not built yet"), "{spec}");
+        }
+
+        #[tokio::test]
+        async fn waived_finding_needs_reason_and_unblocks() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Blocked { .. }
+            ));
+
+            let error = board
+                .resolve_spec_finding(&plan.id, "d1", FindingStatus::Waived, "too short")
+                .await
+                .unwrap_err();
+            assert!(error.contains("at least 10 characters"), "{error}");
+
+            board
+                .resolve_spec_finding(
+                    &plan.id,
+                    "d1",
+                    FindingStatus::Waived,
+                    "the roster table belongs to another plan",
+                )
+                .await
+                .expect("a reasoned waiver is accepted");
+            let CloseOutcome::Closed { .. } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the waived finding no longer blocks the close");
+            };
+            let plan_file = dir
+                .path()
+                .join(".coding")
+                .join("plans")
+                .join(format!("{}.md", plan.id));
+            let text = std::fs::read_to_string(plan_file).unwrap();
+            assert!(
+                text.contains("spec drift d1 waived: the roster table belongs to another plan"),
+                "{text}"
+            );
+        }
+
+        #[tokio::test]
+        async fn drift_reruns_only_when_deltas_change() {
+            let dir = tempfile::tempdir().unwrap();
+            spec_with_purpose(dir.path(), "monsters", "Monsters spawn in dens.");
+            let checker = CountingDrift::silent();
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = monsters_plan(&board);
+
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.calls(), 1);
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.calls(), 1, "an unchanged plan does not re-run the pass");
+
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_edits: vec![SpecEdit {
+                            capability: "monsters".to_string(),
+                            section: "Purpose".to_string(),
+                            text: "Monsters spawn in dens and caves.".to_string(),
+                            change: "say what ships".to_string(),
+                        }],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.calls(), 2, "a changed plan re-runs the pass");
+        }
+
+        #[tokio::test]
+        async fn checker_error_does_not_block_close() {
+            let dir = tempfile::tempdir().unwrap();
+            spec_with_purpose(dir.path(), "monsters", "Monsters spawn in dens.");
+            let checker = CountingDrift::failing();
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = monsters_plan(&board);
+            let CloseOutcome::Closed { .. } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("a model failure never blocks the close");
+            };
+            assert!(checker.calls() >= 1, "the checker was asked");
+            assert!(read_spec(dir.path(), "monsters").contains("Dens spawn"));
+        }
+
+        #[tokio::test]
+        async fn findings_persist_in_board_json() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Blocked { .. }
+            ));
+            let raw = std::fs::read_to_string(
+                dir.path().join(".coding").join("plans").join("board.json"),
+            )
+            .unwrap();
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let entry = json["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == plan.id)
+                .expect("the plan row is persisted");
+            assert_eq!(entry["spec_findings"][0]["id"], "d1", "{raw}");
+            assert_eq!(entry["spec_findings"][0]["status"], "open", "{raw}");
+            assert_eq!(entry["spec_findings"][0]["capability"], "monsters", "{raw}");
+            assert!(entry["drift_hash"].is_string(), "{raw}");
         }
     }
 }

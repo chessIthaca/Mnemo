@@ -18,8 +18,8 @@ use serde_json::json;
 
 use crate::app::openspec::SpecEdit;
 use crate::app::plan_board::{
-    spec_change_bullets, BoardPlan, BoardStatus, CloseOutcome, PlanBoard, PlanDraft, PlanEdit,
-    NO_DURABLE_RECORD_NUDGE,
+    spec_change_bullets, BoardPlan, BoardStatus, CloseOutcome, FindingStatus, PlanBoard, PlanDraft,
+    PlanEdit, NO_DURABLE_RECORD_NUDGE,
 };
 use crate::app::team_ledger::TeamLedger;
 use crate::app::tool::workflow::plan::StepNumber;
@@ -699,6 +699,25 @@ impl Tool for PlanShowTool {
             }
             output.push('\n');
         }
+        // The close-time drift findings, open and resolved: an open one blocks
+        // the plan's close until the lead fixes or waives it.
+        if !plan.spec_findings.is_empty() {
+            output.push_str("\n## Spec drift findings\n");
+            for finding in &plan.spec_findings {
+                output.push_str(&format!(
+                    "\n- drift {} ({}, {}) {}: \"{}\"",
+                    finding.id,
+                    finding.capability,
+                    finding.kind_words(),
+                    finding.status.as_str(),
+                    finding.excerpt
+                ));
+                if !finding.reason.is_empty() {
+                    output.push_str(&format!(" — {}", finding.reason));
+                }
+            }
+            output.push('\n');
+        }
         ToolResult {
             success: true,
             output,
@@ -984,6 +1003,99 @@ impl Tool for PlanAbandonTool {
                 data: Some(plan_data(&plan)),
             },
             Err(e) => ToolResult::error(format!("plan_abandon failed: {e}")),
+        }
+    }
+}
+
+// ── plan_spec_finding ─────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct SpecFindingArgs {
+    plan_id: String,
+    finding_id: String,
+    status: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// `plan_spec_finding` — resolve one close-time spec drift finding.
+pub struct PlanSpecFindingTool {
+    board: Arc<PlanBoard>,
+}
+
+impl PlanSpecFindingTool {
+    /// The tool over one board.
+    pub fn new(board: Arc<PlanBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait]
+impl Tool for PlanSpecFindingTool {
+    fn name(&self) -> &str {
+        "plan_spec_finding"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "plan_spec_finding",
+            "Resolve one close-time spec drift finding. `fixed` is accepted only when the \
+             finding's quoted text is gone from the capability's merged spec — add a \
+             plan_update spec_edits Purpose edit that removes it first. `waived` needs a reason \
+             of at least 10 characters. An open finding blocks the plan's close.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan_id": {"type": "string"},
+                    "finding_id": {"type": "string", "description": "The finding id, e.g. d1."},
+                    "status": {
+                        "type": "string",
+                        "enum": ["fixed", "waived"],
+                        "description": "fixed when the quoted text is gone from the merged spec; waived with a reason."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why it is fixed or waived (at least 10 characters for waived)."
+                    }
+                },
+                "required": ["plan_id", "finding_id", "status"]
+            }),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        let args: SpecFindingArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let status = match args.status.trim() {
+            "fixed" => FindingStatus::Fixed,
+            "waived" => FindingStatus::Waived,
+            other => {
+                return ToolResult::error(format!(
+                    "plan_spec_finding status must be 'fixed' or 'waived', not '{other}'"
+                ))
+            }
+        };
+        match self
+            .board
+            .resolve_spec_finding(&args.plan_id, &args.finding_id, status, &args.reason)
+            .await
+        {
+            Ok(message) => ToolResult {
+                success: true,
+                output: message,
+                data: None,
+            },
+            Err(e) => ToolResult::error(format!("plan_spec_finding failed: {e}")),
         }
     }
 }

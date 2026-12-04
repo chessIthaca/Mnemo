@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
-use crate::app::openspec::archive;
+use crate::app::openspec::archive::{self, SpecEdit};
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
+use crate::app::openspec::SpecCommitter;
 use crate::app::team_ledger::{PlanReview, TeamLedger};
 use crate::app::tool::workflow::plan::{
     bug_fixing_gate, collapse_whitespace, context_issue, escape_section_markers,
@@ -32,7 +33,7 @@ use crate::app::tool::workflow::plan::{
 };
 use crate::app::workflow::plan_file::render_spec_changes;
 use crate::app::workflow::{PlanFile, PlanKind};
-use crate::openspec::{apply, Capability, Delta, Spec};
+use crate::openspec::{apply, consolidate_revisions, summary_lines, Capability, Delta, Spec};
 use crate::codegraph::CodeGraph;
 use crate::memory::knowledge::KnowledgeStore;
 use crate::memory::{plan_scope, Memory, MemoryFilter, MemoryRecordType, MemoryStoreTrait};
@@ -101,6 +102,9 @@ pub struct BoardPlan {
     /// Structured OpenSpec changes, also rendered into the plan markdown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_deltas: Vec<Delta>,
+    /// OpenSpec prose edits this plan carries, applied at close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_edits: Vec<SpecEdit>,
     /// The plan's context paragraph (why, constraints, intent).
     pub context: String,
     /// OpenSpec schema reference captured when the plan was created.
@@ -133,6 +137,8 @@ pub struct PlanDraft {
     pub acceptance: Vec<String>,
     /// OpenSpec changes to validate, store, and render with this plan.
     pub spec_deltas: Vec<Delta>,
+    /// OpenSpec prose sections this plan replaces at close.
+    pub spec_edits: Vec<SpecEdit>,
     /// The explicit no-spec-impact declaration's reason: presence
     /// declares the plan changes no specified behavior, exempting it
     /// from the spec-impact gate.
@@ -159,6 +165,8 @@ pub struct PlanEdit {
     pub add_acceptance: Vec<String>,
     /// OpenSpec changes appended to the plan's existing deltas.
     pub spec_deltas: Vec<Delta>,
+    /// OpenSpec prose sections appended to the plan's existing edits.
+    pub spec_edits: Vec<SpecEdit>,
     /// The regression test of a `bug_fixing` plan.
     pub regression_test: Option<String>,
     /// Declare the fix feature-scale (the close then needs a "Landed design"
@@ -188,6 +196,12 @@ pub enum CloseOutcome {
         report_path: String,
         retired_notes: usize,
         knowledge_nudge: bool,
+        /// Plain-words lines for every spec delta entry and prose edit this
+        /// close applied: `<capability>: <summary line>`.
+        spec_changes: Vec<String>,
+        /// The short sha of the one commit holding the spec merge and its
+        /// archive folder, when a committer was wired.
+        spec_commit: Option<String>,
     },
     /// Steps are still undone.
     NotReady { reasons: Vec<String> },
@@ -213,6 +227,9 @@ struct BoardEntry {
     abandon_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spec_deltas: Vec<Delta>,
+    /// OpenSpec prose sections this plan replaces at close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spec_edits: Vec<SpecEdit>,
     /// The schema selected at creation; later config changes do not replace it.
     #[serde(default = "default_schema_reference")]
     schema: String,
@@ -229,6 +246,19 @@ struct BoardFile {
     plans: Vec<BoardEntry>,
 }
 
+/// What one close's spec step did, handed between the two locked phases.
+#[derive(Debug, Default)]
+struct SpecClose {
+    /// Every file the close wrote, the archive marker included.
+    written: Vec<PathBuf>,
+    /// Plain-words change lines for the close notice.
+    changes: Vec<String>,
+    /// The archive marker existed already: only leftover commits remain.
+    already_archived: bool,
+    /// The plan title, for the commit message.
+    title: String,
+}
+
 type EditObserver = dyn Fn(&str, &[&'static str]) + Send + Sync;
 
 /// The plans of one project. Every call takes the interior lock, so
@@ -243,6 +273,9 @@ pub struct PlanBoard {
     /// prompt-driven memory workflow.
     external_lead_attached: AtomicBool,
     edit_observer: Mutex<Option<Arc<EditObserver>>>,
+    /// Commits the spec files a close writes; `None` in tests and old callers,
+    /// which then write the files and leave them for the lead to commit.
+    committer: Option<Arc<dyn SpecCommitter>>,
     lock: Mutex<()>,
 }
 
@@ -258,8 +291,19 @@ impl PlanBoard {
             codegraph: None,
             external_lead_attached: AtomicBool::new(false),
             edit_observer: Mutex::new(None),
+            committer: None,
             lock: Mutex::new(()),
         }
+    }
+
+    /// Wire the git seam a close commits its spec merge through.
+    ///
+    /// Without it a close writes the spec files as it always did; with it the
+    /// one `spec: close plan …` commit is part of the close, and a failed
+    /// commit blocks the close instead of leaving the merge uncommitted.
+    pub fn with_committer(mut self, committer: Arc<dyn SpecCommitter>) -> Self {
+        self.committer = Some(committer);
+        self
     }
 
     /// Wire the memory store the PLAN:/BUG: capture on close writes to.
@@ -420,6 +464,7 @@ impl PlanBoard {
             ));
         }
         self.validate_spec_deltas(&draft.spec_deltas)?;
+        self.validate_spec_edits(&draft.spec_edits, &draft.spec_deltas)?;
         // The spec-impact gate (2026-11-05): a plan touching a
         // capability's governed files carries a delta for it or an
         // explicit no-impact declaration — and that declaration needs a
@@ -472,6 +517,7 @@ impl PlanBoard {
             report_path: None,
             abandon_reason: None,
             spec_deltas: draft.spec_deltas,
+            spec_edits: draft.spec_edits,
             schema: resolved.schema.reference(),
             sections,
             no_spec_impact,
@@ -567,11 +613,19 @@ impl PlanBoard {
         if let Some(reason) = &no_spec_impact {
             entry.no_spec_impact = Some(reason.clone());
         }
-        if !edit.spec_deltas.is_empty() || !added_steps.is_empty() {
+        let combined_deltas = {
             let mut combined = entry.spec_deltas.clone();
             combined.extend(edit.spec_deltas.iter().cloned());
+            combined
+        };
+        if !edit.spec_deltas.is_empty() || !added_steps.is_empty() {
+            let combined = combined_deltas.clone();
             if !edit.spec_deltas.is_empty() {
                 self.validate_spec_deltas(&combined)?;
+                // A requirement this plan already changed may move again, but
+                // the version it replaces needs a recorded reason now, while
+                // the lead still knows it.
+                self.revision_gate(&entry.spec_deltas, &edit.spec_deltas)?;
             }
             // The spec-impact gate also covers steps added after
             // creation: a governed file named by a new step needs a
@@ -586,6 +640,7 @@ impl PlanBoard {
                 return Err(resumability_gate_error("spec impact not covered", &issues));
             }
         }
+        self.validate_spec_edits(&edit.spec_edits, &combined_deltas)?;
         let (extra, lifted) = lift_acceptance(edit.context_append.as_deref().unwrap_or(""));
         if !extra.is_empty() {
             plan.context = format!("{}\n\n{}", plan.context, escape_section_markers(&extra));
@@ -631,10 +686,14 @@ impl PlanBoard {
             plan.landed_design = true;
         }
         let deltas_changed = !edit.spec_deltas.is_empty();
+        let edits_changed = !edit.spec_edits.is_empty();
         entry.spec_deltas.append(&mut edit.spec_deltas);
+        entry.spec_edits.append(&mut edit.spec_edits);
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         self.save_plan(id, &plan, &entry)?;
-        if deltas_changed || sections_changed || no_spec_impact.is_some() {
+        // Every new board field must be assigned onto `stored` here as well as
+        // added to this condition, or it is lost from board.json (af28001d).
+        if deltas_changed || edits_changed || sections_changed || no_spec_impact.is_some() {
             let mut board = self.load_board()?;
             let stored = board
                 .plans
@@ -642,6 +701,7 @@ impl PlanBoard {
                 .find(|candidate| candidate.id == id)
                 .ok_or_else(|| unknown(id))?;
             stored.spec_deltas = entry.spec_deltas.clone();
+            stored.spec_edits = entry.spec_edits.clone();
             stored.sections = entry.sections.clone();
             stored.no_spec_impact = entry.no_spec_impact.clone();
             self.save_board(&board)?;
@@ -663,7 +723,7 @@ impl PlanBoard {
         if acceptance_changed {
             changed.push("acceptance");
         }
-        if deltas_changed {
+        if deltas_changed || edits_changed {
             changed.push("spec changes");
         }
         if notify_sections {
@@ -783,7 +843,7 @@ impl PlanBoard {
             );
         }
         out.push_str(&self.worker_context(entry)?);
-        out.push_str(&render_spec_changes(&entry.spec_deltas));
+        out.push_str(&render_spec_changes(&entry.spec_deltas, &entry.spec_edits));
         for (artifact, text) in &entry.sections {
             out.push_str(&format!("\n## {artifact}\n\n{}\n", text.trim()));
         }
@@ -1005,6 +1065,8 @@ impl PlanBoard {
                     report_path: entry.report_path.unwrap_or_default(),
                     retired_notes: 0,
                     knowledge_nudge: false,
+                    spec_changes: Vec::new(),
+                    spec_commit: None,
                 };
             }
             BoardStatus::Abandoned => {
@@ -1056,6 +1118,38 @@ impl PlanBoard {
                 reasons: vec!["no reviews directory is configured".to_string()],
             };
         }
+        // (a) Under the lock: apply the spec changes and write the files.
+        let spec_close = {
+            let _guard = self.guard();
+            match self.write_spec_files(id) {
+                Ok(Ok(close)) => close,
+                Ok(Err(existing)) => {
+                    return CloseOutcome::Closed {
+                        report_path: existing,
+                        retired_notes: 0,
+                        knowledge_nudge: false,
+                        spec_changes: Vec::new(),
+                        spec_commit: None,
+                    }
+                }
+                Err(reason) => {
+                    return CloseOutcome::Blocked {
+                        reasons: vec![reason],
+                    }
+                }
+            }
+        };
+        // (b) Outside the lock: commit exactly those files, so a merge that
+        // cannot be committed blocks the close instead of being forgotten.
+        let spec_commit = match self.commit_spec_close(id, &spec_close).await {
+            Ok(sha) => sha,
+            Err(reason) => {
+                return CloseOutcome::Blocked {
+                    reasons: vec![reason],
+                }
+            }
+        };
+        // (c) Under the lock: write the report and mark the plan closed.
         let report_path = {
             let _guard = self.guard();
             match self.write_closed(id, &report) {
@@ -1065,6 +1159,8 @@ impl PlanBoard {
                         report_path: existing,
                         retired_notes: 0,
                         knowledge_nudge: false,
+                        spec_changes: Vec::new(),
+                        spec_commit: None,
                     }
                 }
                 Err(reason) => {
@@ -1080,6 +1176,8 @@ impl PlanBoard {
             report_path,
             retired_notes,
             knowledge_nudge,
+            spec_changes: spec_close.changes,
+            spec_commit,
         }
     }
 
@@ -1277,6 +1375,7 @@ impl PlanBoard {
             &self.plans_dir,
             id,
             &entry.spec_deltas,
+            &entry.spec_edits,
             &entry.sections,
         )
         .map(|_| ())
@@ -1480,6 +1579,110 @@ impl PlanBoard {
         out
     }
 
+    /// Validate the prose edits a plan carries against the specs as they stand
+    /// before the plan applies.
+    ///
+    /// A capability must exist or be created by one of the plan's own deltas;
+    /// the section must not be one requirement changes maintain; section
+    /// titles are matched case-sensitively, so a case-only mismatch is refused
+    /// naming the title the spec actually uses.
+    fn validate_spec_edits(&self, edits: &[SpecEdit], deltas: &[Delta]) -> Result<(), String> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let created: BTreeSet<String> = deltas
+            .iter()
+            .map(|delta| delta.capability.trim().to_lowercase())
+            .collect();
+        const RESERVED: [&str; 3] = ["Requirements", "History", "Removed Requirements"];
+        for edit in edits {
+            let capability = edit.capability.trim();
+            archive::validate_capability(capability)?;
+            let section = edit.section.trim();
+            if section.is_empty() {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' needs a section title"
+                ));
+            }
+            if let Some(reserved) = RESERVED
+                .iter()
+                .find(|name| section.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' names section '{section}'; \
+                     '{reserved}' is maintained by requirement changes, not by a section edit"
+                ));
+            }
+            if edit.text.trim().is_empty() {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' section '{section}' needs the \
+                     section's new text"
+                ));
+            }
+            let change = collapse_whitespace(&edit.change);
+            if change.is_empty() {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' section '{section}' needs a \
+                     one-line change note"
+                ));
+            }
+            if change.chars().count() > 160 {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' section '{section}' has a change \
+                     note longer than 160 characters"
+                ));
+            }
+            let current = archive::load_current_spec(&self.specs_dir(), capability)?;
+            if current.is_none() && !created.contains(&capability.to_lowercase()) {
+                return Err(format!(
+                    "the spec edit names capability '{capability}' section '{section}', but \
+                     .coding/openspec/specs/{capability}/spec.md does not exist and the plan \
+                     adds no requirement that creates it"
+                ));
+            }
+            if let Some(existing) = current
+                .as_ref()
+                .and_then(|spec| case_mismatched_section(spec, section))
+            {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' names section '{section}'; the \
+                     spec's section is '{existing}' (section titles are case-sensitive)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a revision of a requirement this plan already changed unless the
+    /// new version says why the earlier one was rejected.
+    fn revision_gate(&self, stored: &[Delta], new: &[Delta]) -> Result<(), String> {
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        for delta in stored {
+            let capability = delta.capability.trim().to_lowercase();
+            for requirement in delta.added.iter().chain(&delta.modified) {
+                seen.insert((capability.clone(), requirement.name.clone()));
+            }
+        }
+        for delta in new {
+            let capability = delta.capability.trim().to_lowercase();
+            for requirement in delta.added.iter().chain(&delta.modified) {
+                if !seen.contains(&(capability.clone(), requirement.name.clone())) {
+                    continue;
+                }
+                if requirement.revised_because.trim().chars().count() >= 10 {
+                    continue;
+                }
+                return Err(format!(
+                    "requirement '{}' of '{}' was already changed by this plan; pass \
+                     revised_because saying why the earlier version was rejected (at least 10 \
+                     characters)",
+                    requirement.name, delta.capability
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_spec_deltas(&self, deltas: &[Delta]) -> Result<(), String> {
         let specs_dir = self.specs_dir();
         let mut current: BTreeMap<String, Option<Spec>> = BTreeMap::new();
@@ -1601,6 +1804,141 @@ impl PlanBoard {
         }
     }
 
+    /// Under the lock: apply the plan's spec changes and write every file.
+    ///
+    /// The inner `Err` carries the report of a plan another call already
+    /// closed. Nothing is committed here: the caller commits outside the lock,
+    /// so a slow git process never blocks another tool call.
+    fn write_spec_files(&self, id: &str) -> Result<Result<SpecClose, String>, String> {
+        let board = self.load_board()?;
+        let Some(entry) = board.plans.iter().find(|e| e.id == id) else {
+            return Err(unknown(id));
+        };
+        match entry.status {
+            BoardStatus::Open => {}
+            BoardStatus::Closed => {
+                return Ok(Err(entry.report_path.clone().unwrap_or_default()));
+            }
+            BoardStatus::Abandoned => return Err(format!("plan {id} was abandoned")),
+        }
+        let plan = self.load_plan(id)?;
+        let mut close = SpecClose {
+            title: plan.title.clone(),
+            changes: spec_change_lines(entry, id),
+            ..SpecClose::default()
+        };
+        if entry.spec_deltas.is_empty() && entry.spec_edits.is_empty() {
+            return Ok(Ok(close));
+        }
+        let openspec_dir = self.openspec_dir();
+        // Idempotent OpenSpec close: the archive marker is written last, so its
+        // presence means an earlier attempt already applied every delta and
+        // wrote the archive — only the commit, report and board save remain.
+        if archive::already_archived(&openspec_dir, id) {
+            close.already_archived = true;
+            return Ok(Ok(close));
+        }
+        let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+        let prepared = archive::prepare_close(
+            &openspec_dir,
+            id,
+            &plan,
+            &resolved,
+            archive::SpecChanges {
+                deltas: &entry.spec_deltas,
+                edits: &entry.spec_edits,
+            },
+            &entry.sections,
+            &today(),
+        )?;
+        // The merged texts carry the change lines of exactly what was applied,
+        // so the close notice names what this close did rather than what the
+        // board thinks it asked for.
+        let merged = prepared.merged.clone();
+        close.written = prepared.write()?;
+        close.changes = merged
+            .iter()
+            .flat_map(|(capability, _, _, lines)| {
+                lines
+                    .iter()
+                    .map(move |line| format!("{}: {line}", capability.trim()))
+            })
+            .collect();
+        Ok(Ok(close))
+    }
+
+    /// Commit the spec merge one close wrote, outside the board lock.
+    ///
+    /// Without a committer, or with nothing to commit, this is a no-op. A git
+    /// failure is returned so the close can block instead of reporting success
+    /// over an uncommitted merge.
+    async fn commit_spec_close(&self, id: &str, close: &SpecClose) -> Result<Option<String>, String> {
+        let Some(committer) = &self.committer else {
+            return Ok(None);
+        };
+        let Some(repo_root) = self.repo_root() else {
+            return Err(format!(
+                "could not commit the spec merge of plan {id}: the repository root could not be \
+                 derived from '{}'. Run git from the project root or tick the last step again.",
+                self.plans_dir.display()
+            ));
+        };
+        let message = format!("spec: close plan {id} {}", close.title);
+        if !close.written.is_empty() {
+            let paths = repo_paths(&repo_root, &close.written)?;
+            return committer
+                .commit(&repo_root, &paths, &message)
+                .await
+                .map(Some)
+                .map_err(|error| {
+                    format!(
+                        "could not commit the spec merge of plan {id}: {error}. Files written: \
+                         {}. Commit them or fix git, then tick the last step again.",
+                        paths.join(", ")
+                    )
+                });
+        }
+        if !close.already_archived {
+            return Ok(None);
+        }
+        let openspec_dir = self.openspec_dir();
+        let Some(prefix) = repo_path(&repo_root, &openspec_dir) else {
+            return Ok(None);
+        };
+        let pending = committer
+            .uncommitted(&repo_root, &prefix)
+            .await
+            .map_err(|error| {
+                format!(
+                    "could not read the spec merge state of plan {id}: {error}. Fix git, then \
+                     tick the last step again."
+                )
+            })?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        committer
+            .commit(&repo_root, &pending, &message)
+            .await
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "could not commit the spec merge of plan {id}: {error}. Files written: {}. \
+                     Commit them or fix git, then tick the last step again.",
+                    pending.join(", ")
+                )
+            })
+    }
+
+    /// The repository root, derived from the plans dir like `capture` does.
+    fn repo_root(&self) -> Option<PathBuf> {
+        self.plans_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .filter(|root| !root.as_os_str().is_empty())
+    }
+
     /// Under the lock: write the report and mark the plan closed. The inner
     /// `Err` carries the report of a plan another call closed first.
     fn write_closed(&self, id: &str, report: &str) -> Result<Result<String, String>, String> {
@@ -1614,23 +1952,6 @@ impl PlanBoard {
                 return Ok(Err(entry.report_path.clone().unwrap_or_default()));
             }
             BoardStatus::Abandoned => return Err(format!("plan {id} was abandoned")),
-        }
-        // Idempotent OpenSpec close: the archive marker is written last, so its
-        // presence means an earlier attempt already applied every delta and
-        // wrote the archive — only the report and board save remain to retry.
-        if !entry.spec_deltas.is_empty() && !archive::already_archived(&self.openspec_dir(), id) {
-            let plan = self.load_plan(id)?;
-            let resolved = Schema::resolve(&self.openspec_dir(), Some(&entry.schema))?;
-            let prepared = archive::prepare_close(
-                &self.openspec_dir(),
-                id,
-                &plan,
-                &resolved,
-                &entry.spec_deltas,
-                &entry.sections,
-                &today(),
-            )?;
-            prepared.write()?;
         }
         let now = now_ms();
         let name = format!("team-{id}-{}.md", report_stamp((now / 1000) as i64));
@@ -1716,6 +2037,7 @@ fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
         closed_at_ms: entry.closed_at_ms,
         report_path: entry.report_path.clone(),
         spec_deltas: entry.spec_deltas.clone(),
+        spec_edits: entry.spec_edits.clone(),
         context: plan.context.clone(),
         schema: entry.schema.clone(),
         sections: entry.sections.clone(),
@@ -1731,6 +2053,72 @@ fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
             })
             .collect(),
     }
+}
+
+/// An existing section title that differs from `title` only by case.
+///
+/// Titles are matched case-sensitively, so `Purpose` and `purpose` are two
+/// different sections to the parser; a plan naming the wrong case would
+/// silently create a second section, so validation names the real one.
+fn case_mismatched_section(spec: &Spec, title: &str) -> Option<String> {
+    let title = title.trim();
+    for line in spec.render().lines() {
+        let Some(heading) = line.strip_prefix("## ") else {
+            continue;
+        };
+        let heading = heading.trim_end();
+        if heading != title && heading.eq_ignore_ascii_case(title) {
+            return Some(heading.to_string());
+        }
+    }
+    None
+}
+
+/// The board's spec changes in plain words: one line per delta entry and edit.
+fn spec_change_lines(entry: &BoardEntry, plan_id: &str) -> Vec<String> {
+    let (deltas, _) = consolidate_revisions(&entry.spec_deltas, plan_id);
+    let mut lines = Vec::new();
+    for delta in &deltas {
+        for line in summary_lines(std::slice::from_ref(delta)) {
+            lines.push(format!("{}: {line}", delta.capability.trim()));
+        }
+    }
+    for edit in &entry.spec_edits {
+        lines.push(format!(
+            "{}: {} edited — {}",
+            edit.capability.trim(),
+            edit.section.trim(),
+            collapse_whitespace(&edit.change)
+        ));
+    }
+    lines
+}
+
+/// A path relative to `repo_root`, with `/` separators.
+fn repo_path(repo_root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(repo_root).ok()?;
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// `/`-separated repo-relative paths for every written file.
+fn repo_paths(repo_root: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    paths
+        .iter()
+        .map(|path| {
+            repo_path(repo_root, path).ok_or_else(|| {
+                format!(
+                    "OpenSpec file '{}' is outside the repository root '{}'",
+                    path.display(),
+                    repo_root.display()
+                )
+            })
+        })
+        .collect()
 }
 
 /// Whether two repo-relative paths name the same file: separators are
@@ -2629,6 +3017,8 @@ mod tests {
                 report_path: report_path.clone(),
                 retired_notes: 0,
                 knowledge_nudge: false,
+                spec_changes: Vec::new(),
+                spec_commit: None,
             }
         );
         assert!(dir
@@ -3113,6 +3503,10 @@ mod tests {
         };
         modified.modified.push(requirement("Rows survive"));
         modified.modified[0].text = "The system MUST retain every imported row.".to_string();
+        // A second version of a requirement this plan already changed must say
+        // why the first was rejected (D5).
+        modified.modified[0].revised_because =
+            "the earlier rule lost rows on re-import".to_string();
         let updated = board
             .update(
                 &plan.id,
@@ -3700,5 +4094,596 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A [`SpecCommitter`] that records calls instead of touching git.
+    #[derive(Default)]
+    struct RecordingCommitter {
+        commits: Mutex<Vec<(Vec<String>, String)>>,
+        pending: Mutex<Vec<String>>,
+        failures: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SpecCommitter for RecordingCommitter {
+        async fn commit(
+            &self,
+            _repo_root: &Path,
+            paths: &[String],
+            message: &str,
+        ) -> Result<String, String> {
+            let mut failures = self.failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err("simulated git failure".to_string());
+            }
+            self.commits
+                .lock()
+                .unwrap()
+                .push((paths.to_vec(), message.to_string()));
+            Ok("abc1234".to_string())
+        }
+
+        async fn uncommitted(
+            &self,
+            _repo_root: &Path,
+            _prefix: &str,
+        ) -> Result<Vec<String>, String> {
+            Ok(self.pending.lock().unwrap().clone())
+        }
+    }
+
+    /// The OpenSpec folder of a checkout laid out like the real one.
+    fn repo_openspec(dir: &Path) -> PathBuf {
+        dir.join(".coding").join("openspec")
+    }
+
+    /// A board over `<repo>/.coding/plans`, so a close's repository root is
+    /// `<repo>` exactly as it is in a real checkout.
+    fn repo_board(dir: &Path) -> PlanBoard {
+        PlanBoard::new(dir.join(".coding").join("plans"), dir.join(".coding").join("reviews"))
+    }
+
+    fn repo_archive_dir(dir: &Path, id: &str, title_slug: &str) -> PathBuf {
+        repo_openspec(dir)
+            .join("changes")
+            .join("archive")
+            .join(format!("{}-{id}-{title_slug}", today()))
+    }
+
+    fn read_spec(dir: &Path, capability: &str) -> String {
+        std::fs::read_to_string(
+            repo_openspec(dir)
+                .join("specs")
+                .join(capability)
+                .join("spec.md"),
+        )
+        .unwrap()
+    }
+
+    /// Write a capability spec into the checkout's OpenSpec folder.
+    fn write_repo_spec(dir: &Path, capability: &str, requirements: &[&str]) -> Spec {
+        let folder = repo_openspec(dir).join("specs").join(capability);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new(capability);
+        for name in requirements {
+            spec.add_requirement(requirement(name));
+        }
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        spec
+    }
+
+    /// Declare one governed file per capability, so a delta that creates the
+    /// capability passes the new-capability rule.
+    fn declare_governed_for(dir: &Path, capabilities: &[&str]) {
+        let openspec = repo_openspec(dir);
+        std::fs::create_dir_all(&openspec).unwrap();
+        let mut text = String::from("governed_files:\n");
+        for capability in capabilities {
+            text.push_str(&format!("  {capability}:\n    - src/{capability}_core.rs\n"));
+        }
+        std::fs::write(openspec.join("config.yaml"), text).unwrap();
+    }
+
+    /// Every file under the checkout's OpenSpec folder, repo-relative.
+    fn repo_files(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, at: &Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(at) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if let Ok(relative) = path.strip_prefix(root) {
+                    out.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &repo_openspec(dir), &mut out);
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn close_commits_specs_and_archive_once() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer", "exporter"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["Both specs gain their requirement in one commit.".to_string()],
+                spec_deltas: vec![
+                    added_delta("importer", "Rows survive"),
+                    added_delta("exporter", "Rows export"),
+                ],
+                ..draft("Committed close")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        let CloseOutcome::Closed {
+            spec_commit,
+            spec_changes,
+            ..
+        } = board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("the close succeeds");
+        };
+        assert_eq!(spec_commit.as_deref(), Some("abc1234"));
+        let commits = committer.commits.lock().unwrap();
+        assert_eq!(commits.len(), 1, "exactly one spec commit");
+        let (paths, message) = &commits[0];
+        assert!(
+            message.starts_with(&format!("spec: close plan {} ", plan.id)),
+            "{message}"
+        );
+        assert!(
+            paths.contains(&".coding/openspec/specs/importer/spec.md".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&".coding/openspec/specs/exporter/spec.md".to_string()),
+            "{paths:?}"
+        );
+        let archive_prefix = format!(".coding/openspec/changes/archive/{}-{}-", today(), plan.id);
+        assert!(
+            paths.iter().any(|path| path.starts_with(&archive_prefix)),
+            "{paths:?}"
+        );
+        for path in paths {
+            assert!(dir.path().join(path).is_file(), "committed path exists: {path}");
+            assert!(!path.contains('\\'), "repo paths use '/': {path}");
+        }
+        assert_eq!(spec_changes.len(), 2, "{spec_changes:?}");
+        assert!(
+            spec_changes
+                .iter()
+                .any(|line| line.starts_with("importer: ") && line.contains("Rows survive")),
+            "{spec_changes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_commit_failure_blocks_and_retry_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        declare_governed_for(dir.path(), &["importer"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        *committer.failures.lock().unwrap() = 1;
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["The merge is committed or the close says why not.".to_string()],
+                spec_deltas: vec![added_delta("importer", "Rows survive")],
+                ..draft("Commit failure")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        let CloseOutcome::Blocked { reasons } =
+            board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("a failed commit blocks the close");
+        };
+        assert!(
+            reasons[0].contains("could not commit the spec merge"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[0].contains("openspec/specs/importer/spec.md"),
+            "the reason names the written files: {reasons:?}"
+        );
+        assert_eq!(board.get(&plan.id).unwrap().status, BoardStatus::Open);
+        assert_eq!(
+            read_spec(dir.path(), "importer")
+                .matches("### Requirement: Rows survive")
+                .count(),
+            1
+        );
+
+        // The retry finds the marker, does not re-apply the delta, and commits
+        // what the failed attempt left uncommitted.
+        *committer.pending.lock().unwrap() = repo_files(dir.path());
+        let CloseOutcome::Closed { spec_commit, .. } =
+            board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("the retry closes");
+        };
+        assert_eq!(spec_commit.as_deref(), Some("abc1234"));
+        assert_eq!(committer.commits.lock().unwrap().len(), 1);
+        let spec = read_spec(dir.path(), "importer");
+        assert_eq!(
+            spec.matches("### Requirement: Rows survive").count(),
+            1,
+            "the delta was applied once: {spec}"
+        );
+        assert_eq!(spec.matches("## History").count(), 1, "{spec}");
+    }
+
+    #[tokio::test]
+    async fn close_appends_spec_history_line_per_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer", "exporter"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["Each touched spec records the plan.".to_string()],
+                spec_deltas: vec![
+                    added_delta("importer", "Rows survive"),
+                    added_delta("exporter", "Rows export"),
+                ],
+                ..draft("History per capability")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        for capability in ["importer", "exporter"] {
+            let spec = read_spec(dir.path(), capability);
+            let last = spec.trim_end().rsplit("\n## ").next().unwrap();
+            assert!(last.starts_with("History\n"), "{capability}: {spec}");
+            assert!(
+                last.contains(&format!("plan {} \"History per capability\"", plan.id)),
+                "{capability}: {spec}"
+            );
+        }
+        assert!(read_spec(dir.path(), "importer").contains("Rows survive"));
+        assert!(read_spec(dir.path(), "exporter").contains("Rows export"));
+    }
+
+    #[tokio::test]
+    async fn close_applies_purpose_edit_and_archives_old_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = repo_openspec(dir.path()).join("specs").join("importer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new("importer");
+        spec.replace_section("Purpose", "Imports rows.")
+            .expect("set the purpose");
+        spec.add_requirement(requirement("Keep me"));
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "Imports every row, in order.".to_string(),
+                    change: "drop the not-yet wording".to_string(),
+                }],
+                ..draft("Edited purpose")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("Imports every row, in order."), "{spec}");
+        assert!(!spec.contains("Imports rows."), "{spec}");
+        assert!(
+            spec.contains(&format!(
+                "- {} · plan {} \"Edited purpose\" · Purpose: drop the not-yet wording",
+                today(),
+                plan.id
+            )),
+            "{spec}"
+        );
+
+        let archive = repo_archive_dir(dir.path(), &plan.id, "edited-purpose");
+        let previous =
+            std::fs::read_to_string(archive.join("specs/importer/previous.md")).unwrap();
+        assert!(previous.contains("## Section: Purpose"), "{previous}");
+        assert!(previous.contains("Imports rows."), "{previous}");
+        let edits = std::fs::read_to_string(archive.join("specs/importer/edits.md")).unwrap();
+        assert!(edits.contains("Imports every row, in order."), "{edits}");
+        assert!(edits.contains("drop the not-yet wording"), "{edits}");
+    }
+
+    #[tokio::test]
+    async fn close_with_only_edits_archives_and_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = repo_openspec(dir.path()).join("specs").join("importer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new("importer");
+        spec.replace_section("Purpose", "Imports rows.")
+            .expect("set the purpose");
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "Imports every row.".to_string(),
+                    change: "purpose is current".to_string(),
+                }],
+                ..draft("Edit only close")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        let CloseOutcome::Closed {
+            spec_commit,
+            spec_changes,
+            ..
+        } = board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("a plan with only prose edits closes");
+        };
+        assert_eq!(spec_commit.as_deref(), Some("abc1234"));
+        assert_eq!(committer.commits.lock().unwrap().len(), 1);
+        assert_eq!(spec_changes.len(), 1, "{spec_changes:?}");
+        assert!(spec_changes[0].starts_with("importer: "), "{spec_changes:?}");
+        assert!(
+            spec_changes[0].contains("Purpose: purpose is current"),
+            "{spec_changes:?}"
+        );
+
+        let archive = repo_archive_dir(dir.path(), &plan.id, "edit-only-close");
+        assert!(archive.join(".openspec.yaml").is_file(), "the marker exists");
+        assert!(archive.join("specs/importer/edits.md").is_file());
+        assert!(archive.join("specs/importer/previous.md").is_file());
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("Imports every row."), "{spec}");
+        assert!(
+            spec.contains(&format!("plan {} \"Edit only close\"", plan.id)),
+            "{spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn revised_requirement_needs_revised_because() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_deltas: vec![added_delta("importer", "Rows survive")],
+                ..draft("Revision gate")
+            })
+            .unwrap();
+        let mut revision = Delta {
+            capability: "importer".to_string(),
+            ..Delta::default()
+        };
+        revision.modified.push(requirement("Rows survive"));
+
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision.clone()],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("'Rows survive' of 'importer'"), "{error}");
+        assert!(error.contains("revised_because"), "{error}");
+
+        revision.modified[0].revised_because = "too short".to_string();
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision.clone()],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("revised_because"), "{error}");
+
+        revision.modified[0].revised_because =
+            "the earlier rule lost rows on re-import".to_string();
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revised_requirement_closes_with_superseded_decisions_and_one_history_line() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let mut first = added_delta("importer", "Turret aggro");
+        first.added[0].text = "The system SHALL target the engineer first.".to_string();
+        first.added[0].change = "engineer first".to_string();
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["The shipped rule is the damage-weighted one.".to_string()],
+                spec_deltas: vec![first],
+                ..draft("Turret aggro")
+            })
+            .unwrap();
+        for (text, reason, change) in [
+            (
+                "The system SHALL target the most damage dealt.",
+                "engineers had no target",
+                "most damage",
+            ),
+            (
+                "The system SHALL pick a target by damage-weighted chance per kind.",
+                "one target starved the swarm",
+                "damage weighted",
+            ),
+        ] {
+            let mut revision = Delta {
+                capability: "importer".to_string(),
+                ..Delta::default()
+            };
+            let mut changed = requirement("Turret aggro");
+            changed.text = text.to_string();
+            changed.change = change.to_string();
+            changed.revised_because = reason.to_string();
+            revision.modified.push(changed);
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_deltas: vec![revision],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+        }
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("damage-weighted chance per kind"), "{spec}");
+        assert!(
+            spec.contains(&format!(
+                "Superseded during plan {}: \"The system SHALL target the engineer first.\" \
+                 — rejected because engineers had no target",
+                plan.id
+            )),
+            "{spec}"
+        );
+        assert!(
+            spec.contains(&format!(
+                "Superseded during plan {}: \"The system SHALL target the most damage dealt.\" \
+                 — rejected because one target starved the swarm",
+                plan.id
+            )),
+            "{spec}"
+        );
+        let history: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.contains(&format!("· added · plan {} ", plan.id)))
+            .collect();
+        assert_eq!(history.len(), 1, "one History line for the plan: {spec}");
+        assert!(
+            history[0].contains("(revised during plan) · [change]("),
+            "{spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spec_edits_persist_in_board_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = repo_openspec(dir.path()).join("specs").join("importer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new("importer");
+        spec.replace_section("Purpose", "Imports rows.")
+            .expect("set the purpose");
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "Imports every row.".to_string(),
+                    change: "purpose is current".to_string(),
+                }],
+                ..draft("Persisted edits")
+            })
+            .unwrap();
+        let board_json = dir.path().join(".coding").join("plans").join("board.json");
+        let raw = std::fs::read_to_string(&board_json).unwrap();
+        assert!(raw.contains("spec_edits"), "{raw}");
+        assert!(raw.contains("purpose is current"), "{raw}");
+
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_edits: vec![SpecEdit {
+                        capability: "importer".to_string(),
+                        section: "Open questions".to_string(),
+                        text: "- None.".to_string(),
+                        change: "questions answered".to_string(),
+                    }],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap();
+        let stored = board.get(&plan.id).unwrap();
+        assert_eq!(stored.spec_edits.len(), 2, "{:?}", stored.spec_edits);
+        let raw = std::fs::read_to_string(&board_json).unwrap();
+        assert!(raw.contains("questions answered"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn spec_edit_on_requirements_section_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let error = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Requirements".to_string(),
+                    text: "Rewritten".to_string(),
+                    change: "wrong path".to_string(),
+                }],
+                ..draft("Forbidden section")
+            })
+            .unwrap_err();
+        assert!(error.contains("'importer'"), "{error}");
+        assert!(error.contains("'Requirements'"), "{error}");
+
+        // A case-only mismatch is refused naming the spec's own title.
+        let error = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "purpose".to_string(),
+                    text: "Rewritten".to_string(),
+                    change: "wrong case".to_string(),
+                }],
+                ..draft("Wrong case")
+            })
+            .unwrap_err();
+        assert!(error.contains("'Purpose'"), "{error}");
+
+        // An empty section body is refused too.
+        let error = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "   ".to_string(),
+                    change: "empty body".to_string(),
+                }],
+                ..draft("Empty body")
+            })
+            .unwrap_err();
+        assert!(error.contains("needs the section's new text"), "{error}");
     }
 }

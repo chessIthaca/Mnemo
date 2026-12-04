@@ -909,11 +909,19 @@ impl TeamRuntime {
                 report_path,
                 retired_notes,
                 knowledge_nudge,
+                spec_changes,
+                spec_commit,
             } => {
                 let relative = project_relative(&self.workspace_root, &report_path);
                 lines.push(format!(
                     "Plan {plan_id} is closed. Review report: {relative}"
                 ));
+                for change in &spec_changes {
+                    lines.push(format!("Spec change: {change}"));
+                }
+                if let Some(sha) = spec_commit {
+                    lines.push(format!("Spec commit {sha}"));
+                }
                 if retired_notes > 0 {
                     lines.push(format!(
                         "{retired_notes} plan-scoped memory note(s) were retired into that report. Read them and re-store any durable fact without plan or branch references."

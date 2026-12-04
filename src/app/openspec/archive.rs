@@ -7,12 +7,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_norway::Value;
 
 use super::schema::ResolvedSchema;
 use crate::app::workflow::PlanFile;
-use crate::openspec::{apply_recorded, Delta, Provenance, Requirement, Spec};
+use crate::openspec::{
+    apply_recorded, consolidate_revisions, summary_lines, Delta, Provenance, Requirement, Spec,
+};
+
+/// The requirement deltas and prose edits one close applies.
+///
+/// Deltas apply first, edits after them; both are empty only when the plan
+/// changed no spec at all.
+pub(crate) struct SpecChanges<'a> {
+    /// Requirement changes of the plan, in the order it recorded them.
+    pub deltas: &'a [Delta],
+    /// Whole-section prose replacements, applied after the deltas.
+    pub edits: &'a [SpecEdit],
+}
+
+/// One prose section a plan replaces, with the one-line note that records why.
+///
+/// Carried on the plan (never edited by hand), applied at close after the
+/// requirement deltas, and archived as the section's old body plus its new
+/// text. `Requirements`, `History` and `Removed Requirements` are refused:
+/// those change through deltas, not through a section replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecEdit {
+    /// The capability whose `specs/<capability>/spec.md` holds the section.
+    pub capability: String,
+    /// `Purpose` or the title of another `##` section (case-sensitive, with
+    /// a case-only mismatch of an existing title reported as an error).
+    pub section: String,
+    /// The section's new body.
+    pub text: String,
+    /// One-line note recorded in the spec-level History summary.
+    pub change: String,
+}
 
 /// One file whose complete contents are ready to be written.
 struct PreparedWrite {
@@ -29,24 +61,35 @@ pub(crate) struct PreparedOpenSpecClose {
     /// The archive marker, written last: its presence on disk means every
     /// spec and archive file of this close was already written.
     marker: Option<PreparedWrite>,
+    /// Per touched capability: its name, the on-disk text before this plan's
+    /// changes (empty for a capability the plan creates), the exact
+    /// `spec.md` text this close writes (History included) and the
+    /// plain-words change lines. The close hands this to the drift pass.
+    pub(crate) merged: Vec<MergedSpec>,
 }
+
+/// One capability's before/after text and plain-words change lines.
+pub(crate) type MergedSpec = (String, String, String, Vec<String>);
 
 impl PreparedOpenSpecClose {
     /// Write the staged current-state specs and archive files, then the marker
     /// last — a retried close sees the marker and skips re-applying the deltas.
-    pub(crate) fn write(self) -> Result<(), String> {
+    /// Returns every path written, the marker included, so the close can commit
+    /// exactly those files.
+    pub(crate) fn write(self) -> Result<Vec<PathBuf>, String> {
+        let mut written = Vec::new();
         for file in self.writes {
-            write_one(file)?;
+            written.push(write_one(file)?);
         }
         if let Some(marker) = self.marker {
-            write_one(marker)?;
+            written.push(write_one(marker)?);
         }
-        Ok(())
+        Ok(written)
     }
 }
 
-/// Write one staged file, creating its folder first.
-fn write_one(file: PreparedWrite) -> Result<(), String> {
+/// Write one staged file, creating its folder first; returns its path.
+fn write_one(file: PreparedWrite) -> Result<PathBuf, String> {
     if let Some(parent) = file.path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -60,7 +103,8 @@ fn write_one(file: PreparedWrite) -> Result<(), String> {
             "could not write OpenSpec file '{}': {error}",
             file.path.display()
         )
-    })
+    })?;
+    Ok(file.path)
 }
 
 #[derive(Serialize)]
@@ -75,16 +119,23 @@ pub(crate) fn prepare_close(
     plan_id: &str,
     plan: &PlanFile,
     resolved: &ResolvedSchema,
-    deltas: &[Delta],
+    changes: SpecChanges<'_>,
     sections: &BTreeMap<String, String>,
     date: &str,
 ) -> Result<PreparedOpenSpecClose, String> {
-    if deltas.is_empty() {
+    let deltas = changes.deltas;
+    let edits = changes.edits;
+    if deltas.is_empty() && edits.is_empty() {
         return Ok(PreparedOpenSpecClose {
             writes: Vec::new(),
             marker: None,
+            merged: Vec::new(),
         });
     }
+    // Several deltas of one plan that touch the same requirement become one
+    // change: the first operation wins, the last text applies, and every
+    // rejected version lands in the requirement's Decisions block.
+    let (deltas, _superseded) = consolidate_revisions(deltas, plan_id);
 
     let specs_dir = openspec_dir.join("specs");
     let archive_dir = openspec_dir
@@ -106,6 +157,11 @@ pub(crate) fn prepare_close(
         ),
     };
     let mut specs: BTreeMap<String, Spec> = BTreeMap::new();
+    // The on-disk text each capability had before this plan touched it, and
+    // whether its spec-level History already names this plan (a retried close
+    // must not append the line twice).
+    let mut before: BTreeMap<String, String> = BTreeMap::new();
+    let mut history_recorded: BTreeMap<String, bool> = BTreeMap::new();
     let mut archived_deltas: BTreeMap<String, Delta> = BTreeMap::new();
     // The pre-change requirements of each capability, in the order their first
     // snapshot was taken, for the archive's `previous.md`.
@@ -116,9 +172,17 @@ pub(crate) fn prepare_close(
         let capability = delta.capability.clone();
         let current = match specs.get(&capability) {
             Some(spec) => Some(spec.clone()),
-            None => load_current_spec(&specs_dir, &capability)?,
+            None => {
+                let loaded = load_current_spec(&specs_dir, &capability)?;
+                before.insert(
+                    capability.clone(),
+                    loaded.as_ref().map(Spec::render).unwrap_or_default(),
+                );
+                history_recorded.insert(capability.clone(), names_plan(loaded.as_ref(), plan_id));
+                loaded
+            }
         };
-        let (merged, previous) = apply_recorded(current.as_ref(), delta, &provenance).map_err(
+        let (merged, previous) = apply_recorded(current.as_ref(), &delta, &provenance).map_err(
             |error| {
                 format!(
                     "cannot close plan {plan_id}: OpenSpec delta for capability '{capability}' no longer applies: {error}. Fix the plan's spec changes with plan_update, then retry the close."
@@ -135,8 +199,57 @@ pub(crate) fn prepare_close(
         }
         archived_deltas
             .entry(capability.clone())
-            .and_modify(|combined| extend_delta(combined, delta))
+            .and_modify(|combined| extend_delta(combined, &delta))
             .or_insert_with(|| delta.clone());
+    }
+
+    // Prose edits apply after the requirement deltas, replacing a whole
+    // section body. A missing section is created; its old body (when it had
+    // one) is archived so the History link leads to the exact text replaced.
+    let mut archived_edits: BTreeMap<String, Vec<SpecEdit>> = BTreeMap::new();
+    let mut archived_sections: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for edit in edits {
+        validate_capability(&edit.capability)?;
+        let capability = edit.capability.clone();
+        let current = match specs.get(&capability) {
+            Some(spec) => Some(spec.clone()),
+            None => {
+                let loaded = load_current_spec(&specs_dir, &capability)?;
+                before.insert(
+                    capability.clone(),
+                    loaded.as_ref().map(Spec::render).unwrap_or_default(),
+                );
+                history_recorded.insert(capability.clone(), names_plan(loaded.as_ref(), plan_id));
+                loaded
+            }
+        };
+        let Some(mut merged) = current else {
+            return Err(format!(
+                "cannot close plan {plan_id}: the spec edit for capability '{capability}' \
+                 names no spec at .coding/openspec/specs/{capability}/spec.md and the plan \
+                 adds no requirement that creates it"
+            ));
+        };
+        let old = merged
+            .replace_section(&edit.section, &edit.text)
+            .map_err(|error| {
+                format!(
+                    "cannot close plan {plan_id}: the spec edit of capability '{capability}' \
+                     for section '{}' is refused: {error}",
+                    edit.section
+                )
+            })?;
+        specs.insert(capability.clone(), merged);
+        archived_edits
+            .entry(capability.clone())
+            .or_default()
+            .push(edit.clone());
+        if let Some(old) = old {
+            archived_sections
+                .entry(capability)
+                .or_default()
+                .push((edit.section.clone(), old));
+        }
     }
 
     // A schema that does not archive the specs artifact archives no delta
@@ -153,6 +266,12 @@ pub(crate) fn prepare_close(
                 archive_files.push(PreparedWrite {
                     path: archive_dir.join("specs").join(capability).join("spec.md"),
                     contents: render_delta(delta),
+                });
+            }
+            for (capability, edits) in &archived_edits {
+                archive_files.push(PreparedWrite {
+                    path: archive_dir.join("specs").join(capability).join("edits.md"),
+                    contents: render_edits(capability, plan_id, edits),
                 });
             }
             continue;
@@ -174,13 +293,26 @@ pub(crate) fn prepare_close(
     // Each History line links to this folder, so every revision's old text
     // stays recoverable: the pre-change blocks of this plan, one file per
     // capability that modified, removed or renamed a requirement.
-    for (capability, previous) in &replaced {
-        if !archives_specs || previous.is_empty() {
+    let mut archived_bodies: BTreeSet<&String> = replaced.keys().collect();
+    archived_bodies.extend(archived_sections.keys());
+    for capability in archived_bodies {
+        if !archives_specs {
+            continue;
+        }
+        let previous = replaced
+            .get(capability)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let edited = archived_sections
+            .get(capability)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if previous.is_empty() && edited.is_empty() {
             continue;
         }
         archive_files.push(PreparedWrite {
             path: archive_dir.join("specs").join(capability).join("previous.md"),
-            contents: render_previous(capability, plan_id, previous),
+            contents: render_previous(capability, plan_id, previous, edited),
         });
     }
     let marker = serde_norway::to_string(&ArchiveMetadata {
@@ -194,10 +326,40 @@ pub(crate) fn prepare_close(
     // again and the archive still gets its snapshot; the other order loses
     // previous.md, because the retry's idempotence guards skip it.
     let mut writes = archive_files;
-    for (capability, spec) in specs {
+    let mut merged = Vec::new();
+    for (capability, mut spec) in specs {
+        let mut changes: Vec<String> = archived_deltas
+            .get(&capability)
+            .map(|delta| summary_lines(std::slice::from_ref(delta)))
+            .unwrap_or_default();
+        if let Some(edits) = archived_edits.get(&capability) {
+            for edit in edits {
+                changes.push(format!("{}: {}", edit.section, edit.change));
+            }
+        }
+        // One spec-level History line per plan, for requirement, prose, table
+        // and open-question changes alike. A retried close that already wrote
+        // it keeps its single line.
+        if !history_recorded.get(&capability).copied().unwrap_or(false) {
+            spec.append_history(&format!(
+                "- {} · plan {} \"{}\" · {} · [change]({})",
+                provenance.date,
+                provenance.plan_id,
+                provenance.plan_title,
+                changes.join("; "),
+                provenance.archive_link
+            ));
+        }
+        let after = spec.render();
+        merged.push((
+            capability.clone(),
+            before.get(&capability).cloned().unwrap_or_default(),
+            after.clone(),
+            changes,
+        ));
         writes.push(PreparedWrite {
-            path: specs_dir.join(capability).join("spec.md"),
-            contents: spec.render(),
+            path: specs_dir.join(&capability).join("spec.md"),
+            contents: after,
         });
     }
     Ok(PreparedOpenSpecClose {
@@ -206,7 +368,19 @@ pub(crate) fn prepare_close(
             path: archive_dir.join(".openspec.yaml"),
             contents: marker,
         }),
+        merged,
     })
+}
+
+/// Whether a spec's own `## History` already has a line for this plan.
+///
+/// Only the spec-level section counts: the same close writes requirement-level
+/// History lines, so asking the merged spec would skip the spec-level line on
+/// a first close.
+fn names_plan(spec: Option<&Spec>, plan_id: &str) -> bool {
+    let needle = format!("plan {plan_id} ");
+    spec.map(|spec| spec.history().iter().any(|line| line.contains(&needle)))
+        .unwrap_or(false)
 }
 
 /// Whether this plan's OpenSpec close already completed. The archive marker is
@@ -233,7 +407,7 @@ pub(crate) fn already_archived(openspec_dir: &Path, plan_id: &str) -> bool {
     false
 }
 
-fn validate_capability(capability: &str) -> Result<(), String> {
+pub(crate) fn validate_capability(capability: &str) -> Result<(), String> {
     let mut components = Path::new(capability).components();
     if capability.is_empty()
         || !matches!(components.next(), Some(Component::Normal(_)))
@@ -246,7 +420,7 @@ fn validate_capability(capability: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn load_current_spec(specs_dir: &Path, capability: &str) -> Result<Option<Spec>, String> {
+pub(crate) fn load_current_spec(specs_dir: &Path, capability: &str) -> Result<Option<Spec>, String> {
     let path = specs_dir.join(capability).join("spec.md");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -350,12 +524,45 @@ fn push_requirements(out: &mut String, operation: &str, requirements: &[Requirem
 /// Render `<archive>/specs/<capability>/previous.md`: the pre-change blocks of
 /// every requirement this plan modified, removed or renamed, so a History link
 /// leads to the exact text it replaced.
-fn render_previous(capability: &str, plan_id: &str, requirements: &[Requirement]) -> String {
+fn render_previous(
+    capability: &str,
+    plan_id: &str,
+    requirements: &[Requirement],
+    sections: &[(String, String)],
+) -> String {
     let mut out = format!("# {capability}: text before plan {plan_id}\n");
     for requirement in requirements {
         out.push('\n');
         out.push_str(requirement.render().trim_end());
         out.push('\n');
+    }
+    for (title, body) in sections {
+        out.push_str(&format!("\n## Section: {title}\n"));
+        let body = body.trim();
+        if !body.is_empty() {
+            out.push('\n');
+            out.push_str(body);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Render `<archive>/specs/<capability>/edits.md`: the new prose each section
+/// edit wrote, with the section title and its change note.
+fn render_edits(capability: &str, plan_id: &str, edits: &[SpecEdit]) -> String {
+    let mut out = format!("# {capability}: sections edited by plan {plan_id}\n");
+    for edit in edits {
+        out.push_str(&format!(
+            "\n## {}\n{}\n\n",
+            edit.section,
+            edit.change.trim()
+        ));
+        let text = edit.text.trim();
+        if !text.is_empty() {
+            out.push_str(text);
+            out.push('\n');
+        }
     }
     out
 }
@@ -445,7 +652,10 @@ mod tests {
             "d834ee41",
             &plan,
             &resolved,
-            deltas,
+            SpecChanges {
+                deltas,
+                edits: &[],
+            },
             &BTreeMap::new(),
             "2026-12-03",
         )
@@ -542,25 +752,39 @@ mod tests {
                 .join("spec.md"),
         )
         .unwrap();
-        // Both deltas land, in the order the plan carried them.
+        // The revisions collapse into one change per requirement (D5): the
+        // first operation wins, the last text applies, and the replaced version
+        // is kept in the Decisions block.
         let modified_lines: Vec<&str> = spec
             .lines()
             .filter(|line| line.contains("· modified ·"))
             .collect();
-        assert_eq!(modified_lines.len(), 3, "{spec}");
-        assert!(modified_lines[0].contains("text and scenarios replaced"), "{spec}");
-        assert!(modified_lines[1].contains("revised again"), "{spec}");
-        assert!(modified_lines[2].contains("tightened fresh"), "{spec}");
-        // Added-then-modified keeps the add's History line and its why.
+        assert_eq!(modified_lines.len(), 1, "{spec}");
         assert!(
-            spec.contains("- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · added fresh ·"),
+            modified_lines[0].contains("revised again (revised during plan)"),
+            "{spec}"
+        );
+        // Added-then-modified stays an add and keeps the add's why; the
+        // version it replaced is recorded, not lost.
+        assert!(
+            spec.contains(
+                "- 2026-12-03 · added · plan d834ee41 \"Remove Laya from Mnemo\" · \
+                 tightened fresh (revised during plan)"
+            ),
+            "{spec}"
+        );
+        assert!(
+            spec.contains(
+                "Superseded during plan d834ee41: \"The system SHALL keep the new rule.\""
+            ),
             "{spec}"
         );
         assert!(spec.contains("**Why:** The new rule needs a reason."), "{spec}");
 
-        // previous.md records each requirement once, from its first snapshot:
-        // the pre-plan text of "Modify me" and the added text of "Fresh
-        // requirement", never the intermediate revision.
+        // previous.md holds the pre-plan text of the requirement the plan
+        // replaced, once, never an intermediate revision. A requirement the
+        // plan itself added has no pre-plan text; the version it replaced is
+        // kept in its Decisions block instead (asserted above).
         let previous = std::fs::read_to_string(
             archive_dir(dir.path())
                 .join("specs")
@@ -571,12 +795,10 @@ mod tests {
         assert_eq!(previous.matches("### Requirement: Modify me").count(), 1, "{previous}");
         assert!(previous.contains("The system SHALL preserve the contract."), "{previous}");
         assert!(!previous.contains("revision three"), "{previous}");
-        assert_eq!(
-            previous.matches("### Requirement: Fresh requirement").count(),
-            1,
+        assert!(
+            !previous.contains("### Requirement: Fresh requirement"),
             "{previous}"
         );
-        assert!(previous.contains("The system SHALL keep the new rule."), "{previous}");
     }
 
     #[test]
@@ -604,7 +826,10 @@ mod tests {
             "d834ee41",
             &plan,
             &resolved,
-            &[modified_delta()],
+            SpecChanges {
+                deltas: &[modified_delta()],
+                edits: &[],
+            },
             &BTreeMap::new(),
             "2026-12-03",
         )
@@ -638,6 +863,8 @@ mod tests {
         let mut second = modified_delta();
         second.modified[0].text =
             "The system MUST preserve the contract, revision three.".to_string();
+        second.modified[0].revised_because =
+            "the first wording allowed a silent overwrite".to_string();
         close(dir.path(), &[first, second]);
 
         let spec = std::fs::read_to_string(
@@ -648,8 +875,16 @@ mod tests {
         )
         .unwrap();
         assert!(spec.contains("revision three"), "{spec}");
-        assert!(!spec.contains("revision two"), "{spec}");
-        assert_eq!(spec.matches("· modified ·").count(), 2, "{spec}");
+        // The rejected version is kept in Decisions with the reason the
+        // revision gave, not as a second change to the requirement.
+        assert!(
+            spec.contains(
+                "Superseded during plan d834ee41: \"The system MUST preserve the contract, \
+                 revision two.\" — rejected because the first wording allowed a silent overwrite"
+            ),
+            "{spec}"
+        );
+        assert_eq!(spec.matches("· modified ·").count(), 1, "{spec}");
 
         // previous.md still holds the pre-plan block once, not the
         // intermediate revision.
@@ -687,7 +922,10 @@ mod tests {
             "d834ee41",
             &plan,
             &resolved,
-            &[modified_delta()],
+            SpecChanges {
+                deltas: &[modified_delta()],
+                edits: &[],
+            },
             &BTreeMap::new(),
             "2026-12-03",
         )

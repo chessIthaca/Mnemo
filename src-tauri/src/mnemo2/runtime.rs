@@ -1287,7 +1287,17 @@ impl LeadRuntime {
             .parent()
             .map(|coding| coding.join("plans"))
             .unwrap_or_default();
-        let mut board = PlanBoard::new(plans_dir.clone(), reviews_dir);
+        // A close commits its spec merge itself: leaving that to the lead's
+        // memory left a whole spec merge uncommitted in practice.
+        let git = self
+            .team
+            .lock()
+            .await
+            .as_ref()
+            .map(|team| team.git().clone())
+            .unwrap_or_else(mnemo::project::git_seam::cli_git);
+        let mut board = PlanBoard::new(plans_dir.clone(), reviews_dir)
+            .with_committer(Arc::new(mnemo::app::openspec::GitSpecCommitter(git)));
         if let Some(memory) = engine.memory_store_handle() {
             board = board.with_memory(memory);
         }

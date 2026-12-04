@@ -6,14 +6,16 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # A worker's run skips a command when no changed file matches its globs
 # (repo-relative, '/' separators, ** allowed). A command without an entry always
 # runs; a changed file no entry lists (that is not Markdown) runs everything, as
-# does a change to this file. The lead's own run runs every command in its
-# scope; a merge train skips by the union of its members' changes. The npm
-# workspace mnemo2 reads mnemo2/ and the root package files, and its vitest
-# config imports scripts/test-tmp.mjs. The Rust crates embed files from
-# mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills and tests/, and the
-# app's frontendDist (target/mnemo2-dist) is built from mnemo2/. The commands
-# the [scope] table below marks lead or on_request have no entry: they are
-# never path-filtered.
+# does a change to this file. A change that is only Markdown skips every command
+# except one whose globs match a changed Markdown path, which runs. The lead's
+# own run runs every command in its scope; a merge train skips by the union of
+# its members' changes. The npm workspace mnemo2 reads mnemo2/ and the root
+# package files, and its vitest config imports scripts/test-tmp.mjs. The Rust
+# crates embed files from mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills
+# and tests/, and the app's frontendDist (target/mnemo2-dist) is built from
+# mnemo2/. The commands the [scope] table below marks lead or on_request have no
+# entry: they are never path-filtered.
+
 "npm test --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "npm run check --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "cargo test --workspace --no-fail-fast" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]

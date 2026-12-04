@@ -377,6 +377,48 @@ async fn a_docs_only_train_skips_everything() {
     .await;
 }
 
+/// A Markdown-only change still runs the command whose `[paths]` globs claim a
+/// changed path: the crates embed `mnemo2/plugin/**` Markdown that their tests
+/// guard, so a SKILL.md edit is not documentation-only to that command. A
+/// command without an entry, or whose globs match no changed path, keeps the
+/// documentation-only skip.
+#[test]
+fn a_markdown_change_under_a_command_globs_runs_that_command() {
+    crate::mnemo2::test_budget::within_budget_sync("a_markdown_change_under_a_command_globs_runs_that_command", move || {
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(root.path().join(".coding")).expect(".coding");
+        set_checks(
+            root.path(),
+            &[LEAD_A, LEAD_B],
+            &format!("[paths]\n{LEAD_A:?} = [\"mnemo2/plugin/**\"]\n{LEAD_B:?} = [\"src/**\"]\n"),
+        );
+        let paths = super::spawn::load_check_paths(root.path());
+        // BRANCH_C has no `[paths]` entry: a Markdown-only change still skips it.
+        let commands = vec![LEAD_A.to_string(), LEAD_B.to_string(), BRANCH_C.to_string()];
+        let markdown = |path: &str| phase3::ChangedPath {
+            path: path.to_string(),
+            old_path: None,
+            kind: phase3::ChangeKind::Doc,
+            binary: false,
+            lines: 3,
+        };
+
+        // Markdown a command's globs claim runs that command, and only it.
+        let skill = [markdown("mnemo2/plugin/skills/mnemo-lead/SKILL.md")];
+        let reasons = super::check_run::skip_reasons(&commands, &paths, Some(&skill));
+        assert_eq!(
+            reasons.iter().map(Option::is_some).collect::<Vec<_>>(),
+            vec![false, true, true],
+            "{reasons:?}"
+        );
+
+        // Markdown no glob claims skips every command, entry or not.
+        let guide = [markdown("docs/guide.md")];
+        let reasons = super::check_run::skip_reasons(&commands, &paths, Some(&guide));
+        assert!(reasons.iter().all(Option::is_some), "{reasons:?}");
+    });
+}
+
 /// Mnemo's check run records one check per command on the tip it started at,
 /// names the exit code and run time in the detail, and the notice reports
 /// each command and the next move.

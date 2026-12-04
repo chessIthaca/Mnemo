@@ -34,6 +34,18 @@ pub trait SpecCommitter: Send + Sync {
     /// The uncommitted paths under `prefix` (repo-root relative, `/`
     /// separators), untracked files included.
     async fn uncommitted(&self, repo_root: &Path, prefix: &str) -> Result<Vec<String>, String>;
+
+    /// When git first recorded `path` (repo-root relative, `/` separators) as
+    /// added, in Unix milliseconds; `None` when git has no such record.
+    ///
+    /// The backfill report uses it as a capability's cutoff (decision D11): a
+    /// plan that closed before its capability's `spec.md` existed owed no spec
+    /// entry at the time, so it is not debt now. The default body answers
+    /// `None` — a committer that cannot read history counts every plan instead
+    /// of hiding one.
+    async fn first_commit_ms(&self, _repo_root: &Path, _path: &str) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
 }
 
 /// The [`SpecCommitter`] over the project's git seam.
@@ -101,6 +113,35 @@ impl SpecCommitter for GitSpecCommitter {
             .filter_map(porcelain_path)
             .collect())
     }
+
+    async fn first_commit_ms(&self, repo_root: &Path, path: &str) -> Result<Option<u64>, String> {
+        let output = self
+            .0
+            .run(
+                repo_root,
+                &["log", "--diff-filter=A", "--format=%ct", "--", path],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "git log exited with {}: {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        // `git log` lists newest first, so the last add is the earliest one.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(line) = stdout.lines().rev().find(|line| !line.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let line = line.trim();
+        let seconds: u64 = line.parse().map_err(|error| {
+            format!("git log reported the commit time '{line}', which is not a number: {error}")
+        })?;
+        Ok(Some(seconds * 1000))
+    }
 }
 
 /// The path of one `git status --porcelain` line, `None` for a blank line.
@@ -140,5 +181,75 @@ mod tests {
             Some("specs/new.md")
         );
         assert_eq!(porcelain_path(""), None);
+    }
+
+    /// Run a real `git` command in `dir`, asserting it succeeded.
+    ///
+    /// The cutoff test is the one place here that needs git's own history, so
+    /// it builds a throwaway repository the way `src/project/git_ops.rs` does.
+    fn real_git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    #[tokio::test]
+    async fn first_commit_ms_is_none_for_an_untracked_file_and_set_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        real_git(repo, &["init", "-q"]);
+        real_git(repo, &["config", "user.name", "Mnemo Test"]);
+        real_git(repo, &["config", "user.email", "mnemo@example.test"]);
+        real_git(repo, &["config", "commit.gpgsign", "false"]);
+        let committer = GitSpecCommitter(crate::project::git_seam::cli_git());
+
+        // A repository with no commits has no history to read: git fails, and
+        // the caller treats the failure as an unknown cutoff.
+        assert!(
+            committer
+                .first_commit_ms(repo, "specs/a/spec.md")
+                .await
+                .is_err(),
+            "git log fails on a repository without commits"
+        );
+
+        // A commit exists but names no such file: no cutoff, and the backfill
+        // report then counts the plan rather than hiding it.
+        std::fs::write(repo.join("README.md"), "readme\n").unwrap();
+        real_git(repo, &["add", "README.md"]);
+        real_git(repo, &["commit", "-q", "-m", "initial"]);
+        assert_eq!(
+            committer.first_commit_ms(repo, "specs/a/spec.md").await,
+            Ok(None)
+        );
+
+
+        std::fs::write(repo.join("spec.md"), "# a\n").unwrap();
+        real_git(repo, &["add", "spec.md"]);
+        real_git(repo, &["commit", "-q", "-m", "add the spec"]);
+        let first = committer
+            .first_commit_ms(repo, "spec.md")
+            .await
+            .expect("git log answers")
+            .expect("the file is committed");
+        assert!(
+            first > 1_600_000_000_000,
+            "the cutoff is Unix milliseconds, got {first}"
+        );
+
+        // A later content change is not the file's first commit.
+        std::fs::write(repo.join("spec.md"), "# a\n\nmore\n").unwrap();
+        real_git(repo, &["commit", "-q", "-a", "-m", "revise the spec"]);
+        assert_eq!(
+            committer.first_commit_ms(repo, "spec.md").await,
+            Ok(Some(first))
+        );
     }
 }

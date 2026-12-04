@@ -95,6 +95,23 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
+/// Commit everything with a fixed committer date, so a test can place a spec's
+/// first commit after a plan's close without waiting for the clock.
+fn commit_at(dir: &Path, message: &str, stamp: &str) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["commit", "-q", "-m", message])
+        .env("GIT_AUTHOR_DATE", stamp)
+        .env("GIT_COMMITTER_DATE", stamp)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run git commit: {e}"));
+    assert!(
+        output.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A throwaway repository with a local git identity, the OpenSpec config, one
 /// capability spec and the creature source file, all in one initial commit.
 fn init_repo(dir: &Path, config: &str, spec: &str) {
@@ -743,3 +760,68 @@ async fn backfill_writes_history_for_an_old_plan() {
     );
 }
 
+
+/// Decision D11: a closed plan owes a backfill for a capability only if it
+/// closed on or after that capability's `spec.md` was first committed.
+#[tokio::test]
+async fn backfill_report_ignores_plans_closed_before_the_spec_existed() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(
+        dir.path(),
+        GOVERNED_CONFIG,
+        &monsters_spec("Monsters roam the world and defend their dens."),
+    );
+    let board = repo_board(dir.path());
+    let plan = board
+        .create(PlanDraft {
+            no_spec_impact: Some(
+                "the dens tuning changes no behaviour any current spec describes".to_string(),
+            ),
+            ..draft("Dens stop overlapping", vec![dens_step()])
+        })
+        .unwrap();
+    complete_steps(&board, &plan.id);
+    let closed = board.try_close(&plan.id, &PassingLedger::new()).await;
+    assert!(
+        matches!(closed, CloseOutcome::Closed { .. }),
+        "the plan closes without touching a spec, got {closed:?}"
+    );
+
+    // A second capability appears afterwards and owns the same creature folder:
+    // it learns about the file later, so its spec cannot owe a plan that closed
+    // before it existed. The commit is stamped in the future to make the
+    // ordering unambiguous on any clock.
+    write(
+        &dir.path().join(".coding/openspec/config.yaml"),
+        &format!("{GOVERNED_CONFIG}  beasts:\n    - crates/fg_sim/src/world/creatures/**\n"),
+    );
+    write(
+        &dir.path().join(".coding/openspec/specs/beasts/spec.md"),
+        "# beasts\n\n## Purpose\nBeasts share the creature folder.\n\n## Requirements\n\n\
+         ### Requirement: Beasts roam\n\nThe system SHALL let beasts roam.\n",
+    );
+    git(dir.path(), &["add", "-A"]);
+    commit_at(
+        dir.path(),
+        "add the beasts capability",
+        "2035-01-01T00:00:00+0000",
+    );
+
+    let report = board.hygiene().await.expect("a hygiene report");
+    let owed: Vec<&str> = report
+        .needs_backfill
+        .iter()
+        .filter(|(plan_id, _, _, _)| plan_id == &plan.id)
+        .map(|(_, _, capability, _)| capability.as_str())
+        .collect();
+    assert!(
+        owed.contains(&"monsters"),
+        "monsters' spec existed when the plan closed, so the plan owes its entry: {}",
+        report.render()
+    );
+    assert!(
+        !owed.contains(&"beasts"),
+        "beasts' spec was first committed after the close, so it owes nothing: {}",
+        report.render()
+    );
+}

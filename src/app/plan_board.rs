@@ -2408,6 +2408,12 @@ impl PlanBoard {
     /// Best effort per section: a broken ownership map reports no ownership
     /// debt rather than failing the whole report, so the lead still sees what
     /// can be measured.
+    ///
+    /// Backfill debt is cut off per capability at the moment its `spec.md` was
+    /// first committed (decision D11): a plan that closed before the capability
+    /// had any spec owed nothing then. An unknown first commit — no committer,
+    /// a file git never recorded, a git error — counts the plan instead, so a
+    /// real debt is never hidden.
     pub async fn hygiene(&self) -> Result<HygieneReport, String> {
         let openspec_dir = self.openspec_dir();
         let config = OpenSpecConfig::load(&openspec_dir)?;
@@ -2425,6 +2431,9 @@ impl PlanBoard {
         let uncommitted_spec_files = self.uncommitted_spec_files().await;
         let mut open_drift = Vec::new();
         let mut needs_backfill = Vec::new();
+        // At most one `git log` per capability: when its `spec.md` was first
+        // committed is the cutoff of the backfill debt it can owe.
+        let mut first_commits: BTreeMap<String, Option<u64>> = BTreeMap::new();
         for entry in &self.load_board()?.plans {
             if entry.status == BoardStatus::Open {
                 for finding in &entry.spec_findings {
@@ -2472,6 +2481,16 @@ impl PlanBoard {
                 }) {
                     continue;
                 }
+                let cutoff = self
+                    .spec_first_commit_ms(&mut first_commits, &capability, &spec_path)
+                    .await;
+                let closed_before_spec = match (entry.closed_at_ms, cutoff) {
+                    (Some(closed), Some(first)) => closed < first,
+                    _ => false,
+                };
+                if closed_before_spec {
+                    continue;
+                }
                 let title = if entry.no_spec_impact.is_some() {
                     format!("{} (declared no spec impact)", plan.title)
                 } else {
@@ -2489,6 +2508,35 @@ impl PlanBoard {
             open_drift,
             needs_backfill,
         })
+    }
+
+    /// When `capability`'s `spec.md` was first committed, in Unix milliseconds,
+    /// cached in `cache` for this report (decision D11).
+    ///
+    /// `None` means the cutoff is unknown — no committer, a path outside the
+    /// repository, or a git error — and an unknown cutoff counts every plan
+    /// rather than hiding one. The cache holds one `git log` per capability.
+    async fn spec_first_commit_ms(
+        &self,
+        cache: &mut BTreeMap<String, Option<u64>>,
+        capability: &str,
+        spec_path: &Path,
+    ) -> Option<u64> {
+        if let Some(known) = cache.get(capability) {
+            return *known;
+        }
+        let known = match (&self.committer, self.repo_root()) {
+            (Some(committer), Some(repo_root)) => match repo_path(&repo_root, spec_path) {
+                Some(path) => committer
+                    .first_commit_ms(&repo_root, &path)
+                    .await
+                    .unwrap_or_default(),
+                None => None,
+            },
+            _ => None,
+        };
+        cache.insert(capability.to_string(), known);
+        known
     }
 
     /// Record a closed plan's spec change after the fact (decision D9).
@@ -6174,5 +6222,106 @@ mod tests {
                 .exists(),
             "a refused backfill writes nothing under changes/archive"
         );
+    }
+
+    mod step14_tests {
+        use super::*;
+        use async_trait::async_trait;
+
+        /// A [`SpecCommitter`] whose first-commit time the test sets, as git's
+        /// history would answer it (decision D11).
+        struct FirstCommitCommitter {
+            first_commit_ms: Mutex<Option<u64>>,
+        }
+
+        impl FirstCommitCommitter {
+            /// A committer whose history is unknown until the test says.
+            fn new(first_commit_ms: Option<u64>) -> Self {
+                Self {
+                    first_commit_ms: Mutex::new(first_commit_ms),
+                }
+            }
+
+            /// When the test pretends the capability's `spec.md` appeared.
+            fn set(&self, first_commit_ms: Option<u64>) {
+                *self.first_commit_ms.lock().unwrap() = first_commit_ms;
+            }
+        }
+
+        #[async_trait]
+        impl SpecCommitter for FirstCommitCommitter {
+            async fn commit(
+                &self,
+                _repo_root: &Path,
+                _paths: &[String],
+                _message: &str,
+            ) -> Result<String, String> {
+                Ok("abc1234".to_string())
+            }
+
+            async fn uncommitted(
+                &self,
+                _repo_root: &Path,
+                _prefix: &str,
+            ) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+
+            async fn first_commit_ms(
+                &self,
+                _repo_root: &Path,
+                _path: &str,
+            ) -> Result<Option<u64>, String> {
+                Ok(*self.first_commit_ms.lock().unwrap())
+            }
+        }
+
+        /// A closed plan that touched an owned file and never entered its
+        /// capability's spec: the debt the report measures.
+        #[tokio::test]
+        async fn backfill_report_skips_plans_closed_before_the_spec_was_first_committed() {
+            let dir = tempfile::tempdir().unwrap();
+            write_repo_spec(dir.path(), "importer", &["Keep me"]);
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src").join("import.rs"), "fn main() {}\n").unwrap();
+            let committer = Arc::new(FirstCommitCommitter::new(None));
+            let board = repo_board(dir.path()).with_committer(committer.clone());
+            let plan = create(&board, "Stale spec");
+            complete_steps(&board, &plan.id);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Closed { .. }
+            ));
+            // The capability map is recorded late, exactly as a project learns
+            // its own ownership after the fact.
+            std::fs::write(
+                repo_openspec(dir.path()).join("config.yaml"),
+                "governed_files:\n  importer:\n    - src/import.rs\n",
+            )
+            .unwrap();
+            let closed = board
+                .get(&plan.id)
+                .unwrap()
+                .closed_at_ms
+                .expect("the close stamps the time the cutoff compares against");
+
+            // The capability's spec.md was first committed a minute after the
+            // plan closed: the plan owed nothing then, so it is not debt now.
+            committer.set(Some(closed + 60_000));
+            let report = board.hygiene().await.expect("hygiene");
+            assert!(report.needs_backfill.is_empty(), "{report:?}");
+
+            // Committed a minute before the close: the plan owes its entry.
+            committer.set(Some(closed - 60_000));
+            let report = board.hygiene().await.expect("hygiene");
+            assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
+            assert_eq!(report.needs_backfill[0].0, plan.id);
+            assert_eq!(report.needs_backfill[0].2, "importer");
+
+            // An unknown first commit counts the plan instead of hiding it.
+            committer.set(None);
+            let report = board.hygiene().await.expect("hygiene");
+            assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
+        }
     }
 }

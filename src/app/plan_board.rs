@@ -2213,6 +2213,9 @@ impl PlanBoard {
             declared: &entry.declared_spec_edits,
         }
     }
+
+    /// Under the lock: apply the plan's spec changes and write every file.
+    ///
     /// The inner `Err` carries the report of a plan another call already
     /// closed. Nothing is committed here: the caller commits outside the lock,
     /// so a slow git process never blocks another tool call.

@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::app::openspec::SpecEdit;
 use crate::app::plan_board::{
     BoardPlan, BoardStatus, CloseOutcome, PlanBoard, PlanDraft, PlanEdit,
     NO_DURABLE_RECORD_NUDGE,
@@ -90,6 +91,7 @@ fn spec_deltas_schema() -> serde_json::Value {
             "why": {"type": "string", "description": "Why the rule exists: the problem it solves and the alternatives rejected. Required for an added or modified requirement, at least 40 characters."},
             "decisions": {"type": "array", "items": {"type": "string"}, "description": "The decisions that shaped the rule, one per entry. Kept in the requirement's Decisions block."},
             "change": {"type": "string", "description": "A one-line note for the requirement's History entry when the plan closes: what this plan changed. Not rendered anywhere else."},
+            "revised_because": {"type": "string", "description": "Required when this call adds or modifies a requirement this same plan already added or modified: why the earlier version was rejected (at least 10 characters). It is archived as a 'Superseded during plan' Decisions line."},
             "scenarios": {"type": "array", "items": scenario}
         },
         "required": ["requirement", "text", "scenarios"]
@@ -127,6 +129,28 @@ fn spec_deltas_schema() -> serde_json::Value {
                 }
             },
             "required": ["capability"]
+        }
+    })
+}
+
+/// JSON schema for the OpenSpec prose edits shared by create and update.
+///
+/// A prose section is changed through the plan, never by hand: the close
+/// archives the old body, records the change note and appends one spec-level
+/// History line. Requirements, History and Removed Requirements are refused.
+fn spec_edits_schema() -> serde_json::Value {
+    json!({
+        "type": "array",
+        "description": "OpenSpec prose sections this plan replaces at close, one per entry. Use for the Purpose or another '## ' section (for example 'Open questions' or 'Roster'); requirements change through spec_deltas. The section body is replaced whole, the old body is archived and the plan's spec-level History line names the change note. 'Requirements', 'History' and 'Removed Requirements' cannot be edited this way.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "capability": {"type": "string", "description": "Capability folder name under .coding/openspec/specs/, or one this call's spec_deltas create."},
+                "section": {"type": "string", "description": "Section title without the '## ': 'Purpose' or another prose section title. Titles are case-sensitive."},
+                "text": {"type": "string", "description": "The section's new body."},
+                "change": {"type": "string", "description": "One-line note (1..160 characters) recorded in the spec's History: what changed and why."}
+            },
+            "required": ["capability", "section", "text", "change"]
         }
     })
 }
@@ -251,6 +275,8 @@ struct CreateArgs {
     #[serde(default)]
     spec_deltas: Vec<Delta>,
     #[serde(default)]
+    spec_edits: Vec<SpecEdit>,
+    #[serde(default)]
     sections: Option<BTreeMap<String, String>>,
     #[serde(default)]
     backlog_id: Option<String>,
@@ -316,6 +342,7 @@ impl Tool for PlanCreateTool {
                     "interfaces": {"type": "array", "items": {"type": "string"}, "description": "Contracts between steps, one per entry: exports, signatures, data shapes, file ownership, e.g. \"`src/game.js` — exports `Game` as a named export; UI owns rendering and must not modify it\". Record one whenever two steps touch the same file or module boundary, before dispatching them."},
                     "acceptance_scenarios": {"type": "array", "items": {"type": "string"}, "description": "Observable outcomes the finished work must show, one per entry: a command and its result, a persisted state, a concurrency or security property, a UI behavior. Kept in the plan's '## Acceptance scenarios' section and given to every worker; a review_risk='high' dispatch requires at least one."},
                     "spec_deltas": spec_deltas_schema(),
+                    "spec_edits": spec_edits_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id. The schema's refusal names any required section and supplies its template and rules."},
                     "backlog_id": {"type": "string", "description": "The id of the backlog item this plan fulfils (the id a Plan this notice named). The item is marked done with this plan's id and title; an unknown id is only a warning."},
                     "spec_impact": spec_impact_schema(),
@@ -355,6 +382,7 @@ impl Tool for PlanCreateTool {
             interfaces: args.interfaces,
             acceptance: args.acceptance_scenarios,
             spec_deltas: args.spec_deltas,
+            spec_edits: args.spec_edits,
             no_spec_impact: args
                 .spec_impact
                 .and_then(|impact| impact.none.then_some(impact.reason)),
@@ -443,6 +471,8 @@ struct UpdateArgs {
     #[serde(default)]
     spec_deltas: Vec<Delta>,
     #[serde(default)]
+    spec_edits: Vec<SpecEdit>,
+    #[serde(default)]
     regression_test: Option<String>,
     #[serde(default)]
     landed_design: bool,
@@ -505,6 +535,7 @@ impl Tool for PlanUpdateTool {
                     "regression_test": {"type": "string", "description": "The regression test's bare name exactly as written in the source: the test function name (for example retry_stops_after_three_attempts) or, for a string-titled test, the exact it()/test()/describe() title. No file path, module path (a::b::) or note in parentheses: the plan cannot close until this exact name is found in the code."},
                     "landed_design": {"type": "boolean"},
                     "spec_deltas": spec_deltas_schema(),
+                    "spec_edits": spec_edits_schema(),
                     "spec_impact": spec_impact_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id; an empty string removes an optional section."}
                 },
@@ -540,6 +571,7 @@ impl Tool for PlanUpdateTool {
             add_steps: args.add_steps,
             add_acceptance: args.add_acceptance_scenarios,
             spec_deltas: args.spec_deltas,
+            spec_edits: args.spec_edits,
             regression_test: args.regression_test,
             landed_design: args.landed_design,
             no_spec_impact: args
@@ -823,8 +855,16 @@ impl Tool for PlanStepDoneTool {
                 report_path,
                 retired_notes,
                 knowledge_nudge,
+                spec_changes,
+                spec_commit,
             } => {
                 output.push_str(&format!(" Plan closed; review report: {report_path}"));
+                for line in &spec_changes {
+                    output.push_str(&format!("\nSpec change: {line}"));
+                }
+                if let Some(sha) = spec_commit {
+                    output.push_str(&format!("\nSpec commit {sha}"));
+                }
                 if retired_notes > 0 {
                     output.push_str(&format!(
                         " {retired_notes} plan-scoped memory note(s) were retired into that report; re-store any durable fact from them without plan or branch references."

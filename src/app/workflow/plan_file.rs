@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::app::openspec::SpecEdit;
 use crate::app::tool::workflow::plan::escape_section_markers;
 use crate::error::Result;
 use crate::openspec::{Delta, Requirement};
@@ -322,23 +323,25 @@ impl PlanFile {
         id: &str,
         spec_deltas: &[Delta],
     ) -> Result<PathBuf> {
-        self.write_to_dir_with_sections(plans_dir, id, spec_deltas, &BTreeMap::new())
+        self.write_to_dir_with_sections(plans_dir, id, spec_deltas, &[], &BTreeMap::new())
     }
 
-    /// Write OpenSpec changes and additional schema artifacts. Additional
-    /// artifacts render in artifact-id order under `## <artifact id>` headings.
+    /// Write OpenSpec changes, prose edits and additional schema artifacts.
+    /// Additional artifacts render in artifact-id order under
+    /// `## <artifact id>` headings.
     pub fn write_to_dir_with_sections(
         &self,
         plans_dir: &Path,
         id: &str,
         spec_deltas: &[Delta],
+        spec_edits: &[SpecEdit],
         sections: &BTreeMap<String, String>,
     ) -> Result<PathBuf> {
         let path = plans_dir.join(format!("{id}.md"));
         let serialized = self.serialize();
         let board_sections = format!(
             "{}{}",
-            render_spec_changes(spec_deltas),
+            render_spec_changes(spec_deltas, spec_edits),
             render_schema_sections(sections)
         );
         let text = if board_sections.is_empty() {
@@ -419,8 +422,8 @@ impl PlanFile {
 /// Render board-owned OpenSpec deltas as the plan's `## Spec changes` section.
 /// Requirement and scenario bodies come from the shared OpenSpec renderer;
 /// their headings are nested beneath the capability and operation headings.
-pub fn render_spec_changes(deltas: &[Delta]) -> String {
-    if deltas.is_empty() {
+pub fn render_spec_changes(deltas: &[Delta], edits: &[SpecEdit]) -> String {
+    if deltas.is_empty() && edits.is_empty() {
         return String::new();
     }
     let mut out = String::from("\n## Spec changes\n");
@@ -442,6 +445,17 @@ pub fn render_spec_changes(deltas: &[Delta]) -> String {
             for renamed in &delta.renamed {
                 out.push_str(&format!("\nFROM: {}\nTO: {}\n", renamed.from, renamed.to));
             }
+        }
+    }
+    if !edits.is_empty() {
+        out.push_str("\n### Section edits\n");
+        for edit in edits {
+            out.push_str(&format!(
+                "- {}: {} edited — {}\n",
+                edit.capability.trim(),
+                edit.section.trim(),
+                edit.change.trim()
+            ));
         }
     }
     out
@@ -551,7 +565,7 @@ mod tests {
         let parsed = PlanFile::parse(&text).unwrap();
         assert_eq!(parsed.steps.len(), 1);
         assert_eq!(parsed.title, "T");
-        assert!(render_spec_changes(&[]).is_empty());
+        assert!(render_spec_changes(&[], &[]).is_empty());
     }
 
     #[test]
@@ -577,7 +591,7 @@ mod tests {
             ..Delta::default()
         };
         delta.added.push(requirement);
-        let rendered = render_spec_changes(&[delta]);
+        let rendered = render_spec_changes(&[delta], &[]);
         assert!(rendered.contains("**Why:**"), "{rendered}");
         assert!(rendered.contains("**Decisions:**"), "{rendered}");
         assert!(
@@ -600,7 +614,7 @@ mod tests {
             ("decision-log".to_string(), "Use the existing store.".to_string()),
         ]);
         let path = plan
-            .write_to_dir_with_sections(dir.path(), "plan", &[], &sections)
+            .write_to_dir_with_sections(dir.path(), "plan", &[], &[], &sections)
             .unwrap();
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.find("## decision-log").unwrap() < text.find("## research").unwrap());
@@ -621,7 +635,7 @@ mod tests {
             "# Findings\n\n## Details\n\nSome text.".to_string(),
         )]);
         let path = plan
-            .write_to_dir_with_sections(dir.path(), "plan", &[], &sections)
+            .write_to_dir_with_sections(dir.path(), "plan", &[], &[], &sections)
             .unwrap();
         let text = std::fs::read_to_string(path).unwrap();
         // A section body quoting the plan's own structure is escaped at the

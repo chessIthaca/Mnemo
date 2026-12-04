@@ -6,6 +6,7 @@
 
 pub(crate) mod archive;
 mod capability_spec;
+pub mod ownership;
 pub mod schema;
 
 pub use crate::openspec::*;

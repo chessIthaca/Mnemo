@@ -136,6 +136,18 @@ The prompt of an agent worker SHALL tell the agent to commit on its branch in it
 - **THEN** the claude_agent prompt names the branch and the read tools with their ToolSearch line
 - **AND** it allows no team_*, plan_* or writing tool and has no cd rule
 
+### Requirement: Workers see the plan's spec edits
+A worker's plan brief SHALL include the plan's spec_edits (capability, section, change note) next to its spec deltas.
+
+**Why:** Spec prose edits are part of the plan's intended behaviour; a worker that cannot see a Purpose rewrite may implement against the old wording or try to edit spec.md by hand, which the merge gate now refuses.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · spec edits in the worker brief · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: A brief lists spec edits
+- **WHEN** a plan carries a Purpose spec_edit and a worker is dispatched
+- **THEN** the worker's brief names the capability, the section and the change note
+
 ## Removed Requirements
 
 ### Agent prompts use no Mnemo tools
@@ -146,3 +158,7 @@ Removed 2026-12-01 by plan 4a17b387 "Let Claude Code agent workers use Mnemo's m
 **History:**
 - 2026-11-23 · added · plan 4d920eec "Claude Code agents run in warm Mnemo pools through Claude's own worktree…" · The prompt of an agent worker SHALL tell the agent to commit on its branch in its own checkout and SHALL NOT ask it to… · [change](../../changes/archive/2026-11-23-4d920eec-claude-code-agents-run-in-warm-mnemo-pool/)
 - 2026-12-01 · removed · plan 4a17b387 "Let Claude Code agent workers use Mnemo's memory and code-search tools" · Agents should use Mnemo's read-only memory and code-search tools; only the team, plan and writing tools stay off limits. · [change](../../changes/archive/2026-12-01-4a17b387-let-claude-code-agent-workers-use-mnemo-s/)
+
+## History
+
+- 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Workers see the plan's spec edits" — spec edits in the worker brief · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)

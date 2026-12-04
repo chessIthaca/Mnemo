@@ -101,3 +101,19 @@ Editing a capability through the app — activating a schema, renaming or descri
 #### Scenario: A capability with an unknown key
 - **WHEN** the app edits a capability block that carries a key it does not model
 - **THEN** that key is still in the file afterwards
+
+### Requirement: OpenSpec hygiene keys are documented
+docs/CONFIGURATION.md SHALL document the .coding/openspec/config.yaml keys source_roots, ungoverned, strict_ownership, behaviour_signals.data_files and behaviour_signals.version_patterns, and directory globs in governed_files, each with its default and an example.
+
+**Why:** New config keys that only exist in code are not usable: a project lead must know to set source_roots before the ownership lint does anything, and the FactoryGame monsters gap was exactly a missing config entry nobody knew to add.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · documents the OpenSpec hygiene config keys · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: The keys are documented
+- **WHEN** a user reads docs/CONFIGURATION.md
+- **THEN** each new OpenSpec key is listed with its default and an example
+
+## History
+
+- 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "OpenSpec hygiene keys are documented" — documents the OpenSpec hygiene config keys · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)

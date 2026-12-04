@@ -232,3 +232,19 @@ A `graph_search` result with matches SHALL carry a `next` field holding the exac
 #### Scenario: An empty call
 - **WHEN** a tool with a required field is called with no arguments
 - **THEN** the error carries the shared empty-call sentence, the field and an example
+
+### Requirement: Spec hygiene tools are available to the lead
+The MCP server SHALL expose plan_spec_finding, plan_backfill_spec and spec_hygiene to the lead alongside the other plan tools, and team_merge SHALL accept spec_impact_reason.
+
+**Why:** Drift findings, backfills and the hygiene report are only enforceable if the lead can act on them from Claude Code; a gate whose remedy tool is not reachable would just block plans.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: The tools are listed
+- **WHEN** the lead lists Mnemo's tools
+- **THEN** plan_spec_finding, plan_backfill_spec and spec_hygiene are present
+
+## History
+
+- 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec hygiene tools are available to the lead" — new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)

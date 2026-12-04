@@ -60,6 +60,14 @@ pub struct Requirement {
     /// One-line note describing a delta's change, used for its History entry.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub change: String,
+    /// Why a later version of this plan replaced the version before it.
+    ///
+    /// A plan that revises a requirement it already added or modified must
+    /// say what was wrong with the earlier rule. The value is never rendered
+    /// into `spec.md` and never parsed from it: the close turns it into the
+    /// `Superseded during plan` Decisions line of the surviving version.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revised_because: String,
     /// Acceptance scenarios belonging to the requirement.
     #[serde(default)]
     pub scenarios: Vec<Scenario>,
@@ -76,6 +84,8 @@ const DECISIONS_LABEL: &str = "**Decisions:**";
 const HISTORY_LABEL: &str = "**History:**";
 /// Heading of the trailing section that keeps removed requirements visible.
 const REMOVED_SECTION: &str = "## Removed Requirements";
+/// Heading of the trailing section that records one line per plan.
+pub const SPEC_HISTORY_SECTION: &str = "## History";
 
 /// One OpenSpec scenario. `AND` bullets are retained in their own list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,11 +334,185 @@ impl Spec {
         }
         self.original = None;
     }
+
+    /// Body of one prose section, trimmed: `Purpose` or another `##` title.
+    ///
+    /// The heading line is not part of the body, so the value can be handed
+    /// straight back to [`Spec::replace_section`]. A section that does not
+    /// exist yields `None`; `Purpose` always exists.
+    pub fn section(&self, title: &str) -> Option<String> {
+        let title = section_key(title);
+        if title == "Purpose" {
+            return Some(self.purpose.clone());
+        }
+        if title.is_empty() {
+            return None;
+        }
+        self.extra_sections
+            .iter()
+            .find(|section| section_title(section) == Some(title))
+            .map(|section| section_body(section.as_str()))
+    }
+
+    /// Replace the whole body of one prose section, returning the old body.
+    ///
+    /// `title` is `Purpose` or the title of another `##` section; a missing
+    /// section is created in front of the removed-requirements ledger and the
+    /// spec-level History, so those keep closing the document. The sections
+    /// the delta path owns — `Requirements`, `History` and
+    /// `Removed Requirements` — are refused: a change there needs a delta, not
+    /// a prose replacement.
+    pub fn replace_section(&mut self, title: &str, body: &str) -> Result<Option<String>, String> {
+        let title = section_key(title);
+        if title.is_empty() {
+            return Err("a section edit needs a non-empty section title".to_string());
+        }
+        if matches!(
+            title,
+            "Requirements" | "History" | "Removed Requirements"
+        ) {
+            return Err(format!(
+                "spec section '{title}' is maintained by requirement changes, not by a section edit"
+            ));
+        }
+        let body = body.trim();
+        self.original = None;
+        if title == "Purpose" {
+            let old = std::mem::replace(&mut self.purpose, body.to_string());
+            return Ok(Some(old));
+        }
+        if let Some(index) = self
+            .extra_sections
+            .iter()
+            .position(|section| section_title(section) == Some(title))
+        {
+            let old = section_body(&self.extra_sections[index]);
+            self.extra_sections[index] = render_section(title, body);
+            return Ok(Some(old));
+        }
+        let at = self
+            .extra_sections
+            .iter()
+            .position(|section| is_removed_section(section) || is_history_section(section))
+            .unwrap_or(self.extra_sections.len());
+        self.extra_sections.insert(at, render_section(title, body));
+        Ok(None)
+    }
+
+    /// The `- ` lines of the spec-level `## History` section, oldest first.
+    pub fn history(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for section in &self.extra_sections {
+            if !is_history_section(section) {
+                continue;
+            }
+            for line in section.lines().skip(1) {
+                let line = line.trim_end();
+                if line.trim_start().starts_with("- ") {
+                    lines.push(line.to_string());
+                }
+            }
+        }
+        lines
+    }
+
+    /// Append one line to the spec-level `## History` section.
+    ///
+    /// The section is created when the capability has none and moved to the
+    /// end when it is not last, so History always closes `spec.md` however the
+    /// extra sections were ordered before.
+    pub fn append_history(&mut self, line: &str) {
+        let line = line.trim();
+        let existing = self
+            .extra_sections
+            .iter()
+            .position(|section| is_history_section(section.as_str()))
+            .map(|index| self.extra_sections.remove(index));
+        let mut section = existing
+            .map(|section| section.trim_end().to_string())
+            .unwrap_or_else(|| SPEC_HISTORY_SECTION.to_string());
+        if !line.is_empty() {
+            if section == SPEC_HISTORY_SECTION {
+                section.push_str("\n\n");
+            } else {
+                section.push('\n');
+            }
+            section.push_str(line);
+        }
+        section.push('\n');
+        self.extra_sections.push(section);
+        self.original = None;
+    }
+
+    /// Whether any History line or removed-requirements entry names this plan.
+    ///
+    /// The spec-level `## History` and every requirement's `**History:**`
+    /// block count, so a capability this plan already touched is recognised
+    /// whichever place recorded it.
+    pub fn has_history_for(&self, plan_id: &str) -> bool {
+        let needle = format!("plan {plan_id} ");
+        if self.history().iter().any(|line| line.contains(&needle)) {
+            return true;
+        }
+        if self
+            .requirements
+            .iter()
+            .any(|requirement| requirement.history.iter().any(|line| line.contains(&needle)))
+        {
+            return true;
+        }
+        self.extra_sections
+            .iter()
+            .filter(|section| is_removed_section(section))
+            .any(|section| section.contains(&needle))
+    }
 }
 
 /// Whether an unknown `##` section is the removed-requirements ledger.
 fn is_removed_section(section: &str) -> bool {
     section.lines().next().map(str::trim_end) == Some(REMOVED_SECTION)
+}
+
+/// Whether an unknown `##` section is the spec-level History.
+fn is_history_section(section: &str) -> bool {
+    section_title(section) == Some("History")
+}
+
+/// A section title without an optional `## ` prefix and surrounding spaces.
+fn section_key(title: &str) -> &str {
+    title
+        .trim()
+        .strip_prefix("## ")
+        .unwrap_or(title.trim())
+        .trim_end()
+}
+
+/// Title of a stored extra section: its heading line without the `## `.
+fn section_title(section: &str) -> Option<&str> {
+    section
+        .lines()
+        .next()?
+        .trim_end()
+        .strip_prefix("## ")
+        .map(str::trim_end)
+}
+
+/// Body of a stored extra section: everything after its heading line, trimmed.
+fn section_body(section: &str) -> String {
+    section
+        .split_once('\n')
+        .map(|(_, body)| body.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Render one extra `##` section with a blank line after its heading.
+fn render_section(title: &str, body: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        format!("## {title}\n")
+    } else {
+        format!("## {title}\n\n{body}\n")
+    }
 }
 
 impl Requirement {
@@ -345,6 +529,7 @@ impl Requirement {
             decisions: Vec::new(),
             history: Vec::new(),
             change: String::new(),
+            revised_because: String::new(),
             scenarios,
             original: None,
         }
@@ -421,6 +606,7 @@ impl Requirement {
             decisions,
             history,
             change: String::new(),
+            revised_because: String::new(),
             scenarios,
             original: Some(original.to_string()),
         }
@@ -918,5 +1104,132 @@ mod tests {
             scenario.render(),
             "#### Scenario: S\n- **WHEN** w\n- **THEN** t1\n- **AND** t2\n- **AND** a\n"
         );
+    }
+
+    #[test]
+    fn spec_history_section_is_created_last_and_appended() {
+        let mut spec = Spec::parse(REALISTIC).unwrap();
+        assert!(spec.history().is_empty());
+        spec.append_history(
+            "- 2026-12-04 · plan abcd1234 \"A plan\" · added \"X\" · [change](../../changes/archive/x/)",
+        );
+        assert_eq!(
+            spec.history(),
+            ["- 2026-12-04 · plan abcd1234 \"A plan\" · added \"X\" · [change](../../changes/archive/x/)"]
+        );
+        let rendered = spec.render();
+        assert!(rendered.ends_with(
+            "## History\n\n- 2026-12-04 · plan abcd1234 \"A plan\" · added \"X\" · [change](../../changes/archive/x/)\n"
+        ));
+        assert!(
+            rendered.find("## Compatibility notes").unwrap()
+                < rendered.find(SPEC_HISTORY_SECTION).unwrap()
+        );
+    }
+
+    #[test]
+    fn spec_history_moves_after_removed_requirements() {
+        let mut spec = Spec::parse(UNLABELLED).unwrap();
+        spec.append_history("- first");
+        spec.add_removed_requirement(
+            "### Gone\nRemoved 2026-12-03 by plan abcd1234 \"Old\": replaced",
+        );
+        spec.append_history("- second");
+        assert_eq!(spec.history(), ["- first", "- second"]);
+        let rendered = spec.render();
+        assert!(
+            rendered.find("## Removed Requirements").unwrap()
+                < rendered.find(SPEC_HISTORY_SECTION).unwrap()
+        );
+        assert!(rendered.ends_with("## History\n\n- first\n- second\n"));
+    }
+
+    #[test]
+    fn replace_section_replaces_purpose_and_returns_old_body() {
+        let mut spec = Spec::parse(UNLABELLED).unwrap();
+        let old = spec
+            .replace_section("Purpose", "Routing follows the plan's tier.\n")
+            .unwrap();
+        assert_eq!(
+            old.as_deref(),
+            Some("How Mnemo2 picks a worker's tier at dispatch.")
+        );
+        assert_eq!(spec.purpose(), "Routing follows the plan's tier.");
+        assert_eq!(
+            spec.section("Purpose").as_deref(),
+            Some("Routing follows the plan's tier.")
+        );
+        assert!(spec
+            .render()
+            .contains("## Purpose\nRouting follows the plan's tier.\n\n## Requirements\n"));
+    }
+
+    #[test]
+    fn replace_section_creates_missing_section_before_history() {
+        let mut spec = Spec::parse(UNLABELLED).unwrap();
+        spec.add_removed_requirement(
+            "### Gone\nRemoved 2026-12-03 by plan abcd1234 \"Old\": replaced",
+        );
+        spec.append_history("- 2026-12-04 · plan abcd1234 \"A plan\" · added \"X\" · [change](x)");
+        assert_eq!(
+            spec.replace_section("Roster", "- den: three creatures\n")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            spec.section("Roster").as_deref(),
+            Some("- den: three creatures")
+        );
+        let rendered = spec.render();
+        let roster = rendered.find("## Roster").unwrap();
+        assert!(roster < rendered.find("## Removed Requirements").unwrap());
+        assert!(roster < rendered.find(SPEC_HISTORY_SECTION).unwrap());
+        assert!(rendered.ends_with(
+            "## History\n\n- 2026-12-04 · plan abcd1234 \"A plan\" · added \"X\" · [change](x)\n"
+        ));
+    }
+
+    #[test]
+    fn replace_section_refuses_requirements_and_history() {
+        let mut spec = Spec::parse(UNLABELLED).unwrap();
+        for title in ["Requirements", "History", "Removed Requirements", ""] {
+            assert!(
+                spec.replace_section(title, "no prose edit").is_err(),
+                "{title}"
+            );
+        }
+        assert_eq!(spec.render(), UNLABELLED);
+        assert!(spec.section("Requirements").is_none());
+    }
+
+    /// A canonical spec whose spec-level History closes the document.
+    const WITH_HISTORY: &str = "# Dispatch routing\n\n## Purpose\nRouting.\n\n## Requirements\n\n### Requirement: Labels\nThe system SHALL store labels.\n\n#### Scenario: Store\n- **WHEN** a label is written\n- **THEN** it is stored\n\n## History\n\n- 2026-12-04 · plan abcd1234 \"A plan\" · added \"Labels\" · [change](x)\n";
+
+    #[test]
+    fn spec_with_history_section_round_trips_byte_identical() {
+        let spec = Spec::parse(WITH_HISTORY).unwrap();
+        assert_eq!(
+            spec.history(),
+            ["- 2026-12-04 · plan abcd1234 \"A plan\" · added \"Labels\" · [change](x)"]
+        );
+        assert_eq!(spec.render(), WITH_HISTORY);
+    }
+
+    #[test]
+    fn has_history_for_finds_requirement_and_spec_lines() {
+        let labelled = Spec::parse(LABELLED).unwrap();
+        assert!(labelled.has_history_for("d834ee41"));
+        assert!(!labelled.has_history_for("ffffffff"));
+
+        let mut spec = Spec::parse(UNLABELLED).unwrap();
+        assert!(!spec.has_history_for("abcd1234"));
+        spec.append_history("- 2026-12-04 · plan abcd1234 \"A plan\" · added \"X\" · [change](x)");
+        assert!(spec.has_history_for("abcd1234"));
+
+        let mut removed = Spec::parse(UNLABELLED).unwrap();
+        removed.add_removed_requirement(
+            "### Gone\nRemoved 2026-12-03 by plan abcd1234 \"Old\": replaced",
+        );
+        assert!(removed.has_history_for("abcd1234"));
     }
 }

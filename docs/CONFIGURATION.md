@@ -132,6 +132,42 @@ Per-project state lives in `<project>/.coding/` — knowledge files, plans, revi
 
 Mnemo2 keeps its own per-project state in `.coding/mnemo2/`: `lead.json` (the lead's model, effort and transcript), `team.json` (the worker ledger and the live-worker cap), `preferences.json` and `transcripts/`. The folder carries its own `.gitignore` (`*`) and is trusted only when its `owner` stamp matches this machine's `state-owner-id`.
 
+## OpenSpec specs
+
+The current-state specs shown in the Specs tab live in `<project>/.coding/openspec/specs/<capability>/spec.md`, and the plan board reads an optional `<project>/.coding/openspec/config.yaml` (loader `src/app/openspec/schema.rs`). A missing file is the empty configuration; unknown keys load with a warning. Every key is optional:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `source_roots` | `[]` | Directories whose source files must have an owning capability, as directory globs such as `crates/*/src`. Empty switches the unowned-file lint off. |
+| `ungoverned` | `[]` | Paths and globs deliberately owned by no capability — generated code, entry points, glue. Exempt from the unowned check. |
+| `strict_ownership` | `false` | Refuse a plan step that names an unowned file, instead of only warning about it. |
+| `governed_files` | `{}` | Capability name → repo-relative files whose change needs a spec delta for that capability. An entry may be a glob: `*` matches within one path segment, `**` any number of segments, `?` one character; an entry without a glob character is an exact path. |
+| `behaviour_signals.data_files` | `[]` | Globs of data files whose newly added keys are a behaviour signal at merge. |
+| `behaviour_signals.version_patterns` | built-in save-version pattern | Regexes naming a save/format/schema version line; the default matches `save_version`, `format_version` or `schema_version` followed by `:` or `=`, case-insensitively. An added matching line is a behaviour signal at merge. |
+
+Example — a simulation project where the monsters capability owns a whole directory tree and a few files are deliberately unowned:
+
+```yaml
+schema: spec-driven
+governed_files:
+  monsters:
+    - crates/fg_sim/src/world/creatures/**
+  factories:
+    - crates/fg_sim/src/world/factories/**
+source_roots:
+  - crates/*/src
+ungoverned:
+  - crates/fg_sim/src/main.rs
+strict_ownership: false
+behaviour_signals:
+  data_files:
+    - crates/fg_sim/data/*.json
+  version_patterns:
+    - '(?i)save_version\s*[:=]'
+```
+
+The ownership report names four kinds of gap: **unowned** (a source file under a `source_roots` directory that matches no `governed_files` entry and no `ungoverned` entry), **multi-owned** (a file two capabilities claim — reported, never refused), **capabilities without files** (a spec that owns no file at all) and **dead entries** (a `governed_files` entry that matches nothing). `plan_create` and `plan_update` warn about every unowned file a step names, and refuse the step when `strict_ownership` is true. Specs themselves are not configured here: every capability's `spec.md` ends with a `## History` section written by plan closes, and a plan's `spec_edits` carry prose changes to sections such as Purpose (see [FEATURES.md](./FEATURES.md)).
+
 ## Index-staleness log
 
 The **index-staleness log** (`~/.mnemo/index-staleness.jsonl`) records every stale-index repair: one JSON line per stale file, written by `search` / `search_read` (the FTS content index) and `graph_search` (the symbol index). Only staleness writes records — a clean search leaves the file untouched, and the file does not exist until the first record. Each line carries `ts` (unix millis), `tool`, `action` (`inline-reindex` when the file was repaired in the same call, `surfaced-only` when the repair was refused — staleness above the inline-repair ceiling), `path` (project-relative), the evidence `mtime_index` / `mtime_disk` / `size_disk` (omitted when unknown), and `cause`: `content-edit` (the bytes changed), `touch` (mtime moved, hash identical — a save-all, a checkout, a formatter), `line-ending-flip` (CRLF↔LF), `unindexed` (no index row yet), `vanished-or-unreadable`, or `mtime-drift` (no hash evidence — above the inline-repair ceiling only; the classification hash is the indexer's and is skipped above the ceiling, so the log never out-costs the repair it explains). The log is append-only, capped at 512 KB, and rotates to `index-staleness.jsonl.1` once past the cap (one backup kept). When records were written the tool note names the first three paths and appends `; full list: index-staleness.jsonl` — e.g. `jq -r 'select(.cause=="touch") | .path' ~/.mnemo/index-staleness.jsonl` lists every file that was only touched, and the same read answers "when" (`ts`) and "was it repaired" (`action`).

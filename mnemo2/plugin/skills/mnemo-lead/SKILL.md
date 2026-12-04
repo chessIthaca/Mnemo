@@ -151,6 +151,7 @@ A worker's turn ends with a "finished its turn" notice. Then:
    - at least one check, and every check passed on that tip;
    - for a bug fix whose diff adds the plan's `regression_test`, the check `regression test fails without the fix` at that tip. Mnemo2 proves it after the worker's turn; `team_prove_regression` reruns it on demand (for example after recording `regression_test` late), no proof may be running for the worker, and the only waiver is a proof finding resolved `wontfix` with a written reason — a finding closed `fixed` never waives;
    - the worker idle with a clean worktree;
+    - the spec gates: a worker diff that edits `.coding/openspec/specs/**/*.md` is refused unless the plan step carries a line `Spec edit: <capability> — <note>`; a plan with no spec impact whose diff adds public types or fields, a save-format version line or keys to a configured data file is refused until the call carries `spec_impact_reason` (at least 20 characters), which is recorded as a plan decision. Files owned by no capability are named as a warning in the result. Prefer `plan_update` `spec_edits` over a declared edit: the edit gets the change note, the archive and the History line;
    - a clean, non-main lead checkout.
 
    After a clean merge Mnemo2 closes the worker's session, releases its checkout (a legacy folder is removed; a reusable pool folder stays detached with its caches) and deletes its branch (`git branch -d`, so a branch that is not fully merged is kept). Never delete worker branches or checkouts yourself. The merge commit keeps the worker's tip as its second parent, so no work is lost. If cleanup could not finish, `team_status` shows an `error` that starts with "merged, but". Mnemo2 retries on its own: every later merge and every Mnemo2 start retries the checkout release or removal (a folder a shell was sitting in is the usual legacy cause) and then the branch delete, and the note clears when it works. A note that stays means the checkout is dirty, blocked by another record, or something still holds a legacy folder; the error names the cause when it can.
@@ -160,6 +161,14 @@ A worker's turn ends with a "finished its turn" notice. Then:
 8. `team_revert_merge` backs a merge out of the lead branch, only while that merge has not reached `main`. The step reopens if no other merged task remains. The worker's branch is already deleted by then; the merge commit still holds its work.
 
 After the last step merges, the plan closes when the team review passes, and a review report is written under `.coding/reviews/`. Tell the user the outcome and the report path.
+
+### Specs at close and after
+
+A close with spec deltas or edits now also writes the merged specs and commits exactly those files plus the archive folder as `spec: close plan <id8> <title>`. The close notice prints each spec change in plain words and the commit's short sha; a `Plan … cannot close yet` notice means something else is open (a drift finding or a failed commit) and names the remedy.
+
+- Drift findings: the close runs a drift pass over each touched spec's merged text before it writes. Each finding quotes the stale text; `plan_show` lists them with their ids. Fix the prose with `plan_update` `spec_edits` (the preferred route) or with a delta, then `plan_spec_finding` `{plan_id, finding_id, status: "fixed"}` — refused while the quoted text is still in the merged spec — or `status: "waived"` with a `reason` of at least 10 characters when the text is correct as written.
+- A plan that skipped its spec: `plan_backfill_spec` `{plan_id, spec_deltas, spec_edits?}` works on a CLOSED plan, writes History lines `backfilled <date>; merged in <shas>`, an archive folder ending `-backfill` and a `spec: backfill plan <id8> <title>` commit. Its report lists closed plans whose touched files belong to a capability whose spec never mentions the plan. A backfill never reopens the plan.
+- Hygiene: `team_status` carries one `spec_hygiene` line — `unowned N · uncommitted spec files N · open drift findings N · plans needing backfill N` — whenever a count is non-zero, and `plan_list` ends with a warning when `.coding/openspec` has uncommitted files. `spec_hygiene` prints the full report, including multi-owned files, capabilities whose spec owns no file and dead `governed_files` entries. When the line appears, act on it before planning more work; the `mnemo-plan` skill covers `source_roots`, `ungoverned`, `strict_ownership` and directory globs.
 
 ### Escalation notices
 

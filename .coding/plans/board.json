@@ -6505,10 +6505,10 @@
     },
     {
       "id": "95b64c9b",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796374450638,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796401608854,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-95b64c9b-20261204-162648.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -6996,8 +6996,156 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Closing a plan commits its spec merge",
+              "text": "When a plan with spec deltas or spec edits closes, the system SHALL write the merged spec files and the archive folder and SHALL commit exactly those files in one commit titled 'spec: close plan <id> <title>' on the lead checkout's current branch. A failed commit SHALL block the close and name the error and the files; a retried close SHALL not re-apply the deltas and SHALL commit what is still uncommitted.",
+              "why": "Plan e18a1cf2 in FactoryGame closed, wrote specs/factories, specs/game-data and its archive folder, and left all of it uncommitted in the main checkout for a day. Leaving the commit to the lead's memory failed in practice; a close that cannot commit must say so instead of reporting success.",
+              "decisions": [
+                "The commit goes through a SpecCommitter seam over the Git trait so core tests use a recording fake.",
+                "Only the files the close wrote are committed, never other dirty files in the checkout; other uncommitted spec files show up in the hygiene report and the plan_list warning."
+              ],
+              "revised_because": "The scenario promised nothing under .coding/openspec stays uncommitted, which contradicts committing only the close's own files; unrelated dirty spec files are reported by the hygiene report instead.",
+              "scenarios": [
+                {
+                  "name": "A close produces one spec commit",
+                  "when": [
+                    "a plan with a spec delta closes"
+                  ],
+                  "then": [
+                    "exactly one commit 'spec: close plan <id> <title>' holds the changed spec.md files and the archive folder"
+                  ],
+                  "and": [
+                    "none of the files the close wrote is left uncommitted"
+                  ]
+                },
+                {
+                  "name": "A failed commit blocks the close",
+                  "when": [
+                    "the commit fails"
+                  ],
+                  "then": [
+                    "the plan stays open and the close reason names the git error and the written files"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A merge train checks reviewed workers together",
+              "text": "When a machine's check run frees after a wait and other local reviewed workers still wait for their missing checks, Mnemo SHALL put the reused train checkout on the lead tip, merge each waiting worker's tip into it in queue order, run the worker-scope checks once there — skipping the commands no member's merged files can affect, with no flake rerun — and, on a pass, record every command as passed on each member's own tip; on a failure it SHALL record nothing and let every member run alone in queue order. A worker whose tip conflicts with the train SHALL leave it and run alone next, and a remote worker SHALL never join a train.",
+              "why": "The machine runs one full check run at a time, so a queue of N reviewed workers used to cost N full runs even when their changes shared almost nothing. Merging the members into one throwaway checkout and running the battery once makes the queue cost one run for the ordinary case, and recording the result on each member's own tip keeps the merge gate's rule intact. A passing train satisfies only the checks gate; the review, findings and spec gates still apply to each member at its own merge.",
+              "decisions": [
+                "A train forms only at the moment a run's turn comes after a wait in line; a run that can start at once never waits for company.",
+                "The train checkout is `<workspace>/.worktrees/check-train`, never a `pool-<n>` name, so the pool bookkeeping never counts, reuses or trims it."
+              ],
+              "change": "a passing train meets each member's checks gate only; the other merge gates, the spec gates included, still apply",
+              "scenarios": [
+                {
+                  "name": "Several workers wait for checks",
+                  "when": [
+                    "a run's turn comes after a wait and two more local workers wait for their missing checks"
+                  ],
+                  "then": [
+                    "their tips are merged into the train checkout in queue order"
+                  ],
+                  "and": [
+                    "the worker-scope checks run once there"
+                  ]
+                },
+                {
+                  "name": "The train passes",
+                  "when": [
+                    "the train's run passes"
+                  ],
+                  "then": [
+                    "each command is recorded as passed on each member's own tip"
+                  ],
+                  "and": [
+                    "no member's merge is refused for missing checks, while its other merge gates still apply"
+                  ]
+                },
+                {
+                  "name": "The train fails",
+                  "when": [
+                    "the train's run fails"
+                  ],
+                  "then": [
+                    "nothing is recorded on any member"
+                  ],
+                  "and": [
+                    "every member runs its checks alone, in queue order"
+                  ]
+                },
+                {
+                  "name": "A member conflicts with the train",
+                  "when": [
+                    "a member's tip conflicts with the train checkout"
+                  ],
+                  "then": [
+                    "that member leaves the train and runs alone next"
+                  ],
+                  "and": [
+                    "the other members stay in the train"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
+      "spec_edits": [
+        {
+          "capability": "merge-gate",
+          "section": "Purpose",
+          "text": "What must be true before a worker's branch joins the lead's local working branch, and what the merge itself does: the gates read at the merge-time tip, including the spec gates (spec files change only through a plan's declared spec changes, and a plan that declared no spec impact needs a written spec_impact_reason when its diff shows specified behaviour), the merge of the exact reviewed commit with a merge commit, the branch and checkout cleanup a clean merge performs, the conflict halt, the records a merge writes and a revert keeps, and the merge train that checks several reviewed workers in one run. A merge halts on conflict and never touches `main`. `external-lead` owns the integrate path that brings a branch into a worker; `regression-proof` owns the proof that the regression test is red at the merged tip; `review-findings` owns how the review and its findings are written down; `check-runs` owns how a check run is scheduled and executed; `agent-workers` owns the worktree pool and its placement that a merge releases.",
+          "change": "the Purpose names the spec gates: declared spec edits and the spec-impact reason"
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "merge-gate",
+          "excerpt": "What must be true before a worker's branch joins the lead's local working branch, and what the merge itself does: the gates read at the merge-time tip, the merge of the exact reviewed commit with a me",
+          "explanation": "The purpose enumerates the capability's merge gates and records but omits the added spec-edit declaration and spec-impact-reason requirements, so it no longer states all conditions a merge must satisfy.",
+          "status": "fixed",
+          "reason": "The Purpose spec_edit now names the spec gates (declared spec edits, spec_impact_reason)."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "merge-gate",
+          "excerpt": "**AND** every member can merge",
+          "explanation": "A train member can still be refused by the new spec-edit or spec-impact gates after a passing train, so a passing train no longer guarantees that every member can merge.",
+          "status": "fixed",
+          "reason": "Modified the train requirement: a passing train meets only the checks gate; the other gates still apply."
+        },
+        {
+          "id": "d3",
+          "kind": "conflicting_requirements",
+          "capability": "plan-board",
+          "excerpt": "- Only the files the close wrote are committed, never other dirty files in the checkout.",
+          "explanation": "This conflicts with the close scenario's guarantee that nothing under .coding/openspec is left uncommitted, because any unrelated dirty spec file would remain uncommitted by design.",
+          "status": "fixed",
+          "reason": "The close scenario now promises only that the close's own files are committed; other dirty spec files go to the hygiene report."
+        }
+      ],
+      "drift_hash": "069502c6f637f81c1104cec15aaf5192e509059448e7a0965ed356f1ce11a4d2",
       "schema": "spec-driven@1",
       "sections": {}
     }

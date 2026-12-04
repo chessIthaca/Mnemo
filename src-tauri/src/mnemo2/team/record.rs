@@ -520,6 +520,12 @@ pub struct WorkerRecord {
     /// the log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reroutes: Vec<DispatchRoutingRow>,
+    /// What the merge-time spec-hygiene pass (plan 95b64c9b, decisions D4,
+    /// D7 and D8) had to say about this merge: files owned by no capability,
+    /// and a check that could not run. Shown in the merge answer and in the
+    /// lead's merge notice; never a refusal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_warnings: Vec<String>,
 }
 
 /// An agent worker's hand-back to Mnemo: when it happened and what the

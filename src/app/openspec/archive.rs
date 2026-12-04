@@ -25,6 +25,10 @@ pub(crate) struct SpecChanges<'a> {
     pub deltas: &'a [Delta],
     /// Whole-section prose replacements, applied after the deltas.
     pub edits: &'a [SpecEdit],
+    /// Spec files a worker changed by hand, declared line by line in the plan
+    /// step that changed them (decision D8). They change no body here: the
+    /// hand edit is already in the branch, and only the History line remains.
+    pub declared: &'a [DeclaredSpecEdit],
 }
 
 /// One prose section a plan replaces, with the one-line note that records why.
@@ -44,6 +48,23 @@ pub struct SpecEdit {
     pub text: String,
     /// One-line note recorded in the spec-level History summary.
     pub change: String,
+}
+
+/// A spec file a worker changed by hand, declared in the plan step that
+/// changed it, with the note the merge gate recorded for it.
+///
+/// The close changes nothing in that spec's body — the hand edit is already in
+/// the merged branch — but the note joins the capability's spec-level History
+/// line, so the edit keeps the plan, date and archive link every other spec
+/// change gets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredSpecEdit {
+    /// The plan step that declared the edit, 1-based as the lead sees it.
+    pub step: usize,
+    /// The capability whose `specs/<capability>/spec.md` was edited by hand.
+    pub capability: String,
+    /// The declaration's one-line note, as it appeared after the dash.
+    pub note: String,
 }
 
 /// One file whose complete contents are ready to be written.
@@ -125,7 +146,8 @@ pub(crate) fn prepare_close(
 ) -> Result<PreparedOpenSpecClose, String> {
     let deltas = changes.deltas;
     let edits = changes.edits;
-    if deltas.is_empty() && edits.is_empty() {
+    let declared = changes.declared;
+    if deltas.is_empty() && edits.is_empty() && declared.is_empty() {
         return Ok(PreparedOpenSpecClose {
             writes: Vec::new(),
             marker: None,
@@ -252,6 +274,36 @@ pub(crate) fn prepare_close(
         }
     }
 
+    // A worker that edited a spec file by hand may only merge when its plan
+    // step declared the edit (decision D8); the declaration reached the plan
+    // through the merge gate. The body stays exactly as the worker wrote it —
+    // only the capability joins this close, so its History line records the
+    // edit with the plan, the date and the archive link.
+    let mut declared_changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for declared_edit in declared {
+        validate_capability(&declared_edit.capability)?;
+        let capability = declared_edit.capability.clone();
+        if !specs.contains_key(&capability) {
+            let loaded = load_current_spec(&specs_dir, &capability)?;
+            let Some(spec) = loaded else {
+                return Err(format!(
+                    "cannot close plan {plan_id}: the declared spec edit of capability \
+                     '{capability}' names no spec at .coding/openspec/specs/{capability}/spec.md"
+                ));
+            };
+            before.insert(capability.clone(), spec.render());
+            history_recorded.insert(capability.clone(), names_plan(Some(&spec), plan_id));
+            specs.insert(capability.clone(), spec);
+        }
+        declared_changes
+            .entry(capability)
+            .or_default()
+            .push(format!(
+                "prose edited in step {} — {}",
+                declared_edit.step, declared_edit.note
+            ));
+    }
+
     // A schema that does not archive the specs artifact archives no delta
     // spec.md either, so it gets no previous.md: both answer to the same flag.
     let archives_specs = resolved
@@ -336,6 +388,9 @@ pub(crate) fn prepare_close(
             for edit in edits {
                 changes.push(format!("{}: {}", edit.section, edit.change));
             }
+        }
+        if let Some(declared) = declared_changes.get(&capability) {
+            changes.extend(declared.iter().cloned());
         }
         // One spec-level History line per plan, for requirement, prose, table
         // and open-question changes alike. A retried close that already wrote
@@ -655,6 +710,7 @@ mod tests {
             SpecChanges {
                 deltas,
                 edits: &[],
+                declared: &[],
             },
             &BTreeMap::new(),
             "2026-12-03",
@@ -662,6 +718,57 @@ mod tests {
         .unwrap()
         .write()
         .unwrap();
+    }
+
+    #[test]
+    fn close_names_declared_spec_edit_in_history() {
+        let dir = openspec_dir_with_current_spec();
+        let resolved = Schema::resolve(dir.path(), None).unwrap();
+        let plan = PlanFile::new(
+            "Update the roster",
+            "goal",
+            "context",
+            vec!["step".to_string()],
+        );
+        let declared = [DeclaredSpecEdit {
+            step: 2,
+            capability: "dispatch-routing".to_string(),
+            note: "roster table updated".to_string(),
+        }];
+        prepare_close(
+            dir.path(),
+            "d834ee41",
+            &plan,
+            &resolved,
+            SpecChanges {
+                deltas: &[],
+                edits: &[],
+                declared: &declared,
+            },
+            &BTreeMap::new(),
+            "2026-12-03",
+        )
+        .unwrap()
+        .write()
+        .unwrap();
+        let spec = std::fs::read_to_string(
+            dir.path()
+                .join("specs")
+                .join("dispatch-routing")
+                .join("spec.md"),
+        )
+        .unwrap();
+        assert!(
+            spec.contains("prose edited in step 2 — roster table updated"),
+            "{spec}"
+        );
+        assert!(spec.contains("plan d834ee41"), "{spec}");
+        // The hand edit's body is untouched: only the History line was added.
+        assert!(
+            spec.contains("The system SHALL preserve the contract."),
+            "{spec}"
+        );
+        assert!(archive_dir(dir.path()).join(".openspec.yaml").is_file());
     }
 
     /// The one archive folder this close created.
@@ -829,6 +936,7 @@ mod tests {
             SpecChanges {
                 deltas: &[modified_delta()],
                 edits: &[],
+                declared: &[],
             },
             &BTreeMap::new(),
             "2026-12-03",
@@ -925,6 +1033,7 @@ mod tests {
             SpecChanges {
                 deltas: &[modified_delta()],
                 edits: &[],
+                declared: &[],
             },
             &BTreeMap::new(),
             "2026-12-03",

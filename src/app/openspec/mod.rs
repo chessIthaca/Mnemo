@@ -13,6 +13,6 @@ pub mod schema;
 pub mod signals;
 
 pub use crate::openspec::*;
-pub use archive::SpecEdit;
+pub use archive::{DeclaredSpecEdit, SpecEdit};
 pub use capability_spec::read_capability_spec;
 pub use commit::{GitSpecCommitter, SpecCommitter};

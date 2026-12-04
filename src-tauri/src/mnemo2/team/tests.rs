@@ -191,6 +191,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         routing: None,
         reroutes: Vec::new(),
         audit_violation: None,
+        spec_warnings: Vec::new(),
     }
 }
 

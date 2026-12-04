@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
-use crate::app::openspec::archive::{self, SpecEdit};
+use crate::app::openspec::archive::{self, DeclaredSpecEdit, SpecEdit};
 use crate::app::openspec::drift::{run_drift, DriftInput, DriftKind, SpecDriftChecker};
 use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
@@ -311,6 +311,11 @@ struct BoardEntry {
     /// The explicit no-spec-impact declaration's reason, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_spec_impact: Option<String>,
+    /// Spec files a worker edited by hand, declared by the plan step that
+    /// changed them (decision D8). Their close changes no body, only the
+    /// capability's spec-level History line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    declared_spec_edits: Vec<DeclaredSpecEdit>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -899,6 +904,7 @@ impl PlanBoard {
             schema: resolved.schema.reference(),
             sections,
             no_spec_impact,
+            declared_spec_edits: Vec::new(),
         };
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         std::fs::create_dir_all(&self.plans_dir).map_err(|e| e.to_string())?;
@@ -2204,11 +2210,9 @@ impl PlanBoard {
         archive::SpecChanges {
             deltas: &entry.spec_deltas,
             edits: &entry.spec_edits,
+            declared: &entry.declared_spec_edits,
         }
     }
-
-    /// Under the lock: apply the plan's spec changes and write every file.
-    ///
     /// The inner `Err` carries the report of a plan another call already
     /// closed. Nothing is committed here: the caller commits outside the lock,
     /// so a slow git process never blocks another tool call.
@@ -2230,7 +2234,10 @@ impl PlanBoard {
             changes: spec_change_lines(entry, id),
             ..SpecClose::default()
         };
-        if entry.spec_deltas.is_empty() && entry.spec_edits.is_empty() {
+        if entry.spec_deltas.is_empty()
+            && entry.spec_edits.is_empty()
+            && entry.declared_spec_edits.is_empty()
+        {
             return Ok(Ok(close));
         }
         let openspec_dir = self.openspec_dir();
@@ -2820,6 +2827,77 @@ fn report_stamp(secs: i64) -> String {
         day_secs % 3600 / 60,
         day_secs % 60
     )
+}
+
+/// The spec-hygiene bookkeeping a merged worker leaves on its plan, plus the
+/// reads the merge gate (decision D7/D8) makes before it writes anything.
+impl PlanBoard {
+    /// Record that `step` declared a hand edit of `capability`'s spec file,
+    /// with the one-line note the merge gate captured (decision D8).
+    ///
+    /// Idempotent: a repeated merge or a retried record keeps one entry per
+    /// step, capability and note. The close turns each entry into that
+    /// capability's spec-level History line.
+    pub fn record_declared_spec_edit(
+        &self,
+        plan_id: &str,
+        step: usize,
+        capability: &str,
+        note: &str,
+    ) -> Result<(), String> {
+        let capability = capability.trim();
+        let note = collapse_whitespace(note);
+        if capability.is_empty() {
+            return Err("a declared spec edit needs a capability".to_string());
+        }
+        if note.is_empty() {
+            return Err(format!(
+                "the declared spec edit of capability '{capability}' needs a note"
+            ));
+        }
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let stored = board
+            .plans
+            .iter_mut()
+            .find(|candidate| candidate.id == plan_id)
+            .ok_or_else(|| unknown(plan_id))?;
+        let entry = DeclaredSpecEdit {
+            step,
+            capability: capability.to_string(),
+            note,
+        };
+        if !stored.declared_spec_edits.contains(&entry) {
+            stored.declared_spec_edits.push(entry);
+        }
+        self.save_board(&board)
+    }
+
+    /// The plan's recorded no-spec-impact reason, when it declared one; a
+    /// plan without a declaration answers `Ok(None)`.
+    pub fn no_spec_impact(&self, plan_id: &str) -> Result<Option<String>, String> {
+        let _guard = self.guard();
+        let board = self.load_board()?;
+        board
+            .plans
+            .iter()
+            .find(|candidate| candidate.id == plan_id)
+            .map(|entry| entry.no_spec_impact.clone())
+            .ok_or_else(|| unknown(plan_id))
+    }
+
+    /// Append a dated entry to the plan's `## Decisions`, the record the merge
+    /// gate leaves when it accepts a no-spec-impact confirmation (D7).
+    pub fn record_decision(&self, plan_id: &str, text: &str) -> Result<(), String> {
+        self.update(
+            plan_id,
+            PlanEdit {
+                decision: Some(text.to_string()),
+                ..PlanEdit::default()
+            },
+        )
+        .map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -5503,6 +5581,50 @@ mod tests {
             assert_eq!(entry["spec_findings"][0]["status"], "open", "{raw}");
             assert_eq!(entry["spec_findings"][0]["capability"], "monsters", "{raw}");
             assert!(entry["drift_hash"].is_string(), "{raw}");
+        }
+    }
+
+    /// Step 8 of plan 95b64c9b: the merge-gate bookkeeping a plan carries.
+    mod step8_tests {
+        use super::*;
+
+        #[test]
+        fn declared_spec_edits_survive_plan_update() {
+            let dir = tempfile::tempdir().expect("dir");
+            let board = board(dir.path());
+            let plan = create(&board, "Declared edits");
+            assert_eq!(board.no_spec_impact(&plan.id).expect("read"), None);
+            board
+                .record_declared_spec_edit(&plan.id, 2, "monsters", "roster table updated")
+                .expect("record the declaration");
+            // A later plan_update reloads the entry and must not drop the
+            // declaration the merge gate recorded.
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        decision: Some("keep the roster table".to_string()),
+                        ..PlanEdit::default()
+                    },
+                )
+                .expect("update the plan");
+            let board_json =
+                std::fs::read_to_string(dir.path().join("plans").join("board.json"))
+                    .expect("board.json");
+            assert!(board_json.contains("roster table updated"), "{board_json}");
+            assert!(board_json.contains("\"monsters\""), "{board_json}");
+            // The declaration is idempotent: a retried merge records it once.
+            board
+                .record_declared_spec_edit(&plan.id, 2, "monsters", "roster table updated")
+                .expect("record the declaration again");
+            let board_json =
+                std::fs::read_to_string(dir.path().join("plans").join("board.json"))
+                    .expect("board.json");
+            assert_eq!(
+                board_json.matches("roster table updated").count(),
+                1,
+                "{board_json}"
+            );
         }
     }
 }

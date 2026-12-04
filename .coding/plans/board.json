@@ -6502,6 +6502,449 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Window refresh timing for agent workers; no OpenSpec requirement describes how often Mission Control resyncs."
+    },
+    {
+      "id": "95b64c9b",
+      "status": "open",
+      "created_at_ms": 1796374450638,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "Closing a plan commits its spec merge",
+              "text": "When a plan with spec deltas or spec edits closes, the system SHALL write the merged spec files and the archive folder and SHALL commit exactly those files in one commit titled 'spec: close plan <id> <title>' on the lead checkout's current branch. A failed commit SHALL block the close and name the error and the files; a retried close SHALL not re-apply the deltas and SHALL commit what is still uncommitted.",
+              "why": "Plan e18a1cf2 in FactoryGame closed, wrote specs/factories, specs/game-data and its archive folder, and left all of it uncommitted in the main checkout for a day. Leaving the commit to the lead's memory failed in practice; a close that cannot commit must say so instead of reporting success.",
+              "decisions": [
+                "The commit goes through a SpecCommitter seam over the Git trait so core tests use a recording fake.",
+                "Only the files the close wrote are committed, never other dirty files in the checkout."
+              ],
+              "change": "close commits its spec files and archive folder",
+              "scenarios": [
+                {
+                  "name": "A close produces one spec commit",
+                  "when": [
+                    "a plan with a spec delta closes"
+                  ],
+                  "then": [
+                    "exactly one commit 'spec: close plan <id> <title>' holds the changed spec.md files and the archive folder"
+                  ],
+                  "and": [
+                    "nothing is left uncommitted under .coding/openspec"
+                  ]
+                },
+                {
+                  "name": "A failed commit blocks the close",
+                  "when": [
+                    "the commit fails"
+                  ],
+                  "then": [
+                    "the plan stays open and the close reason names the git error and the written files"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Every source file has one owning capability",
+              "text": "config.yaml SHALL accept source_roots, ungoverned, strict_ownership and directory globs in governed_files. The system SHALL list source files under the source roots owned by no capability and not marked ungoverned, files owned by more than one capability, and capabilities whose spec owns no file. plan_create and plan_update SHALL warn about each unowned file a step names, and SHALL refuse such a step when strict_ownership is true.",
+              "why": "FactoryGame's monsters capability had no governed_files, so three plans that changed creatures/*, dens.rs and noise.rs were never asked for a monsters delta and the spec said 'not built yet' for a year of work. The spec-impact gate only protects files someone remembered to list; a lint over the source tree finds the ones nobody owns.",
+              "decisions": [
+                "No source_roots configured means the unowned lint is off, so existing projects are not flooded with warnings.",
+                "Warn by default and refuse only in strict mode, because ownership maps are built up over time."
+              ],
+              "change": "ownership lint with globs, warnings at plan_create and strict mode",
+              "scenarios": [
+                {
+                  "name": "An unowned file is flagged at planning",
+                  "when": [
+                    "a step names a file under a source root that no capability owns"
+                  ],
+                  "then": [
+                    "plan_create returns an ownership warning naming the file"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Strict mode refuses",
+                  "when": [
+                    "strict_ownership is true and a step names an unowned file"
+                  ],
+                  "then": [
+                    "plan_create is refused and the message names the file and both remedies"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A directory glob owns a folder",
+                  "when": [
+                    "governed_files lists 'crates/fg_sim/src/world/creatures/**'"
+                  ],
+                  "then": [
+                    "dens.rs under that folder counts as owned and touching it triggers the spec-impact gate"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Specs keep a spec-level History and prose edits go through the plan",
+              "text": "Each capability spec SHALL keep a '## History' section as its last section with one line per plan that touched the file (date, plan, plain-words summary, link to the archived change), whether the plan changed a requirement, the Purpose, a table or the open questions. Prose changes SHALL be carried by the plan as spec_edits naming capability, section, new text and a one-line change note, and SHALL be applied, archived and recorded at close; the Requirements, History and Removed Requirements sections SHALL not be editable this way.",
+              "why": "In FactoryGame the Purpose text and roster tables changed with no History entry, because History existed only per requirement and prose was edited by hand. Carrying prose edits on the plan gives them a change note, an archived old version and a History line like any requirement change.",
+              "decisions": [
+                "One spec-level line per plan, not per edit, keeps the History readable.",
+                "An edit replaces a whole section body rather than patching lines, so the archived old body is exact."
+              ],
+              "change": "spec-level History section and plan-carried prose edits",
+              "scenarios": [
+                {
+                  "name": "A Purpose edit is recorded",
+                  "when": [
+                    "a plan with a spec_edit for the Purpose closes"
+                  ],
+                  "then": [
+                    "the Purpose shows the new text",
+                    "the spec's History section gains a line naming the plan and the change note"
+                  ],
+                  "and": [
+                    "the archive folder keeps the old Purpose"
+                  ]
+                },
+                {
+                  "name": "Editing Requirements as prose is refused",
+                  "when": [
+                    "a spec_edit names the Requirements section"
+                  ],
+                  "then": [
+                    "the plan tool refuses it and names the capability and section"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Requirements revised during a plan keep their rejected versions",
+              "text": "A plan_update that adds or modifies a requirement the same plan already added or modified SHALL carry revised_because. At close the versions SHALL collapse into one change whose requirement keeps the last version, lists every earlier version and the reason it was rejected in its Decisions block, and gets one History line for the plan noting 'revised during plan'.",
+              "why": "The turret-aggro rule changed three times inside one FactoryGame plan: engineer-first, then most-damage-wins, then a damage-weighted chance with per-kind focus. Only the last version survived and the reasons for rejecting the first two were lost, which invites re-proposing them.",
+              "decisions": [
+                "The first operation wins, so a requirement added and then revised is still recorded as added.",
+                "Reasons are required at plan_update time, when the lead still knows them, not at close."
+              ],
+              "change": "revisions inside a plan keep superseded versions with reasons",
+              "scenarios": [
+                {
+                  "name": "Two revisions are kept",
+                  "when": [
+                    "a requirement is written in plan_create and revised twice by plan_update with revised_because, and the plan closes"
+                  ],
+                  "then": [
+                    "its Decisions block lists both earlier versions with their rejection reasons"
+                  ],
+                  "and": [
+                    "its History has one line for the plan ending '(revised during plan)'"
+                  ]
+                },
+                {
+                  "name": "A revision without a reason is refused",
+                  "when": [
+                    "plan_update modifies a requirement this plan already changed without revised_because"
+                  ],
+                  "then": [
+                    "the update is refused naming the requirement"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A close-time drift pass gates the close",
+              "text": "Before a plan with spec changes closes, the system SHALL check each touched spec's merged text for statements contradicted by the new requirements, requirements that contradict each other, open questions the plan answered and table rows that changed meaning, using a deterministic stale-status check plus a cheap model when one is configured. Each item SHALL become a finding that blocks the close until the lead marks it fixed, which SHALL be accepted only when the quoted text is gone from the merged spec, or waived with a reason.",
+              "why": "FactoryGame's monsters spec kept saying 'not built yet' through a year of merged monster work, and roster tables drifted from the requirements. Requirement deltas never touch that prose, so only a pass over the merged text at close catches it while the plan's author still has the context.",
+              "decisions": [
+                "A model failure never blocks a close; the deterministic check still runs.",
+                "Model findings must quote text that exists in the merged spec, so invented findings are dropped."
+              ],
+              "change": "close-time drift findings with fix or waive",
+              "scenarios": [
+                {
+                  "name": "A stale sentence blocks the close",
+                  "when": [
+                    "a spec's Purpose says 'Monsters are not built yet.' and a plan adding a monsters requirement closes"
+                  ],
+                  "then": [
+                    "the close is blocked by a drift finding quoting that sentence"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Fixing needs the text gone",
+                  "when": [
+                    "the lead marks that finding fixed while the sentence is still in the merged spec"
+                  ],
+                  "then": [
+                    "the resolution is refused"
+                  ],
+                  "and": [
+                    "after a Purpose spec_edit removes it, marking it fixed is accepted and the plan closes"
+                  ]
+                }
+              ]
+            },
+            {
+              "requirement": "Already-merged plans can be backfilled",
+              "text": "plan_backfill_spec SHALL apply spec deltas and edits for a closed plan to the current specs, mark its History lines 'backfilled <date>' with the plan's merge commits, write an archive folder marked as a backfill and commit it. The system SHALL report closed plans whose touched files belong to a capability whose spec has no History entry for them.",
+              "why": "Plans that skipped their spec, like the three FactoryGame plans that changed monster behaviour, had no way to be recorded afterwards except hand edits without provenance. A backfill keeps the same History and archive trail, and the report shows where one is owed.",
+              "decisions": [
+                "A backfill never reopens the plan.",
+                "Plans closed with an explicit no-spec-impact declaration still appear in the report, marked as such, because the declaration may have been wrong."
+              ],
+              "change": "backfill tool and backfill report",
+              "scenarios": [
+                {
+                  "name": "A backfill records an old plan",
+                  "when": [
+                    "plan_backfill_spec runs for a closed plan with one added requirement"
+                  ],
+                  "then": [
+                    "the requirement's History line says 'backfilled <date>' and names the merge commits",
+                    "a 'spec: backfill plan' commit holds the spec and the archive folder"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The report lists owed backfills",
+                  "when": [
+                    "a closed plan touched a file owned by a capability whose spec never mentions the plan"
+                  ],
+                  "then": [
+                    "the hygiene report lists that plan and capability until it is backfilled"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Spec changes and spec hygiene are shown in plain words",
+              "text": "plan_show and the plan's close notice SHALL list each spec change in plain words: capability, requirement or section, added, modified, removed, renamed or edited, and its change note. plan_list SHALL warn about uncommitted files under .coding/openspec, and the spec_hygiene tool SHALL print the full hygiene report.",
+              "why": "The FactoryGame drift went unnoticed because nothing showed it: spec changes were only visible as raw deltas and uncommitted spec files only in git status. Plain-words lines in the places the lead already reads make the state impossible to miss.",
+              "change": "plain-words spec changes and hygiene report",
+              "scenarios": [
+                {
+                  "name": "plan_show lists changes",
+                  "when": [
+                    "a plan carries an added requirement and a Purpose edit"
+                  ],
+                  "then": [
+                    "plan_show lists both in plain words with their change notes"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Uncommitted spec files are warned about",
+                  "when": [
+                    "a file under .coding/openspec is uncommitted"
+                  ],
+                  "then": [
+                    "plan_list ends with a warning naming the count"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [
+            {
+              "requirement": "Spec files change only through a plan",
+              "text": "team_merge SHALL refuse a worker whose diff changes .coding/openspec/specs/**/*.md unless the worker's plan step declares each touched capability with a 'Spec edit: <capability> — <note>' line; a declared edit SHALL be recorded on the plan and named in the spec's History at close.",
+              "why": "Hand edits to spec prose bypass the History and archive trail, which is how FactoryGame's Purpose text and tables changed silently. Declared edits keep the escape hatch for bulk prose work while every change still gets a note and a History line.",
+              "change": "undeclared spec file edits are refused at merge",
+              "scenarios": [
+                {
+                  "name": "An undeclared spec edit is refused",
+                  "when": [
+                    "a worker's diff edits specs/monsters/spec.md and its step has no 'Spec edit: monsters' line"
+                  ],
+                  "then": [
+                    "team_merge refuses and points to plan_update spec_edits"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A declared edit merges and is recorded",
+                  "when": [
+                    "the step declares 'Spec edit: monsters — roster table updated'"
+                  ],
+                  "then": [
+                    "the merge proceeds and the plan's close History names the note"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A merge under no spec impact confirms behaviour signals",
+              "text": "When a worker's plan declared no spec impact and its diff adds public types or fields, changes a save-format version or adds keys to configured data files, team_merge SHALL refuse until the lead gives spec_impact_reason, SHALL record that reason as a plan decision with the signals, and SHALL then merge. Files owned by no capability SHALL be named as a warning in the merge result.",
+              "why": "Plans declared spec_impact none and still added public types, save-format bumps and data-file keys in FactoryGame, so behaviour changed with no spec trail. Asking at merge, when the diff is known, turns a planning-time guess into a checked decision with a recorded reason.",
+              "decisions": [
+                "Test files are not signals.",
+                "A broken config or diff read never blocks a merge; the result says the check could not run."
+              ],
+              "change": "behaviour signals need a confirmed reason under no spec impact",
+              "scenarios": [
+                {
+                  "name": "A new public type needs a reason",
+                  "when": [
+                    "a no-spec-impact plan's worker adds a pub struct and team_merge has no spec_impact_reason"
+                  ],
+                  "then": [
+                    "the merge is refused and lists the signal"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The reason is recorded",
+                  "when": [
+                    "team_merge is retried with a spec_impact_reason"
+                  ],
+                  "then": [
+                    "the plan gains a decision with the reason and the signals",
+                    "the merge proceeds"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "team_status shows spec hygiene",
+              "text": "team_status SHALL include a spec_hygiene line counting unowned files, uncommitted spec files, open drift findings and plans needing backfill whenever any count is non-zero, computed at most once a minute.",
+              "why": "The lead reads team_status constantly but never looked at git status of .coding/openspec or at ownership gaps, which is how FactoryGame's uncommitted spec merge and unowned monster code went unnoticed. A one-line summary there makes the debt visible without slowing the call.",
+              "change": "spec_hygiene line in team_status",
+              "scenarios": [
+                {
+                  "name": "Hygiene debt is shown",
+                  "when": [
+                    "a spec file is uncommitted"
+                  ],
+                  "then": [
+                    "team_status carries spec_hygiene with 'uncommitted spec files 1'"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A clean project shows nothing",
+                  "when": [
+                    "all counts are zero"
+                  ],
+                  "then": [
+                    "team_status has no spec_hygiene field"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "Spec hygiene tools are available to the lead",
+              "text": "The MCP server SHALL expose plan_spec_finding, plan_backfill_spec and spec_hygiene to the lead alongside the other plan tools, and team_merge SHALL accept spec_impact_reason.",
+              "why": "Drift findings, backfills and the hygiene report are only enforceable if the lead can act on them from Claude Code; a gate whose remedy tool is not reachable would just block plans.",
+              "change": "new plan tools and the team_merge argument",
+              "scenarios": [
+                {
+                  "name": "The tools are listed",
+                  "when": [
+                    "the lead lists Mnemo's tools"
+                  ],
+                  "then": [
+                    "plan_spec_finding, plan_backfill_spec and spec_hygiene are present"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-brief",
+          "added": [
+            {
+              "requirement": "Workers see the plan's spec edits",
+              "text": "A worker's plan brief SHALL include the plan's spec_edits (capability, section, change note) next to its spec deltas.",
+              "why": "Spec prose edits are part of the plan's intended behaviour; a worker that cannot see a Purpose rewrite may implement against the old wording or try to edit spec.md by hand, which the merge gate now refuses.",
+              "change": "spec edits in the worker brief",
+              "scenarios": [
+                {
+                  "name": "A brief lists spec edits",
+                  "when": [
+                    "a plan carries a Purpose spec_edit and a worker is dispatched"
+                  ],
+                  "then": [
+                    "the worker's brief names the capability, the section and the change note"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "config-files",
+          "added": [
+            {
+              "requirement": "OpenSpec hygiene keys are documented",
+              "text": "docs/CONFIGURATION.md SHALL document the .coding/openspec/config.yaml keys source_roots, ungoverned, strict_ownership, behaviour_signals.data_files and behaviour_signals.version_patterns, and directory globs in governed_files, each with its default and an example.",
+              "why": "New config keys that only exist in code are not usable: a project lead must know to set source_roots before the ownership lint does anything, and the FactoryGame monsters gap was exactly a missing config entry nobody knew to add.",
+              "change": "documents the OpenSpec hygiene config keys",
+              "scenarios": [
+                {
+                  "name": "The keys are documented",
+                  "when": [
+                    "a user reads docs/CONFIGURATION.md"
+                  ],
+                  "then": [
+                    "each new OpenSpec key is listed with its default and an example"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

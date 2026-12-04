@@ -21,6 +21,7 @@ use mnemo::app::team_ledger::{OpenTask, PlanReview, TeamLedger};
 use tokio::sync::Mutex;
 
 use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
+use crate::mnemo2::phase3::MergeRecord;
 use crate::mnemo2::team::{TeamRuntime, WorkerRecord, WorkerStatus};
 
 /// The lead's team slot, shared with `LeadRuntime`.
@@ -86,6 +87,27 @@ pub(crate) fn open_tasks(
             status: status_label(w.status),
             step_index: w.plan_step,
         })
+        .collect()
+}
+
+/// The merge commits of the workers `plan_id` merged, oldest first.
+///
+/// A reverted merge is not part of what landed, so its commit is skipped: a
+/// backfill must never name a change the project later undid. Merge time is
+/// what orders them, so a spec's History reads in the order the work landed
+/// rather than in dispatch order.
+pub(crate) fn merge_commits(workers: &[WorkerRecord], plan_id: &str) -> Vec<String> {
+    let mut merges: Vec<&MergeRecord> = workers
+        .iter()
+        .filter(|worker| worker.plan_id.as_deref() == Some(plan_id))
+        .filter_map(|worker| worker.merge.as_ref())
+        .filter(|merge| merge.revert_commit.is_none())
+        .filter(|merge| !merge.commit.is_empty())
+        .collect();
+    merges.sort_by_key(|merge| merge.merged_at_ms);
+    merges
+        .into_iter()
+        .map(|merge| merge.commit.clone())
         .collect()
 }
 
@@ -358,6 +380,10 @@ impl TeamLedger for LeadTeamLedger {
     async fn plan_review(&self, plan_id: &str, plan_title: &str) -> PlanReview {
         plan_review(&self.workers().await, plan_id, plan_title)
     }
+
+    async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
+        merge_commits(&self.workers().await, plan_id)
+    }
 }
 
 /// A [`TeamLedger`] over a team's own record list. The team uses it to close
@@ -384,6 +410,10 @@ impl TeamLedger for RecordsLedger {
 
     async fn plan_review(&self, plan_id: &str, plan_title: &str) -> PlanReview {
         plan_review(&self.records.lock().await, plan_id, plan_title)
+    }
+
+    async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
+        merge_commits(&self.records.lock().await, plan_id)
     }
 }
 

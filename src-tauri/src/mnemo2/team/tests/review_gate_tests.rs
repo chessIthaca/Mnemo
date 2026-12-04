@@ -1741,3 +1741,271 @@ async fn external_summary_does_not_count_finished_audits() {
     .await;
 }
 
+
+/// A reviewed, checked worker on a board plan, ready for the merge-time
+/// spec-hygiene gate (plan 95b64c9b, step 8); its diff is `changes`.
+///
+/// Real git: the gate reads the unified diff through `Git::run`, which the
+/// in-memory fake does not answer.
+async fn spec_hygiene_fixture(
+    worker_id: &str,
+    step: &str,
+    no_spec_impact: Option<&str>,
+    changes: &[(&str, String)],
+    config_yaml: Option<&str>,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Arc<TeamRuntime>,
+    WorkerRecord,
+    Arc<PlanBoard>,
+) {
+    let git = TestGit::Real;
+    let root = tempfile::tempdir().expect("workspace");
+    let state = tempfile::tempdir().expect("state");
+    init_git(&git, root.path());
+    // A merge refuses main, so the fixture merges on a real lead branch.
+    git.create_branch(root.path(), "wt/lead");
+    let plans_dir = root.path().join(".coding").join("plans");
+    std::fs::create_dir_all(&plans_dir).expect("plans dir");
+    let board = Arc::new(PlanBoard::new(
+        &plans_dir,
+        root.path().join(".coding").join("reviews"),
+    ));
+    let plan = board
+        .create(mnemo::app::plan_board::PlanDraft {
+            title: "Spec hygiene".into(),
+            goal: "Merge under the spec gate".into(),
+            context: "Why: the merge gate reads the spec files (src/app/plan_board.rs).\n\
+                      Constraint: keep the CLI flags.\nVerify: cargo test."
+                .into(),
+            steps: vec![step.to_string()],
+            no_spec_impact: no_spec_impact.map(str::to_string),
+            ..Default::default()
+        })
+        .expect("create the plan");
+    if let Some(yaml) = config_yaml {
+        let dir = root.path().join(".coding").join("openspec");
+        std::fs::create_dir_all(&dir).expect("openspec dir");
+        std::fs::write(dir.join("config.yaml"), yaml).expect("config.yaml");
+    }
+    let mut record = worker(root.path(), worker_id);
+    record.plan_id = Some(plan.id.clone());
+    record.plan_step = Some(0);
+    provision_agent_worktree(
+        git.as_git(),
+        root.path().to_path_buf(),
+        record.id.clone(),
+        "wt/lead".to_string(),
+    )
+    .await
+    .expect("provision the worker worktree");
+    // `.coding/` is gitignored in the test seed, and the spec a worker edits
+    // lives under it: write and force-add each file so the diff really carries
+    // the spec change the gate must see.
+    for (path, contents) in changes {
+        let file = record.worktree.join(path);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).expect("file dirs");
+        }
+        std::fs::write(&file, contents).expect("write the worker's file");
+        lifecycle_git(&record.worktree, &["add", "-f", "--", *path]);
+    }
+    lifecycle_git(&record.worktree, &["commit", "-m", "worker change"]);
+    let team = Arc::new(open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await);
+    team.attach_board(board.clone());
+    team.review(&record.id, "spec gate".into(), Vec::new(), evidence())
+        .await
+        .expect("the review records");
+    team.record_check(&record.id, "cargo test".into(), "passed".into(), None)
+        .await
+        .expect("record the check");
+    (root, state, team, record, board)
+}
+
+/// A spec file a worker wrote by hand, valid enough for a close to parse.
+const MONSTERS_SPEC: &str = "# monsters\n\n## Purpose\n\nMonsters exist.\n\n## Requirements\n\n### Requirement: Monsters spawn\n\nThe system SHALL spawn monsters.\n";
+
+#[tokio::test]
+async fn merge_refuses_undeclared_spec_file_edit() {
+    crate::mnemo2::test_budget::within_budget("merge_refuses_undeclared_spec_file_edit", async move {
+        let (_root, _state, team, record, _board) = spec_hygiene_fixture(
+            "spechygiene1",
+            "**Update** the monster roster in .coding/openspec/specs/monsters/spec.md",
+            None,
+            &[(
+                ".coding/openspec/specs/monsters/spec.md",
+                MONSTERS_SPEC.to_string(),
+            )],
+            None,
+        )
+        .await;
+
+        let error = team
+            .merge(&record.id)
+            .await
+            .expect_err("the merge gate refuses an undeclared spec edit");
+        assert!(
+            error.contains(".coding/openspec/specs/monsters/spec.md"),
+            "{error}"
+        );
+        assert!(error.contains("Spec edit: monsters — <note>"), "{error}");
+        assert!(error.contains("plan_update spec_edits"), "{error}");
+        let untouched = team.worker(&record.id).await.expect("the worker");
+        assert_eq!(untouched.status, WorkerStatus::InReview, "{untouched:?}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn merge_accepts_declared_spec_edit_and_records_it() {
+    crate::mnemo2::test_budget::within_budget("merge_accepts_declared_spec_edit_and_records_it", async move {
+            let (root, _state, team, record, _board) = spec_hygiene_fixture(
+                "spechygiene2",
+                "Spec edit: monsters — roster table updated (.coding/openspec/specs/monsters/spec.md)",
+                None,
+                &[(
+                    ".coding/openspec/specs/monsters/spec.md",
+                    MONSTERS_SPEC.to_string(),
+                )],
+                None,
+            )
+            .await;
+
+            let merged = team
+                .merge(&record.id)
+                .await
+                .expect("a declared spec edit merges");
+            assert_eq!(merged.status, WorkerStatus::Merged, "{merged:?}");
+            let board_json = std::fs::read_to_string(
+                root.path().join(".coding").join("plans").join("board.json"),
+            )
+            .expect("board.json");
+            assert!(board_json.contains("\"monsters\""), "{board_json}");
+            assert!(board_json.contains("roster table updated"), "{board_json}");
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn merge_under_no_spec_impact_with_signals_needs_reason() {
+    crate::mnemo2::test_budget::within_budget("merge_under_no_spec_impact_with_signals_needs_reason", async move {
+            let (_root, _state, team, record, _board) = spec_hygiene_fixture(
+                "spechygiene3",
+                "**Add** a widget in src/lib.rs",
+                Some("no behaviour a spec describes"),
+                &[("src/lib.rs", "pub struct Widget;\n".to_string())],
+                None,
+            )
+            .await;
+
+            let error = team
+                .merge(&record.id)
+                .await
+                .expect_err("a no-spec-impact plan that adds a public type needs a reason");
+            assert!(error.contains("declared no spec impact"), "{error}");
+            assert!(error.contains("src/lib.rs"), "{error}");
+            assert!(error.contains("spec_impact_reason"), "{error}");
+            let untouched = team.worker(&record.id).await.expect("the worker");
+            assert_eq!(untouched.status, WorkerStatus::InReview, "{untouched:?}");
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn merge_with_reason_records_decision_and_merges() {
+    crate::mnemo2::test_budget::within_budget("merge_with_reason_records_decision_and_merges", async move {
+            let (root, _state, team, record, _board) = spec_hygiene_fixture(
+                "spechygiene4",
+                "**Add** a widget in src/lib.rs",
+                Some("no behaviour a spec describes"),
+                &[("src/lib.rs", "pub struct Widget;\n".to_string())],
+                None,
+            )
+            .await;
+
+            let merged = team
+                .merge_with_reason(
+                    &record.id,
+                    false,
+                    Some("the widget is internal plumbing, not behaviour any spec describes"),
+                )
+                .await
+                .expect("a confirmed no-spec-impact plan merges");
+            assert_eq!(merged.status, WorkerStatus::Merged, "{merged:?}");
+            let plan_id = record.plan_id.clone().expect("the plan");
+            let plan_text = std::fs::read_to_string(
+                root.path()
+                    .join(".coding")
+                    .join("plans")
+                    .join(format!("{plan_id}.md")),
+            )
+            .expect("the plan file");
+            assert!(
+                plan_text.contains("spec impact none confirmed for spechygiene4"),
+                "{plan_text}"
+            );
+            assert!(plan_text.contains("(signals: 1:"), "{plan_text}");
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn merge_without_signals_needs_no_reason() {
+    crate::mnemo2::test_budget::within_budget("merge_without_signals_needs_no_reason", async move {
+        let (_root, _state, team, record, _board) = spec_hygiene_fixture(
+            "spechygiene5",
+            "**Write** the notes in docs/notes.md",
+            Some("no behaviour a spec describes"),
+            &[("docs/notes.md", "notes\n".to_string())],
+            None,
+        )
+        .await;
+
+        let merged = team
+            .merge(&record.id)
+            .await
+            .expect("a diff without behaviour signals needs no reason");
+        assert_eq!(merged.status, WorkerStatus::Merged, "{merged:?}");
+        assert!(merged.spec_warnings.is_empty(), "{merged:?}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn merge_warns_on_unowned_files() {
+    crate::mnemo2::test_budget::within_budget("merge_warns_on_unowned_files", async move {
+        let (_root, _state, team, record, _board) = spec_hygiene_fixture(
+            "spechygiene6",
+            "**Spawn** monsters in crates/fg_sim/src/world/dens.rs",
+            None,
+            &[(
+                "crates/fg_sim/src/world/dens.rs",
+                "pub fn dens() {}\n".to_string(),
+            )],
+            Some("source_roots:\n  - crates/*/src\n"),
+        )
+        .await;
+
+        let merged = team
+            .merge(&record.id)
+            .await
+            .expect("an unowned file is a warning, not a refusal");
+        assert_eq!(merged.status, WorkerStatus::Merged, "{merged:?}");
+        assert!(
+            merged.spec_warnings.iter().any(|warning| warning
+                == "Ownership warning: crates/fg_sim/src/world/dens.rs owned by no capability"),
+            "{merged:?}"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}

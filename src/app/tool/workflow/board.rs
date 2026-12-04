@@ -785,13 +785,24 @@ impl Tool for PlanListTool {
             ));
             shown.push(plan);
         }
+        let mut output = if lines.is_empty() {
+            "The board is empty.".to_string()
+        } else {
+            lines.join("\n")
+        };
+        // A spec merge is written by the close and committed by it too; a file
+        // left uncommitted is the one state that looks like success and is not.
+        let uncommitted = self.board.uncommitted_spec_files().await;
+        if !uncommitted.is_empty() {
+            output.push_str(&format!(
+                "\nWarning: {} uncommitted file(s) under .coding/openspec — commit them \
+                 (spec merges must be committed).",
+                uncommitted.len()
+            ));
+        }
         ToolResult {
             success: true,
-            output: if lines.is_empty() {
-                "The board is empty.".to_string()
-            } else {
-                lines.join("\n")
-            },
+            output,
             data: Some(serde_json::to_value(&shown).unwrap_or(serde_json::Value::Null)),
         }
     }
@@ -1096,6 +1107,157 @@ impl Tool for PlanSpecFindingTool {
                 data: None,
             },
             Err(e) => ToolResult::error(format!("plan_spec_finding failed: {e}")),
+        }
+    }
+}
+
+// ── plan_backfill_spec ────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct BackfillSpecArgs {
+    plan_id: String,
+    #[serde(default)]
+    spec_deltas: Vec<Delta>,
+    #[serde(default)]
+    spec_edits: Vec<SpecEdit>,
+}
+
+/// `plan_backfill_spec` — record a closed plan's spec change after the fact.
+pub struct PlanBackfillSpecTool {
+    board: Arc<PlanBoard>,
+    ledger: Arc<dyn TeamLedger>,
+}
+
+impl PlanBackfillSpecTool {
+    /// The tool over one board and the ledger its merge commits come from.
+    pub fn new(board: Arc<PlanBoard>, ledger: Arc<dyn TeamLedger>) -> Self {
+        Self { board, ledger }
+    }
+}
+
+#[async_trait]
+impl Tool for PlanBackfillSpecTool {
+    fn name(&self) -> &str {
+        "plan_backfill_spec"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "plan_backfill_spec",
+            "Record a CLOSED plan's spec change after the fact. Applies the deltas and prose edits \
+             to the current specs under an archive folder marked '-backfill', writes History lines \
+             that say 'backfilled <date>' and the plan's merge commits, and commits them as \
+             'spec: backfill plan <id> <title>'. Use spec_hygiene to find the plans that owe one.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan_id": {
+                        "type": "string",
+                        "description": "The id of a closed plan whose touched files belong to a capability whose spec never recorded it."
+                    },
+                    "spec_deltas": spec_deltas_schema(),
+                    "spec_edits": spec_edits_schema()
+                },
+                "required": ["plan_id", "spec_deltas"]
+            }),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        let args: BackfillSpecArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        if let Some(missing) = missing_why(&args.spec_deltas) {
+            return ToolResult::error(missing);
+        }
+        let outcome = match self
+            .board
+            .backfill_spec(
+                &args.plan_id,
+                args.spec_deltas,
+                args.spec_edits,
+                self.ledger.as_ref(),
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => return ToolResult::error(format!("plan_backfill_spec failed: {e}")),
+        };
+        let mut output = format!("Backfilled plan {} — spec changes:", args.plan_id);
+        for line in &outcome.spec_changes {
+            output.push_str(&format!("\n- {line}"));
+        }
+        output.push_str(&format!("\nArchive: {}", outcome.archive_dir));
+        match outcome.spec_commit {
+            Some(sha) => output.push_str(&format!(
+                "\nSpec commit: {}",
+                sha.chars().take(7).collect::<String>()
+            )),
+            None => output.push_str("\nNo spec commit (no git committer is wired)."),
+        }
+        ToolResult {
+            success: true,
+            output,
+            data: None,
+        }
+    }
+}
+
+// ── spec_hygiene ──────────────────────────────────────────────────────────
+
+/// `spec_hygiene` — the full OpenSpec hygiene report.
+pub struct SpecHygieneTool {
+    board: Arc<PlanBoard>,
+}
+
+impl SpecHygieneTool {
+    /// The tool over one board.
+    pub fn new(board: Arc<PlanBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait]
+impl Tool for SpecHygieneTool {
+    fn name(&self) -> &str {
+        "spec_hygiene"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "spec_hygiene",
+            "The project's OpenSpec hygiene: source files owned by no capability, spec files left \
+             uncommitted, open close-time drift findings, and closed plans that owe a backfill — \
+             each with the exact remedy.",
+            json!({"type": "object", "properties": {}}),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> ToolResult {
+        match self.board.hygiene().await {
+            Ok(report) => ToolResult {
+                success: true,
+                output: report.render(),
+                data: None,
+            },
+            Err(e) => ToolResult::error(format!("spec_hygiene failed: {e}")),
         }
     }
 }
@@ -2070,5 +2232,52 @@ mod tests {
                 shown.output
             );
         }
+    }
+
+    /// A [`crate::app::openspec::commit::SpecCommitter`] that reports one
+    /// uncommitted spec file and never touches git.
+    struct PendingCommitter;
+
+    #[async_trait]
+    impl crate::app::openspec::commit::SpecCommitter for PendingCommitter {
+        async fn commit(
+            &self,
+            _repo_root: &std::path::Path,
+            _paths: &[String],
+            _message: &str,
+        ) -> Result<String, String> {
+            Ok("abc1234".to_string())
+        }
+
+        async fn uncommitted(
+            &self,
+            _repo_root: &std::path::Path,
+            _prefix: &str,
+        ) -> Result<Vec<String>, String> {
+            Ok(vec![".coding/openspec/specs/importer/spec.md".to_string()])
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_list_warns_on_uncommitted_openspec_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Arc::new(
+            PlanBoard::new(
+                dir.path().join(".coding").join("plans"),
+                dir.path().join(".coding").join("reviews"),
+            )
+            .with_committer(Arc::new(PendingCommitter)),
+        );
+        create(&board).await;
+        let listed = PlanListTool::new(board).execute(json!({})).await;
+        assert!(listed.success, "{}", listed.output);
+        assert!(
+            listed.output.contains(
+                "Warning: 1 uncommitted file(s) under .coding/openspec — commit them (spec \
+                 merges must be committed)."
+            ),
+            "{}",
+            listed.output
+        );
     }
 }

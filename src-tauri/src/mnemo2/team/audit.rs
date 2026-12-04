@@ -672,6 +672,7 @@ impl TeamRuntime {
             tier: resolved_tier,
             routing: None,
             reroutes: Vec::new(),
+            spec_warnings: Vec::new(),
             audit_violation: None,
         };
         // The checkout stays reserved until the audit record is stored, which

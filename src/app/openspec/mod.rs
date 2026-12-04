@@ -8,11 +8,12 @@ pub(crate) mod archive;
 mod capability_spec;
 pub mod commit;
 pub mod drift;
+pub mod hygiene;
 pub mod ownership;
 pub mod schema;
 pub mod signals;
 
 pub use crate::openspec::*;
-pub use archive::SpecEdit;
+pub use archive::{DeclaredSpecEdit, SpecEdit};
 pub use capability_spec::read_capability_spec;
 pub use commit::{GitSpecCommitter, SpecCommitter};

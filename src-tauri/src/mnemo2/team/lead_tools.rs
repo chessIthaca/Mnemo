@@ -254,7 +254,7 @@ impl TeamRuntime {
             HostToolSpec {
                 name: "team_merge".to_string(),
                 description: "Merge one reviewed worker only after exact-tip checks and findings close; never targets main and never pushes. After a clean merge Mnemo2 closes the worker's session, releases its checkout (legacy folders are removed; pool folders stay detached for reuse) and deletes its branch (a safe delete: a branch that is not fully merged is kept), so never delete worker branches yourself; the merge commit keeps the worker's tip as its second parent.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"}},"required":["worker_id"]}),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"spec_impact_reason":{"type":"string","description":"Required only when the worker's plan declared no spec impact and its diff adds public types or fields, bumps a save-format version or adds keys to a configured data file: why that behaviour is not specified. Recorded as a plan decision (at least 20 characters)."}},"required":["worker_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(120_000),
             },
@@ -935,6 +935,7 @@ impl TeamRuntime {
                 result,
                 self.lead_status(),
                 self.check_runs.activity.compact(),
+                self.spec_hygiene_line().await,
             );
         }
         if name == "session_search" {
@@ -1068,7 +1069,10 @@ impl TeamRuntime {
             }
             // The lead's own turn is parked on this call, so its busy flag
             // does not mean it is editing the branch.
-            "team_merge" => Box::pin(self.merge_as(worker_id, true)).await,
+            "team_merge" => {
+                let reason = args.get("spec_impact_reason").and_then(Value::as_str);
+                Box::pin(self.merge_with_reason(worker_id, true, reason)).await
+            }
             "team_revert_merge" => self.revert_merge_as(worker_id, true).await,
             _ => Err(format!("unknown team host tool '{name}'")),
         };
@@ -1606,11 +1610,13 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
 }
 
 /// The `team_status` answer: the worker entries under `result` (an array, as
-/// existing readers expect) with the lead's own state next to it.
+/// existing readers expect) with the lead's own state next to it, plus the
+/// OpenSpec hygiene line when the project has any (decision D10).
 fn team_status_result(
     result: Result<Vec<Value>, String>,
     lead: TeamLeadStatus,
     check_activity: Value,
+    spec_hygiene: Option<String>,
 ) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
@@ -1619,13 +1625,16 @@ fn team_status_result(
     let data = Value::Array(entries);
     let mut reported = data.clone();
     without_transcripts(&mut reported);
-    let output = serde_json::to_string(&json!({
+    let mut payload = json!({
         "action": "team_status",
         "result": reported,
         "lead": lead,
         "check_activity": check_activity,
-    }))
-    .unwrap_or_else(|_| "team_status".to_string());
+    });
+    if let (Some(line), Some(object)) = (spec_hygiene, payload.as_object_mut()) {
+        object.insert("spec_hygiene".to_string(), Value::String(line));
+    }
+    let output = serde_json::to_string(&payload).unwrap_or_else(|_| "team_status".to_string());
     ToolResult::success(output).with_data(data)
 }
 
@@ -1647,6 +1656,11 @@ fn worker_answer(worker: &WorkerRecord, action: &str) -> ToolResult {
     without_transcripts(&mut reported);
     let output = serde_json::to_string(&json!({"action": action, "result": reported}))
         .unwrap_or_else(|_| action.to_string());
+    let output = if worker.spec_warnings.is_empty() {
+        output
+    } else {
+        format!("{output}\n{}", worker.spec_warnings.join("\n"))
+    };
     let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(output).with_data(data)
 }

@@ -6941,6 +6941,61 @@
           "modified": [],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Already-merged plans can be backfilled",
+              "text": "plan_backfill_spec SHALL apply spec deltas and edits for a closed plan to the current specs, mark its History lines 'backfilled <date>' with the plan's merge commits, write an archive folder marked as a backfill and commit it. The system SHALL report closed plans whose touched files belong to a capability whose spec has no History entry for them, counting only plans that closed on or after that capability's spec.md was first committed; when that time is unknown the plan SHALL still be reported.",
+              "why": "Plans that skipped their spec, like the three FactoryGame plans that changed monster behaviour, had no way to be recorded afterwards except hand edits without provenance. A backfill keeps the same History and archive trail, and the report shows where one is owed. A plan that closed before its capability had any spec owed nothing at the time, so listing it only buries the real debt.",
+              "decisions": [
+                "A backfill never reopens the plan.",
+                "Plans closed with an explicit no-spec-impact declaration still appear in the report, marked as such, because the declaration may have been wrong.",
+                "The cutoff comes from git (the spec.md's first commit), not a configured date, so each capability gets its own start and no setup is needed.",
+                "An unknown first-commit time counts the plan rather than hiding it."
+              ],
+              "change": "the backfill report counts only plans closed after the capability's spec was first committed",
+              "revised_because": "Without a cutoff the report listed every plan closed before the capability had a spec (563 rows on Mnemo itself), so the hygiene line could never clear.",
+              "scenarios": [
+                {
+                  "name": "A backfill records an old plan",
+                  "when": [
+                    "plan_backfill_spec runs for a closed plan with one added requirement"
+                  ],
+                  "then": [
+                    "the requirement's History line says 'backfilled <date>' and names the merge commits"
+                  ],
+                  "and": [
+                    "a 'spec: backfill plan' commit holds the spec and the archive folder"
+                  ]
+                },
+                {
+                  "name": "The report lists owed backfills",
+                  "when": [
+                    "a closed plan touched a file owned by a capability whose spec never mentions the plan, and it closed after that spec was first committed"
+                  ],
+                  "then": [
+                    "the hygiene report lists that plan and capability until it is backfilled"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Plans from before the spec existed are not owed",
+                  "when": [
+                    "a closed plan touched a file owned by a capability whose spec.md was first committed after the plan closed"
+                  ],
+                  "then": [
+                    "the hygiene report does not list that plan for that capability"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
       "schema": "spec-driven@1",

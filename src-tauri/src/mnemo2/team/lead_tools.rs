@@ -935,6 +935,7 @@ impl TeamRuntime {
                 result,
                 self.lead_status(),
                 self.check_runs.activity.compact(),
+                self.spec_hygiene_line().await,
             );
         }
         if name == "session_search" {
@@ -1609,11 +1610,13 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
 }
 
 /// The `team_status` answer: the worker entries under `result` (an array, as
-/// existing readers expect) with the lead's own state next to it.
+/// existing readers expect) with the lead's own state next to it, plus the
+/// OpenSpec hygiene line when the project has any (decision D10).
 fn team_status_result(
     result: Result<Vec<Value>, String>,
     lead: TeamLeadStatus,
     check_activity: Value,
+    spec_hygiene: Option<String>,
 ) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
@@ -1622,13 +1625,16 @@ fn team_status_result(
     let data = Value::Array(entries);
     let mut reported = data.clone();
     without_transcripts(&mut reported);
-    let output = serde_json::to_string(&json!({
+    let mut payload = json!({
         "action": "team_status",
         "result": reported,
         "lead": lead,
         "check_activity": check_activity,
-    }))
-    .unwrap_or_else(|_| "team_status".to_string());
+    });
+    if let (Some(line), Some(object)) = (spec_hygiene, payload.as_object_mut()) {
+        object.insert("spec_hygiene".to_string(), Value::String(line));
+    }
+    let output = serde_json::to_string(&payload).unwrap_or_else(|_| "team_status".to_string());
     ToolResult::success(output).with_data(data)
 }
 

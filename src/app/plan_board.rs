@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::backlog::{BacklogStatus, BacklogStore};
 use crate::app::openspec::archive::{self, DeclaredSpecEdit, SpecEdit};
 use crate::app::openspec::drift::{run_drift, DriftInput, DriftKind, SpecDriftChecker};
+use crate::app::openspec::hygiene::HygieneReport;
 use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
 use crate::app::openspec::SpecCommitter;
@@ -215,6 +216,21 @@ pub enum CloseOutcome {
     Blocked { reasons: Vec<String> },
 }
 
+/// What [`PlanBoard::backfill_spec`] did: the outcome of recording a closed
+/// plan's spec change after the fact (decision D9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillOutcome {
+    /// Plain-words lines for every delta entry and prose edit the backfill
+    /// applied: `<capability>: <summary line>`.
+    pub spec_changes: Vec<String>,
+    /// The short sha of the one `spec: backfill plan …` commit, when a
+    /// committer was wired.
+    pub spec_commit: Option<String>,
+    /// The archive folder this backfill wrote, relative to the repository
+    /// root, ending in `-backfill`.
+    pub archive_dir: String,
+}
+
 fn default_schema_reference() -> String {
     "spec-driven@1".to_string()
 }
@@ -316,6 +332,27 @@ struct BoardEntry {
     /// capability's spec-level History line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     declared_spec_edits: Vec<DeclaredSpecEdit>,
+    /// What this closed plan's spec was backfilled with after the fact
+    /// (decision D9): one record per `plan_backfill_spec` call, so a plan that
+    /// already recovered its spec trail is not reported as owing one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    backfills: Vec<BackfillRecord>,
+}
+
+/// One spec backfill of a closed plan (decision D9).
+///
+/// Kept on the board row rather than in the plan file: the plan is closed and
+/// its record must not change, while the board stays the place a later hygiene
+/// report reads the recovered spec trail from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackfillRecord {
+    /// The date the backfill ran, `YYYY-MM-DD`.
+    pub date: String,
+    /// The requirement deltas it applied to the current specs.
+    pub deltas: Vec<Delta>,
+    /// The prose edits it applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<SpecEdit>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -905,7 +942,9 @@ impl PlanBoard {
             sections,
             no_spec_impact,
             declared_spec_edits: Vec::new(),
+            backfills: Vec::new(),
         };
+
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         std::fs::create_dir_all(&self.plans_dir).map_err(|e| e.to_string())?;
         self.save_plan(&id, &plan, &entry)?;
@@ -2340,6 +2379,275 @@ impl PlanBoard {
             })
     }
 
+    /// The uncommitted files under `.coding/openspec`, repo-relative.
+    ///
+    /// Cheap — one `git status` — so `plan_list` can warn about a spec merge
+    /// left in the checkout (decision D10). Empty without a committer, outside
+    /// a repository, or when git cannot be read: a warning line never fails a
+    /// listing.
+    pub async fn uncommitted_spec_files(&self) -> Vec<String> {
+        let Some(committer) = &self.committer else {
+            return Vec::new();
+        };
+        let Some(repo_root) = self.repo_root() else {
+            return Vec::new();
+        };
+        let Some(prefix) = repo_path(&repo_root, &self.openspec_dir()) else {
+            return Vec::new();
+        };
+        committer
+            .uncommitted(&repo_root, &prefix)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The project's OpenSpec hygiene (decision D10): ownership debt, spec
+    /// files left uncommitted, open drift findings and closed plans that owe a
+    /// backfill.
+    ///
+    /// Best effort per section: a broken ownership map reports no ownership
+    /// debt rather than failing the whole report, so the lead still sees what
+    /// can be measured.
+    pub async fn hygiene(&self) -> Result<HygieneReport, String> {
+        let openspec_dir = self.openspec_dir();
+        let config = OpenSpecConfig::load(&openspec_dir)?;
+        let specs_dir = openspec_dir.join("specs");
+        let capabilities: Vec<String> = Capability::load_all(&specs_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|capability| capability.name)
+            .collect();
+        let ownership = match self.repo_root() {
+            Some(repo_root) => ownership::lint(&repo_root, &config, &capabilities)
+                .unwrap_or_else(|_| ownership::OwnershipReport::default()),
+            None => ownership::OwnershipReport::default(),
+        };
+        let uncommitted_spec_files = self.uncommitted_spec_files().await;
+        let mut open_drift = Vec::new();
+        let mut needs_backfill = Vec::new();
+        for entry in &self.load_board()?.plans {
+            if entry.status == BoardStatus::Open {
+                for finding in &entry.spec_findings {
+                    if finding.status == FindingStatus::Open {
+                        open_drift.push((
+                            entry.id.clone(),
+                            finding.id.clone(),
+                            finding.excerpt.clone(),
+                        ));
+                    }
+                }
+            }
+            if entry.status != BoardStatus::Closed {
+                continue;
+            }
+            // A closed plan whose file is gone owes nothing we can measure.
+            let Ok(plan) = self.load_plan(&entry.id) else {
+                continue;
+            };
+            let paths: Vec<String> = plan
+                .steps
+                .iter()
+                .flat_map(|step| step_paths(&step.text))
+                .collect();
+            let mut owned: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for path in &paths {
+                for capability in ownership::owners(&config, path) {
+                    owned.entry(capability).or_default().push(path.clone());
+                }
+            }
+            for (capability, files) in owned {
+                let spec_path = specs_dir.join(&capability).join("spec.md");
+                let Ok(text) = std::fs::read_to_string(&spec_path) else {
+                    continue;
+                };
+                // History — spec-level or requirement-level — is the record
+                // this plan's change is owed; the backfills list is the second
+                // guard for a change that was recorded after the fact.
+                if text.contains(&format!("plan {}", entry.id)) {
+                    continue;
+                }
+                if entry.backfills.iter().any(|backfill| {
+                    backfill.deltas.iter().any(|delta| delta.capability == capability)
+                        || backfill.edits.iter().any(|edit| edit.capability == capability)
+                }) {
+                    continue;
+                }
+                let title = if entry.no_spec_impact.is_some() {
+                    format!("{} (declared no spec impact)", plan.title)
+                } else {
+                    plan.title.clone()
+                };
+                let mut files = files;
+                files.sort_by_key(|path| path.to_lowercase());
+                files.dedup();
+                needs_backfill.push((entry.id.clone(), title, capability, files));
+            }
+        }
+        Ok(HygieneReport {
+            ownership,
+            uncommitted_spec_files,
+            open_drift,
+            needs_backfill,
+        })
+    }
+
+    /// Record a closed plan's spec change after the fact (decision D9).
+    ///
+    /// The plan must be closed: an open plan carries its spec changes itself,
+    /// and reopening one to add them would lose its close record. The deltas
+    /// and edits apply to the current specs exactly as a close applies them, in
+    /// an archive folder marked `-backfill`, and the result is one
+    /// `spec: backfill plan …` commit plus a record on the board row.
+    pub async fn backfill_spec(
+        &self,
+        plan_id: &str,
+        deltas: Vec<Delta>,
+        edits: Vec<SpecEdit>,
+        ledger: &dyn TeamLedger,
+    ) -> Result<BackfillOutcome, String> {
+        if deltas.is_empty() && edits.is_empty() {
+            return Err(format!(
+                "a backfill of plan {plan_id} needs at least one spec delta or spec edit"
+            ));
+        }
+        let openspec_dir = self.openspec_dir();
+        let date = today();
+        let merge_commits = ledger.merge_commits(plan_id).await;
+        let (title, recorded_date, written) = {
+            let _guard = self.guard();
+            let board = self.load_board()?;
+            let entry = board
+                .plans
+                .iter()
+                .find(|entry| entry.id == plan_id)
+                .ok_or_else(|| unknown(plan_id))?;
+            match entry.status {
+                BoardStatus::Closed => {}
+                BoardStatus::Open => {
+                    return Err(format!(
+                        "plan {plan_id} is open; put spec changes on it with plan_update"
+                    ));
+                }
+                BoardStatus::Abandoned => {
+                    return Err(format!(
+                        "plan {plan_id} was abandoned; only a closed plan can be backfilled"
+                    ));
+                }
+            }
+            let plan = self.load_plan(plan_id)?;
+            // An identical record means this backfill already ran: a retry
+            // after a failed commit only has to commit what is left over.
+            let already = entry
+                .backfills
+                .iter()
+                .find(|backfill| backfill.deltas == deltas && backfill.edits == edits);
+            if let Some(backfill) = already {
+                (plan.title.clone(), backfill.date.clone(), Vec::new())
+            } else {
+                let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema)).map_err(
+                    |error| format!("cannot backfill plan {plan_id}: {error}"),
+                )?;
+                let prepared = archive::prepare_backfill(
+                    &openspec_dir,
+                    plan_id,
+                    &plan,
+                    &resolved,
+                    archive::SpecChanges {
+                        deltas: &deltas,
+                        edits: &edits,
+                        declared: &[],
+                    },
+                    &merge_commits,
+                    &date,
+                )
+                .map_err(|error| format!("cannot backfill plan {plan_id}: {error}"))?;
+                let written = prepared.write()?;
+                // Recorded before the commit, so a retry after a failed commit
+                // finds the record and only commits what is left over.
+                let mut board = self.load_board()?;
+                if let Some(entry) = board.plans.iter_mut().find(|entry| entry.id == plan_id) {
+                    entry.backfills.push(BackfillRecord {
+                        date: date.clone(),
+                        deltas: deltas.clone(),
+                        edits: edits.clone(),
+                    });
+                }
+                self.save_board(&board)?;
+                (plan.title.clone(), date.clone(), written)
+            }
+        };
+        let spec_commit = self
+            .commit_backfill(plan_id, &title, &written)
+            .await?;
+        let folder = archive::backfill_folder_name(plan_id, &title, &recorded_date);
+        let archive_path = openspec_dir.join("changes").join("archive").join(folder);
+        let archive_dir = match self.repo_root() {
+            Some(repo_root) => repo_path(&repo_root, &archive_path)
+                .unwrap_or_else(|| archive_path.to_string_lossy().into_owned()),
+            None => archive_path.to_string_lossy().into_owned(),
+        };
+        Ok(BackfillOutcome {
+            spec_changes: backfill_change_lines(&deltas, &edits),
+            spec_commit,
+            archive_dir,
+        })
+    }
+
+    /// Commit the spec files one backfill wrote, outside the board lock.
+    ///
+    /// Without a committer, or with nothing uncommitted, this is a no-op. A git
+    /// failure is returned, naming the written files, so the lead can commit
+    /// them rather than believe the backfill landed.
+    async fn commit_backfill(
+        &self,
+        plan_id: &str,
+        title: &str,
+        written: &[PathBuf],
+    ) -> Result<Option<String>, String> {
+        let Some(committer) = &self.committer else {
+            return Ok(None);
+        };
+        let Some(repo_root) = self.repo_root() else {
+            return Err(format!(
+                "could not commit the spec backfill of plan {plan_id}: the repository root \
+                 could not be derived from '{}'. Run git from the project root and retry.",
+                self.plans_dir.display()
+            ));
+        };
+        let message = format!("spec: backfill plan {plan_id} {title}");
+        let paths = if written.is_empty() {
+            let openspec_dir = self.openspec_dir();
+            let Some(prefix) = repo_path(&repo_root, &openspec_dir) else {
+                return Ok(None);
+            };
+            committer
+                .uncommitted(&repo_root, &prefix)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "could not read the spec backfill state of plan {plan_id}: {error}. \
+                         Fix git and retry."
+                    )
+                })?
+        } else {
+            repo_paths(&repo_root, written)?
+        };
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        committer
+            .commit(&repo_root, &paths, &message)
+            .await
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "could not commit the spec backfill of plan {plan_id}: {error}. Files \
+                     written: {}. Commit them or fix git, then retry.",
+                    paths.join(", ")
+                )
+            })
+    }
+
     /// The repository root, derived from the plans dir like `capture` does.
     fn repo_root(&self) -> Option<PathBuf> {
         self.plans_dir
@@ -2495,6 +2803,25 @@ fn spec_change_lines(entry: &BoardEntry, plan_id: &str) -> Vec<String> {
         }
     }
     for edit in &entry.spec_edits {
+        lines.push(format!(
+            "{}: {} edited — {}",
+            edit.capability.trim(),
+            edit.section.trim(),
+            collapse_whitespace(&edit.change)
+        ));
+    }
+    lines
+}
+
+/// The plain-words lines one backfill applied, one per delta entry and edit.
+fn backfill_change_lines(deltas: &[Delta], edits: &[SpecEdit]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for delta in deltas {
+        for line in summary_lines(std::slice::from_ref(delta)) {
+            lines.push(format!("{}: {line}", delta.capability.trim()));
+        }
+    }
+    for edit in edits {
         lines.push(format!(
             "{}: {} edited — {}",
             edit.capability.trim(),
@@ -5629,5 +5956,179 @@ mod tests {
                 "{board_json}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn backfill_writes_history_archive_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["A closed plan's spec trail can be recorded later.".to_string()],
+                no_spec_impact: Some("the importer spec already covers the fix".to_string()),
+                ..draft("Stale spec")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let ledger = FakeLedger {
+            merges: vec!["abc1234def5678".to_string()],
+            ..FakeLedger::passing()
+        };
+        let outcome = board
+            .backfill_spec(
+                &plan.id,
+                vec![added_delta("importer", "Rows survive")],
+                Vec::new(),
+                &ledger,
+            )
+            .await
+            .expect("the backfill succeeds");
+        let spec = read_spec(dir.path(), "importer");
+        assert!(
+            spec.contains(&format!("backfilled {}; merged in abc1234", today())),
+            "{spec}"
+        );
+        assert!(spec.contains(&format!("plan {}", plan.id)), "{spec}");
+        assert!(
+            spec.contains(&format!("plan {}", plan.id)),
+            "the spec-level History names the plan: {spec}"
+        );
+        assert!(
+            outcome.archive_dir.ends_with("-backfill"),
+            "{}",
+            outcome.archive_dir
+        );
+        let marker =
+            std::fs::read_to_string(dir.path().join(&outcome.archive_dir).join(".openspec.yaml"))
+                .expect("the backfill marker");
+        assert!(marker.contains("backfilled:"), "{marker}");
+        assert!(marker.contains("abc1234def5678"), "{marker}");
+        assert!(
+            !archive::already_archived(&repo_openspec(dir.path()), &plan.id),
+            "a backfill marker must not satisfy the close's already-archived check"
+        );
+        assert_eq!(outcome.spec_commit.as_deref(), Some("abc1234"));
+        let commits = committer.commits.lock().unwrap();
+        assert_eq!(commits.len(), 1, "exactly one backfill commit");
+        let (paths, message) = &commits[0];
+        assert_eq!(
+            message,
+            &format!("spec: backfill plan {} {}", plan.id, plan.title)
+        );
+        assert!(
+            paths.contains(&".coding/openspec/specs/importer/spec.md".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with(".openspec.yaml")),
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_refuses_open_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let plan = create(&board, "Still open");
+        let error = board
+            .backfill_spec(
+                &plan.id,
+                vec![added_delta("importer", "Rows survive")],
+                Vec::new(),
+                &FakeLedger::passing(),
+            )
+            .await
+            .expect_err("an open plan is refused");
+        assert!(error.contains("is open"), "{error}");
+        assert!(error.contains("plan_update"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn backfill_report_lists_closed_plan_without_history_and_clears_after_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("import.rs"), "fn main() {}\n").unwrap();
+        let board = repo_board(dir.path());
+        let plan = create(&board, "Stale spec");
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        // The capability map is recorded late, exactly as a project learns its
+        // own ownership after the fact.
+        std::fs::write(
+            repo_openspec(dir.path()).join("config.yaml"),
+            "governed_files:\n  importer:\n    - src/import.rs\n",
+        )
+        .unwrap();
+        let report = board.hygiene().await.expect("hygiene");
+        assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
+        let (plan_id, title, capability, files) = &report.needs_backfill[0];
+        assert_eq!(plan_id, &plan.id);
+        assert_eq!(title, "Stale spec");
+        assert_eq!(capability, "importer");
+        assert_eq!(files, &vec!["src/import.rs".to_string()]);
+        assert!(
+            report.render().contains("plan_backfill_spec"),
+            "{}",
+            report.render()
+        );
+        assert_eq!(
+            report.summary_line().as_deref(),
+            Some("plans needing backfill 1")
+        );
+        board
+            .backfill_spec(
+                &plan.id,
+                vec![added_delta("importer", "Rows survive")],
+                Vec::new(),
+                &FakeLedger::passing(),
+            )
+            .await
+            .expect("the backfill succeeds");
+        let report = board.hygiene().await.expect("hygiene");
+        assert!(report.needs_backfill.is_empty(), "{report:?}");
+        assert_eq!(report.summary_line(), None);
+    }
+
+    #[test]
+    fn hygiene_summary_counts_each_kind() {
+        let mut report = HygieneReport::default();
+        assert_eq!(report.summary_line(), None);
+        assert!(report.is_clean());
+        assert!(report.render().contains("clean"));
+        report.ownership.unowned.push("crates/a/src/x.rs".to_string());
+        report
+            .uncommitted_spec_files
+            .push(".coding/openspec/specs/a/spec.md".to_string());
+        report
+            .open_drift
+            .push(("p1".to_string(), "d1".to_string(), "not built yet".to_string()));
+        report.needs_backfill.push((
+            "p2".to_string(),
+            "Old plan".to_string(),
+            "a".to_string(),
+            vec!["crates/a/src/y.rs".to_string()],
+        ));
+        assert_eq!(
+            report.summary_line().as_deref(),
+            Some(
+                "unowned 1 · uncommitted spec files 1 · open drift findings 1 · plans needing \
+                 backfill 1"
+            )
+        );
+        let text = report.render();
+        assert!(text.contains("config.yaml"), "{text}");
+        assert!(text.contains("plan_spec_finding"), "{text}");
+        assert!(text.contains("plan_backfill_spec"), "{text}");
+        assert!(text.contains("crates/a/src/x.rs"), "{text}");
     }
 }

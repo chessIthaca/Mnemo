@@ -132,6 +132,101 @@ fn write_one(file: PreparedWrite) -> Result<PathBuf, String> {
 struct ArchiveMetadata<'a> {
     schema: &'a str,
     mnemo_plan: &'a str,
+    /// The date a backfill wrote this archive, when it was one. A close's
+    /// marker carries no such key, which is what [`already_archived`] keys on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backfilled: Option<&'a str>,
+    /// The plan's merge commits, named by a backfill's marker.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    merge_commits: Vec<String>,
+}
+
+/// How a prepare call differs from a normal close.
+///
+/// A backfill (decision D9) records a closed plan's spec change after the fact:
+/// it writes the same files under a `-backfill` folder and says so in every
+/// History line and in the archive marker.
+struct ArchiveMode {
+    /// The date the archive folder is dated with: the close's date, or the
+    /// date a backfill ran.
+    date: String,
+    /// True when this archive records a closed plan's change after the fact.
+    backfilled: bool,
+    /// The plan's merge commits, named in a backfill's History note.
+    merge_commits: Vec<String>,
+}
+
+impl ArchiveMode {
+    /// A close's mode.
+    fn close(date: &str) -> Self {
+        Self {
+            date: date.to_string(),
+            backfilled: false,
+            merge_commits: Vec::new(),
+        }
+    }
+
+    /// A backfill's mode.
+    fn backfill(date: &str, merge_commits: &[String]) -> Self {
+        Self {
+            date: date.to_string(),
+            backfilled: true,
+            merge_commits: merge_commits.to_vec(),
+        }
+    }
+
+    /// The `backfilled <date>; merged in <shas>` note a backfill puts in front
+    /// of every requirement change line.
+    fn note_prefix(&self) -> Option<String> {
+        if !self.backfilled {
+            return None;
+        }
+        Some(format!(
+            "backfilled {}; merged in {}",
+            self.date,
+            format_merge_commits(&self.merge_commits)
+        ))
+    }
+
+    /// The delta as the close records it: a backfill prefixes the change note
+    /// of every added and modified requirement, so the requirement's History
+    /// line says the change was recovered after the plan had closed. The
+    /// archive keeps the delta exactly as the plan recorded it.
+    fn recorded(&self, delta: &Delta) -> Delta {
+        let Some(prefix) = self.note_prefix() else {
+            return delta.clone();
+        };
+        let prefix_requirement = |requirement: &Requirement| {
+            let mut requirement = requirement.clone();
+            let change = requirement.change.trim();
+            requirement.change = if change.is_empty() {
+                prefix.clone()
+            } else {
+                format!("{prefix} — {change}")
+            };
+            requirement
+        };
+        Delta {
+            capability: delta.capability.clone(),
+            added: delta.added.iter().map(prefix_requirement).collect(),
+            modified: delta.modified.iter().map(prefix_requirement).collect(),
+            removed: delta.removed.clone(),
+            renamed: delta.renamed.clone(),
+        }
+    }
+
+    /// The spec-level History summary, marked as a backfill when this is one.
+    fn summary(&self, changes: &[String]) -> String {
+        let plain = changes.join("; ");
+        if !self.backfilled {
+            return plain;
+        }
+        if plain.is_empty() {
+            format!("backfilled {}", self.date)
+        } else {
+            format!("backfilled {}: {plain}", self.date)
+        }
+    }
 }
 
 /// Apply a plan's deltas in order and render its schema's archive in memory.
@@ -144,6 +239,56 @@ pub(crate) fn prepare_close(
     sections: &BTreeMap<String, String>,
     date: &str,
 ) -> Result<PreparedOpenSpecClose, String> {
+    prepare(
+        openspec_dir,
+        plan_id,
+        plan,
+        resolved,
+        changes,
+        sections,
+        &ArchiveMode::close(date),
+    )
+}
+
+/// Prepare a closed plan's spec change as a backfill (decision D9).
+///
+/// Same validation and archive files as a close, with three differences: the
+/// archive folder ends in `-backfill`, every requirement History line and the
+/// spec-level summary say `backfilled <date>` and name the plan's merge
+/// commits, and the marker carries the backfill date so it never satisfies
+/// [`already_archived`] for a retried close.
+pub(crate) fn prepare_backfill(
+    openspec_dir: &Path,
+    plan_id: &str,
+    plan: &PlanFile,
+    resolved: &ResolvedSchema,
+    changes: SpecChanges<'_>,
+    merge_commits: &[String],
+    date: &str,
+) -> Result<PreparedOpenSpecClose, String> {
+    let sections = BTreeMap::new();
+    prepare(
+        openspec_dir,
+        plan_id,
+        plan,
+        resolved,
+        changes,
+        &sections,
+        &ArchiveMode::backfill(date, merge_commits),
+    )
+}
+
+/// A close and a backfill share every step but the markers they leave.
+fn prepare(
+    openspec_dir: &Path,
+    plan_id: &str,
+    plan: &PlanFile,
+    resolved: &ResolvedSchema,
+    changes: SpecChanges<'_>,
+    sections: &BTreeMap<String, String>,
+    mode: &ArchiveMode,
+) -> Result<PreparedOpenSpecClose, String> {
+    let date = mode.date.as_str();
     let deltas = changes.deltas;
     let edits = changes.edits;
     let declared = changes.declared;
@@ -160,10 +305,12 @@ pub(crate) fn prepare_close(
     let (deltas, _superseded) = consolidate_revisions(deltas, plan_id);
 
     let specs_dir = openspec_dir.join("specs");
-    let archive_dir = openspec_dir
-        .join("changes")
-        .join("archive")
-        .join(format!("{date}-{}", archive_slug(plan_id, &plan.title)));
+    let archive_folder = if mode.backfilled {
+        backfill_folder_name(plan_id, &plan.title, date)
+    } else {
+        format!("{date}-{}", archive_slug(plan_id, &plan.title))
+    };
+    let archive_dir = openspec_dir.join("changes").join("archive").join(archive_folder);
     // Every History line of this close links to the same archive folder, and
     // the link is relative to the capability's `specs/<capability>/spec.md`.
     let provenance = Provenance {
@@ -204,8 +351,8 @@ pub(crate) fn prepare_close(
                 loaded
             }
         };
-        let (merged, previous) = apply_recorded(current.as_ref(), &delta, &provenance).map_err(
-            |error| {
+        let (merged, previous) = apply_recorded(current.as_ref(), &mode.recorded(&delta), &provenance)
+            .map_err(|error| {
                 format!(
                     "cannot close plan {plan_id}: OpenSpec delta for capability '{capability}' no longer applies: {error}. Fix the plan's spec changes with plan_update, then retry the close."
                 )
@@ -370,6 +517,8 @@ pub(crate) fn prepare_close(
     let marker = serde_norway::to_string(&ArchiveMetadata {
         schema: &resolved.schema.name,
         mnemo_plan: plan_id,
+        backfilled: mode.backfilled.then_some(date),
+        merge_commits: mode.merge_commits.clone(),
     })
     .map_err(|error| format!("could not render OpenSpec archive metadata: {error}"))?;
 
@@ -394,14 +543,15 @@ pub(crate) fn prepare_close(
         }
         // One spec-level History line per plan, for requirement, prose, table
         // and open-question changes alike. A retried close that already wrote
-        // it keeps its single line.
+        // it keeps its single line; a backfill marks the line as recovered
+        // after the fact (decision D9).
         if !history_recorded.get(&capability).copied().unwrap_or(false) {
             spec.append_history(&format!(
                 "- {} · plan {} \"{}\" · {} · [change]({})",
                 provenance.date,
                 provenance.plan_id,
                 provenance.plan_title,
-                changes.join("; "),
+                mode.summary(&changes),
                 provenance.archive_link
             ));
         }
@@ -444,6 +594,10 @@ fn names_plan(spec: Option<&Spec>, plan_id: &str) -> bool {
 /// review report and the board save remain. A missing or unreadable marker
 /// simply counts as absent: the normal close path re-runs and either succeeds
 /// or reports the actual conflict.
+///
+/// A backfill's marker names the plan too, but it is not a close: its
+/// `backfilled` key keeps it out of this check, so the plan's own close still
+/// applies the deltas it recorded.
 pub(crate) fn already_archived(openspec_dir: &Path, plan_id: &str) -> bool {
     let Ok(folders) = std::fs::read_dir(openspec_dir.join("changes").join("archive")) else {
         return false;
@@ -455,11 +609,33 @@ pub(crate) fn already_archived(openspec_dir: &Path, plan_id: &str) -> bool {
         let Ok(metadata) = serde_norway::from_str::<Value>(&text) else {
             continue;
         };
+        if metadata.get("backfilled").is_some() {
+            continue;
+        }
         if metadata.get("mnemo_plan").and_then(Value::as_str) == Some(plan_id) {
             return true;
         }
     }
     false
+}
+
+/// The archive folder a backfill of `plan_id` writes: a close's folder name,
+/// dated and marked `-backfill`, so the two never collide.
+pub(crate) fn backfill_folder_name(plan_id: &str, title: &str, date: &str) -> String {
+    format!("{date}-{}-backfill", archive_slug(plan_id, title))
+}
+
+/// The merge commits a backfill's History note names, shortened to seven
+/// characters each; `unknown commits` when the ledger recorded none.
+fn format_merge_commits(commits: &[String]) -> String {
+    if commits.is_empty() {
+        return "unknown commits".to_string();
+    }
+    commits
+        .iter()
+        .map(|sha| sha.chars().take(7).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn validate_capability(capability: &str) -> Result<(), String> {

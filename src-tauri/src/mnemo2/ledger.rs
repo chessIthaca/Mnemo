@@ -385,6 +385,16 @@ impl TeamLedger for RecordsLedger {
     async fn plan_review(&self, plan_id: &str, plan_title: &str) -> PlanReview {
         plan_review(&self.records.lock().await, plan_id, plan_title)
     }
+
+    async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
+        let records = self.records.lock().await;
+        records
+            .iter()
+            .filter(|record| record.plan_id.as_deref() == Some(plan_id))
+            .filter_map(|record| record.merge.as_ref().map(|merge| merge.commit.clone()))
+            .filter(|commit| !commit.is_empty())
+            .collect()
+    }
 }
 
 #[cfg(test)]

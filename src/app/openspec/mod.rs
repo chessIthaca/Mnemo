@@ -8,6 +8,7 @@ pub(crate) mod archive;
 mod capability_spec;
 pub mod commit;
 pub mod drift;
+pub mod hygiene;
 pub mod ownership;
 pub mod schema;
 pub mod signals;

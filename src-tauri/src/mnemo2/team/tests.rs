@@ -2121,6 +2121,83 @@ async fn run_worker_checks_for_test(
     (notice, record.checks, tip)
 }
 
+/// A [`mnemo::app::openspec::SpecCommitter`] that reports one uncommitted file
+/// under `.coding/openspec` and never touches git, so `team_status` has
+/// hygiene debt to report.
+#[cfg(test)]
+struct PendingSpecCommitter;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl mnemo::app::openspec::SpecCommitter for PendingSpecCommitter {
+    async fn commit(
+        &self,
+        _repo_root: &std::path::Path,
+        _paths: &[String],
+        _message: &str,
+    ) -> Result<String, String> {
+        Ok("abc1234".to_string())
+    }
+
+    async fn uncommitted(
+        &self,
+        _repo_root: &std::path::Path,
+        _prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        Ok(vec![".coding/openspec/specs/importer/spec.md".to_string()])
+    }
+}
+
+/// `team_status` carries the spec-hygiene line when the project has debt and
+/// omits the key entirely when it has none (decision D10).
+#[cfg(test)]
+#[tokio::test]
+async fn team_status_shows_spec_hygiene_line() {
+    crate::mnemo2::test_budget::within_budget("team_status_shows_spec_hygiene_line", async move {
+            let git = TestGit::fake();
+            let clean_root = tempfile::tempdir().expect("workspace");
+            let clean_state = tempfile::tempdir().expect("state");
+            init_git(&git, clean_root.path());
+            let clean = Arc::new(
+                open_test_team(&git, clean_root.path(), clean_state.path(), Vec::new()).await,
+            );
+            clean.attach_board(Arc::new(mnemo::app::plan_board::PlanBoard::new(
+                clean_root.path().join(".coding/plans"),
+                clean_root.path().join(".coding/reviews"),
+            )));
+            let answer = team_status_answer(&clean, json!({})).await;
+            assert!(answer.get("spec_hygiene").is_none(), "{answer}");
+            clean.shutdown().await;
+
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let team =
+                Arc::new(open_test_team(&git, root.path(), state.path(), Vec::new()).await);
+            team.attach_board(Arc::new(
+                mnemo::app::plan_board::PlanBoard::new(
+                    root.path().join(".coding/plans"),
+                    root.path().join(".coding/reviews"),
+                )
+                .with_committer(Arc::new(PendingSpecCommitter)),
+            ));
+            let answer = team_status_answer(&team, json!({})).await;
+            assert_eq!(
+                answer["spec_hygiene"], "uncommitted spec files 1",
+                "{answer}"
+            );
+            // The line is cached for a minute: the second call reuses it.
+            let again = team_status_answer(&team, json!({})).await;
+            assert_eq!(
+                again["spec_hygiene"], "uncommitted spec files 1",
+                "{again}"
+            );
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
 #[cfg(test)]
 #[path = "tests/ledger_tests.rs"]
 mod ledger_tests;

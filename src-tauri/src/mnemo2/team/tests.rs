@@ -2202,58 +2202,49 @@ async fn team_status_shows_spec_hygiene_line() {
 /// first, and never one a revert undid.
 #[tokio::test]
 async fn lead_ledger_lists_merge_commits_without_reverted() {
-    crate::mnemo2::test_budget::within_budget(
-        "lead_ledger_lists_merge_commits_without_reverted",
-        async move {
-            let git = TestGit::fake();
-            let root = tempfile::tempdir().expect("workspace");
-            let state = tempfile::tempdir().expect("state");
-            init_git(&git, root.path());
-            let mut older = merged_worker(root.path(), "00000008000000000008");
-            older.plan_id = Some("plan0002".to_string());
-            {
-                let merge = older.merge.as_mut().expect("merge");
-                merge.commit = "1111111aaaa".to_string();
-                merge.merged_at_ms = 10;
-            }
-            let mut newer = merged_worker(root.path(), "00000009000000000009");
-            newer.plan_id = Some("plan0002".to_string());
-            {
-                let merge = newer.merge.as_mut().expect("merge");
-                merge.commit = "2222222bbbb".to_string();
-                merge.merged_at_ms = 20;
-            }
-            let mut reverted = merged_worker(root.path(), "0000000a00000000000a");
-            reverted.plan_id = Some("plan0002".to_string());
-            {
-                let merge = reverted.merge.as_mut().expect("merge");
-                merge.commit = "3333333cccc".to_string();
-                merge.merged_at_ms = 30;
-                merge.revert_commit = Some("deadbeef".to_string());
-            }
-            // Seeded out of order: merge time, not list order, is what the
-            // History line must read in.
-            let team = Arc::new(
-                open_test_team(
-                    &git,
-                    root.path(),
-                    state.path(),
-                    vec![newer, reverted, older],
-                )
-                .await,
-            );
-            let slot: crate::mnemo2::ledger::TeamSlot =
-                Arc::new(tokio::sync::Mutex::new(Some(team.clone())));
-            let ledger = crate::mnemo2::ledger::LeadTeamLedger::new(slot);
-            use mnemo::app::team_ledger::TeamLedger as _;
-            assert_eq!(
-                ledger.merge_commits("plan0002").await,
-                vec!["1111111aaaa".to_string(), "2222222bbbb".to_string()],
-                "oldest first, the reverted merge skipped"
-            );
-            team.shutdown().await;
-        },
-    )
+    crate::mnemo2::test_budget::within_budget("lead_ledger_lists_merge_commits_without_reverted", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let mut older = merged_worker(root.path(), "00000008000000000008");
+        older.plan_id = Some("plan0002".to_string());
+        {
+            let merge = older.merge.as_mut().expect("merge");
+            merge.commit = "1111111aaaa".to_string();
+            merge.merged_at_ms = 10;
+        }
+        let mut newer = merged_worker(root.path(), "00000009000000000009");
+        newer.plan_id = Some("plan0002".to_string());
+        {
+            let merge = newer.merge.as_mut().expect("merge");
+            merge.commit = "2222222bbbb".to_string();
+            merge.merged_at_ms = 20;
+        }
+        let mut reverted = merged_worker(root.path(), "0000000a00000000000a");
+        reverted.plan_id = Some("plan0002".to_string());
+        {
+            let merge = reverted.merge.as_mut().expect("merge");
+            merge.commit = "3333333cccc".to_string();
+            merge.merged_at_ms = 30;
+            merge.revert_commit = Some("deadbeef".to_string());
+        }
+        // Seeded out of order: merge time, not list order, is what the
+        // History line must read in.
+        let team = Arc::new(
+            open_test_team(&git, root.path(), state.path(), vec![newer, reverted, older]).await,
+        );
+        let slot: crate::mnemo2::ledger::TeamSlot =
+            Arc::new(tokio::sync::Mutex::new(Some(team.clone())));
+        let ledger = crate::mnemo2::ledger::LeadTeamLedger::new(slot);
+        use mnemo::app::team_ledger::TeamLedger as _;
+        assert_eq!(
+            ledger.merge_commits("plan0002").await,
+            vec!["1111111aaaa".to_string(), "2222222bbbb".to_string()],
+            "oldest first, the reverted merge skipped"
+        );
+        team.shutdown().await;
+    })
     .await;
 }
 

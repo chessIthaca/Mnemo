@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
 use crate::app::openspec::archive::{self, SpecEdit};
+use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
 use crate::app::openspec::SpecCommitter;
 use crate::app::team_ledger::{PlanReview, TeamLedger};
@@ -418,6 +419,62 @@ impl PlanBoard {
             .collect()
     }
 
+    /// Advisory ownership lines for the source files a plan's steps name.
+    ///
+    /// One `Ownership warning:` line per file under a configured `source_roots`
+    /// directory that no capability's `governed_files` entry owns and no
+    /// `ungoverned` entry exempts. Best effort: with no `source_roots`
+    /// configured, or a config that cannot be read, there is nothing to warn
+    /// about, so the advisory never refuses a plan.
+    pub fn ownership_warnings(&self, steps: &[String]) -> Vec<String> {
+        let Ok(config) = OpenSpecConfig::load(&self.openspec_dir()) else {
+            return Vec::new();
+        };
+        let paths: Vec<String> = steps.iter().flat_map(|text| step_paths(text)).collect();
+        ownership::unowned_among(&config, &paths)
+            .into_iter()
+            .map(|path| {
+                format!(
+                    "Ownership warning: {path} is owned by no capability — add it to \
+                     governed_files or ungoverned in .coding/openspec/config.yaml."
+                )
+            })
+            .collect()
+    }
+
+    /// The strict-ownership refusal for the files `steps` name.
+    ///
+    /// Off by default: `strict_ownership` turns the advisory line that rides a
+    /// plan result into a refusal, so a project may build its ownership map
+    /// first. A malformed config is an error here, as it is in the spec-impact
+    /// gate.
+    fn ownership_gate(&self, steps: &[String]) -> Result<(), String> {
+        let config = OpenSpecConfig::load(&self.openspec_dir())?;
+        if !config.strict_ownership {
+            return Ok(());
+        }
+        let paths: Vec<String> = steps.iter().flat_map(|text| step_paths(text)).collect();
+        let unowned = ownership::unowned_among(&config, &paths);
+        if unowned.is_empty() {
+            return Ok(());
+        }
+        Err(if unowned.len() == 1 {
+            format!(
+                "ownership: {} is owned by no capability. Add it to a capability's \
+                 governed_files (globs like 'dir/**' work) or to 'ungoverned' in \
+                 .coding/openspec/config.yaml, then retry",
+                unowned[0]
+            )
+        } else {
+            format!(
+                "ownership: {} are owned by no capability. Add them to a capability's \
+                 governed_files (globs like 'dir/**' work) or to 'ungoverned' in \
+                 .coding/openspec/config.yaml, then retry",
+                unowned.join(", ")
+            )
+        })
+    }
+
     /// Create an open plan and write its plan file. An `## Acceptance
     /// scenarios` section written into the context joins the plan's
     /// acceptance scenarios instead of being escaped into the context.
@@ -484,6 +541,9 @@ impl PlanBoard {
         if !issues.is_empty() {
             return Err(resumability_gate_error("spec impact not covered", &issues));
         }
+        // The ownership check (2026-12-04): a file under a source root that no
+        // capability owns is a warning by default, a refusal in strict mode.
+        self.ownership_gate(&steps)?;
         let resolved = Schema::resolve(&self.openspec_dir(), None)?;
         let _guard = self.guard();
         let mut board = self.load_board()?;
@@ -639,6 +699,9 @@ impl PlanBoard {
             if !issues.is_empty() {
                 return Err(resumability_gate_error("spec impact not covered", &issues));
             }
+            // Steps added later are checked like at creation: an unowned file
+            // warns, and strict mode refuses the update.
+            self.ownership_gate(&added_steps)?;
         }
         self.validate_spec_edits(&edit.spec_edits, &combined_deltas)?;
         let (extra, lifted) = lift_acceptance(edit.context_append.as_deref().unwrap_or(""));
@@ -1729,10 +1792,10 @@ impl PlanBoard {
                 {
                     continue;
                 }
-                let touched: Vec<&str> = files
+                let touched: Vec<&str> = paths
                     .iter()
                     .map(String::as_str)
-                    .filter(|file| paths.iter().any(|path| same_repo_path(path, file)))
+                    .filter(|path| files.iter().any(|file| governed_hit(path, file)))
                     .collect();
                 if touched.is_empty() {
                     continue;
@@ -2121,10 +2184,74 @@ fn repo_paths(repo_root: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String
         .collect()
 }
 
+/// Whether a step's file path touches one `governed_files` entry.
+///
+/// An entry carrying a glob character is a directory (or file) pattern and
+/// matches with [`ownership::glob_matches`], so `crates/x/src/creatures/**`
+/// owns every file below that folder. A plain entry is one exact repo path,
+/// compared with [`same_repo_path`].
+fn governed_hit(path: &str, governed: &str) -> bool {
+    if ownership::is_glob(governed) {
+        ownership::glob_matches(governed, path)
+    } else {
+        same_repo_path(path, governed)
+    }
+}
+
+/// Bulleted plain-words lines for a plan's spec changes: one per
+/// consolidated requirement change and one per prose edit, each prefixed
+/// with its capability.
+///
+/// Requirement versions a plan revised inside itself collapse the way the
+/// close applies them ([`consolidate_revisions`]), and the line names how many
+/// earlier versions the requirement's Decisions block will hold. Empty when
+/// the plan carries neither a delta nor an edit.
+pub fn spec_change_bullets(plan_id: &str, deltas: &[Delta], edits: &[SpecEdit]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if deltas.is_empty() && edits.is_empty() {
+        return lines;
+    }
+    let (consolidated, superseded) = consolidate_revisions(deltas, plan_id);
+    for delta in &consolidated {
+        let capability = delta.capability.trim();
+        for summary in summary_lines(std::slice::from_ref(delta)) {
+            // A consolidated note already ends in the marker; the version count
+            // replaces it instead of repeating it.
+            let summary = summary
+                .strip_suffix(" (revised during plan)")
+                .unwrap_or(&summary)
+                .to_string();
+            let earlier = superseded
+                .iter()
+                .find(|entry| {
+                    entry.capability.trim() == capability
+                        && summary.contains(&format!("\"{}\"", entry.requirement))
+                })
+                .map(|entry| entry.versions.len());
+            let mut line = format!("- {capability}: {summary}");
+            if let Some(count) = earlier {
+                let noun = if count == 1 { "version" } else { "versions" };
+                line.push_str(&format!(" (revised during plan, {count} earlier {noun})"));
+            }
+            lines.push(line);
+        }
+    }
+    for edit in edits {
+        lines.push(format!(
+            "- {}: {} edited — {}",
+            edit.capability.trim(),
+            edit.section.trim(),
+            edit.change.trim()
+        ));
+    }
+    lines
+}
+
 /// Whether two repo-relative paths name the same file: separators are
 /// normalized to `/` and leading `./` segments stripped, so a step's
 /// path matches a governed entry written either way. Exact paths only —
-/// v1 has no globs.
+/// exact entries have no globs; a glob entry matches with
+/// [`governed_hit`].
 fn same_repo_path(step: &str, governed: &str) -> bool {
     let normalize = |path: &str| {
         path.replace('\\', "/")
@@ -4685,5 +4812,62 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.contains("needs the section's new text"), "{error}");
+    }
+
+    mod step6_tests {
+        use super::*;
+
+        /// A checkout whose `creatures` capability governs the whole creature
+        /// folder through a directory glob.
+        fn glob_governed_repo(dir: &Path) {
+            write_repo_spec(dir, "creatures", &["Dens spawn"]);
+            let openspec = repo_openspec(dir);
+            std::fs::create_dir_all(&openspec).unwrap();
+            std::fs::write(
+                openspec.join("config.yaml"),
+                "governed_files:\n  creatures:\n    - crates/fg_sim/src/world/creatures/**\n",
+            )
+            .unwrap();
+        }
+
+        /// A one-step draft that edits a file below the creature folder.
+        fn dens_draft() -> PlanDraft {
+            PlanDraft {
+                title: "Den spawning".to_string(),
+                goal: "Spawn dens".to_string(),
+                context: CONTEXT.to_string(),
+                steps: vec![
+                    "**Spawn dens** — edit crates/fg_sim/src/world/creatures/dens.rs and add a \
+                     test named dens_spawn_in_noise_troughs"
+                        .to_string(),
+                ],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn governed_glob_triggers_spec_impact_gate() {
+            let dir = tempfile::tempdir().unwrap();
+            glob_governed_repo(dir.path());
+            let board = repo_board(dir.path());
+
+            // `crates/fg_sim/src/world/creatures/**` owns dens.rs, so a step
+            // touching it needs a creatures delta.
+            let error = board.create(dens_draft()).unwrap_err();
+            assert!(error.contains("spec impact not covered"), "{error}");
+            assert!(
+                error.contains("crates/fg_sim/src/world/creatures/dens.rs"),
+                "{error}"
+            );
+            assert!(error.contains("creatures"), "{error}");
+
+            // A delta for the owning capability satisfies the gate.
+            board
+                .create(PlanDraft {
+                    spec_deltas: vec![added_delta("creatures", "Den spawn rule")],
+                    ..dens_draft()
+                })
+                .unwrap();
+        }
     }
 }

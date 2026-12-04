@@ -6,6 +6,7 @@
 
 pub(crate) mod archive;
 mod capability_spec;
+pub mod drift;
 pub mod ownership;
 pub mod schema;
 pub mod signals;

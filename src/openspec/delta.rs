@@ -326,6 +326,216 @@ pub fn apply_recorded(
     Ok((result, previous))
 }
 
+/// The earlier versions of one requirement a plan revised inside itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Superseded {
+    /// Capability whose requirement was revised.
+    pub capability: String,
+    /// Requirement name.
+    pub requirement: String,
+    /// Each replaced rule text paired with the reason the version that
+    /// replaced it gave, in the order it was written.
+    pub versions: Vec<(String, String)>,
+}
+
+/// Collapse the versions of every requirement one plan revised inside itself.
+///
+/// A plan that writes a requirement and then modifies it again ends up with
+/// several deltas for one name. At close the first occurrence keeps its
+/// operation — a requirement the plan added stays ADDED — while the last
+/// version supplies the text, scenarios, why and change note. Every replaced
+/// version becomes a Decisions line naming the plan and the reason the
+/// version that replaced it gave, and the change note gains
+/// ` (revised during plan)` so the single History line the close writes says
+/// the rule moved inside the plan. The returned [`Superseded`] entries carry
+/// the same trail for a close report.
+///
+/// A requirement the plan also renames or removes is left alone: that is a
+/// different identity, not a revision. A delta left with no operation at all
+/// is dropped; the rest keep their order.
+pub fn consolidate_revisions(deltas: &[Delta], plan_id: &str) -> (Vec<Delta>, Vec<Superseded>) {
+    // A requirement the plan renames or removes is a different identity, so it
+    // is never folded into a revision chain.
+    let mut claimed: HashSet<(String, String)> = HashSet::new();
+    for delta in deltas {
+        let capability = capability_key(&delta.capability);
+        for rename in &delta.renamed {
+            claimed.insert((capability.clone(), rename.from.clone()));
+            claimed.insert((capability.clone(), rename.to.clone()));
+        }
+        for removed in &delta.removed {
+            claimed.insert((capability.clone(), removed.requirement.clone()));
+        }
+    }
+
+    // Every ADDED or MODIFIED occurrence of a requirement, in plan order.
+    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut occurrences: Vec<Vec<(usize, bool, Requirement)>> = Vec::new();
+    for (index, delta) in deltas.iter().enumerate() {
+        let capability = capability_key(&delta.capability);
+        let entries = delta
+            .added
+            .iter()
+            .map(|requirement| (true, requirement))
+            .chain(delta.modified.iter().map(|requirement| (false, requirement)));
+        for (added, requirement) in entries {
+            let key = (capability.clone(), requirement.name.clone());
+            match keys.iter().position(|known| known == &key) {
+                Some(position) => occurrences[position].push((index, added, requirement.clone())),
+                None => {
+                    keys.push(key);
+                    occurrences.push(vec![(index, added, requirement.clone())]);
+                }
+            }
+        }
+    }
+
+    let mut consolidated = deltas.to_vec();
+    let mut superseded = Vec::new();
+    for (key, versions_found) in keys.iter().zip(occurrences) {
+        if versions_found.len() < 2 || claimed.contains(key) {
+            continue;
+        }
+        let (capability, name) = key;
+        let last = versions_found
+            .last()
+            .map(|(_, _, requirement)| requirement.clone())
+            .expect("a revision chain has at least two versions");
+        let mut versions = Vec::new();
+        for pair in versions_found.windows(2) {
+            let reason = pair[1].2.revised_because.trim();
+            versions.push((
+                pair[0].2.text.trim().to_string(),
+                if reason.is_empty() {
+                    "no reason recorded".to_string()
+                } else {
+                    reason.to_string()
+                },
+            ));
+        }
+        let why = versions_found
+            .iter()
+            .rev()
+            .map(|(_, _, requirement)| requirement.why.trim())
+            .find(|why| !why.is_empty())
+            .unwrap_or_default();
+        let change = versions_found
+            .iter()
+            .rev()
+            .map(|(_, _, requirement)| requirement.change.trim())
+            .find(|change| !change.is_empty());
+        let decisions = versions_found
+            .iter()
+            .rev()
+            .map(|(_, _, requirement)| &requirement.decisions)
+            .find(|decisions| !decisions.is_empty());
+
+        let mut requirement = last;
+        requirement.why = why.to_string();
+        requirement.change = match change {
+            Some(change) => format!("{change} (revised during plan)"),
+            None => "revised during plan".to_string(),
+        };
+        requirement.decisions = decisions.cloned().unwrap_or_default();
+        for (text, reason) in &versions {
+            requirement.decisions.push(format!(
+                "Superseded during plan {plan_id}: \"{}\" — rejected because {reason}",
+                excerpt(text, 160)
+            ));
+        }
+
+        // The first occurrence keeps the operation and its place in the plan.
+        let first = &versions_found[0];
+        let slot = if first.1 {
+            consolidated[first.0]
+                .added
+                .iter_mut()
+                .find(|entry| &entry.name == name)
+        } else {
+            consolidated[first.0]
+                .modified
+                .iter_mut()
+                .find(|entry| &entry.name == name)
+        };
+        if let Some(slot) = slot {
+            *slot = requirement;
+        }
+        for (index, added, earlier) in &versions_found[1..] {
+            let delta = &mut consolidated[*index];
+            if *added {
+                delta.added.retain(|entry| entry.name != earlier.name);
+            } else {
+                delta.modified.retain(|entry| entry.name != earlier.name);
+            }
+        }
+        superseded.push(Superseded {
+            capability: capability.clone(),
+            requirement: name.clone(),
+            versions,
+        });
+    }
+
+    consolidated.retain(|delta| {
+        !(delta.added.is_empty()
+            && delta.modified.is_empty()
+            && delta.removed.is_empty()
+            && delta.renamed.is_empty())
+    });
+    (consolidated, superseded)
+}
+
+/// One line-sized excerpt of a requirement rule, cut at `limit` characters.
+fn excerpt(text: &str, limit: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(limit).collect();
+    cut.push('…');
+    cut
+}
+
+/// Plain-words lines describing what a plan's deltas change.
+///
+/// One line per delta entry — `added "X"`, `modified "X" — note`,
+/// `removed "X"`, `renamed "A" → "B"` — for a plan card, a close notice or
+/// the spec-level History summary.
+pub fn summary_lines(deltas: &[Delta]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for delta in deltas {
+        for requirement in &delta.added {
+            lines.push(summary_line("added", &requirement.name, &requirement.change));
+        }
+        for requirement in &delta.modified {
+            lines.push(summary_line(
+                "modified",
+                &requirement.name,
+                &requirement.change,
+            ));
+        }
+        for removed in &delta.removed {
+            lines.push(format!("removed \"{}\"", removed.requirement));
+        }
+        for rename in &delta.renamed {
+            lines.push(format!(
+                "renamed \"{}\" → \"{}\"",
+                rename.from, rename.to
+            ));
+        }
+    }
+    lines
+}
+
+/// One `added`/`modified` summary line, with the change note when there is one.
+fn summary_line(operation: &str, name: &str, change: &str) -> String {
+    let change = change.trim();
+    if change.is_empty() {
+        format!("{operation} \"{name}\"")
+    } else {
+        format!("{operation} \"{name}\" — {change}")
+    }
+}
+
 /// One History line: date · operation · plan id and title · note · change link.
 ///
 /// The plan title is rendered verbatim and the note is omitted when it is
@@ -1219,5 +1429,162 @@ mod tests {
         );
         let text = serde_json::to_string(&change).unwrap();
         assert!(!text.contains("history"), "{text}");
+    }
+
+    fn revised(name: &str, text: &str, change: &str, because: &str) -> Requirement {
+        let mut requirement = requirement(name);
+        requirement.text = text.to_string();
+        requirement.change = change.to_string();
+        requirement.revised_because = because.to_string();
+        requirement
+    }
+
+    #[test]
+    fn consolidate_collapses_three_versions_into_first_with_two_superseded_decisions() {
+        let mut created = delta();
+        let mut first = requirement("Turret aggro");
+        first.text = "The system SHALL target the engineer first.".to_string();
+        first.change = "first cut".to_string();
+        first.why = "Engineers keep the base alive.".to_string();
+        created.added.push(first);
+
+        let mut second = delta();
+        let mut most_damage = revised(
+            "Turret aggro",
+            "The system SHALL target the enemy dealing the most damage.",
+            "most damage wins",
+            "engineer-first ignored enemy raids",
+        );
+        most_damage.decisions = vec!["Keep the target choice on the tower".to_string()];
+        second.modified.push(most_damage);
+
+        let mut third = delta();
+        let mut weighted = revised(
+            "Turret aggro",
+            "The system SHALL target by a damage-weighted chance.",
+            "damage-weighted chance",
+            "most-damage-wins was too bursty",
+        );
+        weighted.why = "A weighted chance spreads fire.".to_string();
+        weighted.decisions = vec!["Weight by damage dealt".to_string()];
+        third.modified.push(weighted);
+
+        let (consolidated, superseded) =
+            consolidate_revisions(&[created, second, third], "abcd1234");
+        assert_eq!(consolidated.len(), 1);
+        assert_eq!(consolidated[0].added.len(), 1);
+        assert!(consolidated[0].modified.is_empty());
+        let only = &consolidated[0].added[0];
+        assert_eq!(only.text, "The system SHALL target by a damage-weighted chance.");
+        assert_eq!(only.change, "damage-weighted chance (revised during plan)");
+        assert_eq!(only.why, "A weighted chance spreads fire.");
+        assert_eq!(
+            only.decisions,
+            [
+                "Weight by damage dealt",
+                "Superseded during plan abcd1234: \"The system SHALL target the engineer first.\" — rejected because engineer-first ignored enemy raids",
+                "Superseded during plan abcd1234: \"The system SHALL target the enemy dealing the most damage.\" — rejected because most-damage-wins was too bursty",
+            ]
+        );
+        assert_eq!(superseded.len(), 1);
+        assert_eq!(superseded[0].capability, "dispatch-routing");
+        assert_eq!(superseded[0].requirement, "Turret aggro");
+        assert_eq!(
+            superseded[0].versions,
+            [
+                (
+                    "The system SHALL target the engineer first.".to_string(),
+                    "engineer-first ignored enemy raids".to_string(),
+                ),
+                (
+                    "The system SHALL target the enemy dealing the most damage.".to_string(),
+                    "most-damage-wins was too bursty".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn consolidate_keeps_added_operation_when_later_modified() {
+        let mut created = delta();
+        created.added.push(requirement("Turret aggro"));
+        let mut second = delta();
+        second.modified.push(revised(
+            "Turret aggro",
+            "The system SHALL target the closest enemy.",
+            "",
+            "the engineer-first rule was unfair",
+        ));
+
+        let (consolidated, superseded) = consolidate_revisions(&[created, second], "abcd1234");
+        assert_eq!(consolidated.len(), 1);
+        assert_eq!(consolidated[0].added.len(), 1);
+        assert!(consolidated[0].modified.is_empty());
+        assert_eq!(
+            consolidated[0].added[0].text,
+            "The system SHALL target the closest enemy."
+        );
+        assert_eq!(
+            consolidated[0].added[0].change,
+            "revised during plan",
+            "a revision chain with no change note still names the revision"
+        );
+        assert_eq!(superseded.len(), 1);
+    }
+
+    #[test]
+    fn consolidate_leaves_renamed_requirement_alone() {
+        let mut created = delta();
+        created.added.push(requirement("Old name"));
+        let mut second = delta();
+        second.modified.push(revised(
+            "Old name",
+            "The system SHALL keep the new rule.",
+            "second cut",
+            "the first rule was wrong",
+        ));
+        let mut rename = delta();
+        rename.renamed.push(RenamedRequirement {
+            from: "Old name".to_string(),
+            to: "New name".to_string(),
+        });
+
+        let (consolidated, superseded) =
+            consolidate_revisions(&[created, second, rename], "abcd1234");
+        assert_eq!(consolidated.len(), 3);
+        assert_eq!(consolidated[0].added.len(), 1);
+        assert_eq!(consolidated[1].modified.len(), 1);
+        assert_eq!(
+            consolidated[1].modified[0].revised_because,
+            "the first rule was wrong"
+        );
+        assert!(superseded.is_empty());
+    }
+
+    #[test]
+    fn summary_lines_use_plain_words() {
+        let mut change = delta();
+        let mut added = requirement("Turret aggro");
+        added.change = "first cut".to_string();
+        change.added.push(added);
+        change.modified.push(requirement("Den spawning"));
+        change.removed.push(RemovedRequirement {
+            requirement: "Old rule".to_string(),
+            reason: "replaced".to_string(),
+        });
+        change.renamed.push(RenamedRequirement {
+            from: "A".to_string(),
+            to: "B".to_string(),
+        });
+
+        assert_eq!(
+            summary_lines(&[change]),
+            [
+                "added \"Turret aggro\" — first cut",
+                "modified \"Den spawning\"",
+                "removed \"Old rule\"",
+                "renamed \"A\" → \"B\"",
+            ]
+        );
     }
 }

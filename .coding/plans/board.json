@@ -7148,6 +7148,83 @@
       "drift_hash": "069502c6f637f81c1104cec15aaf5192e509059448e7a0965ed356f1ce11a4d2",
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "adae23e3",
+      "status": "closed",
+      "created_at_ms": 1796412196887,
+      "closed_at_ms": 1796413674283,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-adae23e3-20261204-194754.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "check-runs",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A run skips the commands a change cannot affect",
+              "text": "A run SHALL read the change it is checking against the merge base and skip a command whose `[paths]` globs match no changed path. For a Markdown-only change a run SHALL skip every command except one whose `[paths]` globs match a changed path, which SHALL run. A run SHALL NOT skip anything when the change is unknown or empty, when `.coding/checks.toml` itself changed, or when any non-Markdown path matches no command's globs at all.",
+              "why": "The slowest part of a worker's turn was running the whole battery for a diff that touched one frontend file or one paragraph of documentation, so path scoping skips what a change cannot affect. Skipping every command for any Markdown-only diff was too broad: the Rust crates embed Markdown (mnemo2/plugin skills, .coding/skills) that tests guard, so SKILL.md edits merged untested. A glob that names a Markdown path is the checks file saying that Markdown matters; ignoring it was rejected, and so was dropping the docs-only skip altogether, which would rerun the battery for every plain docs edit. The three fallbacks still run everything, so a wrong skip can only come from a glob the checks file itself declares.",
+              "decisions": [
+                "Markdown-only diffs keep the documentation-only skip reason for commands no glob claims, including commands without a [paths] entry; only a positive glob match turns a command back on."
+              ],
+              "change": "a Markdown-only change now runs the commands whose [paths] globs match it",
+              "scenarios": [
+                {
+                  "name": "A Markdown-only change",
+                  "when": [
+                    "a worker's diff touches only Markdown that no command's globs match"
+                  ],
+                  "then": [
+                    "every command is skipped for that reason"
+                  ],
+                  "and": [
+                    "the run reports the skips instead of a bare pass"
+                  ]
+                },
+                {
+                  "name": "Markdown a command claims",
+                  "when": [
+                    "a worker's diff touches only Markdown under mnemo2/plugin/skills/",
+                    "and a command's [paths] globs include mnemo2/plugin/**"
+                  ],
+                  "then": [
+                    "that command runs"
+                  ],
+                  "and": [
+                    "every other command is skipped as documentation-only"
+                  ]
+                },
+                {
+                  "name": "The checks file changed",
+                  "when": [
+                    "a diff changes `.coding/checks.toml`"
+                  ],
+                  "then": [
+                    "nothing is skipped"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A path no command claims",
+                  "when": [
+                    "a diff changes a non-Markdown path that no command's globs match"
+                  ],
+                  "then": [
+                    "every command runs"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "f03b42dce4d2fcb5504708cbc546247cf17c9aa91d1d24f9b09326b8a09a1641",
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

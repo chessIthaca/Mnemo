@@ -21,8 +21,8 @@ use crate::app::plan_board::PlanBoard;
 use crate::app::tool::workflow::ask_user::AskUserTool;
 use crate::app::tool::workflow::backlog::{BacklogAddTool, BacklogListTool, BacklogStatusTool};
 use crate::app::tool::workflow::board::{
-    PlanAbandonTool, PlanCreateTool, PlanListTool, PlanShowTool, PlanSpecFindingTool, PlanStepDoneTool,
-    PlanUpdateTool,
+    PlanAbandonTool, PlanBackfillSpecTool, PlanCreateTool, PlanListTool, PlanShowTool,
+    PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool,
 };
 use crate::app::tool::workflow::plan::{
     AbandonPlanTool, CompleteStepTool, CreatePlanTool, CurrentPlanTool, FinishTool, UpdatePlanTool,
@@ -299,6 +299,11 @@ impl AgentPolicyFactory for WorkflowPolicyFactory {
                 Arc::clone(&wiring.ledger),
             )));
             registry.register(Box::new(PlanSpecFindingTool::new(Arc::clone(board))));
+            registry.register(Box::new(PlanBackfillSpecTool::new(
+                Arc::clone(board),
+                Arc::clone(&wiring.ledger),
+            )));
+            registry.register(Box::new(SpecHygieneTool::new(Arc::clone(board))));
             registry.register(Box::new(PlanAbandonTool::new(Arc::clone(board))));
         }
         // ask_user is always available (not gated by ToolFilter — like memory

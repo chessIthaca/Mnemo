@@ -658,26 +658,30 @@ impl LeadRuntime {
     }
 
     /// The plan-board tools (`plan_create`, `plan_update`, `plan_show`,
-    /// `plan_list`, `plan_step_done`, `plan_spec_finding`, `plan_abandon`)
-    /// over this lead's board, for an external lead that has no engine session
-    /// to carry them. Empty until the engine has started.
+    /// `plan_list`, `plan_step_done`, `plan_spec_finding`,
+    /// `plan_backfill_spec`, `spec_hygiene`, `plan_abandon`) over this lead's
+    /// board, for an external lead that has no engine session to carry them.
+    /// Empty until the engine has started.
     pub(crate) fn board_tools(&self) -> Vec<Box<dyn mnemo::tool::Tool>> {
         use mnemo::app::tool::workflow::board::{
-            PlanAbandonTool, PlanCreateTool, PlanListTool, PlanShowTool, PlanSpecFindingTool,
-            PlanStepDoneTool, PlanUpdateTool,
+            PlanAbandonTool, PlanBackfillSpecTool, PlanCreateTool, PlanListTool, PlanShowTool,
+            PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool,
         };
 
         let Some(board) = self.board_handle() else {
             return Vec::new();
         };
-        let ledger = Arc::new(LeadTeamLedger::new(self.team.clone()));
+        let ledger: Arc<dyn mnemo::app::team_ledger::TeamLedger> =
+            Arc::new(LeadTeamLedger::new(self.team.clone()));
         vec![
             Box::new(PlanCreateTool::new(board.clone())),
             Box::new(PlanUpdateTool::new(board.clone())),
             Box::new(PlanShowTool::new(board.clone())),
             Box::new(PlanListTool::new(board.clone())),
-            Box::new(PlanStepDoneTool::new(board.clone(), ledger)),
+            Box::new(PlanStepDoneTool::new(board.clone(), ledger.clone())),
             Box::new(PlanSpecFindingTool::new(board.clone())),
+            Box::new(PlanBackfillSpecTool::new(board.clone(), ledger)),
+            Box::new(SpecHygieneTool::new(board.clone())),
             Box::new(PlanAbandonTool::new(board)),
         ]
     }

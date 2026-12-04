@@ -515,6 +515,10 @@ pub struct TeamRuntime {
     /// transcripts the window already holds.
     transcript_revs: Arc<std::sync::Mutex<TranscriptRevisionCache>>,
     board: std::sync::Mutex<Option<Arc<PlanBoard>>>,
+    /// The last spec-hygiene summary line with the time it was computed:
+    /// `team_status` is called constantly and the line walks the source tree
+    /// and runs `git status`, so it is reused for a minute (decision D10).
+    spec_hygiene: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
     /// The workers whose proofs are running. Every entry point that would move
     /// a proved checkout refuses while the worker's id is in here.
     proving: proving::Proving,
@@ -869,6 +873,7 @@ impl TeamRuntime {
             save_lock: Arc::new(Mutex::new(())),
             transcript_revs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             board: std::sync::Mutex::new(None),
+        spec_hygiene: std::sync::Mutex::new(None),
             proving: proving::Proving::default(),
             check_runs,
             agent_watch,
@@ -1883,6 +1888,40 @@ impl TeamRuntime {
 
     fn board(&self) -> Option<Arc<PlanBoard>> {
         self.board.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The one-line OpenSpec hygiene summary for `team_status`, recomputed at
+    /// most once a minute (decision D10).
+    ///
+    /// `None` when there is no board yet or nothing to report: a clean project
+    /// carries no line at all. A failing report never fails `team_status`; it
+    /// simply reports no debt.
+    pub(crate) async fn spec_hygiene_line(&self) -> Option<String> {
+        {
+            let cached = self
+                .spec_hygiene
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((at, line)) = cached.as_ref() {
+                if at.elapsed() < std::time::Duration::from_secs(60) {
+                    return line.clone();
+                }
+            }
+        }
+        let line = match self.board() {
+            Some(board) => board
+                .hygiene()
+                .await
+                .ok()
+                .and_then(|report| report.summary_line()),
+            None => None,
+        };
+        let mut cached = self
+            .spec_hygiene
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *cached = Some((std::time::Instant::now(), line.clone()));
+        line
     }
 
     /// The markdown of the board plan `plan_id`: what the high-risk gate

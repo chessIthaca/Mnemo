@@ -54,17 +54,27 @@ A run SHALL execute the commands of the project's `.coding/checks.toml` for its 
 - **THEN** every command in the checks file runs, including the lead-only ones
 
 ### Requirement: A run skips the commands a change cannot affect
-A run SHALL read the change it is checking against the merge base and skip a command whose `[paths]` globs match no changed path, and SHALL skip every command for a Markdown-only change. A run SHALL NOT skip anything when the change is unknown or empty, when `.coding/checks.toml` itself changed, or when any non-Markdown path matches no command's globs at all.
+A run SHALL read the change it is checking against the merge base and skip a command whose `[paths]` globs match no changed path. For a Markdown-only change a run SHALL skip every command except one whose `[paths]` globs match a changed path, which SHALL run. A run SHALL NOT skip anything when the change is unknown or empty, when `.coding/checks.toml` itself changed, or when any non-Markdown path matches no command's globs at all.
 
-**Why:** The slowest part of a worker's turn was running the whole battery for a diff that touched one frontend file or one paragraph of documentation. Path scoping gives back most of that time while the safety case stays simple: the three fallbacks all run everything, so an unknown diff, an edited checks file and a path no command claims can only ever add work, never hide it. That asymmetry is the point — a skip that is wrong costs a missed failure, so the rule fails towards running.
+**Why:** The slowest part of a worker's turn was running the whole battery for a diff that touched one frontend file or one paragraph of documentation, so path scoping skips what a change cannot affect. Skipping every command for any Markdown-only diff was too broad: the Rust crates embed Markdown (mnemo2/plugin skills, .coding/skills) that tests guard, so SKILL.md edits merged untested. A glob that names a Markdown path is the checks file saying that Markdown matters; ignoring it was rejected, and so was dropping the docs-only skip altogether, which would rerun the battery for every plain docs edit. The three fallbacks still run everything, so a wrong skip can only come from a glob the checks file itself declares.
+
+**Decisions:**
+- Markdown-only diffs keep the documentation-only skip reason for commands no glob claims, including commands without a [paths] entry; only a positive glob match turns a command back on.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `skip_reasons`/`worker_changes`/`globs_for` in `src-tauri/src/mnemo2/team/check_run.rs:686-738`; plan 7c6fc048 (path-filtered trains) and HOW from plan f8088ffd
+- 2026-12-04 · modified · plan adae23e3 "A Markdown-only change still runs the checks whose [paths] claim it" · a Markdown-only change now runs the commands whose [paths] globs match it · [change](../../changes/archive/2026-12-04-adae23e3-a-markdown-only-change-still-runs-the-che/)
 
 #### Scenario: A Markdown-only change
-- **WHEN** a worker's diff touches only Markdown
+- **WHEN** a worker's diff touches only Markdown that no command's globs match
 - **THEN** every command is skipped for that reason
 - **AND** the run reports the skips instead of a bare pass
+
+#### Scenario: Markdown a command claims
+- **WHEN** a worker's diff touches only Markdown under mnemo2/plugin/skills/
+- **WHEN** and a command's [paths] globs include mnemo2/plugin/**
+- **THEN** that command runs
+- **AND** every other command is skipped as documentation-only
 
 #### Scenario: The checks file changed
 - **WHEN** a diff changes `.coding/checks.toml`
@@ -138,3 +148,7 @@ The window SHALL show what the machine's check runs are doing: the run on the ma
 - **WHEN** a stop cancels a run
 - **THEN** the run shows as cancelled, naming the stopped worker
 - **AND** it does not show as a failed run
+
+## History
+
+- 2026-12-04 · plan adae23e3 "A Markdown-only change still runs the checks whose [paths] claim it" · modified "A run skips the commands a change cannot affect" — a Markdown-only change now runs the commands whose [paths] globs match it · [change](../../changes/archive/2026-12-04-adae23e3-a-markdown-only-change-still-runs-the-che/)

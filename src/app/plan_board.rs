@@ -2510,6 +2510,11 @@ impl PlanBoard {
                 "a backfill of plan {plan_id} needs at least one spec delta or spec edit"
             ));
         }
+        // A backfill applies to the live specs exactly like a plan's own spec
+        // change, so it passes the same validation: a delta must apply to the
+        // current spec, and an edit may not rewrite a reserved section.
+        self.validate_spec_deltas(&deltas)?;
+        self.validate_spec_edits(&edits, &deltas)?;
         let openspec_dir = self.openspec_dir();
         let date = today();
         let merge_commits = ledger.merge_commits(plan_id).await;
@@ -6130,5 +6135,44 @@ mod tests {
         assert!(text.contains("plan_spec_finding"), "{text}");
         assert!(text.contains("plan_backfill_spec"), "{text}");
         assert!(text.contains("crates/a/src/x.rs"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn backfill_refuses_edit_of_requirements_section() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["A closed plan's spec trail can be recorded later.".to_string()],
+                no_spec_impact: Some("the importer spec already covers the fix".to_string()),
+                ..draft("Stale spec")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let edit = SpecEdit {
+            capability: "importer".to_string(),
+            section: "Requirements".to_string(),
+            text: "## Requirements\n\n### Requirement: everything\n".to_string(),
+            change: "rewrite the requirements by hand".to_string(),
+        };
+        let error = board
+            .backfill_spec(&plan.id, Vec::new(), vec![edit], &FakeLedger::passing())
+            .await
+            .expect_err("a backfill may not rewrite the Requirements section");
+        assert!(error.contains("importer"), "{error}");
+        assert!(error.contains("Requirements"), "{error}");
+        assert!(error.contains("not by a section edit"), "{error}");
+        assert!(
+            !repo_openspec(dir.path())
+                .join("changes")
+                .join("archive")
+                .exists(),
+            "a refused backfill writes nothing under changes/archive"
+        );
     }
 }

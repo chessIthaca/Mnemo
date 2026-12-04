@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::app::openspec::SpecEdit;
 use crate::app::plan_board::{
-    BoardPlan, BoardStatus, CloseOutcome, PlanBoard, PlanDraft, PlanEdit,
+    spec_change_bullets, BoardPlan, BoardStatus, CloseOutcome, PlanBoard, PlanDraft, PlanEdit,
     NO_DURABLE_RECORD_NUDGE,
 };
 use crate::app::team_ledger::TeamLedger;
@@ -406,6 +406,13 @@ impl Tool for PlanCreateTool {
         for reminder in self.board.spec_reminders(&plan) {
             output.push_str(&format!("\n\n{reminder}"));
         }
+        // Ownership warnings: a step naming a file under a configured source
+        // root that no capability owns is advisory here; strict_ownership
+        // refuses it in the board instead.
+        let step_texts: Vec<String> = plan.steps.iter().map(|s| s.text.clone()).collect();
+        for warning in self.board.ownership_warnings(&step_texts) {
+            output.push_str(&format!("\n\n{warning}"));
+        }
         // Advisory spec notes: a thin step is noted, never refused — the plan
         // already exists, and the lead decides whether the step is enough.
         let step_specs: Vec<(usize, &str)> = plan
@@ -594,6 +601,13 @@ impl Tool for PlanUpdateTool {
                 }
                 if added > 0 {
                     let start = plan.steps.len().saturating_sub(added);
+                    // Only the steps this call added can introduce an unowned
+                    // file the lead was not already warned about.
+                    let added_texts: Vec<String> =
+                        plan.steps[start..].iter().map(|s| s.text.clone()).collect();
+                    for warning in self.board.ownership_warnings(&added_texts) {
+                        output.push_str(&format!("\n{warning}"));
+                    }
                     let step_specs: Vec<(usize, &str)> = plan.steps[start..]
                         .iter()
                         .map(|s| (s.number, s.text.as_str()))
@@ -668,13 +682,26 @@ impl Tool for PlanShowTool {
             Ok(text) => text,
             Err(e) => return ToolResult::error(e),
         };
+        let mut output = format!(
+            "Plan {} — status: {}\n\n{markdown}",
+            plan.id,
+            plan.status.as_str()
+        );
+        // The plain-words spec changes, after the plan markdown's own raw
+        // section: what this plan will change, who owns it, and how far it
+        // moved inside the plan.
+        let changes = spec_change_bullets(&plan.id, &plan.spec_deltas, &plan.spec_edits);
+        if !changes.is_empty() {
+            output.push_str("\n## Spec changes in plain words\n");
+            for line in changes {
+                output.push('\n');
+                output.push_str(&line);
+            }
+            output.push('\n');
+        }
         ToolResult {
             success: true,
-            output: format!(
-                "Plan {} — status: {}\n\n{markdown}",
-                plan.id,
-                plan.status.as_str()
-            ),
+            output,
             data: Some(plan_data(&plan)),
         }
     }
@@ -1665,5 +1692,271 @@ mod tests {
             .await;
         assert!(res.success, "{}", res.output);
         assert_eq!(board.get(&id).unwrap().status, BoardStatus::Abandoned);
+    }
+
+    mod step6_tests {
+        use super::*;
+
+        /// Write the OpenSpec config beside the plans folder the test board
+        /// uses (`dir/openspec/config.yaml`).
+        fn write_config(dir: &std::path::Path, text: &str) {
+            let openspec = dir.join("openspec");
+            std::fs::create_dir_all(&openspec).unwrap();
+            std::fs::write(openspec.join("config.yaml"), text).unwrap();
+        }
+
+        /// A step that edits the noise field under a configured source root.
+        const NOISE_STEP: &str =
+            "**Noise** — reshape crates/fg_sim/src/world/noise.rs and add dens_spawn_in_noise";
+
+        #[tokio::test]
+        async fn plan_create_warns_on_unowned_step_file() {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\ngoverned_files:\n  creatures:\n    - crates/fg_sim/src/world/creatures/**\n",
+            );
+            let creatures = dir
+                .path()
+                .join("openspec")
+                .join("specs")
+                .join("creatures");
+            std::fs::create_dir_all(&creatures).unwrap();
+            std::fs::write(
+                creatures.join("spec.md"),
+                crate::openspec::Spec::new("creatures").render(),
+            )
+            .unwrap();
+            let board = board(dir.path());
+
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Noise fields",
+                    "goal": "Reshape the noise field",
+                    "context": "Why: dens cluster in noise troughs. Verify: cargo test --lib noise.",
+                    "steps": [NOISE_STEP]
+                }))
+                .await;
+            assert!(res.success, "{}", res.output);
+            assert!(
+                res.output.contains(
+                    "Ownership warning: crates/fg_sim/src/world/noise.rs is owned by no capability"
+                ),
+                "{}",
+                res.output
+            );
+            assert!(
+                res.output.contains("governed_files or ungoverned"),
+                "{}",
+                res.output
+            );
+
+            // The creature folder is owned through its directory glob, so a
+            // step there draws no ownership warning.
+            let owned = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Den spawning",
+                    "goal": "Spawn dens",
+                    "context": "Why: dens need spawn points. Verify: cargo test --lib dens.",
+                    "steps": ["**Dens** — edit crates/fg_sim/src/world/creatures/dens.rs"],
+                    "spec_deltas": [{
+                        "capability": "creatures",
+                        "added": [{
+                            "requirement": "Dens spawn",
+                            "text": "The game SHALL spawn dens in noise troughs.",
+                            "why": GOOD_WHY,
+                            "scenarios": [{
+                                "name": "Trough",
+                                "when": ["a den is placed"],
+                                "then": ["its cell is a noise trough"],
+                                "and": []
+                            }]
+                        }]
+                    }]
+                }))
+                .await;
+            assert!(owned.success, "{}", owned.output);
+            assert!(!owned.output.contains("Ownership warning"), "{}", owned.output);
+        }
+
+        #[tokio::test]
+        async fn plan_create_refuses_unowned_file_in_strict_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\nstrict_ownership: true\n",
+            );
+            let board = board(dir.path());
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Noise fields",
+                    "goal": "Reshape the noise field",
+                    "context": "Why: dens cluster in noise troughs. Verify: cargo test --lib noise.",
+                    "steps": [NOISE_STEP]
+                }))
+                .await;
+            assert!(!res.success, "{}", res.output);
+            assert!(
+                res.output.contains(
+                    "ownership: crates/fg_sim/src/world/noise.rs is owned by no capability"
+                ),
+                "{}",
+                res.output
+            );
+            assert!(res.output.contains("ungoverned"), "{}", res.output);
+            assert!(
+                !dir.path().join("plans").exists(),
+                "a refused plan writes nothing"
+            );
+
+            // Marking the file deliberately ungoverned lifts the refusal.
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\nstrict_ownership: true\nungoverned:\n  - crates/fg_sim/src/world/noise.rs\n",
+            );
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Noise fields",
+                    "goal": "Reshape the noise field",
+                    "context": "Why: dens cluster in noise troughs. Verify: cargo test --lib noise.",
+                    "steps": [NOISE_STEP]
+                }))
+                .await;
+            assert!(res.success, "{}", res.output);
+            assert!(!res.output.contains("Ownership warning"), "{}", res.output);
+        }
+
+        #[tokio::test]
+        async fn plan_update_add_steps_warns_on_unowned_file() {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path(), "source_roots:\n  - crates/*/src\n");
+            let board = board(dir.path());
+            let id = create(&board).await;
+            let res = PlanUpdateTool::new(board.clone())
+                .execute(json!({"plan_id": id, "add_steps": [NOISE_STEP]}))
+                .await;
+            assert!(res.success, "{}", res.output);
+            assert!(
+                res.output.contains(
+                    "Ownership warning: crates/fg_sim/src/world/noise.rs is owned by no capability"
+                ),
+                "{}",
+                res.output
+            );
+
+            // Strict mode refuses the added step and leaves the plan unchanged.
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\nstrict_ownership: true\n",
+            );
+            let steps_before = board.get(&id).unwrap().steps.len();
+            let res = PlanUpdateTool::new(board.clone())
+                .execute(json!({
+                    "plan_id": id,
+                    "add_steps": ["**More noise** — edit crates/fg_sim/src/world/noise2.rs"]
+                }))
+                .await;
+            assert!(!res.success, "{}", res.output);
+            assert!(
+                res.output.contains("is owned by no capability"),
+                "{}",
+                res.output
+            );
+            assert_eq!(board.get(&id).unwrap().steps.len(), steps_before);
+        }
+
+        #[tokio::test]
+        async fn plan_show_lists_spec_changes_in_plain_words() {
+            let dir = tempfile::tempdir().unwrap();
+            let spec_dir = dir.path().join("openspec").join("specs").join("config");
+            std::fs::create_dir_all(&spec_dir).unwrap();
+            std::fs::write(
+                spec_dir.join("spec.md"),
+                crate::openspec::Spec::new("config").render(),
+            )
+            .unwrap();
+            let board = board(dir.path());
+            let created = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Config spec change",
+                    "goal": "Specify configuration loading",
+                    "context": "Why: configuration behavior needs an explicit durable contract. Verify: cargo test --lib config.",
+                    "steps": [full_spec_step()],
+                    "spec_deltas": [{
+                        "capability": "config",
+                        "added": [{
+                            "requirement": "Defaults survive",
+                            "text": "The system SHALL preserve every default.",
+                            "why": GOOD_WHY,
+                            "change": "defaults are explicit",
+                            "scenarios": [{
+                                "name": "Empty overrides",
+                                "when": ["the override file is empty"],
+                                "then": ["every default remains visible"],
+                                "and": []
+                            }]
+                        }]
+                    }],
+                    "spec_edits": [{
+                        "capability": "config",
+                        "section": "Purpose",
+                        "text": "Loads the configuration.",
+                        "change": "purpose is current"
+                    }]
+                }))
+                .await;
+            assert!(created.success, "{}", created.output);
+            let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+
+            // The same requirement revised inside the plan: the show names the
+            // earlier version the Decisions block will keep.
+            let revised = PlanUpdateTool::new(board.clone())
+                .execute(json!({
+                    "plan_id": id,
+                    "spec_deltas": [{
+                        "capability": "config",
+                        "modified": [{
+                            "requirement": "Defaults survive",
+                            "text": "The system SHALL preserve every default unless the file overrides it.",
+                            "why": GOOD_WHY,
+                            "change": "overrides win",
+                            "revised_because": "the earlier rule ignored explicit overrides",
+                            "scenarios": [{
+                                "name": "Override wins",
+                                "when": ["the override file sets a value"],
+                                "then": ["that value replaces the default"],
+                                "and": []
+                            }]
+                        }]
+                    }]
+                }))
+                .await;
+            assert!(revised.success, "{}", revised.output);
+
+            let shown = PlanShowTool::new(board.clone())
+                .execute(json!({"plan_id": id}))
+                .await;
+            assert!(shown.success, "{}", shown.output);
+            assert!(
+                shown.output.contains("## Spec changes in plain words"),
+                "{}",
+                shown.output
+            );
+            assert!(
+                shown.output.contains(
+                    "- config: added \"Defaults survive\" — overrides win (revised during plan, \
+                     1 earlier version)"
+                ),
+                "{}",
+                shown.output
+            );
+            assert!(
+                shown
+                    .output
+                    .contains("- config: Purpose edited — purpose is current"),
+                "{}",
+                shown.output
+            );
+        }
     }
 }

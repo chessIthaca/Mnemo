@@ -9,9 +9,44 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.11.0] — 2026-12-05
+
+ergo support: ergo on Ollama now reuses its prompt cache, plus OpenSpec specs that carry their history, faster and safer check runs, and Claude Code agent workers that are easier to follow.
+
 ### Added
 
-- Background mutation sweep: after every merge Mnemo2 sweeps the merged change with `cargo mutants` in a low-priority background job that yields to check runs, survives restarts and files what the changed modules' nearby tests do not catch as one "likely untested" backlog item per merge — off unless `.coding/checks.toml` `[mutation]` has a `sweep` command.
+- **ergo support.** Mnemo now lays out each request for the model's prompt-cache rule. ergo on Ollama reuses its cache only when a request starts with the whole previous request. Workflow notes it has already sent stay where they were sent, and changed notes are added at the end instead of moving. In a live run, ergo cached 93.9% of its prompt tokens; before, it cached almost none. DeepSeek and every other model keep their current layout. ergo's cached-token price is now listed in the tiers config.
+- `scripts/probe-ollama-cache.mjs` tests whether an Ollama model reuses its cache: synthetic repeats, cache lifetime, and replays of real captured requests. It never prints your API key.
+- OpenSpec specs carry each requirement's Why, Decisions and History. A plan can edit a spec's Purpose and other sections. A lint at planning time flags files claimed by two capabilities, and the merge gate notices behaviour changes that no spec covers. The backfill report counts only plans closed after the spec was first committed.
+- New capability specs: lead-session, llm-providers, command-safety and memory-search. code-search now governs its files.
+- Merge trains: several reviewed workers are checked together in one run. A train only groups workers that use the same check commands, and its members are told when it stops.
+- A Checks view in Mission Control shows the running check run, the queue, merge trains and recent results.
+- Queued and running check runs survive a Mnemo restart. `team_stop` drops a worker's own runs, and the lead's checks run on a fixed snapshot of the branch tip.
+- Background mutation sweep: after every merge, Mnemo2 runs `cargo mutants` on the merged change as a low-priority background job. The job yields to check runs and survives restarts. For each merge, it files one "likely untested" backlog item for the lines the nearby tests don't catch. It's off unless `.coding/checks.toml` `[mutation]` has a `sweep` command, and the `auto` switch makes it run only on request.
+- Claude Code agent workers show their real time, tokens and cost, and their screenshots in the worker chat. A worker the lead resumes after its turn ended is followed again. Agent workers can use Mnemo's read tools.
+- Old finished workers can be deleted, while workers with unmerged work are kept. The Project page has a setting for how many finished sessions to keep.
+- Configured output caps above 32K tokens are honored.
+
+### Changed
+
+- The lead picks every worker's tier. `tier: "auto"` uses a hint learned from past finished steps (a kNN vote over the finished routing log), or else the fallback tier. A cleared hint never overrides an explicit tier and shows as one `Routing hint:` line. Settings → Tiers shows the Routing hint block. Every dispatch, outcome and reroute is logged in every routing mode, so the hint keeps learning even when hints are hidden.
+- A documentation-only worker change skips the full checks, but a Markdown file that a check's `[paths]` claims still runs that check.
+- All git access goes through one internal layer, so tests run against a fake git and real-git tests form their own gated tier.
+- Dependencies: cookie 0.18.3 (security fix), plus minor and patch updates for anyhow, clap, fastembed, zip, svelte, vite, vitest, dompurify and @lucide/svelte.
+
+### Fixed
+
+- A check run can no longer move the checkout: git in the test temp folder is isolated and HEAD is guarded. A run first in line shows as running, and the flaky-test rerun reads the full test output.
+- The Mnemo tools stay available after a failed MCP start.
+- A Claude Code audit stays read-only, and its launch approval is tied to its claim. A Claude Code agent worker finishes on its hand-back, and a relaunch after a refused launch gets a pool checkout.
+- Notices for a lead that went idle are held until it re-attaches.
+- `openspec validate` runs on Windows.
+- Worker-host reconciling retries and backs off, and it never releases a live remote worker's checkout.
+- Settings: the default lead model can be set from the UI. Specs opens with the saved config, and Safety shows "Saved".
+
+### Removed
+
+- The Laya classifier and everything it drove: the downloaded `laya-serve` sidecar, the managed-runtime install and the hosted Jev mode, the classifier settings and its check, memory auto-typing, tool-choice steering, failure triage with its kNN overlay, kernel per-turn routing and the dispatch drift nudge. On start Mnemo deletes the old download, its training logs and `~/.mnemo/run/laya`, keeping `laya/training/dispatch_routing.jsonl` and `laya/training/learnings_imports.json`. Old `[general.laya]` and `[general.routing]` config tables are ignored on load and dropped on the next save.
 
 ## [2.10.0] — 2026-11-26
 

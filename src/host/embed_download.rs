@@ -249,7 +249,7 @@ fn cache_dir_progress(cache_dir: &Path, model_id: &str, size_mb: usize) -> f64 {
         return 0.0;
     };
     let model_dir = cache_dir.join(subdir);
-    let bytes = crate::host::laya::dir_size(&model_dir);
+    let bytes = crate::host::util::dir_size(&model_dir);
     let expected = (size_mb as u64).saturating_mul(1024 * 1024);
     if expected == 0 {
         return 0.0;
@@ -431,7 +431,7 @@ pub fn spawn_download(
 
         // Stop the progress poller BEFORE propagating a failure: a
         // panicked build must not leak the poller clobbering the
-        // status every 500 ms (the laya pipeline's rule).
+        // status every 500 ms (the download pipeline's rule).
         poll_handle.abort();
 
         match result {

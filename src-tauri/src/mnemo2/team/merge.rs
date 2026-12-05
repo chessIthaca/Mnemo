@@ -9,8 +9,11 @@
 use mnemo::project::git_seam::{Git, GitError, GitResult, MergeOutcome, Untracked};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use mnemo::app::plan_board::{CloseOutcome, NO_DURABLE_RECORD_NUDGE};
+use mnemo::app::openspec::schema::OpenSpecConfig;
+use mnemo::app::openspec::{ownership, signals, DeclaredSpecEdit};
+use mnemo::app::plan_board::{CloseOutcome, PlanBoard, NO_DURABLE_RECORD_NUDGE};
 use mnemo::app::team_ledger::TeamLedger;
 use mnemo::app::worktrees::{
     agent_branch, current_branch, ensure_pool_checkout_registered, release_pool_checkout,
@@ -347,6 +350,18 @@ impl TeamRuntime {
 
     /// `by_lead` is true when the lead itself asked, from inside its turn.
     pub(super) async fn merge_as(&self, worker_id: &str, by_lead: bool) -> Result<WorkerRecord, String> {
+        self.merge_with_reason(worker_id, by_lead, None).await
+    }
+
+    /// Merge with the lead's confirmation of a plan that declared no spec
+    /// impact: `spec_impact_reason` is required once the merge-time behaviour
+    /// signals find a change (plan 95b64c9b, decision D7).
+    pub(super) async fn merge_with_reason(
+        &self,
+        worker_id: &str,
+        by_lead: bool,
+        spec_impact_reason: Option<&str>,
+    ) -> Result<WorkerRecord, String> {
         // The review's linked audit gets the same on-demand finish as at
         // review time, before the merge lock is taken (plan 7f1db4c0).
         let linked_audit = self.worker(worker_id).await.ok().and_then(|worker| {
@@ -361,7 +376,9 @@ impl TeamRuntime {
         }
         // A resumed agent is followed before the merge gates (plan e9cc916d).
         self.resume_agent_run_if_active(worker_id).await;
-        let worker = self.merge_locked(worker_id, by_lead).await?;
+        let worker = self
+            .merge_locked(worker_id, by_lead, spec_impact_reason)
+            .await?;
         // A reported audit of the merged worker has nothing left to do; an
         // unreported one keeps running (plan aa4903ac).
         self.close_audits_of(worker_id, false).await;
@@ -376,7 +393,12 @@ impl TeamRuntime {
         Ok(worker)
     }
 
-    async fn merge_locked(&self, worker_id: &str, by_lead: bool) -> Result<WorkerRecord, String> {
+    async fn merge_locked(
+        &self,
+        worker_id: &str,
+        by_lead: bool,
+        spec_impact_reason: Option<&str>,
+    ) -> Result<WorkerRecord, String> {
         let _guard = self.merge_lock.lock().await;
         self.proving_guard(worker_id)?;
         // An audit worker is a read-only reviewer: it is never mergeable in ANY
@@ -464,6 +486,20 @@ impl TeamRuntime {
                 "check '{command}' has not passed on the merge-time tip; run team_run_checks"
             ));
         }
+        // The spec-hygiene gate of plan 95b64c9b (decisions D4, D7 and D8):
+        // spec files change only through plans, a no-spec-impact plan whose
+        // diff changes behaviour needs a recorded reason, and files owned by
+        // no capability are warned about. It only reads; a refusal leaves the
+        // worker's status untouched.
+        let hygiene = spec_hygiene(
+            &*self.git,
+            &self.workspace_root,
+            self.board(),
+            &worker,
+            &tip,
+            spec_impact_reason,
+        )
+        .await?;
         let previous = worker.clone();
         self.update_worker(worker_id, |worker| worker.status = WorkerStatus::Merging)
             .await;
@@ -530,10 +566,40 @@ impl TeamRuntime {
         }
         let commit = phase3::tip(&*self.git, &self.workspace_root).await?;
         let record = merge_record_from_git(&*self.git, &self.workspace_root, &worker, commit, target).await?;
+        // The merge landed: record what the gate accepted on the plan, so its
+        // close turns the declarations and the confirmation into History and
+        // a decision.
+        let mut warnings = hygiene.warnings.clone();
+        if let Some(plan_id) = worker.plan_id.as_deref() {
+            if let Some(board) = self.board() {
+                let step = worker.plan_step.map_or(1, |step| step + 1);
+                for declared in &hygiene.declared {
+                    if let Err(err) = board.record_declared_spec_edit(
+                        plan_id,
+                        step,
+                        &declared.capability,
+                        &declared.note,
+                    ) {
+                        warnings.push(format!(
+                            "the spec edit declaration for '{}' could not be recorded: {err}",
+                            declared.capability
+                        ));
+                    }
+                }
+                if let Some(decision) = hygiene.decision.as_deref() {
+                    if let Err(err) = board.record_decision(plan_id, decision) {
+                        warnings.push(format!(
+                            "the no-spec-impact confirmation could not be recorded: {err}"
+                        ));
+                    }
+                }
+            }
+        }
         self.update_worker(worker_id, |worker| {
             worker.status = WorkerStatus::Merged;
             worker.merge = Some(record);
             worker.error = None;
+            worker.spec_warnings = warnings.clone();
             // A merged worker is finished: its host is no longer away from a
             // turn that would resume, so the away mark goes with the merge.
             // The rest of the remote record stays for history and display
@@ -625,15 +691,14 @@ impl TeamRuntime {
             // The one terminal end a worker is labelled at (design §4.7):
             // the merge landed and the record is Merged. The retryable
             // InReview cleanup path above logs nothing; its successful retry
-            // arrives here. The outcome row follows `logs_label` — a hand
-            // reroute is a learning in every mode — while the nudge row is
-            // Laya-derived and keeps the `logs_routing` gate.
-            if logs_label(&record, self.routing_mode()) {
+            // arrives here. Label rows and nudge rows follow the record: a
+            // routed worker labels its outcome and its unacted nudge.
+            if logs_label(&record) {
                 if let Some(row) = outcome_row(&record, "merged") {
                     self.append_dispatch_routing_row(&row);
                 }
             }
-            if logs_routing(&record, self.routing_mode()) {
+            if logs_routing(&record) {
                 if let Some(row) = nudge_ignored_row(&record) {
                     self.append_dispatch_routing_row(&row);
                 }
@@ -647,7 +712,7 @@ impl TeamRuntime {
                 if let Err(error) =
                     crate::mnemo2::laya_learnings::export_project_learnings(&log, &root)
                 {
-                    eprintln!("mnemo2: could not refresh the Laya learnings: {error}");
+                    eprintln!("mnemo2: could not refresh the routing learnings: {error}");
                 }
             });
         }
@@ -842,7 +907,7 @@ impl TeamRuntime {
         .await;
         self.persist().await?;
         let record = self.worker(worker_id).await?;
-        // The revert is a quality signal about the merge, not a Laya routing
+        // The revert is a quality signal about the merge, not a routing
         // decision, so it is logged in every routing mode: the quality report
         // pairs it with the worker's `outcome` row by `worker_id` (plan
         // dac2028d). Appended after the record is saved, so the row never
@@ -910,11 +975,22 @@ impl TeamRuntime {
                 report_path,
                 retired_notes,
                 knowledge_nudge,
+                spec_changes,
+                spec_commit,
             } => {
                 let relative = project_relative(&self.workspace_root, &report_path);
                 lines.push(format!(
                     "Plan {plan_id} is closed. Review report: {relative}"
                 ));
+                for change in &spec_changes {
+                    lines.push(format!("Spec change: {change}"));
+                }
+                if let Some(sha) = spec_commit {
+                    lines.push(format!("Spec commit {sha}"));
+                }
+                for warning in &worker.spec_warnings {
+                    lines.push(warning.clone());
+                }
                 if retired_notes > 0 {
                     lines.push(format!(
                         "{retired_notes} plan-scoped memory note(s) were retired into that report. Read them and re-store any durable fact without plan or branch references."
@@ -978,6 +1054,256 @@ impl TeamRuntime {
             format!("board:untick:{}:{}", worker.id, now_key()),
             format!("{text}\nUse plan_show for the plan's current state."),
         );
+    }
+}
+
+/// What the merge-time spec-hygiene pass found (plan 95b64c9b, D4/D7/D8).
+#[derive(Debug, Default)]
+struct SpecHygiene {
+    /// Plain-words warnings for the merge answer and the lead's notice.
+    warnings: Vec<String>,
+    /// Hand edits of spec files the worker's plan step declares.
+    declared: Vec<DeclaredSpecEdit>,
+    /// The reason recorded for a no-spec-impact plan that changed behaviour.
+    decision: Option<String>,
+}
+
+/// The shortest confirmation a no-spec-impact plan may give once its diff
+/// shows a behaviour signal.
+const SPEC_IMPACT_REASON_MIN: usize = 20;
+
+/// The gate between a passing review and the merge itself (plan 95b64c9b).
+///
+/// Three checks, all read-only: a changed spec file must be declared by the
+/// worker's plan step (D8), a plan that declared no spec impact must confirm
+/// the behaviour its diff shows (D7), and files owned by no capability are
+/// warned about (D4). A read that fails never blocks the merge; it becomes a
+/// warning saying the check could not run.
+async fn spec_hygiene(
+    git: &dyn Git,
+    workspace_root: &Path,
+    board: Option<Arc<PlanBoard>>,
+    worker: &WorkerRecord,
+    tip: &str,
+    spec_impact_reason: Option<&str>,
+) -> Result<SpecHygiene, String> {
+    let mut hygiene = SpecHygiene::default();
+    let openspec_dir = workspace_root.join(".coding").join("openspec");
+    let config = match OpenSpecConfig::load(&openspec_dir) {
+        Ok(config) => Some(config),
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            None
+        }
+    };
+    let base = match git.head(workspace_root).await {
+        Ok(head) => match git.merge_base(workspace_root, &head, tip).await {
+            Ok(Some(base)) => base,
+            Ok(None) => head,
+            Err(err) => {
+                hygiene
+                    .warnings
+                    .push(format!("spec hygiene check could not run: {err}"));
+                return Ok(hygiene);
+            }
+        },
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            return Ok(hygiene);
+        }
+    };
+    let paths = match git.diff_names(workspace_root, &base, tip).await {
+        Ok(paths) => paths,
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            return Ok(hygiene);
+        }
+    };
+    if let Some(config) = &config {
+        let unowned = ownership::unowned_among(config, &paths);
+        if !unowned.is_empty() {
+            hygiene.warnings.push(format!(
+                "Ownership warning: {} owned by no capability",
+                unowned.join(", ")
+            ));
+        }
+    }
+    let Some(plan_id) = worker.plan_id.as_deref() else {
+        return Ok(hygiene);
+    };
+    let Some(board) = board else {
+        hygiene
+            .warnings
+            .push("spec hygiene check could not run: no plan board is attached".to_string());
+        return Ok(hygiene);
+    };
+    let Some(step) = worker.plan_step else {
+        return Ok(hygiene);
+    };
+    let plan = match board.get(plan_id) {
+        Ok(plan) => plan,
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            return Ok(hygiene);
+        }
+    };
+    let Some(step_text) = plan.steps.get(step).map(|step| step.text.as_str()) else {
+        hygiene.warnings.push(format!(
+            "spec hygiene check could not run: plan {plan_id} has no step {}",
+            step + 1
+        ));
+        return Ok(hygiene);
+    };
+    for capability in spec_files_changed(&paths) {
+        match declared_note(step_text, &capability) {
+            Some(note) => hygiene.declared.push(DeclaredSpecEdit {
+                step: step + 1,
+                capability,
+                note,
+            }),
+            None => {
+                return Err(format!(
+                    "{} changes .coding/openspec/specs/{capability}/spec.md but its plan step \
+                     does not declare it. Spec prose changes go through the plan: plan_update \
+                     spec_edits (applied and recorded at close), or add a line \
+                     'Spec edit: {capability} — <note>' to the step.",
+                    worker.id
+                ))
+            }
+        }
+    }
+    let no_spec_impact = match board.no_spec_impact(plan_id) {
+        Ok(reason) => reason,
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            return Ok(hygiene);
+        }
+    };
+    let Some(config) = &config else {
+        return Ok(hygiene);
+    };
+    if no_spec_impact.is_none() {
+        return Ok(hygiene);
+    }
+    let diff = match git.run(workspace_root, &["diff", &base, tip]).await {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+        Ok(output) => {
+            hygiene.warnings.push(format!(
+                "spec hygiene check could not run: git diff exited with {}",
+                output.status
+            ));
+            return Ok(hygiene);
+        }
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            return Ok(hygiene);
+        }
+    };
+    let detected = match signals::detect(&diff, &config.behaviour_signals) {
+        Ok(detected) => detected,
+        Err(err) => {
+            hygiene
+                .warnings
+                .push(format!("spec hygiene check could not run: {err}"));
+            return Ok(hygiene);
+        }
+    };
+    if detected.is_empty() {
+        return Ok(hygiene);
+    }
+    let reason = spec_impact_reason.unwrap_or("").trim();
+    if reason.chars().count() < SPEC_IMPACT_REASON_MIN {
+        return Err(format!(
+            "{} changes behaviour while its plan {plan_id} declared no spec impact:\n{}\n\
+             This plan declared no spec impact. Confirm with team_merge spec_impact_reason \
+             (why these are not specified behaviour), or add a spec delta with plan_update.",
+            worker.id,
+            signals::render(&detected)
+        ));
+    }
+    let rendered = signals::render(&detected);
+    let first: Vec<&str> = rendered
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect();
+    hygiene.decision = Some(format!(
+        "spec impact none confirmed for {}: {reason} (signals: {}: {})",
+        worker.id,
+        detected.len(),
+        first.join("; ")
+    ));
+    Ok(hygiene)
+}
+
+/// The capabilities whose spec files a diff changed: the first folder below
+/// `.coding/openspec/specs/` of every changed `.md` (decision D8).
+fn spec_files_changed(paths: &[String]) -> Vec<String> {
+    let mut capabilities: Vec<String> = Vec::new();
+    for path in paths {
+        let path = path.trim_start_matches("./");
+        let Some(rest) = path.strip_prefix(".coding/openspec/specs/") else {
+            continue;
+        };
+        let Some((capability, file)) = rest.split_once('/') else {
+            continue;
+        };
+        if capability.is_empty() || !file.ends_with(".md") {
+            continue;
+        }
+        if !capabilities.iter().any(|known| known == capability) {
+            capabilities.push(capability.to_string());
+        }
+    }
+    capabilities
+}
+
+/// The note of the `Spec edit: <capability> — <note>` line of `step` that
+/// declares `capability` (case-insensitive capability, one line per edit).
+fn declared_note(step: &str, capability: &str) -> Option<String> {
+    for line in step.lines() {
+        let line = line.trim().trim_start_matches(['-', '*']).trim();
+        let Some(rest) = strip_prefix_ignore_case(line, "spec edit:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let (named, note) = match rest.split_once('—') {
+            Some((named, note)) => (named.trim(), note.trim()),
+            None => match rest.split_once(" - ") {
+                Some((named, note)) => (named.trim(), note.trim()),
+                None => continue,
+            },
+        };
+        if !named.eq_ignore_ascii_case(capability) || note.is_empty() {
+            continue;
+        }
+        return Some(note.to_string());
+    }
+    None
+}
+
+/// `text` after `prefix`, compared without ASCII case.
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
     }
 }
 

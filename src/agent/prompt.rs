@@ -305,9 +305,6 @@ digests to stay compact.
 root cause → fix + regression test name · PLAN: plan digest · HOW: recurring \
 workflow · REVIEW: report digest.
 
-With Laya auto-typing enabled (opt-in), a confident classifier may correct \
-the prefix (low confidence keeps yours) — still choose it well.
-
 Pointer-first: a typed record carries the gist + path/commit pointer; the \
 file stays the truth — read the file for detail.
 
@@ -442,6 +439,13 @@ pub(crate) fn append_plan_nudge(
 /// Constraints (enforced by test): it MUST be a fixed literal — no
 /// interpolation, timestamps, or volatile content — and must NOT contain
 /// `WORKFLOW STATE` or `RECALLED MEMORIES`. Keep it short (30-60 chars).
+///
+/// Only a last-message-anchor model
+/// ([`crate::provider::policy::CacheReuse::LastMessageAnchor`]) receives it.
+/// A prefix-extension model (ergo on Ollama — it reuses a cached request only
+/// when the new one starts with ALL of it) gets an append-only tail and no
+/// footer at all: there, a constant final message would be a new message every
+/// request, which costs that cache the whole conversation.
 pub const CONTEXT_FOOTER: &str = "<context footer — cache-stable sentinel, ignore>";
 
 /// The conversation without request scaffolding: every [`CONTEXT_FOOTER`]
@@ -729,17 +733,21 @@ pub fn kernel_prompt_blocks() -> KernelPromptBlocks {
 /// block and the caps-driven CAPABILITIES block.
 ///
 /// This changes per step/turn (PROGRESS bumps, CURRENT STEP text, recall
-/// results). Production (`turn.rs`) appends it AFTER the conversation history,
+/// results). Production (`turn.rs`) sends it AFTER the conversation history,
 /// where the provider's prefix cache is immune — so its volatility never
-/// invalidates the cached stable head — and then appends [`CONTEXT_FOOTER`] as
-/// the FINAL message, so the request's last message stays byte-stable across
-/// tail changes (the provider reuses the prefix only when the last message is
-/// byte-identical). Both ride as USER messages on Local/Ollama and
-/// DeepSeek-vendor (`ProviderPolicy::tail_as_user_messages` — those reject or
-/// echo trailing system blocks) and as system messages elsewhere. Because the
-/// tail is the only reprocessed part per change, it is kept compact: CURRENT
-/// STEP shows the step header (or a 120-char truncation) and memory entries cap
-/// content at 160 chars.
+/// invalidates the cached stable head. HOW it is sent follows the model's
+/// [`crate::provider::policy::CacheReuse`] rule: a last-message-anchor model
+/// gets the tail and then [`CONTEXT_FOOTER`] as the final message, so the
+/// request's last message stays byte-stable across tail changes (the provider
+/// reuses the prefix only when the last message is byte-identical); a
+/// prefix-extension model (ergo on Ollama) gets it pinned where it was first
+/// sent and appended at the end when it changes, with no footer, so each
+/// request starts with the whole previous one. Either way the role follows
+/// `ProviderPolicy::tail_as_user_messages`: USER on Local/Ollama and
+/// DeepSeek-vendor (those reject or echo trailing system blocks) and system
+/// elsewhere. Because the tail is the only reprocessed part per change, it is
+/// kept compact: CURRENT STEP shows the step header (or a 120-char truncation)
+/// and memory entries cap content at 160 chars.
 pub fn build_volatile_tail(
     caps: &Capabilities,
     app_tail: &str,
@@ -1151,8 +1159,10 @@ mod tests {
         // Bumped 2026-11-23 (plan 5520c914 step 1): the PLAN KIND paragraph
         // tells the lead to record a bug plan's regression test by its bare
         // name — never a file path, module prefix or note in parentheses.
+        // Bumped 2026-12-02 (plan d834ee41 step 4a): the auto-typing sentence
+        // left MEMORY_RECORDS — memory_write never retypes a title.
         const GOLDEN_HEAD: &str =
-            "len=14179|sha256=e27808377197cc8c29c636c163a7a0cdd483cf1366572349a52e811b2076a245";
+            "len=14037|sha256=76ad78b17e2e38d9f7970acf154c43acdcf47f7ec10735ea258eb9b293ff2f4f";
         for marker in [
             "CORE PRINCIPLES:",
             "WORKFLOW LIFECYCLE — a plan-first state machine.",

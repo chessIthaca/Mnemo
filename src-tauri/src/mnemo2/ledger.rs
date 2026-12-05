@@ -21,6 +21,7 @@ use mnemo::app::team_ledger::{OpenTask, PlanReview, TeamLedger};
 use tokio::sync::Mutex;
 
 use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
+use crate::mnemo2::phase3::MergeRecord;
 use crate::mnemo2::team::{TeamRuntime, WorkerRecord, WorkerStatus};
 
 /// The lead's team slot, shared with `LeadRuntime`.
@@ -89,6 +90,27 @@ pub(crate) fn open_tasks(
         .collect()
 }
 
+/// The merge commits of the workers `plan_id` merged, oldest first.
+///
+/// A reverted merge is not part of what landed, so its commit is skipped: a
+/// backfill must never name a change the project later undid. Merge time is
+/// what orders them, so a spec's History reads in the order the work landed
+/// rather than in dispatch order.
+pub(crate) fn merge_commits(workers: &[WorkerRecord], plan_id: &str) -> Vec<String> {
+    let mut merges: Vec<&MergeRecord> = workers
+        .iter()
+        .filter(|worker| worker.plan_id.as_deref() == Some(plan_id))
+        .filter_map(|worker| worker.merge.as_ref())
+        .filter(|merge| merge.revert_commit.is_none())
+        .filter(|merge| !merge.commit.is_empty())
+        .collect();
+    merges.sort_by_key(|merge| merge.merged_at_ms);
+    merges
+        .into_iter()
+        .map(|merge| merge.commit.clone())
+        .collect()
+}
+
 /// The plan's team review: blocked while a task or finding is open, otherwise
 /// a PASS report.
 pub(crate) fn plan_review(workers: &[WorkerRecord], plan_id: &str, plan_title: &str) -> PlanReview {
@@ -124,16 +146,16 @@ pub(crate) fn plan_review(workers: &[WorkerRecord], plan_id: &str, plan_title: &
     }
 }
 
-/// The effort table: per task, the models it ran on, what Laya said at
-/// dispatch and who routed it, and the review, fix, and audit rounds it
-/// needed. Audit workers are reviewers, not tasks, so they get no row; the
+/// The effort table: per task, the models it ran on, what the routing hint
+/// said at dispatch and who routed it, and the review, fix, and audit rounds
+/// it needed. Audit workers are reviewers, not tasks, so they get no row; the
 /// counters read zero for a ledger written before they existed, and both
 /// routing columns render `-` for a task dispatched before routing existed
 /// or with routing off.
 fn render_effort(out: &mut String, tasks: &[&WorkerRecord]) {
     out.push_str("\n## Effort\n\n");
     out.push_str(
-        "| Task | Step | Models | Laya | Routed by | Review rounds | Fix rounds | Findings (high) | Audits |\n",
+        "| Task | Step | Models | Hint | Routed by | Review rounds | Fix rounds | Findings (high) | Audits |\n",
     );
     out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     let (mut reviews, mut fixes, mut audits, mut counted) = (0u32, 0u32, 0u32, 0usize);
@@ -154,10 +176,10 @@ fn render_effort(out: &mut String, tasks: &[&WorkerRecord]) {
         } else {
             task.models_used.join(" → ")
         };
-        let laya = task.routing.as_ref().map_or_else(
+        let hint = task.routing.as_ref().map_or_else(
             || "-".to_string(),
             |routing| {
-                match (routing.laya_tier.as_deref(), routing.confidence, routing.cleared) {
+                match (routing.hint_tier.as_deref(), routing.confidence, routing.cleared) {
                     (Some(tier), Some(confidence), true) => format!("{tier} {confidence:.2}"),
                     (_, Some(confidence), _) => format!("unsure {confidence:.2}"),
                     _ => "-".to_string(),
@@ -195,7 +217,7 @@ fn render_effort(out: &mut String, tasks: &[&WorkerRecord]) {
             .count();
         let _ = writeln!(
             out,
-            "| `{}` | {step} | {models} | {laya} | {routed_by} | {} | {} | {} ({high}) | {} |",
+            "| `{}` | {step} | {models} | {hint} | {routed_by} | {} | {} | {} ({high}) | {} |",
             task.id,
             task.review_rounds,
             task.fix_rounds,
@@ -358,6 +380,10 @@ impl TeamLedger for LeadTeamLedger {
     async fn plan_review(&self, plan_id: &str, plan_title: &str) -> PlanReview {
         plan_review(&self.workers().await, plan_id, plan_title)
     }
+
+    async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
+        merge_commits(&self.workers().await, plan_id)
+    }
 }
 
 /// A [`TeamLedger`] over a team's own record list. The team uses it to close
@@ -384,6 +410,10 @@ impl TeamLedger for RecordsLedger {
 
     async fn plan_review(&self, plan_id: &str, plan_title: &str) -> PlanReview {
         plan_review(&self.records.lock().await, plan_id, plan_title)
+    }
+
+    async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
+        merge_commits(&self.records.lock().await, plan_id)
     }
 }
 
@@ -584,7 +614,7 @@ mod tests {
         assert!(report.contains("\n## Effort\n"), "{report}");
         assert!(
             report.contains(
-                "| Task | Step | Models | Laya | Routed by | Review rounds | Fix rounds | Findings (high) | Audits |"
+"| Task | Step | Models | Hint | Routed by | Review rounds | Fix rounds | Findings (high) | Audits |"
             ),
             "{report}"
         );
@@ -643,11 +673,11 @@ mod tests {
     }
 
     #[test]
-    fn effort_table_shows_laya_and_routed_by() {
+    fn effort_table_shows_hint_and_routed_by() {
         let mut lead_pick = worker("w1", "merged", Some("p1"), Some(0));
         lead_pick.merge = Some(merge_record());
         lead_pick.routing = Some(WorkerRouting {
-            laya_tier: Some("routine".into()),
+            hint_tier: Some("routine".into()),
             confidence: Some(0.62),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -669,21 +699,21 @@ mod tests {
             fix_rounds: 0,
             nudged: false,
         }];
-        let mut laya_pick = worker("w2", "merged", Some("p1"), Some(1));
-        laya_pick.merge = Some(merge_record());
-        laya_pick.routing = Some(WorkerRouting {
-            laya_tier: Some("high".into()),
+        let mut hint_pick = worker("w2", "merged", Some("p1"), Some(1));
+        hint_pick.merge = Some(merge_record());
+        hint_pick.routing = Some(WorkerRouting {
+            hint_tier: Some("high".into()),
             confidence: Some(0.41),
             cleared: false,
             lead_tier: None,
-            routed_by: "laya".into(),
+            routed_by: "knn".into(),
             ran_tier: None,
             nudged: None,
         });
         let mut override_pick = worker("w3", "merged", Some("p1"), Some(2));
         override_pick.merge = Some(merge_record());
         override_pick.routing = Some(WorkerRouting {
-            laya_tier: Some("high".into()),
+            hint_tier: Some("high".into()),
             confidence: Some(0.91),
             cleared: true,
             lead_tier: Some("routine".into()),
@@ -706,7 +736,7 @@ mod tests {
             nudged: false,
         }];
         let PlanReview::Ready { report } =
-            plan_review(&[lead_pick, laya_pick, override_pick], "p1", "Ship it")
+            plan_review(&[lead_pick, hint_pick, override_pick], "p1", "Ship it")
         else {
             panic!("closed work is ready");
         };
@@ -717,7 +747,7 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("| `w2` | 2 | test/scripted-a | unsure 0.41 | laya | 0 | 0 | 0 (0) | 0 |"),
+            report.contains("| `w2` | 2 | test/scripted-a | unsure 0.41 | knn | 0 | 0 | 0 (0) | 0 |"),
             "{report}"
         );
         assert!(
@@ -729,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn old_records_render_dashes_for_laya() {
+    fn old_records_render_dashes_for_the_hint() {
         let mut legacy = worker("old2", "merged", Some("p1"), Some(0));
         legacy.merge = Some(merge_record());
         let PlanReview::Ready { report } = plan_review(&[legacy], "p1", "T") else {

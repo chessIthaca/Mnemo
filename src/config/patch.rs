@@ -200,6 +200,13 @@ pub fn validate_endpoint_set(
     default_model: Option<&str>,
     old_default_model: Option<&str>,
 ) -> Result<(), String> {
+    // `laya-hosted` is reserved: it was the keys.toml entry of the removed
+    // hosted classifier. No endpoint may claim it (and an endpoints save
+    // prunes a stale entry), so a new endpoint can never inherit that key.
+    let reserved = crate::config::keys::LAYA_HOSTED_KEY;
+    if built.iter().any(|e| e.name == reserved) {
+        return Err(format!("the endpoint name '{reserved}' is reserved"));
+    }
     // The default provider (if set) must reference one of the endpoints.
     if let Some(dp) = default_provider {
         if !built.iter().any(|e| e.name == dp) {
@@ -697,6 +704,13 @@ mod tests {
         let r = validate_endpoint_set(&built, Some("nonexistent"), None, None);
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("does not match"));
+    }
+
+    #[test]
+    fn laya_hosted_endpoint_name_still_rejected() {
+        let built = vec![ep("laya-hosted", "openai", "https://x/v1/", vec!["gpt-4o"])];
+        let err = validate_endpoint_set(&built, None, None, None).expect_err("reserved");
+        assert!(err.contains("'laya-hosted' is reserved"), "{err}");
     }
 
     #[test]

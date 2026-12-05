@@ -3,6 +3,7 @@ title = "Laya's drift nudge fired on read-back answers and fix prompts, which ad
 supersedes = "2026-11-08-laya-message-nudges-fire-on-plain-go-ahead-repli"
 created = "2026-11-08"
 evidence = "Both regression tests failed on the old production code and with the gate forced open, and pass with the fix (run by the lead on 2026-11-08); the 13-nudge count comes from joining .coding/laya/dispatch_routing.jsonl to .coding/mnemo2/team.json."
+status = "superseded"
 +++
 
 Symptom: a lead's reply to a read-back ("proceed as specified", "your proposals stand") and a team_route_fix prompt drew "this got harder (Laya reads the message as involved, 1.00); consider team_resume with tier medium". Each misfire also spent the worker's one nudge, so a later genuine strike or review nudge could not fire, and it added a nudge_ignored row to the routing log.

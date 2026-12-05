@@ -281,6 +281,65 @@ describe("MemoryView", () => {
     expect(transport.queries.at(-1)).toMatchObject({ kind: "decision", offset: 0 });
   });
 
+  it("lists OpenSpec requirements under their own chip, with the spec file link and badge", async () => {
+    const requirement = row(
+      "openspec-1",
+      "alpha / Workers report",
+      "openspec",
+      1_800_000_300,
+      { path: ".coding/openspec/specs/alpha/spec.md" },
+    );
+    const transport = plantedTransport();
+    const searches: Array<string | null | undefined> = [];
+    transport.list = async (query = {}) => {
+      transport.queries.push(query);
+      const rows = query.kind === "openspec" ? [requirement] : ROWS;
+      return { rows, offset: 0, has_more: false };
+    };
+    transport.search = async (_text, _limit, kind) => {
+      searches.push(kind);
+      return [{ ...requirement, score: 0.9 }];
+    };
+    transport.read = async (id) => ({
+      ...DETAILS[SPEC.id],
+      id,
+      title: requirement.title,
+      kind: "openspec",
+      path: requirement.path,
+    });
+    mocks.transport = transport;
+    render(MemoryView);
+    await waitFor(() => expect(within(listPane()).getByText("the tab reads the store")).toBeTruthy());
+
+    const labels = [...screen.getAllByRole("button")]
+      .map((button) => button.textContent?.trim())
+      .filter((text) => text === "Spec" || text === "OpenSpec");
+    expect(labels).toEqual(["Spec", "OpenSpec"]);
+
+    await fireEvent.click(screen.getByRole("button", { name: "OpenSpec" }));
+    await waitFor(() => expect(within(listPane()).getByText("alpha / Workers report")).toBeTruthy());
+    expect(transport.queries.at(-1)).toMatchObject({ kind: "openspec", offset: 0 });
+    expect(within(listPane()).getByText("OPENSPEC")).toBeTruthy();
+    expect(await within(reader()).findByText(".coding/openspec/specs/alpha/spec.md")).toBeTruthy();
+
+    await fireEvent.input(screen.getByRole("searchbox", { name: "Search records" }), {
+      target: { value: "workers" },
+    });
+    await waitFor(() => expect(searches).toEqual(["openspec"]));
+  });
+
+  it("says plainly that no OpenSpec requirements are indexed", async () => {
+    const transport = plantedTransport();
+    const list = transport.list;
+    transport.list = async (query = {}) =>
+      query.kind === "openspec" ? { rows: [], offset: 0, has_more: false } : list(query);
+    mocks.transport = transport;
+    render(MemoryView);
+    await waitFor(() => expect(within(listPane()).getByText("the tab reads the store")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "OpenSpec" }));
+    expect(await within(listPane()).findByText("No OpenSpec requirements are indexed yet.")).toBeTruthy();
+  });
+
   it("searches the store from the search box and shows the hits", async () => {
     render(MemoryView);
     await waitFor(() => expect(within(listPane()).getByText("the tab reads the store")).toBeTruthy());

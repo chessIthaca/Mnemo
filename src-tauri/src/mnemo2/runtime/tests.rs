@@ -429,31 +429,6 @@ fn enable_per_state_models_in_config(dir: &Path) {
     std::fs::write(&path, text).expect("writing config.toml");
 }
 
-/// Doctor a PRETEND-installed managed runtime under `<config_dir>/laya`
-/// — the same fake the kernel seam's tests plant (setup.rs's
-/// `doctor_installed_laya`): exactly the two files
-/// `is_checkpoint_installed` probes (the marker + the venv's
-/// `laya-serve`). The fake binary is deliberately NOT a valid
-/// executable image: even if the fire-and-forget start task the
-/// attach parks ever runs, the child spawn fails instantly — no real
-/// sidecar, no network.
-fn doctor_installed_laya(dir: &Path) {
-    let base = dir.join("laya");
-    std::fs::create_dir_all(base.join("markers")).expect("markers dir");
-    std::fs::write(
-        base.join("markers")
-            .join(mnemo::laya::english_checkpoint().id),
-        b"installed",
-    )
-    .expect("marker file");
-    let serve = mnemo::laya::venv_bin(
-        &base.join("venv"),
-        std::env::consts::OS,
-        "laya-serve",
-    );
-    std::fs::create_dir_all(serve.parent().expect("venv bin dir")).expect("venv bin dir");
-    std::fs::write(&serve, b"not a real executable").expect("fake laya-serve");
-}
 
 fn options(git: &TestGit, root: &TempDir, config: &TempDir, state: &TempDir) -> LeadRuntimeOptions {
     LeadRuntimeOptions {
@@ -507,7 +482,6 @@ async fn open_git_team_slots(
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(slots),
             models: lead.models(),
@@ -543,7 +517,6 @@ async fn open_git_team_spawns(
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(slots),
             models: lead.models(),
@@ -676,23 +649,6 @@ async fn mergeable_worker(
 }
 
 
-struct DispatchRoutingClassifier;
-
-#[async_trait::async_trait]
-impl mnemo::memory::Classifier for DispatchRoutingClassifier {
-    async fn classify(
-        &self,
-        _state: &str,
-        _question: &mnemo::memory::Question,
-    ) -> Option<mnemo::memory::Answer> {
-        Some(mnemo::memory::Answer::Choice {
-            label: mnemo::agent::route_question::LABEL_HARD.into(),
-            confidence: 0.71,
-            probabilities: std::collections::BTreeMap::new(),
-        })
-    }
-}
-
 #[tokio::test]
 async fn dispatch_routing_survives_a_real_worker_start() {
     crate::mnemo2::test_budget::within_budget("dispatch_routing_survives_a_real_worker_start", async move {
@@ -728,12 +684,11 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             .await
             .expect("start the engine"),
         );
-        let mut team = TeamRuntime::open(TeamRuntimeOptions {
+        let team = TeamRuntime::open(TeamRuntimeOptions {
             engine,
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: config.path().to_path_buf(),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: Vec::new(),
@@ -758,11 +713,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             },
             Vec::new(),
         );
-        let classifier: std::sync::Arc<dyn mnemo::memory::Classifier> =
-            std::sync::Arc::new(DispatchRoutingClassifier);
-        team.set_classifier_for_test(std::sync::Arc::new(std::sync::RwLock::new(Some(
-            classifier,
-        ))));
+
         let board = std::sync::Arc::new(mnemo::app::plan_board::PlanBoard::new(
             root.path().join(".coding/plans"),
             root.path().join(".coding/reviews"),
@@ -792,25 +743,32 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             )
             .await;
         assert!(dispatched.success, "{}", dispatched.output);
-        // The explicit tier never waits on the classification (plan
-        // c74b1987): the dispatch answers while the label is deferred.
-        assert!(dispatched.output.contains(
-            "Laya: classifying in the background; the label will land on the routing record."
-        ));
+        // The dispatch runs the lead's tier and writes its routing record; no
+        // routing line is printed without a hint.
+        assert!(
+            !dispatched.output.contains("Routing hint"),
+            "{}",
+            dispatched.output
+        );
+        assert!(
+            !dispatched.output.contains("Tier auto:"),
+            "{}",
+            dispatched.output
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), server.next_arrival())
             .await
             .expect("the worker's first request arrives");
-        // The deferred label lands on the record and survives the real
-        // session start; `routed_by` resolved at dispatch time, so the
-        // override is corpus-only and the record keeps "lead".
-        let routing = wait_for_value("the deferred label to land", || async {
-            let worker = team.worker("routingworker").await.ok()?;
-            let block = worker.routing?;
-            block.laya_tier.is_some().then_some(block)
-        })
-        .await;
-        assert_eq!(routing.laya_tier.as_deref(), Some("high"));
+        // The record survives the real session start: the hint is consulted at
+        // dispatch, so nothing lands later.
+        let routing = team
+            .worker("routingworker")
+            .await
+            .ok()
+            .and_then(|worker| worker.routing)
+            .expect("the routing record survives the session start");
+        assert_eq!(routing.hint_tier, None);
         assert_eq!(routing.routed_by, "lead");
+        assert_eq!(routing.ran_tier.as_deref(), Some("routine"));
         let status = team.handle_lead_host_tool("team_status", serde_json::json!({})).await;
         assert!(status.success, "{}", status.output);
         let status: serde_json::Value = serde_json::from_str(&status.output).expect("status JSON");
@@ -819,7 +777,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
             .iter()
             .find(|worker| worker["id"] == "routingworker")
             .expect("routing worker status");
-        assert_eq!(worker["routing"]["laya_tier"], "high");
+        assert!(worker["routing"]["hint_tier"].is_null(), "{worker}");
         assert_eq!(worker["routing"]["routed_by"], "lead");
         team.shutdown().await;
     })
@@ -1093,133 +1051,43 @@ async fn memory_store_is_released_after_lead_runtime_shutdown() {
     .await;
 }
 
-/// Design §6 step 2's disabled pin: with no `[general.laya]` table
-/// (the shipped default) — even with a pretend install present — the
-/// engine start leaves the classifier slot empty and the runtime
-/// holds no manager: a byte-identical pre-Laya startup.
+/// A config.toml that still carries the retired `[general.laya]` table
+/// opens a lead and its team normally: nothing attaches, nothing is
+/// installed under the config dir.
 #[tokio::test]
-async fn laya_disabled_leaves_the_classifier_slot_empty() {
-    crate::mnemo2::test_budget::within_budget("laya_disabled_leaves_the_classifier_slot_empty", async move {
-        let git = TestGit::fake();
-        let root = tempfile::tempdir().expect("workspace");
-        let config = tempfile::tempdir().expect("config");
-        let state = tempfile::tempdir().expect("state");
-        write_config(config.path(), &["scripted-a"]);
-        // The install alone must not attach anything — only the flag does.
-        doctor_installed_laya(config.path());
-        let runtime = LeadRuntime::open_inner(
-            options(&git, &root, &config, &state),
-            Some(Arc::new(ScriptedLlm::new(Vec::new()))),
-        )
-        .await
-        .expect("the lead opens with Laya disabled");
-        let engine = runtime.engine_handle().await.expect("engine handle");
-        let setup = mnemo::headless::Setup::open(Some(config.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        let slot = setup
-            .classifier_slot()
-            .expect("engine-backed: the slot handle");
-        assert!(
-            slot.read().expect("classifier slot lock").is_none(),
-            "a disabled Laya leaves the classifier slot empty"
-        );
-        assert!(
-            runtime.laya_manager().is_none(),
-            "no manager is held while Laya is disabled"
-        );
-        assert!(
-            matches!(
-                *setup
-                    .laya_manager()
-                    .status_arc()
-                    .read()
-                    .expect("classifier status lock"),
-                mnemo::memory::classifier::ClassifierStatus::Disabled
-            ),
-            "the shared status stays in its creation state"
-        );
-        runtime.shutdown().await;
-    })
-    .await;
-}
-
-/// Design §6 step 2's attach pin: with `[general.laya]` enabled and a
-/// pretend-installed runtime, the engine start fills the engine's live
-/// classifier slot and the runtime holds the manager the attach
-/// spawned through (the workers share the engine's brain, so this one
-/// fill covers every session). `shutdown` then stops that manager
-/// BEFORE the engine drops — the observable is the runtime no longer
-/// holding it (the explicit stop is the primary path; the manager's
-/// Drop is only the safety net). No real sidecar ever runs: the
-/// fire-and-forget start task the attach parks fails instantly on the
-/// doctored (invalid-image) binary, so by assertion time the status
-/// reads Starting or Failed — never its creation state.
-#[tokio::test]
-async fn laya_enabled_and_installed_fills_the_slot_and_shutdown_stops_it() {
-    crate::mnemo2::test_budget::within_budget("laya_enabled_and_installed_fills_the_slot_and_shutdown_stops_it", async move {
+async fn lead_opens_with_a_leftover_laya_table() {
+    crate::mnemo2::test_budget::within_budget("lead_opens_with_a_leftover_laya_table", async move {
         let git = TestGit::fake();
         let root = tempfile::tempdir().expect("workspace");
         let config = tempfile::tempdir().expect("config");
         let state = tempfile::tempdir().expect("state");
         write_config(config.path(), &["scripted-a"]);
         enable_laya_in_config(config.path());
-        doctor_installed_laya(config.path());
         let runtime = LeadRuntime::open_inner(
             options(&git, &root, &config, &state),
             Some(Arc::new(ScriptedLlm::new(Vec::new()))),
         )
         .await
-        .expect("the lead opens with Laya enabled + a doctored install");
-        let engine = runtime.engine_handle().await.expect("engine handle");
-        let setup = mnemo::headless::Setup::open(Some(config.path().to_path_buf()))
-            .expect("open")
-            .for_engine(&engine);
-        let slot = setup
-            .classifier_slot()
-            .expect("engine-backed: the slot handle");
+        .expect("the lead opens with a leftover [general.laya] table");
+        runtime.team_handle().await.expect("the team opens");
         assert!(
-            slot.read().expect("classifier slot lock").is_some(),
-            "the engine's live classifier slot is filled at start"
-        );
-        let manager = runtime
-            .laya_manager()
-            .expect("the runtime holds the manager the attach spawned through");
-        assert_eq!(
-            manager.base_dir(),
-            config.path().join("laya"),
-            "the held manager roots at the config dir's laya/"
-        );
-        assert!(
-            !matches!(
-                *setup
-                    .laya_manager()
-                    .status_arc()
-                    .read()
-                    .expect("classifier status lock"),
-                mnemo::memory::classifier::ClassifierStatus::Disabled
-            ),
-            "the attach parked the sidecar start (Starting or already Failed)"
+            !config.path().join("laya").exists(),
+            "opening a lead installs nothing under <config>/laya"
         );
         runtime.shutdown().await;
-        assert!(
-            runtime.laya_manager().is_none(),
-            "shutdown stopped the managed runtime before the engine dropped"
-        );
     })
     .await;
 }
 
 #[tokio::test]
-async fn production_lead_open_wires_the_live_classifier_slot() {
-    crate::mnemo2::test_budget::within_budget("production_lead_open_wires_the_live_classifier_slot", async move {
+async fn production_lead_open_loads_the_routing_settings() {
+    crate::mnemo2::test_budget::within_budget("production_lead_open_loads_the_routing_settings", async move {
         let git = TestGit::fake();
         let root = tempfile::tempdir().expect("workspace");
         let config = tempfile::tempdir().expect("config");
         let state = tempfile::tempdir().expect("state");
         write_config(config.path(), &["scripted-a"]);
-        enable_laya_in_config(config.path());
-        doctor_installed_laya(config.path());
+
         crate::mnemo2::dispatch_routing::save_routing_settings(
             config.path(),
             &crate::mnemo2::dispatch_routing::RoutingSettings {
@@ -1234,18 +1102,7 @@ async fn production_lead_open_wires_the_live_classifier_slot() {
         )
         .await
         .expect("open the lead through the production team path");
-        let engine = runtime.engine_handle().await.expect("engine handle");
-        let setup = mnemo::headless::Setup::open(Some(config.path().to_path_buf()))
-            .expect("open setup")
-            .for_engine(&engine);
-        let engine_slot = setup
-            .classifier_slot()
-            .expect("engine-backed classifier slot");
         let team = runtime.team_handle().await.expect("production team");
-        let team_slot = team
-            .classifier_slot_for_test()
-            .expect("the team shares the live classifier slot");
-        assert!(Arc::ptr_eq(&engine_slot, &team_slot));
         assert_eq!(
             team.routing_settings_for_test().mode,
             crate::mnemo2::dispatch_routing::RoutingMode::Shadow,
@@ -2551,7 +2408,6 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(2),
             models: lead.models(),
@@ -2655,7 +2511,6 @@ async fn team_runs_two_workers_concurrently_without_cross_talk() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(2),
             models: lead.models(),
@@ -3137,7 +2992,6 @@ async fn team_preserves_distinct_model_specs_on_dispatch() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(2),
             models: lead.models(),
@@ -3196,7 +3050,6 @@ async fn dispatch_has_no_per_turn_cap_and_slots_limit_concurrency() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(5),
             models: lead.models(),
@@ -3258,7 +3111,6 @@ async fn non_git_project_explains_how_to_enable_tracked_dispatch() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -3304,7 +3156,6 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -3325,7 +3176,6 @@ async fn restart_downgrades_a_live_worker_to_interrupted() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -3372,7 +3222,6 @@ async fn review_fix_preserves_scope_evidence_and_requires_delta_review() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -3501,7 +3350,6 @@ async fn larger_findings_route_to_the_tracked_worker_for_delta_review() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -3926,7 +3774,6 @@ async fn restart_reconstructs_a_completed_merge_from_git_evidence() {
         workspace_root: root.path().to_path_buf(),
         state_dir: state.path().to_path_buf(),
         config_dir: state.path().join("config"),
-        classifier: None,
         routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
         slots: Some(1),
         models: lead.models(),
@@ -3990,7 +3837,6 @@ async fn restart_aborts_an_interrupted_conflict_and_keeps_the_branch() {
         workspace_root: root.path().to_path_buf(),
         state_dir: state.path().to_path_buf(),
         config_dir: state.path().join("config"),
-        classifier: None,
         routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
         slots: Some(1),
         models: lead.models(),
@@ -4078,7 +3924,6 @@ async fn recovery_preserves_unrelated_lead_changes_during_a_conflict() {
         workspace_root: root.path().to_path_buf(),
         state_dir: state.path().to_path_buf(),
         config_dir: state.path().join("config"),
-        classifier: None,
         routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
         slots: Some(1),
         models: lead.models(),
@@ -4132,7 +3977,6 @@ async fn pre_delivery_spawn_failure_retries_the_same_tracked_worker() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: {
@@ -4308,7 +4152,6 @@ async fn merge_requires_tip_checks_and_supports_local_revert() {
         workspace_root: root.path().to_path_buf(),
         state_dir: state.path().to_path_buf(),
         config_dir: state.path().join("config"),
-        classifier: None,
         routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
         slots: Some(1),
         models: lead.models(),
@@ -4451,7 +4294,6 @@ async fn usage_above_former_budget_never_pauses_and_survives_restart() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -4508,7 +4350,7 @@ async fn dispatch_by_tier_resolves_first_model_and_lists_tiers() {
         let tier = &dispatch.parameters["properties"]["tier"];
         assert_eq!(
             tier["enum"],
-            serde_json::json!(["trivial", "routine", "medium", "high", "escalate"])
+            serde_json::json!(["trivial", "routine", "medium", "high", "escalate", "auto"])
         );
         let description = tier["description"].as_str().expect("tier description");
         assert!(
@@ -5523,7 +5365,6 @@ async fn worker_message_parent_round_trips_to_the_lead_inbox() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(1),
             models: lead.models(),
@@ -7474,7 +7315,6 @@ async fn slots_restore_from_the_ledger_without_an_explicit_override() {
                 workspace_root: root.path().to_path_buf(),
                 state_dir: state.path().to_path_buf(),
                 config_dir: state.path().join("config"),
-                classifier: None,
                 routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
                 slots: None,
                 models: lead.models(),
@@ -8470,7 +8310,6 @@ async fn open_stub_team(
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(slots),
             models: lead.models(),
@@ -8514,7 +8353,6 @@ async fn open_stub_team_with_windows(
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(slots),
             models: lead.models(),
@@ -8909,8 +8747,8 @@ async fn change_model_still_restarts_idle_and_stopped_workers() {
 }
 
 /// Plan 2ba2168a step 1: Mnemo2 worker and lead sessions opt out of
-/// the pre-prompt routing gate at spawn — Laya routes a worker once at
-/// dispatch instead, so no turn is ever classified per prompt and no
+/// per-turn routing at spawn — the routing hint answers once at dispatch
+/// instead, so no turn is ever classified per prompt and no
 /// routing.jsonl rows are written for the team's sessions.
 #[tokio::test]
 async fn mnemo2_worker_sessions_skip_turn_routing() {

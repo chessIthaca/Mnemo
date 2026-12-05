@@ -151,7 +151,7 @@ export interface MemoryOverview {
 /** What the list asks for: a typed-record group, a tier, and a page. */
 export interface MemoryListQuery {
   /** `all` (default), `spec` / `decision` / `bug` / `how` / `plan` / `review` /
-   * `none`, or the `other` group. */
+   * `none`, or the `other` / `openspec` group. */
   kind?: string | null;
   /** `all` (default) or a store tier. */
   tier?: string | null;
@@ -162,7 +162,8 @@ export interface MemoryListQuery {
 /** The Memory tab's transport: one method per `memory_*` command. */
 export interface MemoryTransport {
   list(query?: MemoryListQuery): Promise<MemoryListPage>;
-  search(query: string, limit?: number): Promise<MemoryHit[]>;
+  /** `kind` keeps the hits to one chip's group (`all` / absent: every record). */
+  search(query: string, limit?: number, kind?: string | null): Promise<MemoryHit[]>;
   read(id: string): Promise<MemoryDetail>;
   backlinks(id: string): Promise<MemoryRow[]>;
   overview(): Promise<MemoryOverview>;
@@ -197,8 +198,12 @@ function createTauriMemoryTransport(bindings: MemoryTransportBindings): MemoryTr
         offset: query.offset ?? 0,
         limit: query.limit ?? null,
       }),
-    search: (query, limit) =>
-      bindings.invoke<MemoryHit[]>("memory_search", { query, limit: limit ?? null }),
+    search: (query, limit, kind) =>
+      bindings.invoke<MemoryHit[]>("memory_search", {
+        query,
+        limit: limit ?? null,
+        kind: kind ?? null,
+      }),
     read: (id) => bindings.invoke<MemoryDetail>("memory_read", { id }),
     backlinks: (id) => bindings.invoke<MemoryRow[]>("memory_backlinks", { id }),
     overview: () => bindings.invoke<MemoryOverview>("memory_overview"),
@@ -250,6 +255,7 @@ export function isEngineStarting(failure: unknown): boolean {
 export const KIND_CHIPS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "all", label: "All" },
   { value: "spec", label: "Spec" },
+  { value: "openspec", label: "OpenSpec" },
   { value: "decision", label: "Decision" },
   { value: "bug", label: "Bug" },
   { value: "how", label: "How" },
@@ -267,6 +273,7 @@ const KIND_LABELS: Record<string, string> = {
   plan: "PLAN",
   review: "REVIEW",
   none: "NOTE",
+  openspec: "OPENSPEC",
 };
 
 /** The badge text for a typed-record token (`spec` → `SPEC`, `none` → `NOTE`). */

@@ -689,10 +689,13 @@ pub(super) async fn worker_changes(git: &dyn mnemo::project::git_seam::Git, root
 }
 
 /// Per command, why it is skipped for a worker whose diff is `changes`
-/// (`None`: it runs). A Markdown-only diff skips everything; otherwise a command
-/// with a `[paths]` entry is skipped when no changed path (a rename counts both
-/// sides) matches its globs. Everything runs when the diff is unknown or empty,
-/// when `.coding/checks.toml` changed, or when a non-Markdown path matches no
+/// (`None`: it runs). A command with a `[paths]` entry is skipped when no
+/// changed path (a rename counts both sides) matches its globs. A Markdown-only
+/// diff runs a command whose globs claim a changed path, and skips every other
+/// command as documentation-only — including a command without an entry: the
+/// crates embed `mnemo2/plugin/**` and `.coding/skills/**` Markdown that their
+/// tests guard. Everything runs when the diff is unknown or empty, when
+/// `.coding/checks.toml` changed, or when a non-Markdown path matches no
 /// command's globs at all.
 pub(super) fn skip_reasons(
     commands: &[String],
@@ -703,17 +706,33 @@ pub(super) fn skip_reasons(
     let Some(changes) = changes.filter(|changes| !changes.is_empty()) else {
         return everything;
     };
-    if changes.iter().all(ChangedPath::is_markdown_only) {
-        return vec![Some(SKIPPED_DOCS_ONLY); commands.len()];
-    }
-    if paths.is_empty() {
-        return everything;
-    }
     let sides = |change: &ChangedPath| {
         std::iter::once(change.path.clone())
             .chain(change.old_path.clone())
             .collect::<Vec<_>>()
     };
+    let matches = |globs: &[glob::Pattern], change: &ChangedPath| {
+        sides(change)
+            .iter()
+            .any(|path| globs.iter().any(|glob| glob_matches(glob, path)))
+    };
+    if changes.iter().all(ChangedPath::is_markdown_only) {
+        if paths.is_empty() {
+            return vec![Some(SKIPPED_DOCS_ONLY); commands.len()];
+        }
+        return commands
+            .iter()
+            .map(|command| {
+                let matched = paths
+                    .globs_for(command)
+                    .is_some_and(|globs| changes.iter().any(|change| matches(globs, change)));
+                (!matched).then_some(SKIPPED_DOCS_ONLY)
+            })
+            .collect();
+    }
+    if paths.is_empty() {
+        return everything;
+    }
     let touches_config = changes
         .iter()
         .any(|change| sides(change).iter().any(|path| path == ".coding/checks.toml"));
@@ -727,11 +746,7 @@ pub(super) fn skip_reasons(
         .iter()
         .map(|command| {
             let globs = paths.globs_for(command)?;
-            let matched = changes.iter().any(|change| {
-                sides(change)
-                    .iter()
-                    .any(|path| globs.iter().any(|glob| glob_matches(glob, path)))
-            });
+            let matched = changes.iter().any(|change| matches(globs, change));
             (!matched).then_some(SKIPPED_NO_PATH)
         })
         .collect()

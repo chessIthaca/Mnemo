@@ -726,7 +726,6 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
                 workspace_root: root.clone(),
                 state_dir: state.clone(),
                 config_dir: hub_config.clone(),
-                classifier: None,
                 routing_log_path: Some(state.join("dispatch_routing.jsonl")),
                 slots: Some(2),
                 models: vec![LeadModel {
@@ -769,8 +768,8 @@ async fn e2e_remote_worker_dispatch_check_review_merge() {
                     "The remote worker's commit lands on the lead branch with its knowledge file."
                         .into(),
                 ],
-                spec_deltas: Vec::new(),
                 no_spec_impact: Some("the e2e only exercises the existing remote path".into()),
+                ..PlanDraft::default()
             })
             .expect("create the plan");
 

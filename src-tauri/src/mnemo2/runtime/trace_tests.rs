@@ -135,7 +135,6 @@ async fn worker_calls_carry_worker_plan_and_step() {
             workspace_root: root.path().to_path_buf(),
             state_dir: state.path().to_path_buf(),
             config_dir: state.path().join("config"),
-            classifier: None,
             routing_log_path: Some(state.path().join("dispatch_routing.jsonl")),
             slots: Some(2),
             models: Vec::new(),

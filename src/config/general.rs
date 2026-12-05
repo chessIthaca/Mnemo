@@ -91,24 +91,6 @@ pub struct GeneralSection {
     /// so `"hash"` is how a user says "I really want keyword-only".
     #[serde(default = "default_bundled_embedding_model")]
     pub bundled_embedding_model: Option<String>,
-    /// **Laya classifier (opt-in).** When enabled, the app may consult a
-    /// running `laya-serve` instance (see [`LayaConfig`]) for fast,
-    /// calibrated "System 1" decisions. Disabled by default — an absent or
-    /// disabled section changes nothing: no classifier calls, no startup
-    /// cost, no new failure modes. Omitted from the saved config while every
-    /// field holds its default, so configs that never touched Laya keep no
-    /// trace of it (mirrors `[general.optimizer]`).
-    #[serde(default, skip_serializing_if = "LayaConfig::is_default")]
-    pub laya: LayaConfig,
-    /// **Pre-prompt model routing (opt-in; backlog 091e694d).** The policy
-    /// (confidence threshold, shadow vs enforce) for running a turn on a
-    /// different model based on a Laya
-    /// classification of the task text. Gated by [`LayaConfig::routing`]:
-    /// with that flag off the section is inert. Omitted from the saved
-    /// config while every field holds its default, so configs that never
-    /// touched routing keep no trace of it (mirrors `[general.laya]`).
-    #[serde(default, skip_serializing_if = "RoutingConfig::is_default")]
-    pub routing: RoutingConfig,
     /// **Harness-run deterministic verify at plan-step boundaries (opt-in;
     /// cost-saving chain).** With `enabled` on and a non-empty
     /// `test_command`, every SUCCESSFUL skeleton `complete_step` runs the
@@ -119,7 +101,7 @@ pub struct GeneralSection {
     /// fails the tick: the note carries the signal. Inert by default (no
     /// spawn, byte-identical outputs). Omitted from the saved config while
     /// every field holds its default, so configs that never touched verify
-    /// keep no trace of it (mirrors `[general.routing]`).
+    /// keep no trace of it (mirrors `[general.verify]`).
     #[serde(default, skip_serializing_if = "VerifyConfig::is_default")]
     pub verify: VerifyConfig,
     /// **Deterministic budget layer (opt-in; cost-saving chain item 4,
@@ -142,7 +124,7 @@ pub struct GeneralSection {
     /// section means every lever holds its default (ON) — an explicit
     /// `false` in `config.toml` is honoured as written. Omitted from the
     /// saved config while every field holds its default, so untouched configs
-    /// keep no optimizer trace (mirrors `[general.laya]`).
+    /// keep no optimizer trace (mirrors `[general.verify]`).
     #[serde(default, skip_serializing_if = "OptimizerConfig::is_default")]
     pub optimizer: OptimizerConfig,
     /// **Machine-wide limits (plan d3336a8a).** How many heavy commands
@@ -195,212 +177,6 @@ pub struct EmbeddingModel {
     pub endpoint: String,
     /// The embedding model id at that endpoint.
     pub model: String,
-}
-
-/// Configuration for the Laya classifier — an opt-in "System 1" decision
-/// service (`convaiinnovations/laya`) served by `laya-serve` over HTTP.
-///
-/// Laya is a fast, calibrated text classifier (not a generator): the app
-/// asks it typed questions (choice / score / yes-no) and reads back
-/// calibrated probabilities. **Disabled by default** — when
-/// [`enabled`](Self::enabled) is false (or the `[general.laya]` section is
-/// absent) the app behaves exactly as before: no classifier calls, no
-/// startup cost, no new failure modes. When enabled, the app owns the
-/// runtime: Settings → Classifier downloads a self-contained install
-/// (uv + venv + `laya[serve]` + the English checkpoint) and Mnemo
-/// starts/stops a local `laya-serve` on `127.0.0.1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct LayaConfig {
-    /// Whether the Laya classifier is enabled. Off by default.
-    pub enabled: bool,
-    /// Opt in to Laya auto-typing of memory records: at `memory_write`
-    /// time the record's typed prefix (SPEC/DECISION/BUG/PLAN/HOW/REVIEW)
-    /// is classified, and a confident answer may correct the writer's
-    /// prefix (confidence-gated — a low-confidence or missing answer keeps
-    /// the writer's prefix). Off by default, and meant to be enabled only
-    /// against a **fine-tuned** checkpoint: base Laya checkpoints are
-    /// near-chance zero-shot on this task and over-confident until
-    /// fine-tuned (train on `seed_dataset`'s labeled set — it covers
-    /// SPEC/DECISION/BUG/HOW; PLAN/REVIEW ship without seed examples), so
-    /// this is a separate opt-in from [`enabled`](Self::enabled). Omitted
-    /// from the saved config while false.
-    #[serde(default, skip_serializing_if = "laya_flag_off")]
-    pub auto_type_memories: bool,
-    /// Opt in to Laya FAILURE TRIAGE (backlog 1a4049c1): at every
-    /// failure-handling site (the tool-execution cap, the bad-JSON repair
-    /// loop, and BOTH provider retry layers) the error text is classified
-    /// transient/permanent/needs_user/flaky_test, and a confident answer
-    /// steers the harness — a transient READ-ONLY tool failure is re-run by
-    /// the harness without a model roundtrip, other classes ride classified
-    /// guidance on the fed-back error, and a needs-user/permanent provider
-    /// error skips the retry ladder outright. Confidence-gated (≥0.80): a
-    /// low-confidence or missing answer keeps the existing rules, and the
-    /// flag alone gates every classification + training-log write. Off by
-    /// default, and meant to be enabled only against a **fine-tuned**
-    /// checkpoint — base Laya checkpoints are near-chance zero-shot on this
-    /// task. Omitted from the saved config while false.
-    #[serde(default, skip_serializing_if = "laya_flag_off")]
-    pub failure_triage: bool,
-    /// Opt in to the kNN OVERLAY for failure triage (item 4b): on top of
-    /// the Laya checkpoint, a local kNN classifier retrieves the most
-    /// similar logged failures from the failure-triage training log
-    /// (embedding them with the app's existing embedding backend) and
-    /// majority-votes the class, with the vote share as the confidence.
-    /// Genuinely online learning — a disposition appended to the log is
-    /// retrievable on the next classification, no retraining needed — and
-/// independent of the laya-serve sidecar: it rides the local embedder,
-    /// not `laya-serve`. Still gated by the master
-    /// [`failure_triage`](Self::failure_triage) flag and the same 0.80
-    /// confidence gate (a below-threshold or tied vote falls back to the
-    /// base classifier / the pre-classifier rules). Off by default, and
-    /// omitted from the saved config while false.
-    #[serde(default, skip_serializing_if = "laya_flag_off")]
-    pub failure_triage_knn: bool,
-    /// Opt in to Laya TOOL-CHOICE STEERING (backlog e2c47d5f): the `search`
-    /// and `search_read` tools let a confident classifier pick which class a
-    /// query belongs to — symbol / text / memory — and route the winning
-    /// class into the existing delegation emitters; every fallback keeps the
-    /// regex heuristics byte-identically. Confidence-gated (>=0.80). Off by
-    /// default, and meant to be enabled only against a **fine-tuned**
-    /// checkpoint: base Laya checkpoints are near-chance zero-shot on this
-    /// task. Omitted from the saved config while false.
-    #[serde(default, skip_serializing_if = "laya_flag_off")]
-    pub steer_tool_choice: bool,
-    /// Opt in to pre-prompt MODEL ROUTING (backlog 091e694d): at the start of
-    /// a user turn the task text is classified trivial vs architectural (a
-    /// calibrated choice question), and, only with a confident answer, a
-    /// configured target and [`enforce`](RoutingConfig::enforce) on, the
-    /// turn runs on the matching tier from the shared
-    /// [`TierLadder`](crate::config::endpoints::TierLadder) instead of the
-    /// state/default model. **Shadow-first**: while `enforce` is off every turn is still
-    /// classified and its decision + outcome logged to `routing.jsonl`, but
-    /// model choice is byte-identical to today. Confidence-gated (a
-    /// below-threshold or missing answer, an unknown label, or an unset or
-    /// dangling target all keep today's model), and never overriding a
-    /// skill, subagent or bug-fixing slot. Off by default, and meant to be
-    /// enabled only against a **fine-tuned** checkpoint: base Laya
-    /// checkpoints are near-chance zero-shot on this task, which is exactly
-    /// what the routing log's labeled corpus is for. Omitted from the saved
-    /// config while false.
-    #[serde(default, skip_serializing_if = "laya_flag_off")]
-    pub routing: bool,
-    /// Opt in to the compound REFLEX call (backlog a8495cc1, item 1 of the
-    /// cost-saving chain): ONE multi-question `systemone` request answers
-    /// complexity (small/medium/high/escalate), action
-    /// (continue/retry/verify/escalate/complete) and risk
-    /// (none/security/data_loss) for the same state at once, and the three
-    /// answers are gated as ONE decision on the weakest of them (>=0.80).
-    /// The **escalation lane ladder** (backlog ad56c7bd) is the first
-    /// consumer: at each plan-step boundary the step is classified once, and
-    /// the shared tier it answers (`trivial`, `medium`, `high`, or `escalate`)
-    /// serves that step while
-    /// [`routing`](Self::routing) is on. Shadow-first like the pre-prompt
-    /// decision (enforce off = log only), re-classifying a step only after a
-    /// failed cycle; a fallback (a missing or non-choice answer, a label
-    /// outside its taxonomy, a weakest confidence below the gate) keeps the
-    /// step's configured model byte-identically, and a decided state is
-    /// logged to `~/.mnemo/laya/training/reflex.jsonl`. The **harness-run
-    /// verify** layer (backlog item 3, `[general.verify]`) is the second
-    /// consumer: a decided `verify` action re-runs the configured checks
-    /// harness-side and rides the compact evidence note on the next request's
-    /// volatile tail — evidence, not routing, so it fires under shadow too.
-    /// Off by default, and meant to be enabled only against a **fine-tuned**
-    /// checkpoint: base Laya checkpoints are near-chance zero-shot on this
-    /// task, which is exactly what the reflex log's labeled corpus is for.
-    /// Omitted from the saved config while false.
-    #[serde(default, skip_serializing_if = "laya_flag_off")]
-    pub reflex: bool,
-}
-
-/// `skip_serializing_if` guard for the Laya-gated boolean opt-ins
-/// ([`LayaConfig`]'s `auto_type_memories`, `failure_triage`,
-/// `failure_triage_knn`, `steer_tool_choice`, `routing`, `reflex`, and
-/// [`RoutingConfig::enforce`]): `false` (the default) stays unwritten,
-/// so untouched configs keep their exact pre-consumer shape.
-fn laya_flag_off(off: &bool) -> bool {
-    !*off
-}
-
-impl LayaConfig {
-    /// True while every field holds its default — the `[general.laya]`
-    /// section is then omitted from `config.toml` (mirrors
-    /// [`OptimizerConfig`]'s skip), so untouched configs keep no Laya trace.
-    fn is_default(&self) -> bool {
-        !self.enabled
-            && !self.auto_type_memories
-            && !self.failure_triage
-            && !self.failure_triage_knn
-            && !self.steer_tool_choice
-            && !self.routing
-            && !self.reflex
-    }
-}
-
-/// The `[general.routing]` section (backlog 091e694d, item 2 of the Laya
-/// chain): the policy for pre-prompt model routing. Model targets live in the
-/// shared [`TierLadder`](crate::config::endpoints::TierLadder).
-///
-/// Gated by the [`LayaConfig::routing`] opt-in: with that flag off (or Laya
-/// disabled, or no classifier installed) this section is inert and model
-/// selection is byte-identical to today. When it is on, each main-agent user
-/// turn's task text is classified trivial vs architectural, and:
-///
-/// * [`enforce`](Self::enforce) `false` (the default) = **shadow**: the
-///   decision is logged (with the turn's outcome) to
-///   `~/.mnemo/laya/training/routing.jsonl`, and the model is not switched.
-/// * `true` = **enforce**: a confident answer runs the turn on the model its
-///   tier resolves to in the shared ladder.
-///
-/// The same policy gates step-granular routing: at each plan-step boundary
-/// (and again only after a failed cycle) the compound reflex call classifies
-/// the step and the ladder resolves trivial → routine → medium → high →
-/// escalate, folding empty rungs down. An unresolved or dangling target keeps
-/// the turn's configured model — there is never a built-in model id. Step
-/// routing is shadow-first under the same
-/// [`enforce`](Self::enforce) switch as the pre-prompt decision.
-///
-/// Every fallback keeps today's model: an answer below
-/// [`threshold`](Self::threshold), a missing answer, an unknown label, or an
-/// unset or dangling target. Routing never overrides a skill, subagent or
-/// bug-fixing slot, and never applies to spawned agents, reviewer subagents
-/// or compaction summaries. Omitted from the saved config while every field
-/// holds its default.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RoutingConfig {
-    /// The calibrated-probability gate: a decision routes only at
-    /// `confidence >= threshold`. Defaults to `0.80`.
-    #[serde(skip_serializing_if = "routing_threshold_is_default")]
-    pub threshold: f64,
-    /// The first-prompt gate; `None` uses the kernel's calibrated default for
-    /// the offered label count.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_prompt_min_confidence: Option<f64>,
-    /// Whether a confident decision actually switches the turn's model.
-    /// `false` (the default) = shadow: classify + log only, model unchanged.
-    #[serde(skip_serializing_if = "laya_flag_off")]
-    pub enforce: bool,
-}
-
-impl Default for RoutingConfig {
-    fn default() -> Self {
-        Self {
-            threshold: default_routing_threshold(),
-            first_prompt_min_confidence: None,
-            enforce: false,
-        }
-    }
-}
-
-impl RoutingConfig {
-    /// True while every field holds its default - the `[general.routing]`
-    /// section is then omitted from `config.toml`.
-    fn is_default(&self) -> bool {
-        routing_threshold_is_default(&self.threshold)
-            && self.first_prompt_min_confidence.is_none()
-            && !self.enforce
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -469,20 +245,6 @@ pub(crate) fn merge_legacy_lanes(
         }
     }
     Ok(found)
-}
-
-/// The out-of-box routing confidence gate: the same `0.80` the other Laya
-/// consumers use. Named fn so the serde default, the `Default` impl and the
-/// `skip_serializing_if` guard agree.
-fn default_routing_threshold() -> f64 {
-    0.80
-}
-
-/// `skip_serializing_if` guard for [`RoutingConfig::threshold`]: the default
-/// stays unwritten, so a section touched only by `enforce` or a target keeps
-/// its minimal shape.
-fn routing_threshold_is_default(threshold: &f64) -> bool {
-    (*threshold - default_routing_threshold()).abs() < f64::EPSILON
 }
 
 /// The fewest heavy-command slots a machine offers: a hand-edited `0` still
@@ -609,9 +371,8 @@ impl Default for VerifyConfig {
 
 impl VerifyConfig {
     /// True while every field holds its default — the `[general.verify]`
-    /// section is then omitted from `config.toml` (mirrors
-    /// [`RoutingConfig::is_default`]), so untouched configs keep no verify
-    /// trace.
+    /// section is then omitted from `config.toml`, so untouched configs keep
+    /// no verify trace.
     fn is_default(&self) -> bool {
         !self.enabled
             && self.test_command.is_empty()
@@ -683,9 +444,8 @@ impl Default for BudgetConfig {
 
 impl BudgetConfig {
     /// True while every field holds its default — the `[general.budget]`
-    /// section is then omitted from `config.toml` (mirrors
-    /// [`RoutingConfig::is_default`]), so untouched configs keep no budget
-    /// trace.
+    /// section is then omitted from `config.toml`, so untouched configs keep
+    /// no budget trace.
     fn is_default(&self) -> bool {
         !self.enabled
             && budget_tokens_is_default(&self.max_tokens_per_plan)
@@ -827,8 +587,8 @@ impl OptimizerConfig {
 
     /// True while every field holds its default — the
     /// `[general.optimizer]` section is then omitted from `config.toml`,
-    /// so untouched configs keep no optimizer trace (mirrors
-    /// [`LayaConfig::is_default`]). The default is every lever ON, so the
+    /// so untouched configs keep no optimizer trace. The default is every
+    /// lever ON, so the
     /// section is written only once a lever is opted out of (or a knob moves).
     fn is_default(&self) -> bool {
         self.delta_reads
@@ -963,8 +723,6 @@ impl Default for GeneralSection {
             vision_model: None,
             embedding_model: None,
             bundled_embedding_model: default_bundled_embedding_model(),
-            laya: LayaConfig::default(),
-            routing: RoutingConfig::default(),
             verify: VerifyConfig::default(),
             budget: BudgetConfig::default(),
             optimizer: OptimizerConfig::default(),
@@ -1339,17 +1097,6 @@ mod tests {
         // the clamp and persistence tests prove their behaviour, and pinning
         // them made one tuning change break several tests at once.
         let cfg: GeneralConfig = toml::from_str("").unwrap();
-        // Laya is opt-in only: nothing calls the classifier from a config that
-        // never mentioned it.
-        assert!(!cfg.general.laya.enabled, "laya defaults off");
-        assert!(
-            !cfg.general.laya.auto_type_memories,
-            "laya auto-typing is a separate opt-in and defaults off"
-        );
-        assert!(
-            !cfg.general.laya.failure_triage,
-            "laya failure triage is a separate opt-in and defaults off"
-        );
         // No vision endpoint pinned: the Settings → Vision picker stays
         // unconfigured until the user picks one.
         assert!(
@@ -1580,102 +1327,6 @@ bundled_embedding_model = "hash"
     }
 
     #[test]
-    fn laya_section_is_omitted_while_default_and_written_once_touched() {
-        // Convention parity with [general.optimizer]: an untouched (default)
-        // section is skipped in config.toml; enabling Laya writes it, and it
-        // round-trips.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        let text = toml::to_string(&cfg).unwrap();
-        assert!(!text.contains("general.laya"));
-
-        let cfg: GeneralConfig = toml::from_str(
-            r#"
-[general.laya]
-enabled = true
-"#,
-        )
-        .unwrap();
-        let text = toml::to_string(&cfg).unwrap();
-        assert!(text.contains("general.laya"));
-        let back: GeneralConfig = toml::from_str(&text).unwrap();
-        assert!(back.general.laya.enabled);
-
-        // A section touched ONLY by the auto-typing flag must be written too
-        // (otherwise the opt-in is silently lost across a restart), and the
-        // untouched defaults leave no trace of either flag.
-        let only_flag = LayaConfig {
-            auto_type_memories: true,
-            ..Default::default()
-        };
-        assert!(!only_flag.is_default(), "the flag alone counts as touched");
-        let text = toml::to_string(&only_flag).unwrap();
-        assert!(text.contains("auto_type_memories"));
-        let back: LayaConfig = toml::from_str(&text).unwrap();
-        assert!(back.auto_type_memories);
-        let untouched = toml::to_string(&LayaConfig::default()).unwrap();
-        assert!(!untouched.contains("auto_type"));
-    }
-
-    #[test]
-    fn routing_gates_round_trip_and_legacy_lanes_are_not_serialized() {
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(!cfg.general.laya.routing);
-        assert!(!cfg.general.routing.enforce);
-        assert!((cfg.general.routing.threshold - 0.80).abs() < 1e-9);
-
-        let cfg: GeneralConfig = toml::from_str(
-            r#"
-[general.laya]
-enabled = true
-routing = true
-
-[general.routing]
-threshold = 0.9
-enforce = true
-
-[general.routing.cheap]
-endpoint = "local"
-model = "tiny-model"
-"#,
-        )
-        .unwrap();
-        assert!(cfg.general.laya.routing);
-        assert!(cfg.general.routing.enforce);
-        assert!((cfg.general.routing.threshold - 0.9).abs() < 1e-9);
-
-        let text = toml::to_string(&cfg).unwrap();
-        assert!(!text.contains("cheap"));
-        let back: GeneralConfig = toml::from_str(&text).unwrap();
-        assert!(back.general.routing.enforce);
-        assert!((back.general.routing.threshold - 0.9).abs() < 1e-9);
-    }
-
-    #[test]
-    fn routing_section_is_omitted_while_default_and_written_once_touched() {
-        // Convention parity with [general.laya]: an untouched (default)
-        // section is skipped in config.toml; touching one field writes only
-        // that field.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        let text = toml::to_string(&cfg).unwrap();
-        assert!(!text.contains("general.routing"));
-
-        let cfg: GeneralConfig = toml::from_str(
-            r#"
-[general.routing]
-enforce = true
-"#,
-        )
-        .unwrap();
-        let text = toml::to_string(&cfg).unwrap();
-        assert!(text.contains("general.routing"));
-        // The untouched threshold stays unwritten.
-        assert!(!text.contains("threshold"));
-        let back: GeneralConfig = toml::from_str(&text).unwrap();
-        assert!(back.general.routing.enforce);
-        assert!((back.general.routing.threshold - 0.80).abs() < 1e-9);
-    }
-
-    #[test]
     fn verify_defaults_inert_and_round_trips() {
         // Harness-run verify is opt-in and INERT by default: no enabled
         // flag, no command, no spawn — an absent [general.verify] section
@@ -1706,7 +1357,7 @@ timeout_secs = 600
 
     #[test]
     fn verify_section_is_omitted_while_default_and_written_once_touched() {
-        // Convention parity with [general.routing] / [general.laya]: an
+        // Convention parity with [general.budget]: an
         // untouched (default) section is skipped in config.toml; touching
         // one field writes only that field.
         let cfg: GeneralConfig = toml::from_str("").unwrap();
@@ -1765,7 +1416,7 @@ max_retries_per_lane = 5
 
     #[test]
     fn budget_section_is_omitted_while_default_and_written_once_touched() {
-        // Convention parity with [general.verify] / [general.routing]: an
+        // Convention parity with [general.verify]: an
         // untouched (default) section is skipped in config.toml; touching
         // one field writes only that field (the count defaults stay
         // unwritten, so a minimal section stays minimal).
@@ -1792,11 +1443,13 @@ enabled = true
     }
 
     #[test]
-    fn laya_removed_mode_endpoint_and_checkpoint_keys_are_ignored() {
-        // External-endpoint mode and the multilingual checkpoint choice were
-        // removed (managed-only, English-only). A config written before that
-        // still LOADS — the unknown keys are ignored and the remaining flags
-        // are honoured — and the dropped keys never come back on re-save.
+    fn old_laya_and_routing_tables_are_ignored_and_dropped_on_save() {
+        // The `[general.laya]` and `[general.routing]` tables are no longer
+        // modelled. A config written by an older build still LOADS — neither
+        // `GeneralSection` nor any other section denies unknown fields, so the
+        // retired keys (the external-endpoint mode, the multilingual
+        // checkpoint choice, the old hosted URL and confidence threshold) are
+        // simply ignored — and the next save writes neither table back.
         let text = r#"
 [general.laya]
 enabled = true
@@ -1804,21 +1457,29 @@ mode = "external"
 endpoint = "http://127.0.0.1:8000"
 checkpoint = "multilingual"
 auto_type_memories = true
+hosted_url = "https://jev.example.com"
+
+[general.routing]
+threshold = 0.9
+enforce = true
+
+[ui]
+theme = "dark"
 "#;
         let cfg: GeneralConfig = toml::from_str(text).unwrap();
-        assert!(cfg.general.laya.enabled);
-        assert!(cfg.general.laya.auto_type_memories);
+        assert_eq!(cfg.ui.theme, "dark");
 
         let back = toml::to_string(&cfg).unwrap();
-        let value: toml::Value = toml::from_str(&back).unwrap();
-        let laya = value
-            .get("general")
-            .and_then(|g| g.get("laya"))
-            .expect("the touched section is written");
-        for gone in ["mode", "endpoint", "checkpoint"] {
-            assert!(laya.get(gone).is_none(), "{gone} must not be re-saved");
-        }
-        assert_eq!(laya.get("enabled").and_then(|v| v.as_bool()), Some(true));
+        assert!(
+            !back.contains("laya"),
+            "the retired classifier table must not be written back"
+        );
+        assert!(
+            !back.contains("general.routing"),
+            "the retired routing table must not be written back"
+        );
+        let reloaded: GeneralConfig = toml::from_str(&back).unwrap();
+        assert_eq!(reloaded.ui.theme, "dark");
     }
 
     #[test]
@@ -1912,86 +1573,6 @@ idle_compaction = false
     }
 
     #[test]
-    fn laya_failure_triage_flags_default_off_and_round_trip() {
-        // Both flags follow the same opt-in convention as auto-typing:
-        // absent ⇒ false, false leaves no serialized trace, and any flag
-        // alone counts as "touched" so the section gets written.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(!cfg.general.laya.failure_triage);
-        assert!(!cfg.general.laya.failure_triage_knn);
-        let text = r#"
-[general.laya]
-enabled = true
-failure_triage = true
-failure_triage_knn = true
-"#;
-        let cfg: GeneralConfig = toml::from_str(text).unwrap();
-        assert!(cfg.general.laya.failure_triage);
-        assert!(cfg.general.laya.failure_triage_knn);
-        let back = toml::to_string(&cfg).unwrap();
-        assert!(back.contains("failure_triage"));
-        assert!(back.contains("failure_triage_knn"));
-        let cfg2: GeneralConfig = toml::from_str(&back).unwrap();
-        assert!(cfg2.general.laya.failure_triage);
-        assert!(cfg2.general.laya.failure_triage_knn);
-        let untouched = LayaConfig::default();
-        assert!(untouched.is_default());
-        let serialized = toml::to_string(&untouched).unwrap();
-        assert!(!serialized.contains("failure_triage"));
-        assert!(!serialized.contains("failure_triage_knn"));
-        assert!(!LayaConfig {
-            failure_triage: true,
-            ..Default::default()
-        }
-        .is_default());
-        assert!(!LayaConfig {
-            failure_triage_knn: true,
-            ..Default::default()
-        }
-        .is_default());
-    }
-
-    #[test]
-    fn laya_steer_tool_choice_counts_as_touched() {
-        // Regression: steer_tool_choice is one of the "touched" flags. With
-        // only it set, is_default must be false — otherwise the whole
-        // [general.laya] section is skipped on save and the flag is silently
-        // lost across a restart.
-        let only_steer = LayaConfig {
-            steer_tool_choice: true,
-            ..Default::default()
-        };
-        assert!(!only_steer.is_default());
-        let text = toml::to_string(&only_steer).unwrap();
-        assert!(text.contains("steer_tool_choice"));
-        let back: LayaConfig = toml::from_str(&text).unwrap();
-        assert!(back.steer_tool_choice);
-    }
-
-    #[test]
-    fn laya_reflex_counts_as_touched() {
-        // The reflex opt-in (backlog a8495cc1) follows the same convention as
-        // the other Laya flags: absent means false, and with only it set
-        // is_default must be false — otherwise the whole [general.laya]
-        // section is skipped on save and the flag is silently lost across a
-        // restart.
-        let cfg: GeneralConfig = toml::from_str("").unwrap();
-        assert!(!cfg.general.laya.reflex);
-        let only_reflex = LayaConfig {
-            reflex: true,
-            ..Default::default()
-        };
-        assert!(!only_reflex.is_default());
-        let text = toml::to_string(&only_reflex).unwrap();
-        assert!(text.contains("reflex"));
-        let back: LayaConfig = toml::from_str(&text).unwrap();
-        assert!(back.reflex);
-        // The untouched default carries no trace of the flag at all.
-        let serialized = toml::to_string(&LayaConfig::default()).unwrap();
-        assert!(!serialized.contains("reflex"));
-    }
-
-    #[test]
     fn removed_run_all_strict_success_key_is_tolerated() {
         // The opt-in run_all_strict_success flag was removed 2026-08-20: the
         // plan-loop gate (workflow must reach Complete before an item can be
@@ -2082,16 +1663,6 @@ sound_stopped_errors = false
                     model: "nomic-embed-text".into(),
                 }),
                 bundled_embedding_model: None,
-                laya: LayaConfig {
-                    enabled: true,
-                    auto_type_memories: true,
-                    ..Default::default()
-                },
-                routing: RoutingConfig {
-                    threshold: 0.9,
-                    first_prompt_min_confidence: Some(0.7),
-                    enforce: true,
-                },
                 verify: VerifyConfig {
                     enabled: true,
                     test_command: "cargo test -q".into(),
@@ -2176,11 +1747,6 @@ sound_stopped_errors = false
         // Every remaining section's non-default value must survive the save
         // (this is the persistence contract the deleted per-section round-trip
         // halves were checking one field at a time).
-        assert!(reloaded.general.laya.enabled);
-        assert!(reloaded.general.laya.auto_type_memories);
-        assert!((reloaded.general.routing.threshold - 0.9).abs() < 1e-9);
-        assert_eq!(reloaded.general.routing.first_prompt_min_confidence, Some(0.7));
-        assert!(reloaded.general.routing.enforce);
         assert!(reloaded.general.verify.enabled);
         assert_eq!(reloaded.general.verify.test_command, "cargo test -q");
         assert_eq!(reloaded.general.verify.timeout_secs, 120);

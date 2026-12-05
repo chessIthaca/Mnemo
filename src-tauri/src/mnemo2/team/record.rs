@@ -151,16 +151,18 @@ pub struct InboxEntry {
 /// The one dispatch-time routing decision persisted with a worker.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerRouting {
-    /// The tier Laya selected, when it returned a known label.
-    pub laya_tier: Option<String>,
-    /// Laya's confidence, when it answered.
+    /// The tier the routing hint (kNN over past outcomes) voted for, when it voted.
+    /// Old team.json files call it `laya_tier`.
+    #[serde(default, alias = "laya_tier")]
+    pub hint_tier: Option<String>,
+    /// The hint's share (0.0-1.0), when it voted.
     pub confidence: Option<f64>,
-    /// Whether the answer cleared the configured gate.
+    /// Whether the hint cleared `knn_min_share`.
     pub cleared: bool,
     /// The explicit or fallback tier supplied by the lead, when one was used.
     pub lead_tier: Option<String>,
-    /// Who selected the running tier: `lead`, `laya`, `lead_override`, or
-    /// `fallback` (Auto fell back because Laya was offline or unsure).
+    /// Who selected the running tier: `lead`, `knn`, `lead_override` or
+    /// `fallback`. Old records may say `laya`.
     pub routed_by: String,
     /// The tier the worker actually started on at dispatch, frozen beside the
     /// decision so a later manual reroute cannot rewrite what a re-dispatch
@@ -508,7 +510,8 @@ pub struct WorkerRecord {
     /// `None` for workers recorded before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
-    /// The dispatch-time Laya decision, absent for legacy and unrouted workers.
+    /// The dispatch-time routing decision, absent for legacy and unrouted
+    /// workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<WorkerRouting>,
     /// The `lead_reroute` / `user_reroute` rows this worker logged, in order:
@@ -517,6 +520,12 @@ pub struct WorkerRecord {
     /// the log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reroutes: Vec<DispatchRoutingRow>,
+    /// What the merge-time spec-hygiene pass (plan 95b64c9b, decisions D4,
+    /// D7 and D8) had to say about this merge: files owned by no capability,
+    /// and a check that could not run. Shown in the merge answer and in the
+    /// lead's merge notice; never a refusal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_warnings: Vec<String>,
 }
 
 /// An agent worker's hand-back to Mnemo: when it happened and what the
@@ -569,6 +578,28 @@ pub(super) fn kickoff_message(record: &WorkerRecord) -> &'static str {
     }
 }
 
+/// How the mnemo plugin's tools are named in a Claude Code session.
+const MNEMO_TOOL_PREFIX: &str = "mcp__plugin_mnemo_mnemo__";
+
+/// The read tools an agent loads first (plan 4a17b387): the ToolSearch select
+/// query naming the five full tool names.
+fn read_tools_select_query() -> String {
+    let names: Vec<String> = ["memory_search", "search", "search_read", "graph_context", "graph_impact"]
+        .iter()
+        .map(|name| format!("{MNEMO_TOOL_PREFIX}{name}"))
+        .collect();
+    format!("select:{}", names.join(","))
+}
+
+/// The prompt line that points an agent at Mnemo's read tools (D4).
+fn agent_read_tools_line(record: &WorkerRecord) -> String {
+    format!(
+        "Use Mnemo's read tools before Grep and wide reads: memory_search (pass worker_id \"{id}\") for earlier decisions, bugs and how-tos; search, search_read and graph_context/graph_impact for code. Load them first with ToolSearch query \"{query}\".",
+        id = record.id,
+        query = read_tools_select_query(),
+    )
+}
+
 /// The full self-contained task text for a Claude Code agent: the same
 /// kickoff and the same pinned plan/step/brief a Mnemo worker receives,
 /// plus the rules that matter outside Mnemo — the prepared worktree and
@@ -580,8 +611,8 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
         .opening_prompt
         .clone()
         .unwrap_or_else(|| record.brief.clone());
-    // An agent uses no Mnemo tools (plan 4d920eec decision 6): the plan in
-    // its prompt is what it works from, and the lead passes on any change.
+    // An agent uses only Mnemo's read tools (plan 4a17b387): the plan in its
+    // prompt is what it works from, and the lead passes on any change.
     let pinned = pinned.replace(PLAN_READ_TOOL_GUIDANCE, "");
     let kickoff = if record.read_back {
         AGENT_READ_BACK_KICKOFF
@@ -589,10 +620,11 @@ pub(super) fn agent_prompt(record: &WorkerRecord) -> String {
         AGENT_KICKOFF
     };
     format!(
-        "{kickoff}\n\nYour task:\n\n{pinned}\n\nThis step runs as a Claude Code agent:\n- You run in your own checkout of this project on branch {branch}; commit your work there.\n- Your shell already starts in that checkout: run each command as it is, without a cd into the checkout first.\n- Run shell commands in the foreground. Start one in the background only when it will run longer than about two minutes.\n- Never push, never use git stash, never merge, never switch branches.\n- Where the task tells you to message the lead, end your turn with that message instead; the lead answers and continues you.\n- Do not use Mnemo's team_* or plan_* tools.\n- Verify with the narrowest tests that cover your change (the touched crate's tests, or the tests the task names). Mnemo runs the full checks in .coding/checks.toml on your final commit.\n- End with a report of the commit hash, the tests you ran and their results, and anything left open.",
+        "{kickoff}\n\nYour task:\n\n{pinned}\n\nThis step runs as a Claude Code agent:\n- You run in your own checkout of this project on branch {branch}; commit your work there.\n- Your shell already starts in that checkout: run each command as it is, without a cd into the checkout first.\n- Run shell commands in the foreground. Start one in the background only when it will run longer than about two minutes.\n- Never push, never use git stash, never merge, never switch branches.\n- Where the task tells you to message the lead, end your turn with that message instead; the lead answers and continues you.\n- {read_tools}\n- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing tool.\n- Verify with the narrowest tests that cover your change (the touched crate's tests, or the tests the task names). Mnemo runs the full checks in .coding/checks.toml on your final commit.\n- End with a report of the commit hash, the tests you ran and their results, and anything left open.",
         kickoff = kickoff,
         pinned = pinned,
         branch = record.branch,
+        read_tools = agent_read_tools_line(record),
     )
 }
 
@@ -619,9 +651,10 @@ pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
         "in your final message, which ends your turn",
     );
     format!(
-        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- Do not use Mnemo's team_* or plan_* tools.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        "Your task is the independent read-only audit below. Read the plan, the lead's brief and the diff, read the code in your checkout, and report what you find.\n\n{brief}\n\nThis audit runs as a Claude Code agent:\n- Your checkout of this project is {checkout}, on branch {branch} at the audited tip; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks the checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- {read_tools}\n- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing tool; the read tools change no file, so they keep you read-only.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
         branch = record.branch,
         checkout = record.worktree.display(),
+        read_tools = agent_read_tools_line(record),
     )
 }
 

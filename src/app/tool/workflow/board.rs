@@ -16,9 +16,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::app::openspec::SpecEdit;
 use crate::app::plan_board::{
-    BoardPlan, BoardStatus, CloseOutcome, PlanBoard, PlanDraft, PlanEdit,
-    NO_DURABLE_RECORD_NUDGE,
+    spec_change_bullets, BoardPlan, BoardStatus, CloseOutcome, FindingStatus, PlanBoard, PlanDraft,
+    PlanEdit, NO_DURABLE_RECORD_NUDGE,
 };
 use crate::app::team_ledger::TeamLedger;
 use crate::app::tool::workflow::plan::StepNumber;
@@ -87,13 +88,17 @@ fn spec_deltas_schema() -> serde_json::Value {
         "properties": {
             "requirement": {"type": "string"},
             "text": {"type": "string", "description": "Normative text containing SHALL or MUST."},
+            "why": {"type": "string", "description": "Why the rule exists: the problem it solves and the alternatives rejected. Required for an added or modified requirement, at least 40 characters."},
+            "decisions": {"type": "array", "items": {"type": "string"}, "description": "The decisions that shaped the rule, one per entry. Kept in the requirement's Decisions block."},
+            "change": {"type": "string", "description": "A one-line note for the requirement's History entry when the plan closes: what this plan changed. Not rendered anywhere else."},
+            "revised_because": {"type": "string", "description": "Required when this call adds or modifies a requirement this same plan already added or modified: why the earlier version was rejected (at least 10 characters). It is archived as a 'Superseded during plan' Decisions line."},
             "scenarios": {"type": "array", "items": scenario}
         },
         "required": ["requirement", "text", "scenarios"]
     });
     json!({
         "type": "array",
-        "description": "OpenSpec changes for capabilities under .coding/openspec/specs/. Required when the plan's steps touch a capability's governed files (.coding/openspec/config.yaml governed_files). Deltas are validated against the current spec and earlier deltas on the same plan; their scenarios also serve as acceptance scenarios.",
+        "description": "OpenSpec changes for capabilities under .coding/openspec/specs/. Required when the plan's steps touch a capability's governed files (.coding/openspec/config.yaml governed_files). Deltas are validated against the current spec and earlier deltas on the same plan; their scenarios also serve as acceptance scenarios. An added or modified requirement needs a `why` of at least 40 characters and may carry `decisions` and a one-line `change` note; a renamed or removed one needs neither.",
         "items": {
             "type": "object",
             "properties": {
@@ -126,6 +131,71 @@ fn spec_deltas_schema() -> serde_json::Value {
             "required": ["capability"]
         }
     })
+}
+
+/// JSON schema for the OpenSpec prose edits shared by create and update.
+///
+/// A prose section is changed through the plan, never by hand: the close
+/// archives the old body, records the change note and appends one spec-level
+/// History line. Requirements, History and Removed Requirements are refused.
+fn spec_edits_schema() -> serde_json::Value {
+    json!({
+        "type": "array",
+        "description": "OpenSpec prose sections this plan replaces at close, one per entry. Use for the Purpose or another '## ' section (for example 'Open questions' or 'Roster'); requirements change through spec_deltas. The section body is replaced whole, the old body is archived and the plan's spec-level History line names the change note. 'Requirements', 'History' and 'Removed Requirements' cannot be edited this way.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "capability": {"type": "string", "description": "Capability folder name under .coding/openspec/specs/, or one this call's spec_deltas create."},
+                "section": {"type": "string", "description": "Section title without the '## ': 'Purpose' or another prose section title. Titles are case-sensitive."},
+                "text": {"type": "string", "description": "The section's new body."},
+                "change": {"type": "string", "description": "One-line note (1..160 characters) recorded in the spec's History: what changed and why."}
+            },
+            "required": ["capability", "section", "text", "change"]
+        }
+    })
+}
+
+/// JSON schema for the explicit no-spec-impact declaration shared by
+/// `plan_create` and `plan_update`.
+fn spec_impact_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "none": {"type": "boolean", "description": "True declares this call adds no specified behavior."},
+            "reason": {"type": "string", "description": "Why no spec delta is needed; required when none is true."}
+        },
+        "required": ["none", "reason"],
+        "description": "Explicit no-spec-impact declaration: exempts the steps this call adds from the spec-impact gate that otherwise requires a spec delta for every capability whose governed files they touch."
+    })
+}
+
+/// The minimum length of a delta requirement's `why`, in characters.
+const WHY_MIN_CHARS: usize = 40;
+
+/// One refusal line per added or modified requirement whose `why` is missing
+/// or shorter than [`WHY_MIN_CHARS`] characters.
+///
+/// The plan tools are the enforcement point: a plan already on the board is
+/// never re-validated and closing never requires a why, so only the call's own
+/// new deltas are checked. Renamed and removed deltas never need a why.
+fn missing_why(deltas: &[Delta]) -> Option<String> {
+    let mut issues = Vec::new();
+    for delta in deltas {
+        for requirement in delta.added.iter().chain(delta.modified.iter()) {
+            if requirement.why.trim().chars().count() >= WHY_MIN_CHARS {
+                continue;
+            }
+            issues.push(format!(
+                "spec delta for '{}': requirement '{}' needs a `why` of at least {WHY_MIN_CHARS} characters: the problem it solves and the alternatives rejected",
+                delta.capability, requirement.name
+            ));
+        }
+    }
+    if issues.is_empty() {
+        None
+    } else {
+        Some(issues.join("\n"))
+    }
 }
 
 // ── advisory spec notes ───────────────────────────────────────────────────
@@ -205,6 +275,8 @@ struct CreateArgs {
     #[serde(default)]
     spec_deltas: Vec<Delta>,
     #[serde(default)]
+    spec_edits: Vec<SpecEdit>,
+    #[serde(default)]
     sections: Option<BTreeMap<String, String>>,
     #[serde(default)]
     backlog_id: Option<String>,
@@ -250,8 +322,11 @@ impl Tool for PlanCreateTool {
               dispatch on this plan requires at least one. OpenSpec `spec_deltas` are checked \
               against .coding/openspec/specs/ and REQUIRED when the steps touch a capability's \
               governed files (.coding/openspec/config.yaml `governed_files`) — plan_create \
-              refuses without one; delta scenarios also count as acceptance scenarios. A plan \
-              that changes no specified behavior declares that explicitly with `spec_impact`. \
+             refuses without one; delta scenarios also count as acceptance scenarios. An added \
+             or modified requirement needs a `why` of at least 40 characters (the problem it \
+             solves and the alternatives rejected), may carry `decisions`, and takes a one-line \
+             `change` note for its History entry. A plan that changes no specified behavior \
+             declares that explicitly with `spec_impact`. \
              When the plan fulfils a backlog idea handed over with Plan this, pass its \
              `backlog_id` to mark the item done with this plan (an unknown id only warns). \
              Delegate each step with team_dispatch(plan_id, step, ...). The plan stays on disk after it closes.",
@@ -267,9 +342,10 @@ impl Tool for PlanCreateTool {
                     "interfaces": {"type": "array", "items": {"type": "string"}, "description": "Contracts between steps, one per entry: exports, signatures, data shapes, file ownership, e.g. \"`src/game.js` — exports `Game` as a named export; UI owns rendering and must not modify it\". Record one whenever two steps touch the same file or module boundary, before dispatching them."},
                     "acceptance_scenarios": {"type": "array", "items": {"type": "string"}, "description": "Observable outcomes the finished work must show, one per entry: a command and its result, a persisted state, a concurrency or security property, a UI behavior. Kept in the plan's '## Acceptance scenarios' section and given to every worker; a review_risk='high' dispatch requires at least one."},
                     "spec_deltas": spec_deltas_schema(),
+                    "spec_edits": spec_edits_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id. The schema's refusal names any required section and supplies its template and rules."},
                     "backlog_id": {"type": "string", "description": "The id of the backlog item this plan fulfils (the id a Plan this notice named). The item is marked done with this plan's id and title; an unknown id is only a warning."},
-                    "spec_impact": {"type": "object", "properties": {"none": {"type": "boolean", "description": "True declares this plan changes no specified behavior."}, "reason": {"type": "string", "description": "Why no spec delta is needed; required when none is true."}}, "required": ["none", "reason"], "description": "Explicit no-spec-impact declaration: exempts the plan from the spec-impact gate that otherwise requires a spec delta for every capability whose governed files the steps touch."}
+                    "spec_impact": spec_impact_schema(),
                 },
                 "required": ["title", "goal", "context", "steps"]
             }),
@@ -289,6 +365,9 @@ impl Tool for PlanCreateTool {
             Ok(k) => k,
             Err(e) => return ToolResult::error(e),
         };
+        if let Some(missing) = missing_why(&args.spec_deltas) {
+            return ToolResult::error(missing);
+        }
         let query = match &args.bug {
             Some(bug) => format!("{} {} {bug}", args.title, args.goal),
             None => format!("{} {}", args.title, args.goal),
@@ -303,6 +382,7 @@ impl Tool for PlanCreateTool {
             interfaces: args.interfaces,
             acceptance: args.acceptance_scenarios,
             spec_deltas: args.spec_deltas,
+            spec_edits: args.spec_edits,
             no_spec_impact: args
                 .spec_impact
                 .and_then(|impact| impact.none.then_some(impact.reason)),
@@ -325,6 +405,13 @@ impl Tool for PlanCreateTool {
         );
         for reminder in self.board.spec_reminders(&plan) {
             output.push_str(&format!("\n\n{reminder}"));
+        }
+        // Ownership warnings: a step naming a file under a configured source
+        // root that no capability owns is advisory here; strict_ownership
+        // refuses it in the board instead.
+        let step_texts: Vec<String> = plan.steps.iter().map(|s| s.text.clone()).collect();
+        for warning in self.board.ownership_warnings(&step_texts) {
+            output.push_str(&format!("\n\n{warning}"));
         }
         // Advisory spec notes: a thin step is noted, never refused — the plan
         // already exists, and the lead decides whether the step is enough.
@@ -391,11 +478,15 @@ struct UpdateArgs {
     #[serde(default)]
     spec_deltas: Vec<Delta>,
     #[serde(default)]
+    spec_edits: Vec<SpecEdit>,
+    #[serde(default)]
     regression_test: Option<String>,
     #[serde(default)]
     landed_design: bool,
     #[serde(default)]
     sections: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    spec_impact: Option<SpecImpact>,
 }
 
 /// `plan_update` — record decisions and extend an open plan.
@@ -432,7 +523,10 @@ impl Tool for PlanUpdateTool {
              it), add steps, add observable acceptance scenarios (required before a \
               review_risk='high' dispatch), append OpenSpec `spec_deltas` (required when the \
               added steps touch a capability's governed files — the same gate as plan_create — \
-              checked against .coding/openspec/specs/ and this plan's earlier deltas), record a \
+              checked against .coding/openspec/specs/ and this plan's earlier deltas; an added \
+             or modified requirement needs a `why` of at least 40 characters and may carry \
+             `decisions` and a one-line `change` note), declare `spec_impact` none with a \
+              reason when the steps added here change no specified behavior, record a \
              bug_fixing plan's regression test, or flag a feature-scale fix with landed_design \
              (closing then needs a \"Landed design\" context paragraph).",
             json!({
@@ -448,6 +542,8 @@ impl Tool for PlanUpdateTool {
                     "regression_test": {"type": "string", "description": "The regression test's bare name exactly as written in the source: the test function name (for example retry_stops_after_three_attempts) or, for a string-titled test, the exact it()/test()/describe() title. No file path, module path (a::b::) or note in parentheses: the plan cannot close until this exact name is found in the code."},
                     "landed_design": {"type": "boolean"},
                     "spec_deltas": spec_deltas_schema(),
+                    "spec_edits": spec_edits_schema(),
+                    "spec_impact": spec_impact_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id; an empty string removes an optional section."}
                 },
                 "required": ["plan_id"]
@@ -464,6 +560,9 @@ impl Tool for PlanUpdateTool {
             Ok(a) => a,
             Err(e) => return e,
         };
+        if let Some(missing) = missing_why(&args.spec_deltas) {
+            return ToolResult::error(missing);
+        }
         // Steps this call adds are the plan's tail; their numbers are the
         // plan's own 1-based numbers, so the advisory note can name them.
         let added = args
@@ -479,8 +578,12 @@ impl Tool for PlanUpdateTool {
             add_steps: args.add_steps,
             add_acceptance: args.add_acceptance_scenarios,
             spec_deltas: args.spec_deltas,
+            spec_edits: args.spec_edits,
             regression_test: args.regression_test,
             landed_design: args.landed_design,
+            no_spec_impact: args
+                .spec_impact
+                .and_then(|impact| impact.none.then_some(impact.reason)),
         };
         match self
             .board
@@ -498,6 +601,13 @@ impl Tool for PlanUpdateTool {
                 }
                 if added > 0 {
                     let start = plan.steps.len().saturating_sub(added);
+                    // Only the steps this call added can introduce an unowned
+                    // file the lead was not already warned about.
+                    let added_texts: Vec<String> =
+                        plan.steps[start..].iter().map(|s| s.text.clone()).collect();
+                    for warning in self.board.ownership_warnings(&added_texts) {
+                        output.push_str(&format!("\n{warning}"));
+                    }
                     let step_specs: Vec<(usize, &str)> = plan.steps[start..]
                         .iter()
                         .map(|s| (s.number, s.text.as_str()))
@@ -572,13 +682,45 @@ impl Tool for PlanShowTool {
             Ok(text) => text,
             Err(e) => return ToolResult::error(e),
         };
+        let mut output = format!(
+            "Plan {} — status: {}\n\n{markdown}",
+            plan.id,
+            plan.status.as_str()
+        );
+        // The plain-words spec changes, after the plan markdown's own raw
+        // section: what this plan will change, who owns it, and how far it
+        // moved inside the plan.
+        let changes = spec_change_bullets(&plan.id, &plan.spec_deltas, &plan.spec_edits);
+        if !changes.is_empty() {
+            output.push_str("\n## Spec changes in plain words\n");
+            for line in changes {
+                output.push('\n');
+                output.push_str(&line);
+            }
+            output.push('\n');
+        }
+        // The close-time drift findings, open and resolved: an open one blocks
+        // the plan's close until the lead fixes or waives it.
+        if !plan.spec_findings.is_empty() {
+            output.push_str("\n## Spec drift findings\n");
+            for finding in &plan.spec_findings {
+                output.push_str(&format!(
+                    "\n- drift {} ({}, {}) {}: \"{}\"",
+                    finding.id,
+                    finding.capability,
+                    finding.kind_words(),
+                    finding.status.as_str(),
+                    finding.excerpt
+                ));
+                if !finding.reason.is_empty() {
+                    output.push_str(&format!(" — {}", finding.reason));
+                }
+            }
+            output.push('\n');
+        }
         ToolResult {
             success: true,
-            output: format!(
-                "Plan {} — status: {}\n\n{markdown}",
-                plan.id,
-                plan.status.as_str()
-            ),
+            output,
             data: Some(plan_data(&plan)),
         }
     }
@@ -643,13 +785,24 @@ impl Tool for PlanListTool {
             ));
             shown.push(plan);
         }
+        let mut output = if lines.is_empty() {
+            "The board is empty.".to_string()
+        } else {
+            lines.join("\n")
+        };
+        // A spec merge is written by the close and committed by it too; a file
+        // left uncommitted is the one state that looks like success and is not.
+        let uncommitted = self.board.uncommitted_spec_files().await;
+        if !uncommitted.is_empty() {
+            output.push_str(&format!(
+                "\nWarning: {} uncommitted file(s) under .coding/openspec — commit them \
+                 (spec merges must be committed).",
+                uncommitted.len()
+            ));
+        }
         ToolResult {
             success: true,
-            output: if lines.is_empty() {
-                "The board is empty.".to_string()
-            } else {
-                lines.join("\n")
-            },
+            output,
             data: Some(serde_json::to_value(&shown).unwrap_or(serde_json::Value::Null)),
         }
     }
@@ -759,8 +912,16 @@ impl Tool for PlanStepDoneTool {
                 report_path,
                 retired_notes,
                 knowledge_nudge,
+                spec_changes,
+                spec_commit,
             } => {
                 output.push_str(&format!(" Plan closed; review report: {report_path}"));
+                for line in &spec_changes {
+                    output.push_str(&format!("\nSpec change: {line}"));
+                }
+                if let Some(sha) = spec_commit {
+                    output.push_str(&format!("\nSpec commit {sha}"));
+                }
                 if retired_notes > 0 {
                     output.push_str(&format!(
                         " {retired_notes} plan-scoped memory note(s) were retired into that report; re-store any durable fact from them without plan or branch references."
@@ -857,6 +1018,250 @@ impl Tool for PlanAbandonTool {
     }
 }
 
+// ── plan_spec_finding ─────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct SpecFindingArgs {
+    plan_id: String,
+    finding_id: String,
+    status: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// `plan_spec_finding` — resolve one close-time spec drift finding.
+pub struct PlanSpecFindingTool {
+    board: Arc<PlanBoard>,
+}
+
+impl PlanSpecFindingTool {
+    /// The tool over one board.
+    pub fn new(board: Arc<PlanBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait]
+impl Tool for PlanSpecFindingTool {
+    fn name(&self) -> &str {
+        "plan_spec_finding"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "plan_spec_finding",
+            "Resolve one close-time spec drift finding. `fixed` is accepted only when the \
+             finding's quoted text is gone from the capability's merged spec — add a \
+             plan_update spec_edits Purpose edit that removes it first. `waived` needs a reason \
+             of at least 10 characters. An open finding blocks the plan's close.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan_id": {"type": "string"},
+                    "finding_id": {"type": "string", "description": "The finding id, e.g. d1."},
+                    "status": {
+                        "type": "string",
+                        "enum": ["fixed", "waived"],
+                        "description": "fixed when the quoted text is gone from the merged spec; waived with a reason."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why it is fixed or waived (at least 10 characters for waived)."
+                    }
+                },
+                "required": ["plan_id", "finding_id", "status"]
+            }),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        let args: SpecFindingArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let status = match args.status.trim() {
+            "fixed" => FindingStatus::Fixed,
+            "waived" => FindingStatus::Waived,
+            other => {
+                return ToolResult::error(format!(
+                    "plan_spec_finding status must be 'fixed' or 'waived', not '{other}'"
+                ))
+            }
+        };
+        match self
+            .board
+            .resolve_spec_finding(&args.plan_id, &args.finding_id, status, &args.reason)
+            .await
+        {
+            Ok(message) => ToolResult {
+                success: true,
+                output: message,
+                data: None,
+            },
+            Err(e) => ToolResult::error(format!("plan_spec_finding failed: {e}")),
+        }
+    }
+}
+
+// ── plan_backfill_spec ────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct BackfillSpecArgs {
+    plan_id: String,
+    #[serde(default)]
+    spec_deltas: Vec<Delta>,
+    #[serde(default)]
+    spec_edits: Vec<SpecEdit>,
+}
+
+/// `plan_backfill_spec` — record a closed plan's spec change after the fact.
+pub struct PlanBackfillSpecTool {
+    board: Arc<PlanBoard>,
+    ledger: Arc<dyn TeamLedger>,
+}
+
+impl PlanBackfillSpecTool {
+    /// The tool over one board and the ledger its merge commits come from.
+    pub fn new(board: Arc<PlanBoard>, ledger: Arc<dyn TeamLedger>) -> Self {
+        Self { board, ledger }
+    }
+}
+
+#[async_trait]
+impl Tool for PlanBackfillSpecTool {
+    fn name(&self) -> &str {
+        "plan_backfill_spec"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "plan_backfill_spec",
+            "Record a CLOSED plan's spec change after the fact. Applies the deltas and prose edits \
+             to the current specs under an archive folder marked '-backfill', writes History lines \
+             that say 'backfilled <date>' and the plan's merge commits, and commits them as \
+             'spec: backfill plan <id> <title>'. Use spec_hygiene to find the plans that owe one.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan_id": {
+                        "type": "string",
+                        "description": "The id of a closed plan whose touched files belong to a capability whose spec never recorded it."
+                    },
+                    "spec_deltas": spec_deltas_schema(),
+                    "spec_edits": spec_edits_schema()
+                },
+                "required": ["plan_id", "spec_deltas"]
+            }),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        let args: BackfillSpecArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        if let Some(missing) = missing_why(&args.spec_deltas) {
+            return ToolResult::error(missing);
+        }
+        let outcome = match self
+            .board
+            .backfill_spec(
+                &args.plan_id,
+                args.spec_deltas,
+                args.spec_edits,
+                self.ledger.as_ref(),
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => return ToolResult::error(format!("plan_backfill_spec failed: {e}")),
+        };
+        let mut output = format!("Backfilled plan {} — spec changes:", args.plan_id);
+        for line in &outcome.spec_changes {
+            output.push_str(&format!("\n- {line}"));
+        }
+        output.push_str(&format!("\nArchive: {}", outcome.archive_dir));
+        match outcome.spec_commit {
+            Some(sha) => output.push_str(&format!(
+                "\nSpec commit: {}",
+                sha.chars().take(7).collect::<String>()
+            )),
+            None => output.push_str("\nNo spec commit (no git committer is wired)."),
+        }
+        ToolResult {
+            success: true,
+            output,
+            data: None,
+        }
+    }
+}
+
+// ── spec_hygiene ──────────────────────────────────────────────────────────
+
+/// `spec_hygiene` — the full OpenSpec hygiene report.
+pub struct SpecHygieneTool {
+    board: Arc<PlanBoard>,
+}
+
+impl SpecHygieneTool {
+    /// The tool over one board.
+    pub fn new(board: Arc<PlanBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait]
+impl Tool for SpecHygieneTool {
+    fn name(&self) -> &str {
+        "spec_hygiene"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "spec_hygiene",
+            "The project's OpenSpec hygiene: source files owned by no capability, spec files left \
+             uncommitted, open close-time drift findings, and closed plans that owe a backfill — \
+             each with the exact remedy.",
+            json!({"type": "object", "properties": {}}),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> ToolResult {
+        match self.board.hygiene().await {
+            Ok(report) => ToolResult {
+                success: true,
+                output: report.render(),
+                data: None,
+            },
+            Err(e) => ToolResult::error(format!("spec_hygiene failed: {e}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,6 +1285,11 @@ mod tests {
         assert!(res.success, "{}", res.output);
         res.data.unwrap()["id"].as_str().unwrap().to_string()
     }
+
+    /// A `why` long enough for the plan tools' 40-character gate.
+    const GOOD_WHY: &str = "Without this rule a malformed override file silently discards every \
+        default, so a user loses settings they rely on; rejecting the whole file was the \
+        alternative and it was too harsh.";
 
     /// A step that satisfies every spec check: 60+ words (step alone), a named test, and
     /// a done checklist (signatures dropped from the advisory).
@@ -1271,6 +1681,7 @@ mod tests {
                     "added": [{
                         "requirement": "Defaults survive",
                         "text": "The system SHALL preserve every default.",
+                        "why": GOOD_WHY,
                         "scenarios": [{
                             "name": "Empty overrides",
                             "when": ["the override file is empty"],
@@ -1285,6 +1696,166 @@ mod tests {
         assert!(!with_delta.output.contains("Spec reminder"), "{}", with_delta.output);
         let data = with_delta.data.unwrap();
         assert_eq!(data["spec_deltas"][0]["capability"], "config");
+    }
+
+    #[tokio::test]
+    async fn plan_create_refuses_a_delta_without_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let refusal = "spec delta for 'config': requirement 'Defaults survive' needs a `why` of at least 40 characters: the problem it solves and the alternatives rejected";
+        for why in [None, Some("Too short.")] {
+            let mut requirement = json!({
+                "requirement": "Defaults survive",
+                "text": "The system SHALL preserve every default.",
+                "scenarios": [{
+                    "name": "Empty overrides",
+                    "when": ["the override file is empty"],
+                    "then": ["every default remains visible"],
+                    "and": []
+                }]
+            });
+            if let Some(why) = why {
+                requirement["why"] = json!(why);
+            }
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Config spec change",
+                    "goal": "Specify configuration loading",
+                    "context": "Why: configuration behavior needs an explicit durable contract. Verify: cargo test --lib config.",
+                    "steps": [full_spec_step()],
+                    "spec_deltas": [{"capability": "config", "added": [requirement]}]
+                }))
+                .await;
+            assert!(!res.success, "{} {:?}", res.output, why);
+            assert!(res.output.contains(refusal), "{} {:?}", res.output, why);
+        }
+        assert!(!dir.path().join("plans").exists(), "a refused plan writes nothing");
+    }
+
+    #[tokio::test]
+    async fn plan_update_refuses_a_modified_requirement_without_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let res = PlanUpdateTool::new(board.clone())
+            .execute(json!({
+                "plan_id": id,
+                "spec_deltas": [{
+                    "capability": "config",
+                    "modified": [{
+                        "requirement": "Defaults survive",
+                        "text": "The system SHALL preserve every default across restarts.",
+                        "scenarios": [{
+                            "name": "Empty overrides",
+                            "when": ["the override file is empty"],
+                            "then": ["every default remains visible"],
+                            "and": []
+                        }]
+                    }]
+                }]
+            }))
+            .await;
+        assert!(!res.success, "{}", res.output);
+        assert!(
+            res.output.contains(
+                "spec delta for 'config': requirement 'Defaults survive' needs a `why` of at least 40 characters"
+            ),
+            "{}",
+            res.output
+        );
+        assert!(
+            board.get(&id).unwrap().spec_deltas.is_empty(),
+            "the refused delta was not recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_update_spec_impact_exempts_added_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("openspec")).unwrap();
+        std::fs::write(
+            dir.path().join("openspec/config.yaml"),
+            "governed_files:\n  config:\n    - src/config.rs\n",
+        )
+        .unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let step = "**Wire the loader** — call `load` from src/config.rs and run cargo test --lib config.";
+        let refused = PlanUpdateTool::new(board.clone())
+            .execute(json!({"plan_id": id, "add_steps": [step]}))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("governed by the 'config' capability"),
+            "{}",
+            refused.output
+        );
+
+        let reason = "Only wiring an existing loader; no specified behavior changes.";
+        let exempt = PlanUpdateTool::new(board.clone())
+            .execute(json!({
+                "plan_id": id,
+                "add_steps": [step],
+                "spec_impact": {"none": true, "reason": reason}
+            }))
+            .await;
+        assert!(exempt.success, "{}", exempt.output);
+        let plan = board.get(&id).unwrap();
+        assert_eq!(plan.steps.len(), 3, "the step was added");
+        assert_eq!(plan.no_spec_impact.as_deref(), Some(reason));
+        let text = std::fs::read_to_string(dir.path().join("plans").join(format!("{id}.md")))
+            .unwrap();
+        assert!(
+            text.contains(&format!("no spec impact: {reason}")),
+            "the declaration is recorded as a decision in the plan's Decisions: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_create_accepts_why_decisions_and_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_dir = dir.path().join("openspec").join("specs").join("config");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::write(
+            spec_dir.join("spec.md"),
+            crate::openspec::Spec::new("config").render(),
+        )
+        .unwrap();
+        let board = board(dir.path());
+        let res = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Config spec change",
+                "goal": "Specify configuration loading",
+                "context": "Why: configuration behavior needs an explicit durable contract. Verify: cargo test --lib config.",
+                "steps": [full_spec_step()],
+                "spec_deltas": [{
+                    "capability": "config",
+                    "added": [{
+                        "requirement": "Defaults survive",
+                        "text": "The system SHALL preserve every default.",
+                        "why": GOOD_WHY,
+                        "decisions": ["Keep the defaults in code rather than in a shipped file."],
+                        "change": "made the default-preservation rule explicit",
+                        "scenarios": [{
+                            "name": "Empty overrides",
+                            "when": ["the override file is empty"],
+                            "then": ["every default remains visible"],
+                            "and": []
+                        }]
+                    }]
+                }]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        let id = res.data.as_ref().unwrap()["id"].as_str().unwrap().to_string();
+        let text = std::fs::read_to_string(dir.path().join("plans").join(format!("{id}.md")))
+            .unwrap();
+        assert!(text.contains("**Why:**"), "{text}");
+        assert!(text.contains("**Decisions:**"), "{text}");
+        assert!(
+            text.contains("- Keep the defaults in code rather than in a shipped file."),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1395,5 +1966,318 @@ mod tests {
             .await;
         assert!(res.success, "{}", res.output);
         assert_eq!(board.get(&id).unwrap().status, BoardStatus::Abandoned);
+    }
+
+    mod step6_tests {
+        use super::*;
+
+        /// Write the OpenSpec config beside the plans folder the test board
+        /// uses (`dir/openspec/config.yaml`).
+        fn write_config(dir: &std::path::Path, text: &str) {
+            let openspec = dir.join("openspec");
+            std::fs::create_dir_all(&openspec).unwrap();
+            std::fs::write(openspec.join("config.yaml"), text).unwrap();
+        }
+
+        /// A step that edits the noise field under a configured source root.
+        const NOISE_STEP: &str =
+            "**Noise** — reshape crates/fg_sim/src/world/noise.rs and add dens_spawn_in_noise";
+
+        #[tokio::test]
+        async fn plan_create_warns_on_unowned_step_file() {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\ngoverned_files:\n  creatures:\n    - crates/fg_sim/src/world/creatures/**\n",
+            );
+            let creatures = dir
+                .path()
+                .join("openspec")
+                .join("specs")
+                .join("creatures");
+            std::fs::create_dir_all(&creatures).unwrap();
+            std::fs::write(
+                creatures.join("spec.md"),
+                crate::openspec::Spec::new("creatures").render(),
+            )
+            .unwrap();
+            let board = board(dir.path());
+
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Noise fields",
+                    "goal": "Reshape the noise field",
+                    "context": "Why: dens cluster in noise troughs. Verify: cargo test --lib noise.",
+                    "steps": [NOISE_STEP]
+                }))
+                .await;
+            assert!(res.success, "{}", res.output);
+            assert!(
+                res.output.contains(
+                    "Ownership warning: crates/fg_sim/src/world/noise.rs is owned by no capability"
+                ),
+                "{}",
+                res.output
+            );
+            assert!(
+                res.output.contains("governed_files or ungoverned"),
+                "{}",
+                res.output
+            );
+
+            // The creature folder is owned through its directory glob, so a
+            // step there draws no ownership warning.
+            let owned = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Den spawning",
+                    "goal": "Spawn dens",
+                    "context": "Why: dens need spawn points. Verify: cargo test --lib dens.",
+                    "steps": ["**Dens** — edit crates/fg_sim/src/world/creatures/dens.rs"],
+                    "spec_deltas": [{
+                        "capability": "creatures",
+                        "added": [{
+                            "requirement": "Dens spawn",
+                            "text": "The game SHALL spawn dens in noise troughs.",
+                            "why": GOOD_WHY,
+                            "scenarios": [{
+                                "name": "Trough",
+                                "when": ["a den is placed"],
+                                "then": ["its cell is a noise trough"],
+                                "and": []
+                            }]
+                        }]
+                    }]
+                }))
+                .await;
+            assert!(owned.success, "{}", owned.output);
+            assert!(!owned.output.contains("Ownership warning"), "{}", owned.output);
+        }
+
+        #[tokio::test]
+        async fn plan_create_refuses_unowned_file_in_strict_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\nstrict_ownership: true\n",
+            );
+            let board = board(dir.path());
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Noise fields",
+                    "goal": "Reshape the noise field",
+                    "context": "Why: dens cluster in noise troughs. Verify: cargo test --lib noise.",
+                    "steps": [NOISE_STEP]
+                }))
+                .await;
+            assert!(!res.success, "{}", res.output);
+            assert!(
+                res.output.contains(
+                    "ownership: crates/fg_sim/src/world/noise.rs is owned by no capability"
+                ),
+                "{}",
+                res.output
+            );
+            assert!(res.output.contains("ungoverned"), "{}", res.output);
+            assert!(
+                !dir.path().join("plans").exists(),
+                "a refused plan writes nothing"
+            );
+
+            // Marking the file deliberately ungoverned lifts the refusal.
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\nstrict_ownership: true\nungoverned:\n  - crates/fg_sim/src/world/noise.rs\n",
+            );
+            let res = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Noise fields",
+                    "goal": "Reshape the noise field",
+                    "context": "Why: dens cluster in noise troughs. Verify: cargo test --lib noise.",
+                    "steps": [NOISE_STEP]
+                }))
+                .await;
+            assert!(res.success, "{}", res.output);
+            assert!(!res.output.contains("Ownership warning"), "{}", res.output);
+        }
+
+        #[tokio::test]
+        async fn plan_update_add_steps_warns_on_unowned_file() {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path(), "source_roots:\n  - crates/*/src\n");
+            let board = board(dir.path());
+            let id = create(&board).await;
+            let res = PlanUpdateTool::new(board.clone())
+                .execute(json!({"plan_id": id, "add_steps": [NOISE_STEP]}))
+                .await;
+            assert!(res.success, "{}", res.output);
+            assert!(
+                res.output.contains(
+                    "Ownership warning: crates/fg_sim/src/world/noise.rs is owned by no capability"
+                ),
+                "{}",
+                res.output
+            );
+
+            // Strict mode refuses the added step and leaves the plan unchanged.
+            write_config(
+                dir.path(),
+                "source_roots:\n  - crates/*/src\nstrict_ownership: true\n",
+            );
+            let steps_before = board.get(&id).unwrap().steps.len();
+            let res = PlanUpdateTool::new(board.clone())
+                .execute(json!({
+                    "plan_id": id,
+                    "add_steps": ["**More noise** — edit crates/fg_sim/src/world/noise2.rs"]
+                }))
+                .await;
+            assert!(!res.success, "{}", res.output);
+            assert!(
+                res.output.contains("is owned by no capability"),
+                "{}",
+                res.output
+            );
+            assert_eq!(board.get(&id).unwrap().steps.len(), steps_before);
+        }
+
+        #[tokio::test]
+        async fn plan_show_lists_spec_changes_in_plain_words() {
+            let dir = tempfile::tempdir().unwrap();
+            let spec_dir = dir.path().join("openspec").join("specs").join("config");
+            std::fs::create_dir_all(&spec_dir).unwrap();
+            std::fs::write(
+                spec_dir.join("spec.md"),
+                crate::openspec::Spec::new("config").render(),
+            )
+            .unwrap();
+            let board = board(dir.path());
+            let created = PlanCreateTool::new(board.clone())
+                .execute(json!({
+                    "title": "Config spec change",
+                    "goal": "Specify configuration loading",
+                    "context": "Why: configuration behavior needs an explicit durable contract. Verify: cargo test --lib config.",
+                    "steps": [full_spec_step()],
+                    "spec_deltas": [{
+                        "capability": "config",
+                        "added": [{
+                            "requirement": "Defaults survive",
+                            "text": "The system SHALL preserve every default.",
+                            "why": GOOD_WHY,
+                            "change": "defaults are explicit",
+                            "scenarios": [{
+                                "name": "Empty overrides",
+                                "when": ["the override file is empty"],
+                                "then": ["every default remains visible"],
+                                "and": []
+                            }]
+                        }]
+                    }],
+                    "spec_edits": [{
+                        "capability": "config",
+                        "section": "Purpose",
+                        "text": "Loads the configuration.",
+                        "change": "purpose is current"
+                    }]
+                }))
+                .await;
+            assert!(created.success, "{}", created.output);
+            let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+
+            // The same requirement revised inside the plan: the show names the
+            // earlier version the Decisions block will keep.
+            let revised = PlanUpdateTool::new(board.clone())
+                .execute(json!({
+                    "plan_id": id,
+                    "spec_deltas": [{
+                        "capability": "config",
+                        "modified": [{
+                            "requirement": "Defaults survive",
+                            "text": "The system SHALL preserve every default unless the file overrides it.",
+                            "why": GOOD_WHY,
+                            "change": "overrides win",
+                            "revised_because": "the earlier rule ignored explicit overrides",
+                            "scenarios": [{
+                                "name": "Override wins",
+                                "when": ["the override file sets a value"],
+                                "then": ["that value replaces the default"],
+                                "and": []
+                            }]
+                        }]
+                    }]
+                }))
+                .await;
+            assert!(revised.success, "{}", revised.output);
+
+            let shown = PlanShowTool::new(board.clone())
+                .execute(json!({"plan_id": id}))
+                .await;
+            assert!(shown.success, "{}", shown.output);
+            assert!(
+                shown.output.contains("## Spec changes in plain words"),
+                "{}",
+                shown.output
+            );
+            assert!(
+                shown.output.contains(
+                    "- config: added \"Defaults survive\" — overrides win (revised during plan, \
+                     1 earlier version)"
+                ),
+                "{}",
+                shown.output
+            );
+            assert!(
+                shown
+                    .output
+                    .contains("- config: Purpose edited — purpose is current"),
+                "{}",
+                shown.output
+            );
+        }
+    }
+
+    /// A [`crate::app::openspec::commit::SpecCommitter`] that reports one
+    /// uncommitted spec file and never touches git.
+    struct PendingCommitter;
+
+    #[async_trait]
+    impl crate::app::openspec::commit::SpecCommitter for PendingCommitter {
+        async fn commit(
+            &self,
+            _repo_root: &std::path::Path,
+            _paths: &[String],
+            _message: &str,
+        ) -> Result<String, String> {
+            Ok("abc1234".to_string())
+        }
+
+        async fn uncommitted(
+            &self,
+            _repo_root: &std::path::Path,
+            _prefix: &str,
+        ) -> Result<Vec<String>, String> {
+            Ok(vec![".coding/openspec/specs/importer/spec.md".to_string()])
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_list_warns_on_uncommitted_openspec_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Arc::new(
+            PlanBoard::new(
+                dir.path().join(".coding").join("plans"),
+                dir.path().join(".coding").join("reviews"),
+            )
+            .with_committer(Arc::new(PendingCommitter)),
+        );
+        create(&board).await;
+        let listed = PlanListTool::new(board).execute(json!({})).await;
+        assert!(listed.success, "{}", listed.output);
+        assert!(
+            listed.output.contains(
+                "Warning: 1 uncommitted file(s) under .coding/openspec — commit them (spec \
+                 merges must be committed)."
+            ),
+            "{}",
+            listed.output
+        );
     }
 }

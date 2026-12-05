@@ -163,7 +163,7 @@ pub(crate) const RECURRENCE_THRESHOLD: usize = 3;
 /// the guard exists — so a recurrence line points the lead at the guard.
 pub(crate) const GUARDED_CATEGORIES: &[(&str, &str)] = &[(
     "missing-test",
-    "the mutation check (team_mutation_check; Mnemo also sweeps every merge in the background)",
+    "the mutation check (team_mutation_check, run on request for critical changes)",
 )];
 
 /// The guard that already catches `category`, or `None` when the category has
@@ -326,7 +326,7 @@ pub(crate) fn recurrence_lines(root: &Path, findings: &[Finding]) -> Vec<String>
         if let Some(guard) = guard_of(&category) {
             lines.push(format!(
                 "Finding category '{category}' has come up in {count} reviews; it is guarded by \
-                 {guard}. Run team_mutation_check on this worker before merging."
+                 {guard}. Run team_mutation_check on this worker if the change is critical."
             ));
             continue;
         }
@@ -572,6 +572,10 @@ mod tests {
 
     /// At the threshold a guarded category gets one line naming its guard and
     /// the check to run — never the 'consider enforcing it' wording.
+    ///
+    /// The guard is the request-only mutation check: since 2026-12-02 Mnemo2
+    /// runs it only when the lead asks, and it no longer sweeps every merge in
+    /// the background, so the line must not promise either.
     #[test]
     fn guarded_category_line_names_its_guard() {
         crate::mnemo2::test_budget::within_budget_sync("guarded_category_line_names_its_guard", move || {
@@ -584,9 +588,9 @@ mod tests {
                 recurrence_lines(root.path(), &findings),
                 vec![
                     "Finding category 'missing-test' has come up in 3 reviews; \
-                 it is guarded by the mutation check (team_mutation_check; Mnemo also sweeps \
-                 every merge in the background). Run team_mutation_check on this worker before \
-                 merging."
+                 it is guarded by the mutation check (team_mutation_check, run on request for \
+                 critical changes). Run team_mutation_check on this worker if the change is \
+                 critical."
                         .to_string()
                 ]
             );

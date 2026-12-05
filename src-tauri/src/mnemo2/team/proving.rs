@@ -1242,15 +1242,17 @@ impl ProofCtx {
     }
 
     /// Whether this turn owes an automatic mutation run: the project configured
-    /// `[mutation]`, no attempt of this session already reached the runner at
-    /// this tip, and the change touches a file that is not a test. A test-only
-    /// change has no new code for the mutation tool to change (decision
-    /// 2026-11-19).
+    /// `[mutation]` with `auto` on, no attempt of this session already reached
+    /// the runner at this tip, and the change touches a file that is not a test.
+    /// A test-only change has no new code for the mutation tool to change
+    /// (decision 2026-11-19). A project that switched `auto` off never runs the
+    /// check by itself: only the lead's `team_mutation_check` runs it, for a
+    /// critical change (decision 2026-12-02).
     pub(super) async fn mutation_due(&self, worker: &WorkerRecord) -> bool {
-        if proof::load_proof_config(&self.workspace_root)
-            .mutation
-            .is_none()
-        {
+        let Some(mutation) = proof::load_proof_config(&self.workspace_root).mutation else {
+            return false;
+        };
+        if !mutation.auto {
             return false;
         }
         let Ok(tip) = phase3::tip(&*self.git, &worker.worktree).await else {
@@ -1376,6 +1378,9 @@ impl TeamRuntime {
     }
 
     /// Run the mutation check now, on the lead's request.
+    ///
+    /// This path ignores `[mutation] auto`: a project that switched the
+    /// automatic run off still runs the check when the lead asks for it.
     pub(super) async fn mutation_check_tool(&self, worker_id: &str) -> Result<String, String> {
         if proof::load_proof_config(&self.workspace_root)
             .mutation
@@ -1411,8 +1416,8 @@ impl TeamRuntime {
 ///
 /// The red check runs for every bug fix whose diff adds the plan's regression
 /// test; the mutation check runs for a high-risk worker when the project
-/// configured it. Both run in the background: the pump must keep folding the
-/// worker's events.
+/// configured it with `auto` on, and only when the lead asks otherwise. Both
+/// run in the background: the pump must keep folding the worker's events.
 ///
 /// The dues are computed first and the claim comes last (finding claimRace): a
 /// turn that started in between makes the idle claim fail — and that turn's
@@ -1427,8 +1432,9 @@ pub(super) async fn spawn_turn_proofs(ctx: &ProofCtx, worker_id: String) {
     }
     let red_due = ctx.regression_due(&worker).await;
     // Only a high-risk worker owes a mutation run, and only when the session
-    // has not already mutated this tip and the change carries new code, not
-    // just tests (decision 2026-11-19).
+    // has not already mutated this tip, the change carries new code, not just
+    // tests, and the project left `auto` on (decisions 2026-11-19 and
+    // 2026-12-02; `mutation_due` reads the switch).
     let mutation_due = worker.review_risk == "high" && ctx.mutation_due(&worker).await;
     let mut jobs = Vec::new();
     if red_due {

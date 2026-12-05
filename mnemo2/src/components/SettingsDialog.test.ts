@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { type RoutingModeName, type RoutingTransport, type TiersTopControl } from "../lib/routingSettings";
 import { emptyModel, emptyTiers, type EndpointDetailDto, type SettingsTransport, type TiersDto } from "../lib/settingsEngine";
 import { setPreviewAppearanceTransport, type AppearanceSettings } from "../lib/sounds";
 import { app } from "../lib/store";
@@ -8,11 +9,10 @@ import SettingsDialog from "./SettingsDialog.svelte";
 import EndpointsPage from "./EndpointsPage.svelte";
 import TopBar from "./TopBar.svelte";
 
-
 const mocks = vi.hoisted(() => ({
   transport: null as unknown,
   modelTransport: null as unknown,
-  layaTransport: null as unknown,
+  routingTransport: null as unknown,
   safetyTransport: null as unknown,
   mcpTransport: null as unknown,
   claudeTransport: null as unknown,
@@ -31,9 +31,9 @@ vi.mock("../lib/modelSettings", async (importOriginal) => {
   return { ...original, createModelSettingsTransport: () => mocks.modelTransport };
 });
 
-vi.mock("../lib/layaSettings", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../lib/layaSettings")>();
-  return { ...original, createLayaTransport: () => mocks.layaTransport };
+vi.mock("../lib/routingSettings", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../lib/routingSettings")>();
+  return { ...original, createRoutingTransport: () => mocks.routingTransport };
 });
 
 vi.mock("../lib/safetySettings", async (importOriginal) => {
@@ -178,63 +178,25 @@ function makeClaudeTransport() {
   };
 }
 
-/** A ready Laya transport whose routing wire carries NO `effort` key —
- * exactly what the real backend sends. The old test fixtures added one,
- * which is what hid the page's false save prompt for so long. */
-function makeLayaTransport() {
-  const control = {
-    choice: "suggest",
-    laya_status: "ready",
-    checkpoint: "Laya (English)",
-    knn_rows: 42,
-    knn_min_rows: 30,
-  };
-  mocks.layaTransport = {
-    status: vi.fn(async () => ({
-      enabled: true,
-      installed: true,
-      status: "ready",
-      flags: {
-        auto_type_memories: true,
-        failure_triage: false,
-        failure_triage_knn: false,
-        steer_tool_choice: false,
-      },
-    })),
-    topControl: vi.fn(async () => control),
+/** A routing transport whose wire carries NO `effort` key — exactly what the
+ * real backend sends. The old test fixtures added one, which is what hid the
+ * page's false save prompt for so long. */
+function makeRoutingTransport(): RoutingTransport {
+  const topControl: TiersTopControl = { choice: "suggest", knn_rows: 42, knn_min_rows: 30 };
+  const transport: RoutingTransport = {
+    topControl: vi.fn(async () => topControl),
     routingStatus: vi.fn(async () => ({
       settings: {
-        mode: "suggest",
-        min_confidence_4: 0.4,
-        min_confidence_3: 0.475,
-        min_confidence_2: 0.6,
+        mode: "suggest" as RoutingModeName,
         knn_min_share: 0.8,
         knn_min_rows: 30,
         fallback_tier: "high",
-        nudges: true,
-        min_words: 20,
       },
-      summary: {
-        decisions_by_mode: { shadow: 31, suggest: 8 },
-        agreement_rate: null,
-        laya_accuracy: null,
-        lead_accuracy: null,
-        labelled: 42,
-        overrides_by_source: {},
-        nudges: 0,
-        nudges_acted_on: 0,
-        eval_date: null,
-      },
-      eval: null,
     })),
-    setup: vi.fn(async () => undefined),
-    disable: vi.fn(async () => undefined),
-    saveFlag: vi.fn(async () => undefined),
-    checkLaya: vi.fn(async () => undefined),
-    saveTopControl: vi.fn(async () => control),
-    onLayaEvent: vi.fn(async () => () => {}),
+    saveTopControl: vi.fn(async (choice: RoutingModeName) => ({ ...topControl, choice })),
   };
-  return mocks.layaTransport;
+  mocks.routingTransport = transport;
+  return transport;
 }
 
 async function openDialog() {
@@ -246,7 +208,7 @@ describe("SettingsDialog", () => {
   beforeEach(() => {
     mocks.transport = null;
     mocks.modelTransport = null;
-    mocks.layaTransport = null;
+    mocks.routingTransport = null;
     mocks.safetyTransport = null;
     mocks.mcpTransport = null;
     mocks.claudeTransport = null;
@@ -255,7 +217,6 @@ describe("SettingsDialog", () => {
     mocks.aboutTransport = null;
     app.set(fixtureState());
   });
-
 
   it("opens from the gear straight onto the Project page, with no per-project sheet left", async () => {
     makeTransport();
@@ -574,51 +535,20 @@ describe("SettingsDialog", () => {
     expect(screen.getByText("Model prices are set with each model on the Endpoints page.")).toBeTruthy();
   });
 
-  it("opens the Tiers page's other Laya features and shows the readiness line", async () => {
+  it("opens the Tiers page with the routing hint's learned-step count", async () => {
     makeTransport();
-    makeLayaTransport();
+    makeRoutingTransport();
     await openDialog();
-    // The retired Decisions tab is gone; the Laya content rides Tiers.
-    expect(screen.queryByRole("button", { name: "Decisions" })).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "Tiers" }));
-    const other = await screen.findByText("Other things Laya can do");
-    await fireEvent.click(other);
-    expect((screen.getByRole("checkbox", { name: /Auto-type memories/ }) as HTMLInputElement).checked).toBe(true);
-    // The top control reads its own wire: the checkpoint and the kNN count.
-    expect(await screen.findByText(/Learned from 42 finished workers/)).toBeTruthy();
-    expect(screen.getByText(/Laya \(English\) ready/)).toBeTruthy();
+    expect(await screen.findByText(/Learned from 42 finished steps/)).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Routing hint" })).toBeTruthy();
   });
 
-  it("passes the store's laya pass to the page", async () => {
-    makeTransport();
-    makeLayaTransport();
-    app.set({
-      ...fixtureState(),
-      indexing: {
-        revision: 3,
-        firstRun: false,
-        code: null,
-        memory: null,
-        laya: { state: "running", done: 34, total: 207, detail: null },
-      },
-    });
-    render(SettingsDialog, { open: true, onclose: vi.fn(), initialPage: "tiers" });
-    expect(await screen.findByText(/Checking Laya/)).toBeTruthy();
-  });
-
-  it("opens the Tiers page when asked for the retired Decisions page", async () => {
-    makeTransport();
-    render(SettingsDialog, { open: true, onclose: vi.fn(), initialPage: "laya" });
-    const tiers = await screen.findByRole("button", { name: "Tiers" });
-    expect(tiers.getAttribute("aria-current")).toBe("page");
-    expect(screen.queryByRole("button", { name: "Decisions" })).toBeNull();
-  });
-
-  it("explains Laya settings need the desktop app without a Laya transport", async () => {
+  it("explains routing settings need the desktop app without a routing transport", async () => {
     makeTransport();
     await openDialog();
     await fireEvent.click(screen.getByRole("button", { name: "Tiers" }));
-    expect(await screen.findByText("Laya settings are available in the desktop app.")).toBeTruthy();
+    expect(await screen.findByText("Routing settings are available in the desktop app.")).toBeTruthy();
   });
 
   it("the About page shows the version and opens links", async () => {
@@ -645,6 +575,7 @@ describe("SettingsDialog", () => {
     const connect = screen.getByRole("button", { name: "Connect Claude Code" }) as HTMLButtonElement;
     expect(connect.disabled).toBe(false);
   });
+
   it("opens the Worker hosts page from the rail", async () => {
     makeTransport();
     mocks.hostsTransport = {
@@ -671,7 +602,7 @@ describe("unsaved edits", () => {
   beforeEach(() => {
     mocks.transport = null;
     mocks.modelTransport = null;
-    mocks.layaTransport = null;
+    mocks.routingTransport = null;
     mocks.safetyTransport = null;
     mocks.mcpTransport = null;
     mocks.claudeTransport = null;
@@ -978,13 +909,12 @@ describe("unsaved edits", () => {
   });
 
   it("opening Tiers with no edits does not ask before leaving", async () => {
-    // The routing wire has no `effort` key (see makeLayaTransport), exactly
-    // like the real backend; the old page seeded its draft with one and then
-    // asked about changes that were never made. This is the regression test
-    // for that false save prompt.
-    makeLayaTransport();
+    // The routing wire carries no `effort` key, exactly like the real backend;
+    // the old page seeded its draft with one and then asked about changes that
+    // were never made. This is the regression test for that false save prompt.
+    makeRoutingTransport();
     const onclose = openSettings("tiers");
-    await screen.findByText(/Laya \(English\) ready/);
+    await screen.findByText(/Learned from 42 finished steps/);
     await fireEvent.click(screen.getByRole("button", { name: "Endpoints" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Endpoints" }).getAttribute("aria-current")).toBe("page"));
     expect(screen.queryByText("Discard unsaved changes?")).toBeNull();

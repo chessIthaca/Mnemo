@@ -1,6 +1,7 @@
 +++
 title = "pre-prompt model routing — Classifier-section block + [general.routing] table, shadow-first"
 created = "2027-01-11"
+status = "superseded"
 +++
 
 Pre-prompt model routing (backlog 091e694d, item 2 of the Laya chain) — config decided with the user BEFORE implementation:

@@ -30,20 +30,26 @@ pub mod remote_hub;
 /// dropped at delivery.
 pub(crate) mod notice_tag;
 
-/// Laya's dispatch-time routing decision: the classified text, the shared
-/// gate, and the dispatch routing log's rows (design
-/// `.coding/design/mnemo2-laya-routing.md` §4.2–§4.8).
+/// The one-time removal of the retired Laya classifier's files at start.
+pub(crate) mod laya_cleanup;
+
+/// The dispatch-time routing hint (kNN over past outcomes) and the dispatch
+/// routing log's rows.
 pub mod dispatch_routing;
 
-/// The routing eval's core (corpora, threshold table, `route_eval.json`) —
-/// shared by the `mnemo2-app` package's `mnemo2_route_eval` example CLI and
-/// the Laya page's Run-eval button.
+/// The routing eval's core (the dispatch log's proven cases and the kNN /
+/// lead-tier report) — used by the mnemo2-app package's mnemo2_route_eval example.
 pub mod route_eval;
 
 /// The memory recall eval's core (the hand-written question set, `score_run`,
 /// `memory_eval.json`) — shared by the `mnemo2-app` package's
 /// `mnemo2_memory_eval` example CLI (plan 373dec00, step 1).
 pub mod memory_eval;
+
+/// Label candidates export and imported-label validation for the kNN routing
+/// overlay (plan d4d7605c, step 3) — shared by the `mnemo2-app` package's
+/// `mnemo2_route_labels` example CLI and the lead's judging pass.
+pub mod route_labels;
 
 /// Best-effort naming of the processes holding a worker checkout's files.
 pub mod lock_holders;
@@ -67,7 +73,7 @@ pub(crate) mod ledger;
 /// Host-side batching of streamed deltas before they cross into the window.
 pub(crate) mod delta_batch;
 
-/// Laya's dispatch routing decisions travelling with the project's git
+/// The routing hint's dispatch decisions travelling with the project's git
 /// checkout and the installer: the bundle's export, the import check, and
 /// the answer to a conflicting copy.
 pub(crate) mod laya_learnings;
@@ -112,13 +118,9 @@ pub mod run_file;
 /// project, its workers and today's cost, probed over the run files.
 pub mod instances;
 
-/// The Laya decision-model settings commands (status, setup, disable,
-/// save) — the backend of the Settings dialog's Laya page (plan
-/// e02de747).
-pub mod laya_settings;
-
-/// The automatic Laya check (plan 8106337a): the routing eval the app runs by itself, plus its Check-again command.
-pub mod laya_check;
+/// Settings > Tiers: the top control, the `[routing]` snapshot and the
+/// routing log summary.
+pub mod routing_settings;
 
 /// The Safety settings commands (approval mode + the project's safety
 /// rules) — the backend of the Settings dialog's Safety page (plan
@@ -724,6 +726,25 @@ pub fn run() {
                     eprintln!("mnemo2: could not install the Claude Code plugin: {error}")
                 }
             });
+            // Remove the retired Laya classifier's files once, off the main thread
+            // (plan d834ee41). The managed runtime lived under the machine-global
+            // home, the run leases under the resolved config dir; clean both when
+            // MNEMO_HOME makes them differ.
+            let mut cleanup_roots = vec![config_dir.clone()];
+            if let Some(home) = mnemo::training_log_dir().parent().and_then(|laya| laya.parent()) {
+                if home != config_dir.as_path() {
+                    cleanup_roots.push(home.to_path_buf());
+                }
+            }
+            std::thread::spawn(move || {
+                let removed: usize = cleanup_roots
+                    .iter()
+                    .map(|root| laya_cleanup::cleanup_laya_artifacts(root))
+                    .sum();
+                if removed > 0 {
+                    eprintln!("mnemo2: removed {removed} leftover classifier files");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -742,15 +763,10 @@ pub fn run() {
             ipc::lead_open,
             ipc::laya_learnings_offers,
             ipc::laya_learnings_decide,
-            laya_settings::laya_status,
-            laya_settings::routing_settings_status,
-            laya_settings::routing_log_summary,
-            laya_check::laya_check_start,
-            laya_settings::laya_setup,
-            laya_settings::laya_disable,
-            laya_settings::save_laya_settings,
-            laya_settings::tiers_top_control_status,
-            laya_settings::save_tiers_top_control,
+            routing_settings::routing_settings_status,
+            routing_settings::routing_log_summary,
+            routing_settings::tiers_top_control_status,
+            routing_settings::save_tiers_top_control,
             specs_settings::specs_status,
             specs_settings::read_capability_spec,
             specs_settings::list_schemas,
@@ -934,11 +950,6 @@ pub fn run() {
                     }
                     shutdown_progress.set(ShutdownStep::StoppingRuntimes);
                     state.shutdown().await;
-                    // A settings-installed sidecar that no lead adopted at
-                    // its pipeline's end lives only in laya_settings'
-                    // static hold — a static is never dropped, so stop it
-                    // explicitly here (review finding heldManagerOrphan).
-                    laya_settings::stop_held_manager();
                     shutdown_progress.set(ShutdownStep::ClosingBrowser);
                     let _ = browser.close().await;
                 };

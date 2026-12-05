@@ -60,6 +60,16 @@ pub trait TeamLedger: Send + Sync {
 
     /// The plan's team review: `Ready` with a PASS report, or `Blocked`.
     async fn plan_review(&self, plan_id: &str, plan_title: &str) -> PlanReview;
+
+    /// The merge commits of the workers this plan merged, oldest first.
+    ///
+    /// A backfill of a closed plan names them in the spec History, so the
+    /// recovered change stays traceable to the merge that landed it. The
+    /// default is empty: a ledger that tracks no merges (a test fake, an old
+    /// host) still satisfies the trait.
+    async fn merge_commits(&self, _plan_id: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A scripted ledger for the board and policy tests.
@@ -72,6 +82,7 @@ pub(crate) mod fake {
         pub(crate) open: Vec<OpenTask>,
         pub(crate) review: PlanReview,
         pub(crate) asked: Mutex<Vec<(String, Option<usize>)>>,
+        pub(crate) merges: Vec<String>,
     }
 
     impl FakeLedger {
@@ -82,6 +93,7 @@ pub(crate) mod fake {
                     report: "## Verdict: PASS\n\nall tasks merged\n".to_string(),
                 },
                 asked: Mutex::new(Vec::new()),
+                merges: Vec::new(),
             }
         }
 
@@ -116,6 +128,9 @@ pub(crate) mod fake {
         }
         async fn plan_review(&self, _plan_id: &str, _plan_title: &str) -> PlanReview {
             self.review.clone()
+        }
+        async fn merge_commits(&self, _plan_id: &str) -> Vec<String> {
+            self.merges.clone()
         }
     }
 }

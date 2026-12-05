@@ -23,8 +23,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
-use crate::app::openspec::archive;
+use crate::app::openspec::archive::{self, DeclaredSpecEdit, SpecEdit};
+use crate::app::openspec::drift::{run_drift, DriftInput, DriftKind, SpecDriftChecker};
+use crate::app::openspec::hygiene::HygieneReport;
+use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
+use crate::app::openspec::SpecCommitter;
 use crate::app::team_ledger::{PlanReview, TeamLedger};
 use crate::app::tool::workflow::plan::{
     bug_fixing_gate, collapse_whitespace, context_issue, escape_section_markers,
@@ -32,7 +36,7 @@ use crate::app::tool::workflow::plan::{
 };
 use crate::app::workflow::plan_file::render_spec_changes;
 use crate::app::workflow::{PlanFile, PlanKind};
-use crate::openspec::{apply, Capability, Delta, Spec};
+use crate::openspec::{apply, consolidate_revisions, summary_lines, Capability, Delta, Spec};
 use crate::codegraph::CodeGraph;
 use crate::memory::knowledge::KnowledgeStore;
 use crate::memory::{plan_scope, Memory, MemoryFilter, MemoryRecordType, MemoryStoreTrait};
@@ -101,6 +105,13 @@ pub struct BoardPlan {
     /// Structured OpenSpec changes, also rendered into the plan markdown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_deltas: Vec<Delta>,
+    /// OpenSpec prose edits this plan carries, applied at close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_edits: Vec<SpecEdit>,
+    /// Close-time drift findings on this plan's merged specs; an open one
+    /// blocks the close until the lead fixes or waives it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_findings: Vec<SpecFinding>,
     /// The plan's context paragraph (why, constraints, intent).
     pub context: String,
     /// OpenSpec schema reference captured when the plan was created.
@@ -133,6 +144,8 @@ pub struct PlanDraft {
     pub acceptance: Vec<String>,
     /// OpenSpec changes to validate, store, and render with this plan.
     pub spec_deltas: Vec<Delta>,
+    /// OpenSpec prose sections this plan replaces at close.
+    pub spec_edits: Vec<SpecEdit>,
     /// The explicit no-spec-impact declaration's reason: presence
     /// declares the plan changes no specified behavior, exempting it
     /// from the spec-impact gate.
@@ -159,11 +172,17 @@ pub struct PlanEdit {
     pub add_acceptance: Vec<String>,
     /// OpenSpec changes appended to the plan's existing deltas.
     pub spec_deltas: Vec<Delta>,
+    /// OpenSpec prose sections appended to the plan's existing edits.
+    pub spec_edits: Vec<SpecEdit>,
     /// The regression test of a `bug_fixing` plan.
     pub regression_test: Option<String>,
     /// Declare the fix feature-scale (the close then needs a "Landed design"
     /// context amendment).
     pub landed_design: bool,
+    /// Declare that the steps this edit adds change no specified behavior: the
+    /// reason exempts them from the spec-impact gate that otherwise demands a
+    /// delta for every capability whose governed files they touch.
+    pub no_spec_impact: Option<String>,
 }
 
 /// The close nudge shown when an attached external lead closed an
@@ -184,6 +203,12 @@ pub enum CloseOutcome {
         report_path: String,
         retired_notes: usize,
         knowledge_nudge: bool,
+        /// Plain-words lines for every spec delta entry and prose edit this
+        /// close applied: `<capability>: <summary line>`.
+        spec_changes: Vec<String>,
+        /// The short sha of the one commit holding the spec merge and its
+        /// archive folder, when a committer was wired.
+        spec_commit: Option<String>,
     },
     /// Steps are still undone.
     NotReady { reasons: Vec<String> },
@@ -191,8 +216,83 @@ pub enum CloseOutcome {
     Blocked { reasons: Vec<String> },
 }
 
+/// What [`PlanBoard::backfill_spec`] did: the outcome of recording a closed
+/// plan's spec change after the fact (decision D9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillOutcome {
+    /// Plain-words lines for every delta entry and prose edit the backfill
+    /// applied: `<capability>: <summary line>`.
+    pub spec_changes: Vec<String>,
+    /// The short sha of the one `spec: backfill plan …` commit, when a
+    /// committer was wired.
+    pub spec_commit: Option<String>,
+    /// The archive folder this backfill wrote, relative to the repository
+    /// root, ending in `-backfill`.
+    pub archive_dir: String,
+}
+
 fn default_schema_reference() -> String {
     "spec-driven@1".to_string()
+}
+
+/// Where a close-time spec drift finding stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    /// Still blocks the plan's close.
+    Open,
+    /// The lead removed the quoted text from the merged spec.
+    Fixed,
+    /// The lead accepted the finding with a written reason.
+    Waived,
+}
+
+impl FindingStatus {
+    /// The lowercase token the tools and the board show.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Fixed => "fixed",
+            Self::Waived => "waived",
+        }
+    }
+}
+
+/// One close-time drift finding on a plan's merged spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecFinding {
+    /// The finding's short id: `d1`, `d2`, … unique per plan.
+    pub id: String,
+    /// What kind of drift it is.
+    pub kind: DriftKind,
+    /// The capability whose `spec.md` carries it.
+    pub capability: String,
+    /// The quoted text, verbatim from the merged spec.
+    pub excerpt: String,
+    /// One sentence saying why the plan's changes contradict it.
+    pub explanation: String,
+    /// Where the finding stands.
+    pub status: FindingStatus,
+    /// The lead's reason: the waiver's, or the one recorded for a fix.
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl SpecFinding {
+    /// The plain-words name of the finding's kind.
+    pub fn kind_words(&self) -> &'static str {
+        drift_kind_words(self.kind)
+    }
+}
+
+/// The plain-words name of a drift kind, for the close notice and the tools.
+fn drift_kind_words(kind: DriftKind) -> &'static str {
+    match kind {
+        DriftKind::StaleStatement => "stale statement",
+        DriftKind::ConflictingRequirements => "conflicting requirements",
+        DriftKind::AnsweredQuestion => "answered question",
+        DriftKind::ChangedRow => "changed table row",
+    }
 }
 
 /// One `board.json` row.
@@ -209,6 +309,15 @@ struct BoardEntry {
     abandon_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spec_deltas: Vec<Delta>,
+    /// OpenSpec prose sections this plan replaces at close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spec_edits: Vec<SpecEdit>,
+    /// The close-time drift findings on this plan's merged specs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spec_findings: Vec<SpecFinding>,
+    /// The hash of the deltas and edits the last drift pass ran over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift_hash: Option<String>,
     /// The schema selected at creation; later config changes do not replace it.
     #[serde(default = "default_schema_reference")]
     schema: String,
@@ -218,11 +327,50 @@ struct BoardEntry {
     /// The explicit no-spec-impact declaration's reason, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_spec_impact: Option<String>,
+    /// Spec files a worker edited by hand, declared by the plan step that
+    /// changed them (decision D8). Their close changes no body, only the
+    /// capability's spec-level History line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    declared_spec_edits: Vec<DeclaredSpecEdit>,
+    /// What this closed plan's spec was backfilled with after the fact
+    /// (decision D9): one record per `plan_backfill_spec` call, so a plan that
+    /// already recovered its spec trail is not reported as owing one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    backfills: Vec<BackfillRecord>,
+}
+
+/// One spec backfill of a closed plan (decision D9).
+///
+/// Kept on the board row rather than in the plan file: the plan is closed and
+/// its record must not change, while the board stays the place a later hygiene
+/// report reads the recovered spec trail from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackfillRecord {
+    /// The date the backfill ran, `YYYY-MM-DD`.
+    pub date: String,
+    /// The requirement deltas it applied to the current specs.
+    pub deltas: Vec<Delta>,
+    /// The prose edits it applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<SpecEdit>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct BoardFile {
     plans: Vec<BoardEntry>,
+}
+
+/// What one close's spec step did, handed between the two locked phases.
+#[derive(Debug, Default)]
+struct SpecClose {
+    /// Every file the close wrote, the archive marker included.
+    written: Vec<PathBuf>,
+    /// Plain-words change lines for the close notice.
+    changes: Vec<String>,
+    /// The archive marker existed already: only leftover commits remain.
+    already_archived: bool,
+    /// The plan title, for the commit message.
+    title: String,
 }
 
 type EditObserver = dyn Fn(&str, &[&'static str]) + Send + Sync;
@@ -239,6 +387,12 @@ pub struct PlanBoard {
     /// prompt-driven memory workflow.
     external_lead_attached: AtomicBool,
     edit_observer: Mutex<Option<Arc<EditObserver>>>,
+    /// Commits the spec files a close writes; `None` in tests and old callers,
+    /// which then write the files and leave them for the lead to commit.
+    committer: Option<Arc<dyn SpecCommitter>>,
+    /// The optional cheap-model half of the close-time drift pass; `None`
+    /// leaves the deterministic heuristic alone, which is the rule in tests.
+    drift_checker: Option<Arc<dyn SpecDriftChecker>>,
     lock: Mutex<()>,
 }
 
@@ -254,8 +408,261 @@ impl PlanBoard {
             codegraph: None,
             external_lead_attached: AtomicBool::new(false),
             edit_observer: Mutex::new(None),
+            committer: None,
+            drift_checker: None,
             lock: Mutex::new(()),
         }
+    }
+
+    /// Wire the git seam a close commits its spec merge through.
+    ///
+    /// Without it a close writes the spec files as it always did; with it the
+    /// one `spec: close plan …` commit is part of the close, and a failed
+    /// commit blocks the close instead of leaving the merge uncommitted.
+    pub fn with_committer(mut self, committer: Arc<dyn SpecCommitter>) -> Self {
+        self.committer = Some(committer);
+        self
+    }
+
+    /// Wire the cheap model the close-time drift pass asks after the
+    /// deterministic stale-status check.
+    ///
+    /// Without it a close runs the heuristic alone; a model failure never
+    /// blocks a close either way.
+    pub fn with_drift_checker(mut self, checker: Arc<dyn SpecDriftChecker>) -> Self {
+        self.drift_checker = Some(checker);
+        self
+    }
+
+    /// Resolve one close-time spec drift finding.
+    ///
+    /// `fixed` is accepted only when the finding's quoted text is gone from
+    /// the capability's merged spec; `waived` needs a reason of at least ten
+    /// characters. Either way the resolution is recorded as a plan decision.
+    pub async fn resolve_spec_finding(
+        &self,
+        plan_id: &str,
+        finding_id: &str,
+        status: FindingStatus,
+        reason: &str,
+    ) -> Result<String, String> {
+        if status == FindingStatus::Open {
+            return Err("a finding is resolved as 'fixed' or 'waived', not reopened".to_string());
+        }
+        let reason = collapse_whitespace(reason);
+        if status == FindingStatus::Waived && reason.chars().count() < 10 {
+            return Err(format!(
+                "waiving spec drift {finding_id} needs a reason of at least 10 characters"
+            ));
+        }
+        let finding = {
+            let _guard = self.guard();
+            let board = self.load_board()?;
+            let entry = board
+                .plans
+                .iter()
+                .find(|entry| entry.id == plan_id)
+                .ok_or_else(|| unknown(plan_id))?;
+            entry
+                .spec_findings
+                .iter()
+                .find(|finding| finding.id == finding_id)
+                .cloned()
+                .ok_or_else(|| format!("plan {plan_id} has no spec finding '{finding_id}'"))?
+        };
+        if status == FindingStatus::Fixed {
+            let merged = {
+                let _guard = self.guard();
+                let board = self.load_board()?;
+                let entry = board
+                    .plans
+                    .iter()
+                    .find(|entry| entry.id == plan_id)
+                    .ok_or_else(|| unknown(plan_id))?;
+                self.merged_spec_texts(entry)?
+            };
+            if let Some(text) = merged.get(&finding.capability) {
+                if text.contains(&finding.excerpt) {
+                    return Err(format!(
+                        "the excerpt still appears in {}'s merged spec",
+                        finding.capability
+                    ));
+                }
+            }
+        }
+        // A fix needs no prose of its own, but the decisions line still says
+        // what happened rather than ending in an empty tail.
+        let recorded = if reason.is_empty() {
+            "the excerpt is gone from the merged spec".to_string()
+        } else {
+            reason
+        };
+        let note = format!("spec drift {finding_id} {}: {recorded}", status.as_str());
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let mut plan = self.load_plan(plan_id)?;
+        let entry = board
+            .plans
+            .iter_mut()
+            .find(|entry| entry.id == plan_id)
+            .ok_or_else(|| unknown(plan_id))?;
+        let Some(slot) = entry
+            .spec_findings
+            .iter_mut()
+            .find(|finding| finding.id == finding_id)
+        else {
+            return Err(format!("plan {plan_id} has no spec finding '{finding_id}'"));
+        };
+        slot.status = status;
+        slot.reason = recorded.clone();
+        push_line(&mut plan.decisions, format!("- {}: {note}", today()));
+        self.save_plan(plan_id, &plan, entry)?;
+        self.save_board(&board)?;
+        Ok(format!(
+            "Spec drift {finding_id} on plan {plan_id} is {}: {recorded}.",
+            status.as_str()
+        ))
+    }
+
+    /// Run the close-time drift pass over the plan's merged specs.
+    ///
+    /// Runs only while the plan is open, has spec changes, and is not already
+    /// archived, and only when the deltas and edits changed since the last
+    /// pass (their hash is what the entry remembers). Findings already on the
+    /// entry — resolved or open, matched by capability and excerpt — are never
+    /// re-added. No lock is held across the model await: the merged texts are
+    /// prepared under the guard, checked outside it, and merged back in.
+    async fn drift_gate(&self, id: &str) -> Result<Vec<String>, String> {
+        let (hash, inputs) = {
+            let _guard = self.guard();
+            let board = self.load_board()?;
+            let Some(entry) = board.plans.iter().find(|entry| entry.id == id) else {
+                return Err(unknown(id));
+            };
+            if entry.status != BoardStatus::Open
+                || (entry.spec_deltas.is_empty() && entry.spec_edits.is_empty())
+            {
+                return Ok(Vec::new());
+            }
+            let openspec_dir = self.openspec_dir();
+            if archive::already_archived(&openspec_dir, id) {
+                return Ok(Vec::new());
+            }
+            let hash = drift_hash(entry);
+            if entry.drift_hash.as_deref() == Some(hash.as_str()) {
+                return Ok(open_finding_reasons(entry, id));
+            }
+            let plan = self.load_plan(id)?;
+            let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+            let prepared = archive::prepare_close(
+                &openspec_dir,
+                id,
+                &plan,
+                &resolved,
+                Self::spec_changes_of(entry),
+                &entry.sections,
+                &today(),
+            )?;
+            let inputs = prepared
+                .merged
+                .iter()
+                .map(|(capability, before, after, lines)| DriftInput {
+                    capability: capability.trim().to_string(),
+                    before: before.clone(),
+                    after: after.clone(),
+                    plan_id: id.to_string(),
+                    plan_title: plan.title.clone(),
+                    changes: lines.clone(),
+                })
+                .collect::<Vec<_>>();
+            (hash, inputs)
+        };
+        let mut items = Vec::new();
+        for input in &inputs {
+            items.extend(run_drift(self.drift_checker.as_deref(), input).await);
+        }
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let Some(entry) = board.plans.iter_mut().find(|entry| entry.id == id) else {
+            return Err(unknown(id));
+        };
+        if entry.status != BoardStatus::Open {
+            return Ok(Vec::new());
+        }
+        let mut next = entry
+            .spec_findings
+            .iter()
+            .filter_map(|finding| finding.id.strip_prefix('d')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for item in items {
+            if entry
+                .spec_findings
+                .iter()
+                .any(|known| known.capability == item.capability && known.excerpt == item.excerpt)
+            {
+                continue;
+            }
+            entry.spec_findings.push(SpecFinding {
+                id: format!("d{next}"),
+                kind: item.kind,
+                capability: item.capability,
+                excerpt: item.excerpt,
+                explanation: item.explanation,
+                status: FindingStatus::Open,
+                reason: String::new(),
+            });
+            next += 1;
+        }
+        entry.drift_hash = Some(hash);
+        let reasons = open_finding_reasons(entry, id);
+        self.save_board(&board)?;
+        Ok(reasons)
+    }
+
+    /// The merged text of every capability this plan's close would write; for
+    /// an already archived plan, the text already on disk.
+    fn merged_spec_texts(&self, entry: &BoardEntry) -> Result<BTreeMap<String, String>, String> {
+        let openspec_dir = self.openspec_dir();
+        let mut out = BTreeMap::new();
+        if entry.spec_deltas.is_empty() && entry.spec_edits.is_empty() {
+            return Ok(out);
+        }
+        if !archive::already_archived(&openspec_dir, &entry.id) {
+            let plan = self.load_plan(&entry.id)?;
+            let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+            let prepared = archive::prepare_close(
+                &openspec_dir,
+                &entry.id,
+                &plan,
+                &resolved,
+                Self::spec_changes_of(entry),
+                &entry.sections,
+                &today(),
+            )?;
+            for (capability, _, after, _) in prepared.merged {
+                out.insert(capability.trim().to_string(), after);
+            }
+            return Ok(out);
+        }
+        let touched: BTreeSet<String> = entry
+            .spec_deltas
+            .iter()
+            .map(|delta| delta.capability.trim().to_string())
+            .chain(
+                entry
+                    .spec_edits
+                    .iter()
+                    .map(|edit| edit.capability.trim().to_string()),
+            )
+            .collect();
+        for capability in touched {
+            if let Some(text) = self.capability_spec(&capability)? {
+                out.insert(capability, text);
+            }
+        }
+        Ok(out)
     }
 
     /// Wire the memory store the PLAN:/BUG: capture on close writes to.
@@ -370,6 +777,62 @@ impl PlanBoard {
             .collect()
     }
 
+    /// Advisory ownership lines for the source files a plan's steps name.
+    ///
+    /// One `Ownership warning:` line per file under a configured `source_roots`
+    /// directory that no capability's `governed_files` entry owns and no
+    /// `ungoverned` entry exempts. Best effort: with no `source_roots`
+    /// configured, or a config that cannot be read, there is nothing to warn
+    /// about, so the advisory never refuses a plan.
+    pub fn ownership_warnings(&self, steps: &[String]) -> Vec<String> {
+        let Ok(config) = OpenSpecConfig::load(&self.openspec_dir()) else {
+            return Vec::new();
+        };
+        let paths: Vec<String> = steps.iter().flat_map(|text| step_paths(text)).collect();
+        ownership::unowned_among(&config, &paths)
+            .into_iter()
+            .map(|path| {
+                format!(
+                    "Ownership warning: {path} is owned by no capability — add it to \
+                     governed_files or ungoverned in .coding/openspec/config.yaml."
+                )
+            })
+            .collect()
+    }
+
+    /// The strict-ownership refusal for the files `steps` name.
+    ///
+    /// Off by default: `strict_ownership` turns the advisory line that rides a
+    /// plan result into a refusal, so a project may build its ownership map
+    /// first. A malformed config is an error here, as it is in the spec-impact
+    /// gate.
+    fn ownership_gate(&self, steps: &[String]) -> Result<(), String> {
+        let config = OpenSpecConfig::load(&self.openspec_dir())?;
+        if !config.strict_ownership {
+            return Ok(());
+        }
+        let paths: Vec<String> = steps.iter().flat_map(|text| step_paths(text)).collect();
+        let unowned = ownership::unowned_among(&config, &paths);
+        if unowned.is_empty() {
+            return Ok(());
+        }
+        Err(if unowned.len() == 1 {
+            format!(
+                "ownership: {} is owned by no capability. Add it to a capability's \
+                 governed_files (globs like 'dir/**' work) or to 'ungoverned' in \
+                 .coding/openspec/config.yaml, then retry",
+                unowned[0]
+            )
+        } else {
+            format!(
+                "ownership: {} are owned by no capability. Add them to a capability's \
+                 governed_files (globs like 'dir/**' work) or to 'ungoverned' in \
+                 .coding/openspec/config.yaml, then retry",
+                unowned.join(", ")
+            )
+        })
+    }
+
     /// Create an open plan and write its plan file. An `## Acceptance
     /// scenarios` section written into the context joins the plan's
     /// acceptance scenarios instead of being escaped into the context.
@@ -416,6 +879,7 @@ impl PlanBoard {
             ));
         }
         self.validate_spec_deltas(&draft.spec_deltas)?;
+        self.validate_spec_edits(&draft.spec_edits, &draft.spec_deltas)?;
         // The spec-impact gate (2026-11-05): a plan touching a
         // capability's governed files carries a delta for it or an
         // explicit no-impact declaration — and that declaration needs a
@@ -435,6 +899,9 @@ impl PlanBoard {
         if !issues.is_empty() {
             return Err(resumability_gate_error("spec impact not covered", &issues));
         }
+        // The ownership check (2026-12-04): a file under a source root that no
+        // capability owns is a warning by default, a refusal in strict mode.
+        self.ownership_gate(&steps)?;
         let resolved = Schema::resolve(&self.openspec_dir(), None)?;
         let _guard = self.guard();
         let mut board = self.load_board()?;
@@ -468,11 +935,16 @@ impl PlanBoard {
             report_path: None,
             abandon_reason: None,
             spec_deltas: draft.spec_deltas,
+            spec_edits: draft.spec_edits,
+            spec_findings: Vec::new(),
+            drift_hash: None,
             schema: resolved.schema.reference(),
             sections,
             no_spec_impact,
+            declared_spec_edits: Vec::new(),
+            backfills: Vec::new(),
         };
-        self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
+
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         std::fs::create_dir_all(&self.plans_dir).map_err(|e| e.to_string())?;
         self.save_plan(&id, &plan, &entry)?;
@@ -552,11 +1024,31 @@ impl PlanBoard {
             }
         }
         let added_steps = clean_steps(&edit.add_steps);
-        if !edit.spec_deltas.is_empty() || !added_steps.is_empty() {
+        // A plan_update may declare no spec impact for the steps it adds,
+        // exactly as plan_create does: the reason exempts those steps from
+        // the governed-file gate below and is recorded as a decision.
+        let no_spec_impact = match edit.no_spec_impact.as_deref().map(str::trim) {
+            Some("") => {
+                return Err("the no-spec-impact declaration needs a reason".to_string());
+            }
+            declared => declared.map(str::to_string),
+        };
+        if let Some(reason) = &no_spec_impact {
+            entry.no_spec_impact = Some(reason.clone());
+        }
+        let combined_deltas = {
             let mut combined = entry.spec_deltas.clone();
             combined.extend(edit.spec_deltas.iter().cloned());
+            combined
+        };
+        if !edit.spec_deltas.is_empty() || !added_steps.is_empty() {
+            let combined = combined_deltas.clone();
             if !edit.spec_deltas.is_empty() {
                 self.validate_spec_deltas(&combined)?;
+                // A requirement this plan already changed may move again, but
+                // the version it replaces needs a recorded reason now, while
+                // the lead still knows it.
+                self.revision_gate(&entry.spec_deltas, &edit.spec_deltas)?;
             }
             // The spec-impact gate also covers steps added after
             // creation: a governed file named by a new step needs a
@@ -570,13 +1062,23 @@ impl PlanBoard {
             if !issues.is_empty() {
                 return Err(resumability_gate_error("spec impact not covered", &issues));
             }
+            // Steps added later are checked like at creation: an unowned file
+            // warns, and strict mode refuses the update.
+            self.ownership_gate(&added_steps)?;
         }
+        self.validate_spec_edits(&edit.spec_edits, &combined_deltas)?;
         let (extra, lifted) = lift_acceptance(edit.context_append.as_deref().unwrap_or(""));
         if !extra.is_empty() {
             plan.context = format!("{}\n\n{}", plan.context, escape_section_markers(&extra));
         }
         let acceptance_changed =
             add_scenarios(&mut plan, edit.add_acceptance.iter().chain(&lifted));
+        if let Some(reason) = &no_spec_impact {
+            push_line(
+                &mut plan.decisions,
+                format!("- {}: no spec impact: {reason}", today()),
+            );
+        }
         if let Some(decision) = edit.decision.as_deref().map(collapse_whitespace) {
             if !decision.is_empty() {
                 push_line(&mut plan.decisions, format!("- {}: {decision}", today()));
@@ -610,10 +1112,14 @@ impl PlanBoard {
             plan.landed_design = true;
         }
         let deltas_changed = !edit.spec_deltas.is_empty();
+        let edits_changed = !edit.spec_edits.is_empty();
         entry.spec_deltas.append(&mut edit.spec_deltas);
+        entry.spec_edits.append(&mut edit.spec_edits);
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
         self.save_plan(id, &plan, &entry)?;
-        if deltas_changed || sections_changed {
+        // Every new board field must be assigned onto `stored` here as well as
+        // added to this condition, or it is lost from board.json (af28001d).
+        if deltas_changed || edits_changed || sections_changed || no_spec_impact.is_some() {
             let mut board = self.load_board()?;
             let stored = board
                 .plans
@@ -621,7 +1127,9 @@ impl PlanBoard {
                 .find(|candidate| candidate.id == id)
                 .ok_or_else(|| unknown(id))?;
             stored.spec_deltas = entry.spec_deltas.clone();
+            stored.spec_edits = entry.spec_edits.clone();
             stored.sections = entry.sections.clone();
+            stored.no_spec_impact = entry.no_spec_impact.clone();
             self.save_board(&board)?;
         }
         let view = board_plan(&entry, &plan);
@@ -641,7 +1149,7 @@ impl PlanBoard {
         if acceptance_changed {
             changed.push("acceptance");
         }
-        if deltas_changed {
+        if deltas_changed || edits_changed {
             changed.push("spec changes");
         }
         if notify_sections {
@@ -761,7 +1269,7 @@ impl PlanBoard {
             );
         }
         out.push_str(&self.worker_context(entry)?);
-        out.push_str(&render_spec_changes(&entry.spec_deltas));
+        out.push_str(&render_spec_changes(&entry.spec_deltas, &entry.spec_edits));
         for (artifact, text) in &entry.sections {
             out.push_str(&format!("\n## {artifact}\n\n{}\n", text.trim()));
         }
@@ -983,6 +1491,8 @@ impl PlanBoard {
                     report_path: entry.report_path.unwrap_or_default(),
                     retired_notes: 0,
                     knowledge_nudge: false,
+                    spec_changes: Vec::new(),
+                    spec_commit: None,
                 };
             }
             BoardStatus::Abandoned => {
@@ -1034,6 +1544,49 @@ impl PlanBoard {
                 reasons: vec!["no reviews directory is configured".to_string()],
             };
         }
+        // The close-time drift pass runs on the merged specs before anything
+        // is written: prose this plan just contradicted blocks the close.
+        match self.drift_gate(id).await {
+            Ok(reasons) if reasons.is_empty() => {}
+            Ok(reasons) => return CloseOutcome::Blocked { reasons },
+            Err(reason) => {
+                return CloseOutcome::Blocked {
+                    reasons: vec![reason],
+                }
+            }
+        }
+        // (a) Under the lock: apply the spec changes and write the files.
+        let spec_close = {
+            let _guard = self.guard();
+            match self.write_spec_files(id) {
+                Ok(Ok(close)) => close,
+                Ok(Err(existing)) => {
+                    return CloseOutcome::Closed {
+                        report_path: existing,
+                        retired_notes: 0,
+                        knowledge_nudge: false,
+                        spec_changes: Vec::new(),
+                        spec_commit: None,
+                    }
+                }
+                Err(reason) => {
+                    return CloseOutcome::Blocked {
+                        reasons: vec![reason],
+                    }
+                }
+            }
+        };
+        // (b) Outside the lock: commit exactly those files, so a merge that
+        // cannot be committed blocks the close instead of being forgotten.
+        let spec_commit = match self.commit_spec_close(id, &spec_close).await {
+            Ok(sha) => sha,
+            Err(reason) => {
+                return CloseOutcome::Blocked {
+                    reasons: vec![reason],
+                }
+            }
+        };
+        // (c) Under the lock: write the report and mark the plan closed.
         let report_path = {
             let _guard = self.guard();
             match self.write_closed(id, &report) {
@@ -1043,6 +1596,8 @@ impl PlanBoard {
                         report_path: existing,
                         retired_notes: 0,
                         knowledge_nudge: false,
+                        spec_changes: Vec::new(),
+                        spec_commit: None,
                     }
                 }
                 Err(reason) => {
@@ -1058,6 +1613,8 @@ impl PlanBoard {
             report_path,
             retired_notes,
             knowledge_nudge,
+            spec_changes: spec_close.changes,
+            spec_commit,
         }
     }
 
@@ -1255,6 +1812,7 @@ impl PlanBoard {
             &self.plans_dir,
             id,
             &entry.spec_deltas,
+            &entry.spec_edits,
             &entry.sections,
         )
         .map(|_| ())
@@ -1458,6 +2016,110 @@ impl PlanBoard {
         out
     }
 
+    /// Validate the prose edits a plan carries against the specs as they stand
+    /// before the plan applies.
+    ///
+    /// A capability must exist or be created by one of the plan's own deltas;
+    /// the section must not be one requirement changes maintain; section
+    /// titles are matched case-sensitively, so a case-only mismatch is refused
+    /// naming the title the spec actually uses.
+    fn validate_spec_edits(&self, edits: &[SpecEdit], deltas: &[Delta]) -> Result<(), String> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let created: BTreeSet<String> = deltas
+            .iter()
+            .map(|delta| delta.capability.trim().to_lowercase())
+            .collect();
+        const RESERVED: [&str; 3] = ["Requirements", "History", "Removed Requirements"];
+        for edit in edits {
+            let capability = edit.capability.trim();
+            archive::validate_capability(capability)?;
+            let section = edit.section.trim();
+            if section.is_empty() {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' needs a section title"
+                ));
+            }
+            if let Some(reserved) = RESERVED
+                .iter()
+                .find(|name| section.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' names section '{section}'; \
+                     '{reserved}' is maintained by requirement changes, not by a section edit"
+                ));
+            }
+            if edit.text.trim().is_empty() {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' section '{section}' needs the \
+                     section's new text"
+                ));
+            }
+            let change = collapse_whitespace(&edit.change);
+            if change.is_empty() {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' section '{section}' needs a \
+                     one-line change note"
+                ));
+            }
+            if change.chars().count() > 160 {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' section '{section}' has a change \
+                     note longer than 160 characters"
+                ));
+            }
+            let current = archive::load_current_spec(&self.specs_dir(), capability)?;
+            if current.is_none() && !created.contains(&capability.to_lowercase()) {
+                return Err(format!(
+                    "the spec edit names capability '{capability}' section '{section}', but \
+                     .coding/openspec/specs/{capability}/spec.md does not exist and the plan \
+                     adds no requirement that creates it"
+                ));
+            }
+            if let Some(existing) = current
+                .as_ref()
+                .and_then(|spec| case_mismatched_section(spec, section))
+            {
+                return Err(format!(
+                    "the spec edit of capability '{capability}' names section '{section}'; the \
+                     spec's section is '{existing}' (section titles are case-sensitive)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a revision of a requirement this plan already changed unless the
+    /// new version says why the earlier one was rejected.
+    fn revision_gate(&self, stored: &[Delta], new: &[Delta]) -> Result<(), String> {
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        for delta in stored {
+            let capability = delta.capability.trim().to_lowercase();
+            for requirement in delta.added.iter().chain(&delta.modified) {
+                seen.insert((capability.clone(), requirement.name.clone()));
+            }
+        }
+        for delta in new {
+            let capability = delta.capability.trim().to_lowercase();
+            for requirement in delta.added.iter().chain(&delta.modified) {
+                if !seen.contains(&(capability.clone(), requirement.name.clone())) {
+                    continue;
+                }
+                if requirement.revised_because.trim().chars().count() >= 10 {
+                    continue;
+                }
+                return Err(format!(
+                    "requirement '{}' of '{}' was already changed by this plan; pass \
+                     revised_because saying why the earlier version was rejected (at least 10 \
+                     characters)",
+                    requirement.name, delta.capability
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_spec_deltas(&self, deltas: &[Delta]) -> Result<(), String> {
         let specs_dir = self.specs_dir();
         let mut current: BTreeMap<String, Option<Spec>> = BTreeMap::new();
@@ -1504,10 +2166,10 @@ impl PlanBoard {
                 {
                     continue;
                 }
-                let touched: Vec<&str> = files
+                let touched: Vec<&str> = paths
                     .iter()
                     .map(String::as_str)
-                    .filter(|file| paths.iter().any(|path| same_repo_path(path, file)))
+                    .filter(|path| files.iter().any(|file| governed_hit(path, file)))
                     .collect();
                 if touched.is_empty() {
                     continue;
@@ -1579,6 +2241,475 @@ impl PlanBoard {
         }
     }
 
+    /// The plan's spec changes as the close applies them.
+    ///
+    /// Exactly one place builds this, so a field added to
+    /// [`archive::SpecChanges`] (the declared spec edits) is set in one place.
+    fn spec_changes_of(entry: &BoardEntry) -> archive::SpecChanges<'_> {
+        archive::SpecChanges {
+            deltas: &entry.spec_deltas,
+            edits: &entry.spec_edits,
+            declared: &entry.declared_spec_edits,
+        }
+    }
+
+    /// Under the lock: apply the plan's spec changes and write every file.
+    ///
+    /// The inner `Err` carries the report of a plan another call already
+    /// closed. Nothing is committed here: the caller commits outside the lock,
+    /// so a slow git process never blocks another tool call.
+    fn write_spec_files(&self, id: &str) -> Result<Result<SpecClose, String>, String> {
+        let board = self.load_board()?;
+        let Some(entry) = board.plans.iter().find(|e| e.id == id) else {
+            return Err(unknown(id));
+        };
+        match entry.status {
+            BoardStatus::Open => {}
+            BoardStatus::Closed => {
+                return Ok(Err(entry.report_path.clone().unwrap_or_default()));
+            }
+            BoardStatus::Abandoned => return Err(format!("plan {id} was abandoned")),
+        }
+        let plan = self.load_plan(id)?;
+        let mut close = SpecClose {
+            title: plan.title.clone(),
+            changes: spec_change_lines(entry, id),
+            ..SpecClose::default()
+        };
+        if entry.spec_deltas.is_empty()
+            && entry.spec_edits.is_empty()
+            && entry.declared_spec_edits.is_empty()
+        {
+            return Ok(Ok(close));
+        }
+        let openspec_dir = self.openspec_dir();
+        // Idempotent OpenSpec close: the archive marker is written last, so its
+        // presence means an earlier attempt already applied every delta and
+        // wrote the archive — only the commit, report and board save remain.
+        if archive::already_archived(&openspec_dir, id) {
+            close.already_archived = true;
+            return Ok(Ok(close));
+        }
+        let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+        let prepared = archive::prepare_close(
+            &openspec_dir,
+            id,
+            &plan,
+            &resolved,
+            Self::spec_changes_of(entry),
+            &entry.sections,
+            &today(),
+        )?;
+        // The merged texts carry the change lines of exactly what was applied,
+        // so the close notice names what this close did rather than what the
+        // board thinks it asked for.
+        let merged = prepared.merged.clone();
+        close.written = prepared.write()?;
+        close.changes = merged
+            .iter()
+            .flat_map(|(capability, _, _, lines)| {
+                lines
+                    .iter()
+                    .map(move |line| format!("{}: {line}", capability.trim()))
+            })
+            .collect();
+        Ok(Ok(close))
+    }
+
+    /// Commit the spec merge one close wrote, outside the board lock.
+    ///
+    /// Without a committer, or with nothing to commit, this is a no-op. A git
+    /// failure is returned so the close can block instead of reporting success
+    /// over an uncommitted merge.
+    async fn commit_spec_close(&self, id: &str, close: &SpecClose) -> Result<Option<String>, String> {
+        let Some(committer) = &self.committer else {
+            return Ok(None);
+        };
+        let Some(repo_root) = self.repo_root() else {
+            return Err(format!(
+                "could not commit the spec merge of plan {id}: the repository root could not be \
+                 derived from '{}'. Run git from the project root or tick the last step again.",
+                self.plans_dir.display()
+            ));
+        };
+        let message = format!("spec: close plan {id} {}", close.title);
+        if !close.written.is_empty() {
+            let paths = repo_paths(&repo_root, &close.written)?;
+            return committer
+                .commit(&repo_root, &paths, &message)
+                .await
+                .map(Some)
+                .map_err(|error| {
+                    format!(
+                        "could not commit the spec merge of plan {id}: {error}. Files written: \
+                         {}. Commit them or fix git, then tick the last step again.",
+                        paths.join(", ")
+                    )
+                });
+        }
+        if !close.already_archived {
+            return Ok(None);
+        }
+        let openspec_dir = self.openspec_dir();
+        let Some(prefix) = repo_path(&repo_root, &openspec_dir) else {
+            return Ok(None);
+        };
+        let pending = committer
+            .uncommitted(&repo_root, &prefix)
+            .await
+            .map_err(|error| {
+                format!(
+                    "could not read the spec merge state of plan {id}: {error}. Fix git, then \
+                     tick the last step again."
+                )
+            })?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        committer
+            .commit(&repo_root, &pending, &message)
+            .await
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "could not commit the spec merge of plan {id}: {error}. Files written: {}. \
+                     Commit them or fix git, then tick the last step again.",
+                    pending.join(", ")
+                )
+            })
+    }
+
+    /// The uncommitted files under `.coding/openspec`, repo-relative.
+    ///
+    /// Cheap — one `git status` — so `plan_list` can warn about a spec merge
+    /// left in the checkout (decision D10). Empty without a committer, outside
+    /// a repository, or when git cannot be read: a warning line never fails a
+    /// listing.
+    pub async fn uncommitted_spec_files(&self) -> Vec<String> {
+        let Some(committer) = &self.committer else {
+            return Vec::new();
+        };
+        let Some(repo_root) = self.repo_root() else {
+            return Vec::new();
+        };
+        let Some(prefix) = repo_path(&repo_root, &self.openspec_dir()) else {
+            return Vec::new();
+        };
+        committer
+            .uncommitted(&repo_root, &prefix)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The project's OpenSpec hygiene (decision D10): ownership debt, spec
+    /// files left uncommitted, open drift findings and closed plans that owe a
+    /// backfill.
+    ///
+    /// Best effort per section: a broken ownership map reports no ownership
+    /// debt rather than failing the whole report, so the lead still sees what
+    /// can be measured.
+    ///
+    /// Backfill debt is cut off per capability at the moment its `spec.md` was
+    /// first committed (decision D11): a plan that closed before the capability
+    /// had any spec owed nothing then. An unknown first commit — no committer,
+    /// a file git never recorded, a git error — counts the plan instead, so a
+    /// real debt is never hidden.
+    pub async fn hygiene(&self) -> Result<HygieneReport, String> {
+        let openspec_dir = self.openspec_dir();
+        let config = OpenSpecConfig::load(&openspec_dir)?;
+        let specs_dir = openspec_dir.join("specs");
+        let capabilities: Vec<String> = Capability::load_all(&specs_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|capability| capability.name)
+            .collect();
+        let ownership = match self.repo_root() {
+            Some(repo_root) => ownership::lint(&repo_root, &config, &capabilities)
+                .unwrap_or_else(|_| ownership::OwnershipReport::default()),
+            None => ownership::OwnershipReport::default(),
+        };
+        let uncommitted_spec_files = self.uncommitted_spec_files().await;
+        let mut open_drift = Vec::new();
+        let mut needs_backfill = Vec::new();
+        // At most one `git log` per capability: when its `spec.md` was first
+        // committed is the cutoff of the backfill debt it can owe.
+        let mut first_commits: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        for entry in &self.load_board()?.plans {
+            if entry.status == BoardStatus::Open {
+                for finding in &entry.spec_findings {
+                    if finding.status == FindingStatus::Open {
+                        open_drift.push((
+                            entry.id.clone(),
+                            finding.id.clone(),
+                            finding.excerpt.clone(),
+                        ));
+                    }
+                }
+            }
+            if entry.status != BoardStatus::Closed {
+                continue;
+            }
+            // A closed plan whose file is gone owes nothing we can measure.
+            let Ok(plan) = self.load_plan(&entry.id) else {
+                continue;
+            };
+            let paths: Vec<String> = plan
+                .steps
+                .iter()
+                .flat_map(|step| step_paths(&step.text))
+                .collect();
+            let mut owned: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for path in &paths {
+                for capability in ownership::owners(&config, path) {
+                    owned.entry(capability).or_default().push(path.clone());
+                }
+            }
+            for (capability, files) in owned {
+                let spec_path = specs_dir.join(&capability).join("spec.md");
+                let Ok(text) = std::fs::read_to_string(&spec_path) else {
+                    continue;
+                };
+                // History — spec-level or requirement-level — is the record
+                // this plan's change is owed; the backfills list is the second
+                // guard for a change that was recorded after the fact.
+                if text.contains(&format!("plan {}", entry.id)) {
+                    continue;
+                }
+                if entry.backfills.iter().any(|backfill| {
+                    backfill.deltas.iter().any(|delta| delta.capability == capability)
+                        || backfill.edits.iter().any(|edit| edit.capability == capability)
+                }) {
+                    continue;
+                }
+                let cutoff = self
+                    .spec_first_commit_ms(&mut first_commits, &capability, &spec_path)
+                    .await;
+                let closed_before_spec = match (entry.closed_at_ms, cutoff) {
+                    (Some(closed), Some(first)) => closed < first,
+                    _ => false,
+                };
+                if closed_before_spec {
+                    continue;
+                }
+                let title = if entry.no_spec_impact.is_some() {
+                    format!("{} (declared no spec impact)", plan.title)
+                } else {
+                    plan.title.clone()
+                };
+                let mut files = files;
+                files.sort_by_key(|path| path.to_lowercase());
+                files.dedup();
+                needs_backfill.push((entry.id.clone(), title, capability, files));
+            }
+        }
+        Ok(HygieneReport {
+            ownership,
+            uncommitted_spec_files,
+            open_drift,
+            needs_backfill,
+        })
+    }
+
+    /// When `capability`'s `spec.md` was first committed, in Unix milliseconds,
+    /// cached in `cache` for this report (decision D11).
+    ///
+    /// `None` means the cutoff is unknown — no committer, a path outside the
+    /// repository, or a git error — and an unknown cutoff counts every plan
+    /// rather than hiding one. The cache holds one `git log` per capability.
+    async fn spec_first_commit_ms(
+        &self,
+        cache: &mut BTreeMap<String, Option<u64>>,
+        capability: &str,
+        spec_path: &Path,
+    ) -> Option<u64> {
+        if let Some(known) = cache.get(capability) {
+            return *known;
+        }
+        let known = match (&self.committer, self.repo_root()) {
+            (Some(committer), Some(repo_root)) => match repo_path(&repo_root, spec_path) {
+                Some(path) => committer
+                    .first_commit_ms(&repo_root, &path)
+                    .await
+                    .unwrap_or_default(),
+                None => None,
+            },
+            _ => None,
+        };
+        cache.insert(capability.to_string(), known);
+        known
+    }
+
+    /// Record a closed plan's spec change after the fact (decision D9).
+    ///
+    /// The plan must be closed: an open plan carries its spec changes itself,
+    /// and reopening one to add them would lose its close record. The deltas
+    /// and edits apply to the current specs exactly as a close applies them, in
+    /// an archive folder marked `-backfill`, and the result is one
+    /// `spec: backfill plan …` commit plus a record on the board row.
+    pub async fn backfill_spec(
+        &self,
+        plan_id: &str,
+        deltas: Vec<Delta>,
+        edits: Vec<SpecEdit>,
+        ledger: &dyn TeamLedger,
+    ) -> Result<BackfillOutcome, String> {
+        if deltas.is_empty() && edits.is_empty() {
+            return Err(format!(
+                "a backfill of plan {plan_id} needs at least one spec delta or spec edit"
+            ));
+        }
+        // A backfill applies to the live specs exactly like a plan's own spec
+        // change, so it passes the same validation: a delta must apply to the
+        // current spec, and an edit may not rewrite a reserved section.
+        self.validate_spec_deltas(&deltas)?;
+        self.validate_spec_edits(&edits, &deltas)?;
+        let openspec_dir = self.openspec_dir();
+        let date = today();
+        let merge_commits = ledger.merge_commits(plan_id).await;
+        let (title, recorded_date, written) = {
+            let _guard = self.guard();
+            let board = self.load_board()?;
+            let entry = board
+                .plans
+                .iter()
+                .find(|entry| entry.id == plan_id)
+                .ok_or_else(|| unknown(plan_id))?;
+            match entry.status {
+                BoardStatus::Closed => {}
+                BoardStatus::Open => {
+                    return Err(format!(
+                        "plan {plan_id} is open; put spec changes on it with plan_update"
+                    ));
+                }
+                BoardStatus::Abandoned => {
+                    return Err(format!(
+                        "plan {plan_id} was abandoned; only a closed plan can be backfilled"
+                    ));
+                }
+            }
+            let plan = self.load_plan(plan_id)?;
+            // An identical record means this backfill already ran: a retry
+            // after a failed commit only has to commit what is left over.
+            let already = entry
+                .backfills
+                .iter()
+                .find(|backfill| backfill.deltas == deltas && backfill.edits == edits);
+            if let Some(backfill) = already {
+                (plan.title.clone(), backfill.date.clone(), Vec::new())
+            } else {
+                let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema)).map_err(
+                    |error| format!("cannot backfill plan {plan_id}: {error}"),
+                )?;
+                let prepared = archive::prepare_backfill(
+                    &openspec_dir,
+                    plan_id,
+                    &plan,
+                    &resolved,
+                    archive::SpecChanges {
+                        deltas: &deltas,
+                        edits: &edits,
+                        declared: &[],
+                    },
+                    &merge_commits,
+                    &date,
+                )
+                .map_err(|error| format!("cannot backfill plan {plan_id}: {error}"))?;
+                let written = prepared.write()?;
+                // Recorded before the commit, so a retry after a failed commit
+                // finds the record and only commits what is left over.
+                let mut board = self.load_board()?;
+                if let Some(entry) = board.plans.iter_mut().find(|entry| entry.id == plan_id) {
+                    entry.backfills.push(BackfillRecord {
+                        date: date.clone(),
+                        deltas: deltas.clone(),
+                        edits: edits.clone(),
+                    });
+                }
+                self.save_board(&board)?;
+                (plan.title.clone(), date.clone(), written)
+            }
+        };
+        let spec_commit = self
+            .commit_backfill(plan_id, &title, &written)
+            .await?;
+        let folder = archive::backfill_folder_name(plan_id, &title, &recorded_date);
+        let archive_path = openspec_dir.join("changes").join("archive").join(folder);
+        let archive_dir = match self.repo_root() {
+            Some(repo_root) => repo_path(&repo_root, &archive_path)
+                .unwrap_or_else(|| archive_path.to_string_lossy().into_owned()),
+            None => archive_path.to_string_lossy().into_owned(),
+        };
+        Ok(BackfillOutcome {
+            spec_changes: backfill_change_lines(&deltas, &edits),
+            spec_commit,
+            archive_dir,
+        })
+    }
+
+    /// Commit the spec files one backfill wrote, outside the board lock.
+    ///
+    /// Without a committer, or with nothing uncommitted, this is a no-op. A git
+    /// failure is returned, naming the written files, so the lead can commit
+    /// them rather than believe the backfill landed.
+    async fn commit_backfill(
+        &self,
+        plan_id: &str,
+        title: &str,
+        written: &[PathBuf],
+    ) -> Result<Option<String>, String> {
+        let Some(committer) = &self.committer else {
+            return Ok(None);
+        };
+        let Some(repo_root) = self.repo_root() else {
+            return Err(format!(
+                "could not commit the spec backfill of plan {plan_id}: the repository root \
+                 could not be derived from '{}'. Run git from the project root and retry.",
+                self.plans_dir.display()
+            ));
+        };
+        let message = format!("spec: backfill plan {plan_id} {title}");
+        let paths = if written.is_empty() {
+            let openspec_dir = self.openspec_dir();
+            let Some(prefix) = repo_path(&repo_root, &openspec_dir) else {
+                return Ok(None);
+            };
+            committer
+                .uncommitted(&repo_root, &prefix)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "could not read the spec backfill state of plan {plan_id}: {error}. \
+                         Fix git and retry."
+                    )
+                })?
+        } else {
+            repo_paths(&repo_root, written)?
+        };
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        committer
+            .commit(&repo_root, &paths, &message)
+            .await
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "could not commit the spec backfill of plan {plan_id}: {error}. Files \
+                     written: {}. Commit them or fix git, then retry.",
+                    paths.join(", ")
+                )
+            })
+    }
+
+    /// The repository root, derived from the plans dir like `capture` does.
+    fn repo_root(&self) -> Option<PathBuf> {
+        self.plans_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .filter(|root| !root.as_os_str().is_empty())
+    }
+
     /// Under the lock: write the report and mark the plan closed. The inner
     /// `Err` carries the report of a plan another call closed first.
     fn write_closed(&self, id: &str, report: &str) -> Result<Result<String, String>, String> {
@@ -1592,23 +2723,6 @@ impl PlanBoard {
                 return Ok(Err(entry.report_path.clone().unwrap_or_default()));
             }
             BoardStatus::Abandoned => return Err(format!("plan {id} was abandoned")),
-        }
-        // Idempotent OpenSpec close: the archive marker is written last, so its
-        // presence means an earlier attempt already applied every delta and
-        // wrote the archive — only the report and board save remain to retry.
-        if !entry.spec_deltas.is_empty() && !archive::already_archived(&self.openspec_dir(), id) {
-            let plan = self.load_plan(id)?;
-            let resolved = Schema::resolve(&self.openspec_dir(), Some(&entry.schema))?;
-            let prepared = archive::prepare_close(
-                &self.openspec_dir(),
-                id,
-                &plan,
-                &resolved,
-                &entry.spec_deltas,
-                &entry.sections,
-                &today(),
-            )?;
-            prepared.write()?;
         }
         let now = now_ms();
         let name = format!("team-{id}-{}.md", report_stamp((now / 1000) as i64));
@@ -1694,6 +2808,8 @@ fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
         closed_at_ms: entry.closed_at_ms,
         report_path: entry.report_path.clone(),
         spec_deltas: entry.spec_deltas.clone(),
+        spec_edits: entry.spec_edits.clone(),
+        spec_findings: entry.spec_findings.clone(),
         context: plan.context.clone(),
         schema: entry.schema.clone(),
         sections: entry.sections.clone(),
@@ -1711,10 +2827,197 @@ fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
     }
 }
 
+/// An existing section title that differs from `title` only by case.
+///
+/// Titles are matched case-sensitively, so `Purpose` and `purpose` are two
+/// different sections to the parser; a plan naming the wrong case would
+/// silently create a second section, so validation names the real one.
+fn case_mismatched_section(spec: &Spec, title: &str) -> Option<String> {
+    let title = title.trim();
+    for line in spec.render().lines() {
+        let Some(heading) = line.strip_prefix("## ") else {
+            continue;
+        };
+        let heading = heading.trim_end();
+        if heading != title && heading.eq_ignore_ascii_case(title) {
+            return Some(heading.to_string());
+        }
+    }
+    None
+}
+
+/// The board's spec changes in plain words: one line per delta entry and edit.
+fn spec_change_lines(entry: &BoardEntry, plan_id: &str) -> Vec<String> {
+    let (deltas, _) = consolidate_revisions(&entry.spec_deltas, plan_id);
+    let mut lines = Vec::new();
+    for delta in &deltas {
+        for line in summary_lines(std::slice::from_ref(delta)) {
+            lines.push(format!("{}: {line}", delta.capability.trim()));
+        }
+    }
+    for edit in &entry.spec_edits {
+        lines.push(format!(
+            "{}: {} edited — {}",
+            edit.capability.trim(),
+            edit.section.trim(),
+            collapse_whitespace(&edit.change)
+        ));
+    }
+    lines
+}
+
+/// The plain-words lines one backfill applied, one per delta entry and edit.
+fn backfill_change_lines(deltas: &[Delta], edits: &[SpecEdit]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for delta in deltas {
+        for line in summary_lines(std::slice::from_ref(delta)) {
+            lines.push(format!("{}: {line}", delta.capability.trim()));
+        }
+    }
+    for edit in edits {
+        lines.push(format!(
+            "{}: {} edited — {}",
+            edit.capability.trim(),
+            edit.section.trim(),
+            collapse_whitespace(&edit.change)
+        ));
+    }
+    lines
+}
+
+/// A stable hash of the plan's spec changes, so the drift pass re-runs only
+/// when the deltas or edits changed since the last pass.
+fn drift_hash(entry: &BoardEntry) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let payload = serde_json::to_vec(&(&entry.spec_deltas, &entry.spec_edits)).unwrap_or_default();
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// One blocked-close reason per open drift finding, naming the remedy.
+fn open_finding_reasons(entry: &BoardEntry, plan_id: &str) -> Vec<String> {
+    entry
+        .spec_findings
+        .iter()
+        .filter(|finding| finding.status == FindingStatus::Open)
+        .map(|finding| {
+            format!(
+                "spec drift {} ({}, {}): \"{}\" — {}. Fix it with plan_update spec_edits, then \
+                 plan_spec_finding plan_id={plan_id} finding_id={} status=fixed; or waive it with \
+                 plan_spec_finding plan_id={plan_id} finding_id={} status=waived and a reason",
+                finding.id,
+                finding.capability,
+                finding.kind_words(),
+                finding.excerpt,
+                finding.explanation,
+                finding.id,
+                finding.id
+            )
+        })
+        .collect()
+}
+
+/// A path relative to `repo_root`, with `/` separators.
+fn repo_path(repo_root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(repo_root).ok()?;
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// `/`-separated repo-relative paths for every written file.
+fn repo_paths(repo_root: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    paths
+        .iter()
+        .map(|path| {
+            repo_path(repo_root, path).ok_or_else(|| {
+                format!(
+                    "OpenSpec file '{}' is outside the repository root '{}'",
+                    path.display(),
+                    repo_root.display()
+                )
+            })
+        })
+        .collect()
+}
+
+/// Whether a step's file path touches one `governed_files` entry.
+///
+/// An entry carrying a glob character is a directory (or file) pattern and
+/// matches with [`ownership::glob_matches`], so `crates/x/src/creatures/**`
+/// owns every file below that folder. A plain entry is one exact repo path,
+/// compared with [`same_repo_path`].
+fn governed_hit(path: &str, governed: &str) -> bool {
+    if ownership::is_glob(governed) {
+        ownership::glob_matches(governed, path)
+    } else {
+        same_repo_path(path, governed)
+    }
+}
+
+/// Bulleted plain-words lines for a plan's spec changes: one per
+/// consolidated requirement change and one per prose edit, each prefixed
+/// with its capability.
+///
+/// Requirement versions a plan revised inside itself collapse the way the
+/// close applies them ([`consolidate_revisions`]), and the line names how many
+/// earlier versions the requirement's Decisions block will hold. Empty when
+/// the plan carries neither a delta nor an edit.
+pub fn spec_change_bullets(plan_id: &str, deltas: &[Delta], edits: &[SpecEdit]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if deltas.is_empty() && edits.is_empty() {
+        return lines;
+    }
+    let (consolidated, superseded) = consolidate_revisions(deltas, plan_id);
+    for delta in &consolidated {
+        let capability = delta.capability.trim();
+        for summary in summary_lines(std::slice::from_ref(delta)) {
+            // A consolidated note already ends in the marker; the version count
+            // replaces it instead of repeating it.
+            let summary = summary
+                .strip_suffix(" (revised during plan)")
+                .unwrap_or(&summary)
+                .to_string();
+            let earlier = superseded
+                .iter()
+                .find(|entry| {
+                    entry.capability.trim() == capability
+                        && summary.contains(&format!("\"{}\"", entry.requirement))
+                })
+                .map(|entry| entry.versions.len());
+            let mut line = format!("- {capability}: {summary}");
+            if let Some(count) = earlier {
+                let noun = if count == 1 { "version" } else { "versions" };
+                line.push_str(&format!(" (revised during plan, {count} earlier {noun})"));
+            }
+            lines.push(line);
+        }
+    }
+    for edit in edits {
+        lines.push(format!(
+            "- {}: {} edited — {}",
+            edit.capability.trim(),
+            edit.section.trim(),
+            edit.change.trim()
+        ));
+    }
+    lines
+}
+
 /// Whether two repo-relative paths name the same file: separators are
 /// normalized to `/` and leading `./` segments stripped, so a step's
 /// path matches a governed entry written either way. Exact paths only —
-/// v1 has no globs.
+/// exact entries have no globs; a glob entry matches with
+/// [`governed_hit`].
 fn same_repo_path(step: &str, governed: &str) -> bool {
     let normalize = |path: &str| {
         path.replace('\\', "/")
@@ -1907,6 +3210,77 @@ fn report_stamp(secs: i64) -> String {
         day_secs % 3600 / 60,
         day_secs % 60
     )
+}
+
+/// The spec-hygiene bookkeeping a merged worker leaves on its plan, plus the
+/// reads the merge gate (decision D7/D8) makes before it writes anything.
+impl PlanBoard {
+    /// Record that `step` declared a hand edit of `capability`'s spec file,
+    /// with the one-line note the merge gate captured (decision D8).
+    ///
+    /// Idempotent: a repeated merge or a retried record keeps one entry per
+    /// step, capability and note. The close turns each entry into that
+    /// capability's spec-level History line.
+    pub fn record_declared_spec_edit(
+        &self,
+        plan_id: &str,
+        step: usize,
+        capability: &str,
+        note: &str,
+    ) -> Result<(), String> {
+        let capability = capability.trim();
+        let note = collapse_whitespace(note);
+        if capability.is_empty() {
+            return Err("a declared spec edit needs a capability".to_string());
+        }
+        if note.is_empty() {
+            return Err(format!(
+                "the declared spec edit of capability '{capability}' needs a note"
+            ));
+        }
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let stored = board
+            .plans
+            .iter_mut()
+            .find(|candidate| candidate.id == plan_id)
+            .ok_or_else(|| unknown(plan_id))?;
+        let entry = DeclaredSpecEdit {
+            step,
+            capability: capability.to_string(),
+            note,
+        };
+        if !stored.declared_spec_edits.contains(&entry) {
+            stored.declared_spec_edits.push(entry);
+        }
+        self.save_board(&board)
+    }
+
+    /// The plan's recorded no-spec-impact reason, when it declared one; a
+    /// plan without a declaration answers `Ok(None)`.
+    pub fn no_spec_impact(&self, plan_id: &str) -> Result<Option<String>, String> {
+        let _guard = self.guard();
+        let board = self.load_board()?;
+        board
+            .plans
+            .iter()
+            .find(|candidate| candidate.id == plan_id)
+            .map(|entry| entry.no_spec_impact.clone())
+            .ok_or_else(|| unknown(plan_id))
+    }
+
+    /// Append a dated entry to the plan's `## Decisions`, the record the merge
+    /// gate leaves when it accepts a no-spec-impact confirmation (D7).
+    pub fn record_decision(&self, plan_id: &str, text: &str) -> Result<(), String> {
+        self.update(
+            plan_id,
+            PlanEdit {
+                decision: Some(text.to_string()),
+                ..PlanEdit::default()
+            },
+        )
+        .map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -2607,6 +3981,8 @@ mod tests {
                 report_path: report_path.clone(),
                 retired_notes: 0,
                 knowledge_nudge: false,
+                spec_changes: Vec::new(),
+                spec_commit: None,
             }
         );
         assert!(dir
@@ -3091,6 +4467,10 @@ mod tests {
         };
         modified.modified.push(requirement("Rows survive"));
         modified.modified[0].text = "The system MUST retain every imported row.".to_string();
+        // A second version of a requirement this plan already changed must say
+        // why the first was rejected (D5).
+        modified.modified[0].revised_because =
+            "the earlier rule lost rows on re-import".to_string();
         let updated = board
             .update(
                 &plan.id,
@@ -3678,5 +5058,1270 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A [`SpecCommitter`] that records calls instead of touching git.
+    #[derive(Default)]
+    struct RecordingCommitter {
+        commits: Mutex<Vec<(Vec<String>, String)>>,
+        pending: Mutex<Vec<String>>,
+        failures: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SpecCommitter for RecordingCommitter {
+        async fn commit(
+            &self,
+            _repo_root: &Path,
+            paths: &[String],
+            message: &str,
+        ) -> Result<String, String> {
+            let mut failures = self.failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err("simulated git failure".to_string());
+            }
+            self.commits
+                .lock()
+                .unwrap()
+                .push((paths.to_vec(), message.to_string()));
+            Ok("abc1234".to_string())
+        }
+
+        async fn uncommitted(
+            &self,
+            _repo_root: &Path,
+            _prefix: &str,
+        ) -> Result<Vec<String>, String> {
+            Ok(self.pending.lock().unwrap().clone())
+        }
+    }
+
+    /// The OpenSpec folder of a checkout laid out like the real one.
+    fn repo_openspec(dir: &Path) -> PathBuf {
+        dir.join(".coding").join("openspec")
+    }
+
+    /// A board over `<repo>/.coding/plans`, so a close's repository root is
+    /// `<repo>` exactly as it is in a real checkout.
+    fn repo_board(dir: &Path) -> PlanBoard {
+        PlanBoard::new(dir.join(".coding").join("plans"), dir.join(".coding").join("reviews"))
+    }
+
+    fn repo_archive_dir(dir: &Path, id: &str, title_slug: &str) -> PathBuf {
+        repo_openspec(dir)
+            .join("changes")
+            .join("archive")
+            .join(format!("{}-{id}-{title_slug}", today()))
+    }
+
+    fn read_spec(dir: &Path, capability: &str) -> String {
+        std::fs::read_to_string(
+            repo_openspec(dir)
+                .join("specs")
+                .join(capability)
+                .join("spec.md"),
+        )
+        .unwrap()
+    }
+
+    /// Write a capability spec into the checkout's OpenSpec folder.
+    fn write_repo_spec(dir: &Path, capability: &str, requirements: &[&str]) -> Spec {
+        let folder = repo_openspec(dir).join("specs").join(capability);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new(capability);
+        for name in requirements {
+            spec.add_requirement(requirement(name));
+        }
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        spec
+    }
+
+    /// Declare one governed file per capability, so a delta that creates the
+    /// capability passes the new-capability rule.
+    fn declare_governed_for(dir: &Path, capabilities: &[&str]) {
+        let openspec = repo_openspec(dir);
+        std::fs::create_dir_all(&openspec).unwrap();
+        let mut text = String::from("governed_files:\n");
+        for capability in capabilities {
+            text.push_str(&format!("  {capability}:\n    - src/{capability}_core.rs\n"));
+        }
+        std::fs::write(openspec.join("config.yaml"), text).unwrap();
+    }
+
+    /// Every file under the checkout's OpenSpec folder, repo-relative.
+    fn repo_files(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, at: &Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(at) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if let Ok(relative) = path.strip_prefix(root) {
+                    out.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &repo_openspec(dir), &mut out);
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn close_commits_specs_and_archive_once() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer", "exporter"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["Both specs gain their requirement in one commit.".to_string()],
+                spec_deltas: vec![
+                    added_delta("importer", "Rows survive"),
+                    added_delta("exporter", "Rows export"),
+                ],
+                ..draft("Committed close")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        let CloseOutcome::Closed {
+            spec_commit,
+            spec_changes,
+            ..
+        } = board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("the close succeeds");
+        };
+        assert_eq!(spec_commit.as_deref(), Some("abc1234"));
+        let commits = committer.commits.lock().unwrap();
+        assert_eq!(commits.len(), 1, "exactly one spec commit");
+        let (paths, message) = &commits[0];
+        assert!(
+            message.starts_with(&format!("spec: close plan {} ", plan.id)),
+            "{message}"
+        );
+        assert!(
+            paths.contains(&".coding/openspec/specs/importer/spec.md".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&".coding/openspec/specs/exporter/spec.md".to_string()),
+            "{paths:?}"
+        );
+        let archive_prefix = format!(".coding/openspec/changes/archive/{}-{}-", today(), plan.id);
+        assert!(
+            paths.iter().any(|path| path.starts_with(&archive_prefix)),
+            "{paths:?}"
+        );
+        for path in paths {
+            assert!(dir.path().join(path).is_file(), "committed path exists: {path}");
+            assert!(!path.contains('\\'), "repo paths use '/': {path}");
+        }
+        assert_eq!(spec_changes.len(), 2, "{spec_changes:?}");
+        assert!(
+            spec_changes
+                .iter()
+                .any(|line| line.starts_with("importer: ") && line.contains("Rows survive")),
+            "{spec_changes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_commit_failure_blocks_and_retry_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        declare_governed_for(dir.path(), &["importer"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        *committer.failures.lock().unwrap() = 1;
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["The merge is committed or the close says why not.".to_string()],
+                spec_deltas: vec![added_delta("importer", "Rows survive")],
+                ..draft("Commit failure")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        let CloseOutcome::Blocked { reasons } =
+            board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("a failed commit blocks the close");
+        };
+        assert!(
+            reasons[0].contains("could not commit the spec merge"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[0].contains("openspec/specs/importer/spec.md"),
+            "the reason names the written files: {reasons:?}"
+        );
+        assert_eq!(board.get(&plan.id).unwrap().status, BoardStatus::Open);
+        assert_eq!(
+            read_spec(dir.path(), "importer")
+                .matches("### Requirement: Rows survive")
+                .count(),
+            1
+        );
+
+        // The retry finds the marker, does not re-apply the delta, and commits
+        // what the failed attempt left uncommitted.
+        *committer.pending.lock().unwrap() = repo_files(dir.path());
+        let CloseOutcome::Closed { spec_commit, .. } =
+            board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("the retry closes");
+        };
+        assert_eq!(spec_commit.as_deref(), Some("abc1234"));
+        assert_eq!(committer.commits.lock().unwrap().len(), 1);
+        let spec = read_spec(dir.path(), "importer");
+        assert_eq!(
+            spec.matches("### Requirement: Rows survive").count(),
+            1,
+            "the delta was applied once: {spec}"
+        );
+        assert_eq!(spec.matches("## History").count(), 1, "{spec}");
+    }
+
+    #[tokio::test]
+    async fn close_appends_spec_history_line_per_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer", "exporter"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["Each touched spec records the plan.".to_string()],
+                spec_deltas: vec![
+                    added_delta("importer", "Rows survive"),
+                    added_delta("exporter", "Rows export"),
+                ],
+                ..draft("History per capability")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        for capability in ["importer", "exporter"] {
+            let spec = read_spec(dir.path(), capability);
+            let last = spec.trim_end().rsplit("\n## ").next().unwrap();
+            assert!(last.starts_with("History\n"), "{capability}: {spec}");
+            assert!(
+                last.contains(&format!("plan {} \"History per capability\"", plan.id)),
+                "{capability}: {spec}"
+            );
+        }
+        assert!(read_spec(dir.path(), "importer").contains("Rows survive"));
+        assert!(read_spec(dir.path(), "exporter").contains("Rows export"));
+    }
+
+    #[tokio::test]
+    async fn close_applies_purpose_edit_and_archives_old_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = repo_openspec(dir.path()).join("specs").join("importer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new("importer");
+        spec.replace_section("Purpose", "Imports rows.")
+            .expect("set the purpose");
+        spec.add_requirement(requirement("Keep me"));
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "Imports every row, in order.".to_string(),
+                    change: "drop the not-yet wording".to_string(),
+                }],
+                ..draft("Edited purpose")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("Imports every row, in order."), "{spec}");
+        assert!(!spec.contains("Imports rows."), "{spec}");
+        assert!(
+            spec.contains(&format!(
+                "- {} · plan {} \"Edited purpose\" · Purpose: drop the not-yet wording",
+                today(),
+                plan.id
+            )),
+            "{spec}"
+        );
+
+        let archive = repo_archive_dir(dir.path(), &plan.id, "edited-purpose");
+        let previous =
+            std::fs::read_to_string(archive.join("specs/importer/previous.md")).unwrap();
+        assert!(previous.contains("## Section: Purpose"), "{previous}");
+        assert!(previous.contains("Imports rows."), "{previous}");
+        let edits = std::fs::read_to_string(archive.join("specs/importer/edits.md")).unwrap();
+        assert!(edits.contains("Imports every row, in order."), "{edits}");
+        assert!(edits.contains("drop the not-yet wording"), "{edits}");
+    }
+
+    #[tokio::test]
+    async fn close_with_only_edits_archives_and_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = repo_openspec(dir.path()).join("specs").join("importer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new("importer");
+        spec.replace_section("Purpose", "Imports rows.")
+            .expect("set the purpose");
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "Imports every row.".to_string(),
+                    change: "purpose is current".to_string(),
+                }],
+                ..draft("Edit only close")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        let CloseOutcome::Closed {
+            spec_commit,
+            spec_changes,
+            ..
+        } = board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("a plan with only prose edits closes");
+        };
+        assert_eq!(spec_commit.as_deref(), Some("abc1234"));
+        assert_eq!(committer.commits.lock().unwrap().len(), 1);
+        assert_eq!(spec_changes.len(), 1, "{spec_changes:?}");
+        assert!(spec_changes[0].starts_with("importer: "), "{spec_changes:?}");
+        assert!(
+            spec_changes[0].contains("Purpose: purpose is current"),
+            "{spec_changes:?}"
+        );
+
+        let archive = repo_archive_dir(dir.path(), &plan.id, "edit-only-close");
+        assert!(archive.join(".openspec.yaml").is_file(), "the marker exists");
+        assert!(archive.join("specs/importer/edits.md").is_file());
+        assert!(archive.join("specs/importer/previous.md").is_file());
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("Imports every row."), "{spec}");
+        assert!(
+            spec.contains(&format!("plan {} \"Edit only close\"", plan.id)),
+            "{spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn revised_requirement_needs_revised_because() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_deltas: vec![added_delta("importer", "Rows survive")],
+                ..draft("Revision gate")
+            })
+            .unwrap();
+        let mut revision = Delta {
+            capability: "importer".to_string(),
+            ..Delta::default()
+        };
+        revision.modified.push(requirement("Rows survive"));
+
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision.clone()],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("'Rows survive' of 'importer'"), "{error}");
+        assert!(error.contains("revised_because"), "{error}");
+
+        revision.modified[0].revised_because = "too short".to_string();
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision.clone()],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("revised_because"), "{error}");
+
+        revision.modified[0].revised_because =
+            "the earlier rule lost rows on re-import".to_string();
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revised_requirement_closes_with_superseded_decisions_and_one_history_line() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let mut first = added_delta("importer", "Turret aggro");
+        first.added[0].text = "The system SHALL target the engineer first.".to_string();
+        first.added[0].change = "engineer first".to_string();
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["The shipped rule is the damage-weighted one.".to_string()],
+                spec_deltas: vec![first],
+                ..draft("Turret aggro")
+            })
+            .unwrap();
+        for (text, reason, change) in [
+            (
+                "The system SHALL target the most damage dealt.",
+                "engineers had no target",
+                "most damage",
+            ),
+            (
+                "The system SHALL pick a target by damage-weighted chance per kind.",
+                "one target starved the swarm",
+                "damage weighted",
+            ),
+        ] {
+            let mut revision = Delta {
+                capability: "importer".to_string(),
+                ..Delta::default()
+            };
+            let mut changed = requirement("Turret aggro");
+            changed.text = text.to_string();
+            changed.change = change.to_string();
+            changed.revised_because = reason.to_string();
+            revision.modified.push(changed);
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_deltas: vec![revision],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+        }
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("damage-weighted chance per kind"), "{spec}");
+        assert!(
+            spec.contains(&format!(
+                "Superseded during plan {}: \"The system SHALL target the engineer first.\" \
+                 — rejected because engineers had no target",
+                plan.id
+            )),
+            "{spec}"
+        );
+        assert!(
+            spec.contains(&format!(
+                "Superseded during plan {}: \"The system SHALL target the most damage dealt.\" \
+                 — rejected because one target starved the swarm",
+                plan.id
+            )),
+            "{spec}"
+        );
+        let history: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.contains(&format!("· added · plan {} ", plan.id)))
+            .collect();
+        assert_eq!(history.len(), 1, "one History line for the plan: {spec}");
+        assert!(
+            history[0].contains("(revised during plan) · [change]("),
+            "{spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spec_edits_persist_in_board_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = repo_openspec(dir.path()).join("specs").join("importer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = Spec::new("importer");
+        spec.replace_section("Purpose", "Imports rows.")
+            .expect("set the purpose");
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "Imports every row.".to_string(),
+                    change: "purpose is current".to_string(),
+                }],
+                ..draft("Persisted edits")
+            })
+            .unwrap();
+        let board_json = dir.path().join(".coding").join("plans").join("board.json");
+        let raw = std::fs::read_to_string(&board_json).unwrap();
+        assert!(raw.contains("spec_edits"), "{raw}");
+        assert!(raw.contains("purpose is current"), "{raw}");
+
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_edits: vec![SpecEdit {
+                        capability: "importer".to_string(),
+                        section: "Open questions".to_string(),
+                        text: "- None.".to_string(),
+                        change: "questions answered".to_string(),
+                    }],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap();
+        let stored = board.get(&plan.id).unwrap();
+        assert_eq!(stored.spec_edits.len(), 2, "{:?}", stored.spec_edits);
+        let raw = std::fs::read_to_string(&board_json).unwrap();
+        assert!(raw.contains("questions answered"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn spec_edit_on_requirements_section_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let error = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Requirements".to_string(),
+                    text: "Rewritten".to_string(),
+                    change: "wrong path".to_string(),
+                }],
+                ..draft("Forbidden section")
+            })
+            .unwrap_err();
+        assert!(error.contains("'importer'"), "{error}");
+        assert!(error.contains("'Requirements'"), "{error}");
+
+        // A case-only mismatch is refused naming the spec's own title.
+        let error = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "purpose".to_string(),
+                    text: "Rewritten".to_string(),
+                    change: "wrong case".to_string(),
+                }],
+                ..draft("Wrong case")
+            })
+            .unwrap_err();
+        assert!(error.contains("'Purpose'"), "{error}");
+
+        // An empty section body is refused too.
+        let error = board
+            .create(PlanDraft {
+                spec_edits: vec![SpecEdit {
+                    capability: "importer".to_string(),
+                    section: "Purpose".to_string(),
+                    text: "   ".to_string(),
+                    change: "empty body".to_string(),
+                }],
+                ..draft("Empty body")
+            })
+            .unwrap_err();
+        assert!(error.contains("needs the section's new text"), "{error}");
+    }
+
+    mod step6_tests {
+        use super::*;
+
+        /// A checkout whose `creatures` capability governs the whole creature
+        /// folder through a directory glob.
+        fn glob_governed_repo(dir: &Path) {
+            write_repo_spec(dir, "creatures", &["Dens spawn"]);
+            let openspec = repo_openspec(dir);
+            std::fs::create_dir_all(&openspec).unwrap();
+            std::fs::write(
+                openspec.join("config.yaml"),
+                "governed_files:\n  creatures:\n    - crates/fg_sim/src/world/creatures/**\n",
+            )
+            .unwrap();
+        }
+
+        /// A one-step draft that edits a file below the creature folder.
+        fn dens_draft() -> PlanDraft {
+            PlanDraft {
+                title: "Den spawning".to_string(),
+                goal: "Spawn dens".to_string(),
+                context: CONTEXT.to_string(),
+                steps: vec![
+                    "**Spawn dens** — edit crates/fg_sim/src/world/creatures/dens.rs and add a \
+                     test named dens_spawn_in_noise_troughs"
+                        .to_string(),
+                ],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn governed_glob_triggers_spec_impact_gate() {
+            let dir = tempfile::tempdir().unwrap();
+            glob_governed_repo(dir.path());
+            let board = repo_board(dir.path());
+
+            // `crates/fg_sim/src/world/creatures/**` owns dens.rs, so a step
+            // touching it needs a creatures delta.
+            let error = board.create(dens_draft()).unwrap_err();
+            assert!(error.contains("spec impact not covered"), "{error}");
+            assert!(
+                error.contains("crates/fg_sim/src/world/creatures/dens.rs"),
+                "{error}"
+            );
+            assert!(error.contains("creatures"), "{error}");
+
+            // A delta for the owning capability satisfies the gate.
+            board
+                .create(PlanDraft {
+                    spec_deltas: vec![added_delta("creatures", "Den spawn rule")],
+                    ..dens_draft()
+                })
+                .unwrap();
+        }
+    }
+
+    mod step7_tests {
+        use super::*;
+        use async_trait::async_trait;
+        use crate::app::openspec::drift::DriftItem;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// A scripted drift checker: counts its runs and returns a fixed answer.
+        struct CountingDrift {
+            calls: AtomicUsize,
+            outcome: std::result::Result<Vec<DriftItem>, String>,
+        }
+
+        impl CountingDrift {
+            fn silent() -> Arc<Self> {
+                Arc::new(Self {
+                    calls: AtomicUsize::new(0),
+                    outcome: Ok(Vec::new()),
+                })
+            }
+
+            fn failing() -> Arc<Self> {
+                Arc::new(Self {
+                    calls: AtomicUsize::new(0),
+                    outcome: Err("the cheap model is down".to_string()),
+                })
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl SpecDriftChecker for CountingDrift {
+            async fn check(&self, _input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.outcome.clone()
+            }
+        }
+
+        /// A capability spec whose Purpose carries `purpose`.
+        fn spec_with_purpose(dir: &Path, capability: &str, purpose: &str) {
+            let folder = repo_openspec(dir).join("specs").join(capability);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut spec = Spec::new(capability);
+            spec.replace_section("Purpose", purpose)
+                .expect("set the purpose");
+            std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+            declare_governed_for(dir, &[capability]);
+        }
+
+        /// The board for the monsters checkout whose Purpose says the work is
+        /// not built yet, and a one-step plan that adds a monsters requirement.
+        fn monsters_board(dir: &Path) -> PlanBoard {
+            spec_with_purpose(dir, "monsters", "Monsters are not built yet.");
+            repo_board(dir)
+        }
+
+        fn monsters_plan(board: &PlanBoard) -> BoardPlan {
+            let plan = board
+                .create(PlanDraft {
+                    spec_deltas: vec![added_delta("monsters", "Dens spawn")],
+                    steps: vec!["**Spawn dens** — add dens.rs".to_string()],
+                    ..draft("Drift gate")
+                })
+                .unwrap();
+            complete_steps(board, &plan.id);
+            plan
+        }
+
+        #[tokio::test]
+        async fn stale_not_built_sentence_blocks_close() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            let CloseOutcome::Blocked { reasons } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the stale Purpose sentence blocks the close");
+            };
+            let drift = reasons
+                .iter()
+                .find(|reason| reason.contains("spec drift d1"))
+                .unwrap_or_else(|| panic!("a d1 drift reason: {reasons:?}"));
+            assert!(drift.contains("monsters"), "{drift}");
+            assert!(drift.contains("stale statement"), "{drift}");
+            assert!(drift.contains("Monsters are not built yet."), "{drift}");
+            assert!(drift.contains("plan_spec_finding"), "{drift}");
+            // Nothing was written and the plan is still open.
+            assert_eq!(board.get(&plan.id).unwrap().status, BoardStatus::Open);
+            assert!(!repo_openspec(dir.path()).join("changes").exists());
+        }
+
+        #[tokio::test]
+        async fn fixed_finding_requires_the_excerpt_gone() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Blocked { .. }
+            ));
+
+            // The quoted sentence is still in the merged spec: a fix is refused.
+            let error = board
+                .resolve_spec_finding(&plan.id, "d1", FindingStatus::Fixed, "")
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("still appears in monsters's merged spec"),
+                "{error}"
+            );
+
+            // A Purpose edit through the plan removes it; then the fix is accepted.
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_edits: vec![SpecEdit {
+                            capability: "monsters".to_string(),
+                            section: "Purpose".to_string(),
+                            text: "Monsters spawn in dens.".to_string(),
+                            change: "drop the not-built-yet note".to_string(),
+                        }],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+            board
+                .resolve_spec_finding(&plan.id, "d1", FindingStatus::Fixed, "")
+                .await
+                .expect("the excerpt is gone, so the fix is accepted");
+
+            let CloseOutcome::Closed { .. } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the resolved finding no longer blocks the close");
+            };
+            let spec = read_spec(dir.path(), "monsters");
+            assert!(spec.contains("Monsters spawn in dens."), "{spec}");
+            assert!(!spec.contains("not built yet"), "{spec}");
+        }
+
+        #[tokio::test]
+        async fn waived_finding_needs_reason_and_unblocks() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Blocked { .. }
+            ));
+
+            let error = board
+                .resolve_spec_finding(&plan.id, "d1", FindingStatus::Waived, "too short")
+                .await
+                .unwrap_err();
+            assert!(error.contains("at least 10 characters"), "{error}");
+
+            board
+                .resolve_spec_finding(
+                    &plan.id,
+                    "d1",
+                    FindingStatus::Waived,
+                    "the roster table belongs to another plan",
+                )
+                .await
+                .expect("a reasoned waiver is accepted");
+            let CloseOutcome::Closed { .. } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the waived finding no longer blocks the close");
+            };
+            let plan_file = dir
+                .path()
+                .join(".coding")
+                .join("plans")
+                .join(format!("{}.md", plan.id));
+            let text = std::fs::read_to_string(plan_file).unwrap();
+            assert!(
+                text.contains("spec drift d1 waived: the roster table belongs to another plan"),
+                "{text}"
+            );
+        }
+
+        #[tokio::test]
+        async fn drift_reruns_only_when_deltas_change() {
+            let dir = tempfile::tempdir().unwrap();
+            spec_with_purpose(dir.path(), "monsters", "Monsters spawn in dens.");
+            let checker = CountingDrift::silent();
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = monsters_plan(&board);
+
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.calls(), 1);
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.calls(), 1, "an unchanged plan does not re-run the pass");
+
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_edits: vec![SpecEdit {
+                            capability: "monsters".to_string(),
+                            section: "Purpose".to_string(),
+                            text: "Monsters spawn in dens and caves.".to_string(),
+                            change: "say what ships".to_string(),
+                        }],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.calls(), 2, "a changed plan re-runs the pass");
+        }
+
+        #[tokio::test]
+        async fn checker_error_does_not_block_close() {
+            let dir = tempfile::tempdir().unwrap();
+            spec_with_purpose(dir.path(), "monsters", "Monsters spawn in dens.");
+            let checker = CountingDrift::failing();
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = monsters_plan(&board);
+            let CloseOutcome::Closed { .. } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("a model failure never blocks the close");
+            };
+            assert!(checker.calls() >= 1, "the checker was asked");
+            assert!(read_spec(dir.path(), "monsters").contains("Dens spawn"));
+        }
+
+        #[tokio::test]
+        async fn findings_persist_in_board_json() {
+            let dir = tempfile::tempdir().unwrap();
+            let board = monsters_board(dir.path());
+            let plan = monsters_plan(&board);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Blocked { .. }
+            ));
+            let raw = std::fs::read_to_string(
+                dir.path().join(".coding").join("plans").join("board.json"),
+            )
+            .unwrap();
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let entry = json["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == plan.id)
+                .expect("the plan row is persisted");
+            assert_eq!(entry["spec_findings"][0]["id"], "d1", "{raw}");
+            assert_eq!(entry["spec_findings"][0]["status"], "open", "{raw}");
+            assert_eq!(entry["spec_findings"][0]["capability"], "monsters", "{raw}");
+            assert!(entry["drift_hash"].is_string(), "{raw}");
+        }
+    }
+
+    /// Step 8 of plan 95b64c9b: the merge-gate bookkeeping a plan carries.
+    mod step8_tests {
+        use super::*;
+
+        #[test]
+        fn declared_spec_edits_survive_plan_update() {
+            let dir = tempfile::tempdir().expect("dir");
+            let board = board(dir.path());
+            let plan = create(&board, "Declared edits");
+            assert_eq!(board.no_spec_impact(&plan.id).expect("read"), None);
+            board
+                .record_declared_spec_edit(&plan.id, 2, "monsters", "roster table updated")
+                .expect("record the declaration");
+            // A later plan_update reloads the entry and must not drop the
+            // declaration the merge gate recorded.
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        decision: Some("keep the roster table".to_string()),
+                        ..PlanEdit::default()
+                    },
+                )
+                .expect("update the plan");
+            let board_json =
+                std::fs::read_to_string(dir.path().join("plans").join("board.json"))
+                    .expect("board.json");
+            assert!(board_json.contains("roster table updated"), "{board_json}");
+            assert!(board_json.contains("\"monsters\""), "{board_json}");
+            // The declaration is idempotent: a retried merge records it once.
+            board
+                .record_declared_spec_edit(&plan.id, 2, "monsters", "roster table updated")
+                .expect("record the declaration again");
+            let board_json =
+                std::fs::read_to_string(dir.path().join("plans").join("board.json"))
+                    .expect("board.json");
+            assert_eq!(
+                board_json.matches("roster table updated").count(),
+                1,
+                "{board_json}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_writes_history_archive_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        let committer = Arc::new(RecordingCommitter::default());
+        let board = repo_board(dir.path()).with_committer(committer.clone());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["A closed plan's spec trail can be recorded later.".to_string()],
+                no_spec_impact: Some("the importer spec already covers the fix".to_string()),
+                ..draft("Stale spec")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let ledger = FakeLedger {
+            merges: vec!["abc1234def5678".to_string()],
+            ..FakeLedger::passing()
+        };
+        let outcome = board
+            .backfill_spec(
+                &plan.id,
+                vec![added_delta("importer", "Rows survive")],
+                Vec::new(),
+                &ledger,
+            )
+            .await
+            .expect("the backfill succeeds");
+        let spec = read_spec(dir.path(), "importer");
+        assert!(
+            spec.contains(&format!("backfilled {}; merged in abc1234", today())),
+            "{spec}"
+        );
+        assert!(spec.contains(&format!("plan {}", plan.id)), "{spec}");
+        assert!(
+            spec.contains(&format!("plan {}", plan.id)),
+            "the spec-level History names the plan: {spec}"
+        );
+        assert!(
+            outcome.archive_dir.ends_with("-backfill"),
+            "{}",
+            outcome.archive_dir
+        );
+        let marker =
+            std::fs::read_to_string(dir.path().join(&outcome.archive_dir).join(".openspec.yaml"))
+                .expect("the backfill marker");
+        assert!(marker.contains("backfilled:"), "{marker}");
+        assert!(marker.contains("abc1234def5678"), "{marker}");
+        assert!(
+            !archive::already_archived(&repo_openspec(dir.path()), &plan.id),
+            "a backfill marker must not satisfy the close's already-archived check"
+        );
+        assert_eq!(outcome.spec_commit.as_deref(), Some("abc1234"));
+        let commits = committer.commits.lock().unwrap();
+        assert_eq!(commits.len(), 1, "exactly one backfill commit");
+        let (paths, message) = &commits[0];
+        assert_eq!(
+            message,
+            &format!("spec: backfill plan {} {}", plan.id, plan.title)
+        );
+        assert!(
+            paths.contains(&".coding/openspec/specs/importer/spec.md".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with(".openspec.yaml")),
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_refuses_open_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let plan = create(&board, "Still open");
+        let error = board
+            .backfill_spec(
+                &plan.id,
+                vec![added_delta("importer", "Rows survive")],
+                Vec::new(),
+                &FakeLedger::passing(),
+            )
+            .await
+            .expect_err("an open plan is refused");
+        assert!(error.contains("is open"), "{error}");
+        assert!(error.contains("plan_update"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn backfill_report_lists_closed_plan_without_history_and_clears_after_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("import.rs"), "fn main() {}\n").unwrap();
+        let board = repo_board(dir.path());
+        let plan = create(&board, "Stale spec");
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        // The capability map is recorded late, exactly as a project learns its
+        // own ownership after the fact.
+        std::fs::write(
+            repo_openspec(dir.path()).join("config.yaml"),
+            "governed_files:\n  importer:\n    - src/import.rs\n",
+        )
+        .unwrap();
+        let report = board.hygiene().await.expect("hygiene");
+        assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
+        let (plan_id, title, capability, files) = &report.needs_backfill[0];
+        assert_eq!(plan_id, &plan.id);
+        assert_eq!(title, "Stale spec");
+        assert_eq!(capability, "importer");
+        assert_eq!(files, &vec!["src/import.rs".to_string()]);
+        assert!(
+            report.render().contains("plan_backfill_spec"),
+            "{}",
+            report.render()
+        );
+        assert_eq!(
+            report.summary_line().as_deref(),
+            Some("plans needing backfill 1")
+        );
+        board
+            .backfill_spec(
+                &plan.id,
+                vec![added_delta("importer", "Rows survive")],
+                Vec::new(),
+                &FakeLedger::passing(),
+            )
+            .await
+            .expect("the backfill succeeds");
+        let report = board.hygiene().await.expect("hygiene");
+        assert!(report.needs_backfill.is_empty(), "{report:?}");
+        assert_eq!(report.summary_line(), None);
+    }
+
+    #[test]
+    fn hygiene_summary_counts_each_kind() {
+        let mut report = HygieneReport::default();
+        assert_eq!(report.summary_line(), None);
+        assert!(report.is_clean());
+        assert!(report.render().contains("clean"));
+        report.ownership.unowned.push("crates/a/src/x.rs".to_string());
+        report
+            .uncommitted_spec_files
+            .push(".coding/openspec/specs/a/spec.md".to_string());
+        report
+            .open_drift
+            .push(("p1".to_string(), "d1".to_string(), "not built yet".to_string()));
+        report.needs_backfill.push((
+            "p2".to_string(),
+            "Old plan".to_string(),
+            "a".to_string(),
+            vec!["crates/a/src/y.rs".to_string()],
+        ));
+        assert_eq!(
+            report.summary_line().as_deref(),
+            Some(
+                "unowned 1 · uncommitted spec files 1 · open drift findings 1 · plans needing \
+                 backfill 1"
+            )
+        );
+        let text = report.render();
+        assert!(text.contains("config.yaml"), "{text}");
+        assert!(text.contains("plan_spec_finding"), "{text}");
+        assert!(text.contains("plan_backfill_spec"), "{text}");
+        assert!(text.contains("crates/a/src/x.rs"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn backfill_refuses_edit_of_requirements_section() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Keep me"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["A closed plan's spec trail can be recorded later.".to_string()],
+                no_spec_impact: Some("the importer spec already covers the fix".to_string()),
+                ..draft("Stale spec")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let edit = SpecEdit {
+            capability: "importer".to_string(),
+            section: "Requirements".to_string(),
+            text: "## Requirements\n\n### Requirement: everything\n".to_string(),
+            change: "rewrite the requirements by hand".to_string(),
+        };
+        let error = board
+            .backfill_spec(&plan.id, Vec::new(), vec![edit], &FakeLedger::passing())
+            .await
+            .expect_err("a backfill may not rewrite the Requirements section");
+        assert!(error.contains("importer"), "{error}");
+        assert!(error.contains("Requirements"), "{error}");
+        assert!(error.contains("not by a section edit"), "{error}");
+        assert!(
+            !repo_openspec(dir.path())
+                .join("changes")
+                .join("archive")
+                .exists(),
+            "a refused backfill writes nothing under changes/archive"
+        );
+    }
+
+    mod step14_tests {
+        use super::*;
+        use async_trait::async_trait;
+
+        /// A [`SpecCommitter`] whose first-commit time the test sets, as git's
+        /// history would answer it (decision D11).
+        struct FirstCommitCommitter {
+            first_commit_ms: Mutex<Option<u64>>,
+        }
+
+        impl FirstCommitCommitter {
+            /// A committer whose history is unknown until the test says.
+            fn new(first_commit_ms: Option<u64>) -> Self {
+                Self {
+                    first_commit_ms: Mutex::new(first_commit_ms),
+                }
+            }
+
+            /// When the test pretends the capability's `spec.md` appeared.
+            fn set(&self, first_commit_ms: Option<u64>) {
+                *self.first_commit_ms.lock().unwrap() = first_commit_ms;
+            }
+        }
+
+        #[async_trait]
+        impl SpecCommitter for FirstCommitCommitter {
+            async fn commit(
+                &self,
+                _repo_root: &Path,
+                _paths: &[String],
+                _message: &str,
+            ) -> Result<String, String> {
+                Ok("abc1234".to_string())
+            }
+
+            async fn uncommitted(
+                &self,
+                _repo_root: &Path,
+                _prefix: &str,
+            ) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+
+            async fn first_commit_ms(
+                &self,
+                _repo_root: &Path,
+                _path: &str,
+            ) -> Result<Option<u64>, String> {
+                Ok(*self.first_commit_ms.lock().unwrap())
+            }
+        }
+
+        /// A closed plan that touched an owned file and never entered its
+        /// capability's spec: the debt the report measures.
+        #[tokio::test]
+        async fn backfill_report_skips_plans_closed_before_the_spec_was_first_committed() {
+            let dir = tempfile::tempdir().unwrap();
+            write_repo_spec(dir.path(), "importer", &["Keep me"]);
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src").join("import.rs"), "fn main() {}\n").unwrap();
+            let committer = Arc::new(FirstCommitCommitter::new(None));
+            let board = repo_board(dir.path()).with_committer(committer.clone());
+            let plan = create(&board, "Stale spec");
+            complete_steps(&board, &plan.id);
+            assert!(matches!(
+                board.try_close(&plan.id, &FakeLedger::passing()).await,
+                CloseOutcome::Closed { .. }
+            ));
+            // The capability map is recorded late, exactly as a project learns
+            // its own ownership after the fact.
+            std::fs::write(
+                repo_openspec(dir.path()).join("config.yaml"),
+                "governed_files:\n  importer:\n    - src/import.rs\n",
+            )
+            .unwrap();
+            let closed = board
+                .get(&plan.id)
+                .unwrap()
+                .closed_at_ms
+                .expect("the close stamps the time the cutoff compares against");
+
+            // The capability's spec.md was first committed a minute after the
+            // plan closed: the plan owed nothing then, so it is not debt now.
+            committer.set(Some(closed + 60_000));
+            let report = board.hygiene().await.expect("hygiene");
+            assert!(report.needs_backfill.is_empty(), "{report:?}");
+
+            // Committed a minute before the close: the plan owes its entry.
+            committer.set(Some(closed - 60_000));
+            let report = board.hygiene().await.expect("hygiene");
+            assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
+            assert_eq!(report.needs_backfill[0].0, plan.id);
+            assert_eq!(report.needs_backfill[0].2, "importer");
+
+            // An unknown first commit counts the plan instead of hiding it.
+            committer.set(None);
+            let report = board.hygiene().await.expect("hygiene");
+            assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
+        }
     }
 }

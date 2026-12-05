@@ -370,7 +370,7 @@ export function createTauriSpecsTransport(bindings: SpecsTransportBindings): Spe
   };
 }
 
-// ── Preview seam (mirrors lib/layaSettings.ts) ──────────────────────────────
+// ── Preview seam (mirrors lib/routingSettings.ts) ───────────────────────────
 
 /** The dev-only transport `src/test` seeds install in a browser. */
 let previewSpecsTransport: SpecsTransport | null = null;

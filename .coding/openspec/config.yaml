@@ -7,119 +7,132 @@
 # carries an explicit spec_impact "none" declaration with a reason — the
 # same refusal-with-guidance pattern as the memory-search gate.
 governed_files:
+  # dispatch-routing — .coding/openspec/specs/dispatch-routing/spec.md:
+  #   "Routing modes", "Explicit choice wins", "Escalation and fix-round
+  #   step-down" and "Usage-limited models are skipped" — the ladder walk, the
+  #   lead's tier and model choice, the kNN hint and the usage-limit skip in
+  #   src-tauri/src/mnemo2/team/routing.rs; the "escalate is never a first
+  #   pick" refusal text and dispatch-time routing, the agent-dispatch cap, the
+  #   host placement after the tier ("Workers are placed on a host after the
+  #   tier is chosen") and the offline fallback in team/dispatch.rs; "Escalation
+  #   honours run as" — the idle escalation in team/escalation.rs; "Stale-read
+  #   redirects are not strikes" — the failing-call strike streak and the nudge
+  #   routing row in team/nudge.rs. The routing log and its tooling:
+  #   src-tauri/src/mnemo2/dispatch_routing.rs, route_eval.rs,
+  #   routing_settings.rs, the route_eval example, src/agent/route_question.rs,
+  #   route_knn.rs and training.rs.
+  #   No anchor file: every file listed here is governed by this capability
+  #   alone. Cross-referenced, not governed again: the worker record and its
+  #   lifecycle status (team/record.rs → worker-lifecycle), the review and its
+  #   findings (team/review.rs → review-findings), the merge gate
+  #   (team/merge.rs → merge-gate), the tier list itself
+  #   (src/config/endpoints.rs → tier-ladder), the worker brief and prompt
+  #   (team/guardrails.rs, team/spawn.rs, team/pump.rs, team/control.rs →
+  #   worker-brief) and the external lead (team.rs, team/external_lead.rs,
+  #   team/lead_tools.rs, team/audit.rs, team/integrate.rs → external-lead).
+  #   team/tests.rs and the topic test files not listed here (ledger,
+  #   deletion, pool, agent_watch and check_run tests) are UNGOVERNED on
+  #   purpose: the hub holds shared fixtures only and each of those files pins
+  #   another capability's behaviour.
   dispatch-routing:
-    - src-tauri/src/mnemo2/team.rs
-    - src-tauri/src/mnemo2/team/record.rs
-    - src-tauri/src/mnemo2/team/persistence.rs
-    - src-tauri/src/mnemo2/team/guardrails.rs
     - src-tauri/src/mnemo2/team/routing.rs
-    - src-tauri/src/mnemo2/team/nudge.rs
-    - src-tauri/src/mnemo2/team/escalation.rs
-    - src-tauri/src/mnemo2/team/external_lead.rs
-    - src-tauri/src/mnemo2/team/lead_tools.rs
     - src-tauri/src/mnemo2/team/dispatch.rs
-    - src-tauri/src/mnemo2/team/spawn.rs
-    - src-tauri/src/mnemo2/team/audit.rs
-    - src-tauri/src/mnemo2/team/control.rs
-    - src-tauri/src/mnemo2/team/review.rs
-    - src-tauri/src/mnemo2/team/pump.rs
-    - src-tauri/src/mnemo2/team/merge.rs
-    - src-tauri/src/mnemo2/team/deletion.rs
-    - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/escalation.rs
+    - src-tauri/src/mnemo2/team/nudge.rs
+    - src-tauri/src/mnemo2/team/tests/routing_tests.rs
+    - src-tauri/src/mnemo2/team/tests/fix_round_tests.rs
+    - src-tauri/src/mnemo2/team/tests/nudge_tests.rs
+    - src-tauri/src/mnemo2/team/tests/agent_tier_tests.rs
     - src-tauri/src/mnemo2/dispatch_routing.rs
     - src-tauri/src/mnemo2/route_eval.rs
-    - src-tauri/src/mnemo2/laya_settings.rs
+    - src-tauri/src/mnemo2/routing_settings.rs
     - src-tauri/mnemo2-app/examples/mnemo2_route_eval.rs
     - src/agent/route_question.rs
     - src/agent/route_knn.rs
-    - src/agent/model_routing.rs
-    - src/agent/failure_triage.rs
-    - src/agent/failure_triage_knn.rs
+    - src/agent/training.rs
   # external-lead — .coding/openspec/specs/external-lead/spec.md:
   #   "Tool calls attach the external lead" / "A closing helper keeps the
   #   lead while another helper led" / "Idle external leads are released" —
   #   the attach, detach, remembered-helper and idle-sweep endpoints in
-  #   src-tauri/src/mnemo2/mcp_server.rs drive the external-lead state
-  #   (TeamRuntime::ExternalLead) in src-tauri/src/mnemo2/team.rs and
-  #   team/external_lead.rs.
+  #   src-tauri/src/mnemo2/mcp_server.rs, the ANCHOR file: that file is shared
+  #   with tool-suite (the MCP server's own contracts), and these endpoints
+  #   implement this capability's central requirement. They drive the
+  #   external-lead state (TeamRuntime::ExternalLead) in
+  #   src-tauri/src/mnemo2/team.rs and team/external_lead.rs. "The lead sees
+  #   stale bases and uncommitted lead files" and "The lead can read the live
+  #   tier setup" — the team_status stale base and team_tiers answers in
+  #   team/lead_tools.rs; the audit dispatch — team/audit.rs; "TeamManager
+  #   integrates branches into workers" — team/integrate.rs (ungoverned until
+  #   plan a7fd9b84).
+  #   Cross-referenced, not governed again: the worker record
+  #   (team/record.rs → worker-lifecycle), the review (team/review.rs →
+  #   review-findings), the merge gate (team/merge.rs → merge-gate), the ladder
+  #   and dispatch routing (team/routing.rs, team/dispatch.rs,
+  #   team/escalation.rs, team/nudge.rs → dispatch-routing), the retired tier
+  #   ids (team/persistence.rs → tier-ladder) and the worker brief and prompt
+  #   (team/spawn.rs, team/pump.rs, team/control.rs, team/guardrails.rs →
+  #   worker-brief).
   external-lead:
     - src-tauri/src/mnemo2/mcp_server.rs
     - src-tauri/src/mnemo2/team.rs
-    - src-tauri/src/mnemo2/team/record.rs
-    - src-tauri/src/mnemo2/team/persistence.rs
-    - src-tauri/src/mnemo2/team/guardrails.rs
-    - src-tauri/src/mnemo2/team/routing.rs
-    - src-tauri/src/mnemo2/team/nudge.rs
-    - src-tauri/src/mnemo2/team/escalation.rs
     - src-tauri/src/mnemo2/team/external_lead.rs
     - src-tauri/src/mnemo2/team/lead_tools.rs
-    - src-tauri/src/mnemo2/team/dispatch.rs
-    - src-tauri/src/mnemo2/team/spawn.rs
     - src-tauri/src/mnemo2/team/audit.rs
-    - src-tauri/src/mnemo2/team/control.rs
-    - src-tauri/src/mnemo2/team/review.rs
-    - src-tauri/src/mnemo2/team/pump.rs
-    - src-tauri/src/mnemo2/team/merge.rs
-    - src-tauri/src/mnemo2/team/deletion.rs
-    - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/integrate.rs
+    - src-tauri/src/mnemo2/team/tests/agent_dispatch_tests.rs
+    - src-tauri/src/mnemo2/team/tests/audit_agent_tests.rs
+    - src-tauri/src/mnemo2/team/tests/finish_tests.rs
   # tier-ladder — .coding/openspec/specs/tier-ladder/spec.md:
-  #   "Five fixed tiers" (escalate never offered to Laya/kNN; team_dispatch
-  #   refuses it for fresh work — src-tauri/src/mnemo2/team/dispatch.rs and
-  #   team/routing.rs),
-  #   "Empty tiers fold down" and "Retired tier ids" (TIER_IDS, escalation,
-  #   convert_old_id — src/config/endpoints.rs), "Serialized configuration
-  #   writes" (the config.write.lock — src/config/mod.rs), "One Tiers page"
+  #   "Five fixed tiers" and "Empty tiers fold down" (TIER_IDS, escalation and
+  #   the fold-down — src/config/endpoints.rs); "Retired tier ids" — the id
+  #   conversion in src/config/endpoints.rs and the team.json load that
+  #   converts a stored retired id through TierLadder::convert_old_id in
+  #   src-tauri/src/mnemo2/team/persistence.rs; "Serialized configuration
+  #   writes" (the config.write.lock — src/config/mod.rs); "One Tiers page"
   #   (mnemo2/src/components/TiersPage.svelte).
+  #   No anchor file: every file listed here is governed by this capability
+  #   alone. Cross-referenced, not governed again: the ladder walk and the
+  #   "escalate is never a first pick" refusal for fresh work
+  #   (src-tauri/src/mnemo2/team/routing.rs, team/dispatch.rs →
+  #   dispatch-routing), the worker record (team/record.rs →
+  #   worker-lifecycle), the review (team/review.rs → review-findings), the
+  #   merge gate (team/merge.rs → merge-gate), the worker brief
+  #   (team/spawn.rs, team/guardrails.rs → worker-brief) and the external lead
+  #   (team.rs, team/external_lead.rs → external-lead).
   tier-ladder:
     - src/config/endpoints.rs
     - src/config/mod.rs
-    - src-tauri/src/mnemo2/team.rs
-    - src-tauri/src/mnemo2/team/record.rs
     - src-tauri/src/mnemo2/team/persistence.rs
-    - src-tauri/src/mnemo2/team/guardrails.rs
-    - src-tauri/src/mnemo2/team/routing.rs
-    - src-tauri/src/mnemo2/team/nudge.rs
-    - src-tauri/src/mnemo2/team/escalation.rs
-    - src-tauri/src/mnemo2/team/external_lead.rs
-    - src-tauri/src/mnemo2/team/lead_tools.rs
-    - src-tauri/src/mnemo2/team/dispatch.rs
-    - src-tauri/src/mnemo2/team/spawn.rs
-    - src-tauri/src/mnemo2/team/audit.rs
-    - src-tauri/src/mnemo2/team/control.rs
-    - src-tauri/src/mnemo2/team/review.rs
-    - src-tauri/src/mnemo2/team/pump.rs
-    - src-tauri/src/mnemo2/team/merge.rs
-    - src-tauri/src/mnemo2/team/deletion.rs
-    - src-tauri/src/mnemo2/team/tests.rs
     - mnemo2/src/components/TiersPage.svelte
   # worker-brief — .coding/openspec/specs/worker-brief/spec.md:
   #   "Workers get the whole plan at dispatch" — PlanBoard::brief_for in
-  #   src/app/plan_board.rs, assembled into the dispatch header in
-  #   src-tauri/src/mnemo2/team/dispatch.rs; "Workers can re-read their
-  #   plan" — the plan_read host tool in src-tauri/src/mnemo2/team/pump.rs
-  #   over PlanBoard::worker_view; "Working workers hear about plan
-  #   changes" — the edit observer in src/app/plan_board.rs, delivered as
-  #   worker notices in src-tauri/src/mnemo2/team.rs and team/control.rs.
+  #   src/app/plan_board.rs, the ANCHOR file: it is shared with plan-board
+  #   (the board and its tools), and brief_for implements this capability's
+  #   central requirement. "Workers can re-read their plan" — the plan_read
+  #   host tool in src-tauri/src/mnemo2/team/pump.rs over
+  #   PlanBoard::worker_view; "Workers know the commit they start from" — the
+  #   base_commit recorded at checkout in team/spawn.rs; "A worker handed to an
+  #   agent mid-step continues from its checkout" — the resume and model change
+  #   in team/control.rs; "The agent prompt carries the worker brief", "The
+  #   agent prompt sets the working rules" and "Agent prompts allow only
+  #   Mnemo's read tools" — the executor prompt and tool surfaces in
+  #   team/guardrails.rs. "Working workers hear about plan changes" is the edit
+  #   observer in src/app/plan_board.rs, delivered as worker notices by
+  #   src-tauri/src/mnemo2/team.rs (external-lead's) and picked up in
+  #   team/control.rs on the worker's next step.
+  #   Cross-referenced, not governed again: the dispatch header and routing
+  #   (team/dispatch.rs, team/routing.rs → dispatch-routing), the external-lead
+  #   state and notice delivery (team.rs, team/external_lead.rs →
+  #   external-lead), the worker record (team/record.rs → worker-lifecycle),
+  #   the review (team/review.rs → review-findings), the merge gate
+  #   (team/merge.rs → merge-gate) and the retired-id load
+  #   (team/persistence.rs → tier-ladder).
   worker-brief:
     - src/app/plan_board.rs
-    - src-tauri/src/mnemo2/team.rs
-    - src-tauri/src/mnemo2/team/record.rs
-    - src-tauri/src/mnemo2/team/persistence.rs
-    - src-tauri/src/mnemo2/team/guardrails.rs
-    - src-tauri/src/mnemo2/team/routing.rs
-    - src-tauri/src/mnemo2/team/nudge.rs
-    - src-tauri/src/mnemo2/team/escalation.rs
-    - src-tauri/src/mnemo2/team/external_lead.rs
-    - src-tauri/src/mnemo2/team/lead_tools.rs
-    - src-tauri/src/mnemo2/team/dispatch.rs
     - src-tauri/src/mnemo2/team/spawn.rs
-    - src-tauri/src/mnemo2/team/audit.rs
-    - src-tauri/src/mnemo2/team/control.rs
-    - src-tauri/src/mnemo2/team/review.rs
+    - src-tauri/src/mnemo2/team/guardrails.rs
     - src-tauri/src/mnemo2/team/pump.rs
-    - src-tauri/src/mnemo2/team/merge.rs
-    - src-tauri/src/mnemo2/team/deletion.rs
-    - src-tauri/src/mnemo2/team/tests.rs
+    - src-tauri/src/mnemo2/team/control.rs
   # plan-board — born with plan a707e9fa's spec delta (the spec-impact gate
   # requirement): the plan board and its plan_create/plan_update tools,
   # plus the openspec machinery the gate itself reads (audit follow-up:
@@ -130,3 +143,455 @@ governed_files:
     - src/app/tool/workflow/board.rs
     - src/app/openspec/schema.rs
     - src/app/openspec/capability_spec.rs
+  # code-search — .coding/openspec/specs/code-search/spec.md:
+  #   "Search covers large source files and names what it skips" — the
+  #   search walk ceiling and skipped-file note in src/tool/agent/search.rs
+  #   and search_read.rs, and the code graph's oversize-file record in
+  #   src/codegraph/walk.rs / mod.rs that the index-served path scans.
+  code-search:
+    - src/tool/agent/search.rs
+    - src/tool/agent/search_read.rs
+    - src/codegraph/walk.rs
+    - src/codegraph/mod.rs
+  # regression-proof — .coding/openspec/specs/regression-proof/spec.md:
+  #   "A defect fix carries a test that fails without the fix" (the red check
+  #   and its reversal in team/proof.rs and team/proving.rs, plus the proof
+  #   tests), "Checks are recorded on the tip they ran on", "One rerun
+  #   separates a flake from a failure" (the team check runner), "The
+  #   mutation run is off by default and a sweep never blocks a merge"
+  #   (mutation_sweep.rs and the [mutation] table of .coding/checks.toml),
+  #   "The build is warning-free and #[allow] does not grow" (the policy
+  #   ratchets), and "A step-boundary verify hands the model evidence, not a
+  #   gate" (src/agent/step_verify.rs).
+  regression-proof:
+    - src-tauri/src/mnemo2/team/proof.rs
+    - src-tauri/src/mnemo2/team/proving.rs
+    - src-tauri/src/mnemo2/team/mutation_sweep.rs
+    - src-tauri/src/mnemo2/team/tests/proof_tests.rs
+    - src/agent/step_verify.rs
+    - tests/integration/policy.rs
+    - .coding/checks.toml
+  # memory-store — .coding/openspec/specs/memory-store/spec.md:
+  #   "Typed records are files and the database is a rebuildable index" and
+  #   "Startup reconciles by delete-to-rebuild" (the indexer and store),
+  #   "A knowledge record has a fixed id, format and write path"
+  #   (knowledge.rs), "A contradicted fact is superseded, never deleted" and
+  #   "A semantic claim without evidence is marked unconfirmed"
+  #   (src/tool/memory/mod.rs), "Sessions consolidate into episodic summaries
+  #   and facts into semantic records", "Strength decays and recall ranks by
+  #   it", "A malformed record is quarantined, not deleted", "The memory
+  #   check reports drift and edits no record", and "The Memory tab's upkeep
+  #   runs one at a time and stream progress"
+  #   (src-tauri/src/mnemo2/memory_maintenance.rs).
+  memory-store:
+    - src/memory/mod.rs
+    - src/memory/types.rs
+    - src/memory/schema.rs
+    - src/memory/knowledge.rs
+    - src/memory/consolidation.rs
+    - src/memory/strength.rs
+    - src/memory/maintenance.rs
+    - src/memory/integrity.rs
+    - src/memory/health.rs
+    - src/memory/finish_capture.rs
+    - src/tool/memory/mod.rs
+    - src-tauri/src/mnemo2/memory_maintenance.rs
+  # tool-suite — .coding/openspec/specs/tool-suite/spec.md:
+  #   "A read mints a receipt and an edit on a stale read is refused" and "A
+  #   batched edit is all-or-nothing" (file tools, read registry, edit ops),
+  #   "A result too large to show is archived and named" (expand_result),
+  #   "A failed tool is reported as failed" (the tool-result message and the
+  #   provider's error flag), "A tool result routes to its call", "The git
+  #   tool's write subcommands always ask", "MCP trust is approval-only",
+  #   "MCP hooks and permissions are enforced where the server runs" (the
+  #   app-side Claude Code server), "load_tools reveals a group on the next
+  #   message", and "A result names the next hop" (the contract helper and
+  #   graph_search's next pointer). The search tools (src/tool/agent/search.rs,
+  #   search_read.rs) belong to code-search and are governed there; find_code.rs
+  #   has no requirement in either spec, so no tool-suite gate fires on a change
+  #   to it.
+  tool-suite:
+    - src/tool/agent/file_edit.rs
+    - src/tool/agent/file_write.rs
+    - src/tool/agent/read_files.rs
+    - src/tool/agent/multi_edit.rs
+    - src/tool/agent/edit_ops.rs
+    - src/tool/agent/read_cache.rs
+    - src/tool/agent/read_registry.rs
+    - src/tool/agent/convert_line_endings.rs
+    - src/tool/agent/line_endings.rs
+    - src/tool/agent/expand_result.rs
+    - src/tool/agent/tool_contract.rs
+    - src/tool/agent/load_tools.rs
+    - src/tool/agent/git.rs
+    - src/tool/agent/git_read.rs
+    - src/tool/agent/git_diff.rs
+    - src/tool/agent/spawn_agent.rs
+    - src/mcp/mod.rs
+    - src/mcp/tool.rs
+    - src/mcp/oauth.rs
+    - src-tauri/src/mnemo2/mcp_server.rs
+    - src-tauri/src/mnemo2/mcp_settings.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/permissions.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/hooks.rs
+    - mnemo2/src/components/McpPage.svelte
+    - mnemo2/src/lib/mcpSettings.ts
+  # code-index — .coding/openspec/specs/code-index/spec.md:
+  #   "The Graph tab warns while the code index rebuilds and reloads when the
+  #   pass ends", "Indexing runs in parallel waves over a reused parser",
+  #   "A first index shows progress on project open", "A symbol query answers
+  #   from the index, not a file scan", and "The graph survives a restart and
+  #   re-derives on drift". code-search owns the search tools and the
+  #   oversize-file note over the same walk.
+  code-index:
+    - src/codegraph/mod.rs
+    - src/codegraph/extract.rs
+    - src/codegraph/walk.rs
+    - src/codegraph/store.rs
+    - src/codegraph/query.rs
+    - src/codegraph/watcher.rs
+    - src-tauri/src/mnemo2/graph.rs
+    - src-tauri/src/mnemo2/graph_overview.rs
+    - src-tauri/src/mnemo2/indexing.rs
+    - mnemo2/src/components/GraphView.svelte
+    - mnemo2/src/lib/graph.ts
+    - mnemo2/src/lib/indexingEngine.ts
+  # llm-trace — .coding/openspec/specs/llm-trace/spec.md:
+  #   the trace record and the Trace tab's views. The provider-side trace
+  #   recording (src/provider/trace.rs) stays governed by llm-providers.
+  llm-trace:
+    - src-tauri/src/mnemo2/trace_view.rs
+    - mnemo2/src/components/TraceView.svelte
+    - mnemo2/src/lib/trace.ts
+  # settings-dialog — .coding/openspec/specs/settings-dialog/spec.md:
+  #   the dialog's page switching, closing guard and unsaved-state handling.
+  #   The settings engine it drives is also config-files' subject, but
+  #   config-files cross-references this capability instead of governing the
+  #   same file twice, so settingsEngine.ts stays governed here.
+  settings-dialog:
+    - mnemo2/src/components/SettingsDialog.svelte
+    - mnemo2/src/lib/settingsEngine.ts
+  # plan-cards — .coding/openspec/specs/plan-cards/spec.md:
+  #   "A plan card is the plan file, not a summary", "The expanded card adds
+  #   what the card leaves out", "A complete plan shows no open step", "A step
+  #   names the worker stamped on it", "The Plan tab lists open plans first,
+  #   closed plans behind a disclosure", "The board follows the host's board
+  #   event, not a poller", and "The worker's Plan tab shows the plan and the
+  #   specs it changes". plan-board owns the plan file, the plan tools and the
+  #   spec-impact gate; backlog owns the ideas column's content; project-lifecycle
+  #   owns the saved column widths and layout.
+  plan-cards:
+    - mnemo2/src/components/PlansView.svelte
+    - mnemo2/src/components/PlanTab.svelte
+    - mnemo2/src/components/WorkerPlanTab.svelte
+    - mnemo2/src/lib/boardEngine.ts
+    - mnemo2/src/lib/boardState.ts
+    - mnemo2/src/lib/planDocument.ts
+  # backlog — .coding/openspec/specs/backlog/spec.md:
+  #   the idea file and the Backlog tab: source-of-truth-per-write, the status
+  #   transitions, tombstones, the detail bar, the plan chip, the Plan this
+  #   handoff, and the tab's edit/reorder/defer/finish actions. The data file
+  #   .coding/backlog.jsonl is named in the spec text only — it is live project
+  #   state, not a source file a plan should be gated on.
+  backlog:
+    - src/app/backlog.rs
+    - src/app/tool/workflow/backlog.rs
+    - src-tauri/src/mnemo2/backlog.rs
+    - mnemo2/src/components/BacklogSection.svelte
+    - mnemo2/src/lib/backlog.ts
+  # config-files — .coding/openspec/specs/config-files/spec.md:
+  #   the settings files' formats, the DTO, the staged whole-file save and the
+  #   live reload, plus the OpenSpec capability config an edit must not damage.
+  #   src/config/mod.rs and src/config/endpoints.rs are already tier-ladder's
+  #   (serialized configuration writes, the ladder), so config-files
+  #   cross-references tier-ladder instead of governing them again; the same
+  #   goes for mnemo2/src/lib/settingsEngine.ts, which stays settings-dialog's.
+  config-files:
+    - src/config/settings_dto.rs
+    - src/config/patch.rs
+    - src/config/general.rs
+    - src/config/keys.rs
+    - src/config/mcp.rs
+    - src/config/projects.rs
+    - src/host/config_watcher.rs
+    - src-tauri/src/mnemo2/model_settings.rs
+    - mnemo2/src/lib/settingsReload.ts
+    - mnemo2/src/lib/routingSettings.ts
+    - docs/CONFIGURATION.md
+  # project-lifecycle — .coding/openspec/specs/project-lifecycle/spec.md:
+  #   opening/creating/switching a project, the write-if-missing scaffold, eager
+  #   store seeding, the unavailable/conflict reports, the remembered workbench
+  #   layout, and the checkpoint-never-on-main rule. The Workbench tabs' own
+  #   content belongs to the capabilities that own each tab (plan-cards,
+  #   llm-trace, memory-store, code-index).
+  #
+  #   src/project/git_ops.rs stays UNGOVERNED on purpose, decided by plan
+  #   af28001d's batch 3 (merge-gate): its checkpoint and branch helpers are
+  #   checkout-level plumbing shared by the workflow engine's Run-All checkpoint
+  #   and the plan branch preparation, and the team merge goes through the git
+  #   seam (mnemo::project::git_seam), not through git_ops — gating it from
+  #   merge-gate would demand an OpenSpec delta for a checkpoint commit that
+  #   changes no merge behaviour. The worktree pool's fallback and placement
+  #   (src-tauri/src/mnemo2/team/fallback_worktree.rs, team/placement.rs) belong
+  #   to agent-workers.
+  project-lifecycle:
+    - src/project/mod.rs
+    - src/project/agent_md.rs
+    - src/project/scaffold.rs
+    - src/project/skills_seed.rs
+    - src/app/project.rs
+    - src/app/scaffold.rs
+    - src/app/worktrees.rs
+    - src-tauri/src/mnemo2/project.rs
+    - src-tauri/src/mnemo2/workbench.rs
+    - mnemo2/src/components/StartScreen.svelte
+    - mnemo2/src/components/ProjectPage.svelte
+    - mnemo2/src/components/Workbench.svelte
+    - mnemo2/src/lib/projectEngine.ts
+    - mnemo2/src/lib/workbenchEngine.ts
+    - mnemo2/src/lib/store.ts
+    - mnemo2/src/lib/store/preferences.ts
+  # worker-lifecycle — .coding/openspec/specs/worker-lifecycle/spec.md:
+  #   the worker record and its one lifecycle status, the stateless team-changed
+  #   signal, needs-attention, the stuck-worker nudge and repeated-report
+  #   refusal, the ledger's merged() test for "landed", deletion, and the Mission
+  #   Control list/row/detail panels.
+  #
+  #   team/record.rs is the anchor: this capability's central requirement (one
+  #   persisted worker with one lifecycle status) is implemented there, so the
+  #   spec gate must fire for that file — and worker-lifecycle is its only owner.
+  #   team/deletion.rs is governed here too: it carries "Deleting a worker
+  #   removes its record and releases its checkout".
+  #
+  #   Everything else this capability names belongs to another spec and is
+  #   cross-referenced instead of governed again: team.rs, team/external_lead.rs,
+  #   team/lead_tools.rs, team/audit.rs and team/integrate.rs to external-lead;
+  #   team/routing.rs, team/dispatch.rs, team/escalation.rs and team/nudge.rs to
+  #   dispatch-routing; team/persistence.rs to tier-ladder; team/spawn.rs,
+  #   team/guardrails.rs, team/pump.rs and team/control.rs to worker-brief.
+  worker-lifecycle:
+    - src-tauri/src/mnemo2/team/record.rs
+    - src-tauri/src/mnemo2/team/deletion.rs
+    - src-tauri/src/mnemo2/ledger.rs
+    - src-tauri/src/mnemo2/team/worker_session.rs
+    - mnemo2/src/components/ControlRoom.svelte
+    - mnemo2/src/components/WorkerPanel.svelte
+    - mnemo2/src/components/WorkerRow.svelte
+    - mnemo2/src/components/WorkerDetail.svelte
+    - mnemo2/src/components/WorkerThread.svelte
+    - mnemo2/src/components/TeamPeek.svelte
+    - mnemo2/src/lib/teamEngine.ts
+    - mnemo2/src/lib/teamState.ts
+    - mnemo2/src/lib/workerSelection.ts
+  # check-runs — .coding/openspec/specs/check-runs/spec.md:
+  #   how a check command is scheduled, scoped, executed and reported: the
+  #   machine-wide line and its lock, the heavy slots, the audience-scoped command
+  #   list, the path skips, the refusals and notes, the lead snapshot check, and
+  #   the Checks view. What a recorded check MEANS (a check recorded on the tip it
+  #   ran on, the one flake rerun) and the .coding/checks.toml file itself stay
+  #   regression-proof's; this capability cross-references them.
+  check-runs:
+    - src-tauri/src/mnemo2/team/check_run.rs
+    - src-tauri/src/mnemo2/team/check_queue.rs
+    - src-tauri/src/mnemo2/team/check_activity.rs
+    - src-tauri/src/mnemo2/team/tests/check_record_tests.rs
+    - src/tool/agent/run_checks.rs
+    - src/host/machine_slots.rs
+    - mnemo2/src/components/ChecksView.svelte
+  # merge-gate — .coding/openspec/specs/merge-gate/spec.md:
+  #   the merge decision and its mechanics: the gates read at the merge-time tip,
+  #   the --no-ff merge of the exact reviewed commit, the branch and checkout
+  #   cleanup, the conflict halt, the merge record and its revert, and the merge
+  #   train. team/merge.rs is this capability's anchor and its only owner: the
+  #   merge gate is implemented there, so the spec gate must fire.
+  #   The integrate path (external-lead), the regression proof (regression-proof),
+  #   the review and findings (review-findings) and the pool's fallback worktree
+  #   (agent-workers) are cross-referenced, not governed again.
+  merge-gate:
+    - src-tauri/src/mnemo2/team/merge.rs
+    - src-tauri/src/mnemo2/team/merge_train.rs
+    - src-tauri/src/mnemo2/team/tests/merge_train_tests.rs
+    - mnemo2/src/components/MergeCard.svelte
+  # review-findings — .coding/openspec/specs/review-findings/spec.md:
+  #   how a review is written down and how its findings are tracked: the review
+  #   record bound to its tip with structured evidence, the fixed/wontfix close,
+  #   the read-only reviewer and its one report tool, the failed-reviewer
+  #   protocol, the findings ledger, the independent audit and its tip, and the
+  #   Findings/Evidence panels. team/review.rs is this capability's anchor and
+  #   its only owner: the review's evidence and findings code is implemented
+  #   there, so the spec gate must fire. src-tauri/src/mnemo2/phase3.rs is
+  #   governed here too.
+  #   team/audit.rs stays external-lead's; this capability cross-references it.
+  review-findings:
+    - src-tauri/src/mnemo2/team/review.rs
+    - src-tauri/src/mnemo2/team/findings_ledger.rs
+    - src-tauri/src/mnemo2/team/tests/review_gate_tests.rs
+    - src-tauri/src/mnemo2/phase3.rs
+    - src/tool/agent/write_review_report.rs
+    - mnemo2/src/components/FindingsPanel.svelte
+    - mnemo2/src/components/ReviewEvidence.svelte
+    - mnemo2/src/lib/review.ts
+    - docs/REVIEW-POLICY.md
+  # lead-session — .coding/openspec/specs/lead-session/spec.md:
+  #   the lead's own conversation: the persisted transcript and its project
+  #   identity, the one event channel with its session generation and snapshot
+  #   resync, the prompt that becomes a steer while a turn runs, the per-call tool
+  #   card, and the model/compact/new-conversation switches with their rollback.
+  #   src-tauri/src/mnemo2/runtime.rs is the anchor — the capability's central
+  #   requirements (persistence, the event stream, the steer, the switches) are
+  #   implemented there. The team side (team.rs, ledger.rs) and the shared store
+  #   (mnemo2/src/lib/store.ts) belong to their own capabilities.
+  lead-session:
+    - src-tauri/src/mnemo2/runtime.rs
+    - mnemo2/src/lib/leadState.ts
+    - mnemo2/src/lib/leadEngine.ts
+    - mnemo2/src/components/LeadChat.svelte
+  # llm-providers — .coding/openspec/specs/llm-providers/spec.md:
+  #   the streamed-response accumulator, the repetition guard, the per-vendor
+  #   reasoning policy, strict-schema normalization, both vendor adapters'
+  #   mapping onto the shared event stream, and the bounded provider trace.
+  #   src/provider/trace.rs is governed here; the Trace tab that reads those
+  #   records stays llm-trace's, and llm-trace cross-references this capability.
+  #   The vendor adapters are governed because an adapter break is a silent
+  #   behaviour break: a tool failure reported as a success and an SSE event name
+  #   split across a network chunk have both shipped from there.
+  #   src/model_resolver.rs, src/provider/client_factory.rs and
+  #   src/provider/models.rs stay UNGOVERNED on purpose, decided by plan
+  #   af28001d's batch 4: per-turn model resolution is the config/routing seam and
+  #   no requirement here fires on it.
+  llm-providers:
+    - src/provider/stream.rs
+    - src/provider/policy.rs
+    - src/provider/strict.rs
+    - src/provider/trace.rs
+    - src/provider/anthropic.rs
+    - src/provider/openai/*.rs
+  # command-safety — .coding/openspec/specs/command-safety/spec.md:
+  #   the approval decision order (mode, rules, never-auto), the rule shapes and
+  #   their file, the Safety page, and the bounds on a shell call and a background
+  #   job. src/agent/approval.rs is the anchor: its needs_approval and
+  #   is_project_scoped decide every gated call.
+  #   The shell's output filtering (src/tool/agent/shell_filter.rs) stays
+  #   token-economy's (batch 5). The SafetyMode enum and the [git] core_operations
+  #   default (src/config/general.rs) stay config-files', and the dispatch call
+  #   site (src/agent/dispatch.rs) stays the agent loop's — both cross-referenced,
+  #   not governed again.
+  command-safety:
+    - src/agent/approval.rs
+    - src/safety_rules.rs
+    - src/tool/agent/shell.rs
+    - src/tool/agent/jobs.rs
+    - src-tauri/src/mnemo2/safety_settings.rs
+    - mnemo2/src/components/SafetyPage.svelte
+    - mnemo2/src/lib/safetySettings.ts
+  # memory-search — .coding/openspec/specs/memory-search/spec.md:
+  #   the one read tool and its two modes, what a hit's labels mean, the page cap,
+  #   the recall-delta cache, the generated knowledge index and the live watcher.
+  #   src/tool/memory/retrieval.rs is the anchor — the tool itself. Storage,
+  #   consolidation and strength (src/memory/*.rs, src/tool/memory/mod.rs) stay
+  #   memory-store's, and the code tools stay code-search's; both are
+  #   cross-referenced. src/memory/indexer/*.rs is memory-store's subject by its
+  #   own comment but is UNGOVERNED today — left as is by batch 4, which does not
+  #   edit another capability's block.
+  memory-search:
+    - src/tool/memory/retrieval.rs
+    - src/agent/recall_delta.rs
+    - src/memory/knowledge_index.rs
+    - src/host/memory_watcher.rs
+  # token-economy — .coding/openspec/specs/token-economy/spec.md:
+  #   what keeps a turn inside the context window and what is reported as saved:
+  #   the fill-rate compaction trigger, the raise ladder, idle compaction, the
+  #   bounds on a tool result and on a command's output, the per-plan budget caps,
+  #   and the Cost and Savings surfaces. The prices, window sizes and optimizer
+  #   switches themselves are settings-dialog's and config-files' (tier-ladder
+  #   reads them), the wire-level caps are llm-providers', the trace row is
+  #   llm-trace's, the recall delta is memory-search's and the result archive is
+  #   tool-suite's; this capability cross-references all of them.
+  token-economy:
+    - src/agent/context.rs
+    - src/agent/budget.rs
+    - src/tool/agent/shell_filter.rs
+    - src/tool/agent/output_compactor.rs
+    - src-tauri/src/mnemo2/insights.rs
+    - src-tauri/src/mnemo2/usage.rs
+    - mnemo2/src/components/ContextRing.svelte
+    - mnemo2/src/components/CostView.svelte
+    - mnemo2/src/components/SavingsPage.svelte
+    - mnemo2/src/lib/cost.ts
+    - mnemo2/src/lib/usage.ts
+    - mnemo2/src/lib/agentUsage.ts
+  # instance-host — .coding/openspec/specs/instance-host/spec.md:
+  #   machine-wide coexistence of several instances: the per-instance WebView2
+  #   profile, the same-project marker, the shared models host and its lease, the
+  #   shared sccache server, the file-lock diagnosis, the hang watchdog, the
+  #   Settings > Machine limit and the instances overview with its quit command.
+  #   check-runs owns the heavy-command slot gate (src/host/machine_slots.rs) and
+  #   merge-gate owns the stuck-checkout cleanup; both are cross-referenced, not
+  #   governed again. The section save machinery is config-files'.
+  instance-host:
+    - src/host/shared_service.rs
+    - src/host/models_host.rs
+    - src/host/sccache.rs
+    - src-tauri/src/instance_marker.rs
+    - src-tauri/src/watchdog.rs
+    - src-tauri/src/webview_udf.rs
+    - src-tauri/src/mnemo2/instances.rs
+    - src-tauri/src/mnemo2/lock_holders.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/quit.rs
+    - mnemo2/src/components/MachinePage.svelte
+    - mnemo2/src/components/InstancesPanel.svelte
+    - mnemo2/src/lib/instances.ts
+  # agent-workers — .coding/openspec/specs/agent-workers/spec.md:
+  #   the agent-worker code itself: the shipped plugin and helper, the one stdio
+  #   MCP bridge, the helper's instance lookup, the transcript every run is read
+  #   from and shown as, the fold-back of an agent that ran outside its pool, and
+  #   the placement decision. team/agent_watch.rs is this capability's anchor —
+  #   the transcript watcher implements "An agent worker's run is read from its
+  #   transcript", so the spec gate must fire on it. tier-ladder (which tier runs
+  #   as a Claude Code agent), external-lead (the derived phase, the turn-end
+  #   follow, the hand-back and the finish), worker-brief and dispatch-routing are
+  #   cross-referenced, not governed again.
+  agent-workers:
+    - src-tauri/src/mnemo2/claude_code.rs
+    - src-tauri/src/mnemo2/team/agent_watch.rs
+    - src-tauri/src/mnemo2/team/agent_log.rs
+    - src-tauri/src/mnemo2/team/placement.rs
+    - src-tauri/src/mnemo2/team/fallback_worktree.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/serve.rs
+    - src-tauri/mnemo2-app/src/mnemo2_mcp/instance.rs
+    - mnemo2/src/components/ClaudeCodePage.svelte
+    - mnemo2/src/components/AgentRunTime.svelte
+    - mnemo2/src/components/WorkerAgentLine.svelte
+    - mnemo2/src/lib/claudeCode.ts
+  # remote-workers — .coding/openspec/specs/remote-workers/spec.md:
+  #   the hub and the node link: the pairing gate and the one hub lock, the
+  #   authenticated frame protocol and its call timeouts, keyless model calls and
+  #   the mirrored catalog, the routed memory, the bundle transfer and checkout
+  #   reservation, the Worker hosts page and the node command.
+  #   team/tests/remote_tests.rs is governed here because the link, bundle and
+  #   branch-survival behaviour is pinned in it; the other topic test files under
+  #   team/tests/ are ungoverned, and the hub team/tests.rs holds fixtures only.
+  #   dispatch-routing (placement and host state), agent-workers (the session on a
+  #   host), merge-gate (the merge once fetched) and memory-store are
+  #   cross-referenced.
+  remote-workers:
+    - src/remote/mod.rs
+    - src/remote/link.rs
+    - src/remote/wire.rs
+    - src/remote/auth.rs
+    - src/remote/hub.rs
+    - src/remote/node.rs
+    - src/remote/pairing.rs
+    - src/remote/catalog.rs
+    - src/remote/llm.rs
+    - src/remote/memory.rs
+    - src/remote/repo.rs
+    - src-tauri/src/mnemo2/remote_hub.rs
+    - src-tauri/src/mnemo2/team/remote.rs
+    - src-tauri/src/mnemo2/team/claude_node.rs
+    - src-tauri/src/mnemo2/team/tests/remote_tests.rs
+    - src-tauri/mnemo2-app/src/node/mod.rs
+    - src-tauri/mnemo2-app/src/bin/mnemo2-node.rs
+    - mnemo2/src/components/WorkerHostsPage.svelte
+    - mnemo2/src/lib/workerHosts.ts
+    - mnemo2/src/lib/workerHost.ts

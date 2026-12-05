@@ -33,6 +33,14 @@ let checkUnlisten: (() => void) | null = null;
 let changedUnlisten: (() => void) | null = null;
 let teamToken = 0;
 let teamSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let agentPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * How long a running Claude Code agent worker may go without a fresh snapshot.
+ * The agent writes its transcript on its own: no team event and no ledger save
+ * marks it, so this poll is what keeps its chat following the agent.
+ */
+const AGENT_POLL_MS = 3000;
 
 export function requireTeam(): TeamTransport | null {
   if (!teamTransport) {
@@ -278,6 +286,21 @@ export async function syncTeam(): Promise<void> {
         if (sound) notifySound(sound);
       }
     }
+    // A Claude Code agent worker streams nothing and saves no ledger per
+    // transcript line: while one runs, poll so its chat follows the agent even
+    // when no other worker's events resync the team.
+    if (
+      snapshot.workers.some((record) => {
+        const agent = snapshot.agents?.[record.id];
+        return (
+          (record.status === "working" || record.status === "fixing") &&
+          agent !== undefined &&
+          agent.finished !== true
+        );
+      })
+    ) {
+      scheduleAgentPoll();
+    }
   } catch (error) {
     if (token === teamToken) noteTeamError(error);
   }
@@ -291,12 +314,29 @@ export function scheduleTeamSync(): void {
   }, 120);
 }
 
+/**
+ * Ask for another snapshot while an agent worker runs. One poll at a time:
+ * scheduling while one is pending does nothing, and the timer goes through
+ * `syncTeam`, whose token check drops it if the project closed meanwhile.
+ */
+function scheduleAgentPoll(): void {
+  if (agentPollTimer) return;
+  agentPollTimer = setTimeout(() => {
+    agentPollTimer = null;
+    void syncTeam();
+  }, AGENT_POLL_MS);
+}
+
 export async function disconnectTeam(): Promise<void> {
   teamToken += 1;
   workerLive.clear();
   workerSaved.clear();
   transcriptCache.clear();
   workerActivity.clear();
+  if (agentPollTimer) {
+    clearTimeout(agentPollTimer);
+    agentPollTimer = null;
+  }
   if (teamSyncTimer) {
     clearTimeout(teamSyncTimer);
     teamSyncTimer = null;

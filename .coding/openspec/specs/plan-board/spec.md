@@ -8,6 +8,15 @@ How the plan board ties plans to the project's OpenSpec current-state specs: pla
 ### Requirement: Spec-impact gate on plan creation
 plan_create SHALL refuse a plan whose steps touch files governed by a capability's file map unless the plan carries a spec delta for that capability or an explicit no-spec-impact declaration with a reason; the refusal SHALL name the capability and both remedies. A spec delta that creates a new capability SHALL declare its governed files. plan_update add_steps SHALL apply the same gate to steps added after creation.
 
+**Why:** The user asked on 2026-11-05 to make sure OpenSpec is always used. Spec deltas were encouraged but never required, and the gap was real: the whole LLM trace feature shipped with no capability spec at all until plan fdc334b4 added llm-trace, and the specs held only dispatch-routing, external-lead, tier-ladder and worker-brief. Prose in a review checklist did not close it, so the gate moved into the tools that create plans, where a governed file cannot be planned around.
+
+**Decisions:**
+- Enforcement lives in plan_create and plan_update, not in the lead's memory: a rule only a reviewer remembers is not enforced (plan a707e9fa).
+- A no-spec-impact declaration must carry a reason, because a bare flag would become the default answer.
+
+**History:**
+- 2026-11-05 · added · plan a707e9fa "OpenSpec always-used: capability file maps gate plan_create on spec impact" · plan_create SHALL refuse a plan whose steps touch files governed by a capability's file map unless the plan carries a… · [change](../../changes/archive/2026-11-05-a707e9fa-openspec-always-used-capability-file-maps/)
+
 #### Scenario: A governed-file plan without a delta is refused
 - **WHEN** a plan's steps touch a capability's governed files
 - **WHEN** no spec delta for that capability is attached
@@ -27,3 +36,298 @@ plan_create SHALL refuse a plan whose steps touch files governed by a capability
 #### Scenario: Steps added later are gated too
 - **WHEN** plan_update add_steps names a governed file without a delta or declaration
 - **THEN** the same refusal fires
+
+### Requirement: Plan steps are numbered from 1 and plan ids are short and unique
+The plan tools SHALL address a step by its 1-based number on every surface — tick, untick, resume and step text — SHALL derive that number as the step's index in the plan plus one, and MUST answer a number the plan does not have with the plan id and the number asked for. A new plan's id SHALL be eight hexadecimal characters and MUST not collide with an existing board row or an existing plan file.
+
+**Why:** The tools first spoke 0-based indices while the plan document printed 1-based numbers, and a model reading "step 3" in the document ticked index 3 — one step too far, on a plan it was supposed to be executing. One numbering end to end removed the translation the model kept getting wrong. Ids were long UUIDs the model had to copy by hand; eight characters are enough to stay unique once the value is checked against both the board rows and the plan files, and that check is what makes shortening them safe.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan bbd6b488
+
+#### Scenario: A step is addressed from 1
+- **WHEN** the lead ticks step 2 of a plan
+- **THEN** the second step is the one marked done
+- **AND** the progress line reads "step 2 done"
+
+#### Scenario: A step the plan does not have
+- **WHEN** a tool is asked for step 9 of a three-step plan
+- **THEN** it refuses
+- **AND** the refusal names the plan id and the number asked for
+
+#### Scenario: A new plan gets a short unique id
+- **WHEN** a plan is created
+- **THEN** its id is eight hexadecimal characters
+- **AND** no board row and no plan file already uses that id
+
+### Requirement: Ticking a step writes the plan file
+Marking a step done or reopened SHALL write the plan file the board reads — the step's checkbox and a dated `- <date> step <number> done: <outcome>` or `reopened: <note>` line under `## Progress` — and MUST NOT record it on the board alone. A tick of a step that is already done SHALL write nothing, unticking a step of a closed plan SHALL reopen the plan, and a step of an abandoned plan MUST be refused.
+
+**Why:** The plan file is the document a worker reads at dispatch and at every re-read, and the board is a projection over it; recording progress on the board alone would leave the file showing undone work after the plan closed, which is exactly the state a resumed worker trusts. The progress lines are the only narrative a closed plan keeps about how its steps actually went, so every tick writes one and a repeated tick writes nothing rather than a duplicate.
+
+**History:**
+- 2026-12-03 · added · backfilled from the code and memory
+
+#### Scenario: A tick writes through to the plan file
+- **WHEN** a step is ticked with an outcome
+- **THEN** that step's checkbox in the plan file is set
+- **AND** a dated progress line names the step number and the outcome
+
+#### Scenario: The same step ticked twice
+- **WHEN** an already-done step is ticked again
+- **THEN** nothing is written
+- **AND** no second progress line appears
+
+#### Scenario: Unticking a closed plan
+- **WHEN** a step of a closed plan is reopened
+- **THEN** the plan returns to open
+- **AND** its recorded report path is cleared
+
+#### Scenario: An abandoned plan
+- **WHEN** a step of an abandoned plan is ticked
+- **THEN** the call is refused
+
+### Requirement: A plan too thin to resume from is refused
+plan_create SHALL refuse a plan whose context or steps fall below the resumability bar, SHALL list every issue it found in one refusal, and MUST refuse a plan without a title, a goal or a context, or without at least one step.
+
+**Why:** A worker's first action after a context loss is to re-read the plan, so a plan whose whole context is "fix crash" cannot be resumed by anyone, and the lead who wrote it is not there to explain it. The bar is checked at creation rather than at review because a thin plan is cheapest to fix while it is being written, and a refusal that lists every issue at once saves the caller a second round trip per missing part.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan b58439f4
+
+#### Scenario: A context too thin to resume from
+- **WHEN** a plan's whole context is "fix crash"
+- **THEN** plan_create refuses
+- **AND** the refusal says the plan is too thin to resume from and lists what is missing
+
+#### Scenario: Several issues are listed together
+- **WHEN** a plan has a thin context and a step that names no file
+- **THEN** the refusal lists both issues
+
+#### Scenario: A refusal writes nothing
+- **WHEN** plan_create refuses a plan
+- **THEN** no plan file and no board row are written
+
+### Requirement: Every step names the files it touches, and a bug fix names its regression test
+plan_create SHALL refuse a step that names no file path unless the step is explicitly marked as needing no code, MUST refuse a `bug_fixing` plan without its bug symptom, and MUST refuse a `bug_fixing` plan whose context does not name the regression-test design that will prove the fix.
+
+**Why:** A step that names no file cannot be dispatched to a worker in a worktree, and the gate catches the plan that reads as a to-do list rather than as work. Bug fixes were the recurring failure: the fix landed and the bug came back because nothing in the plan said which test would fail without it, so naming that test at creation makes the proof part of the plan instead of an afterthought at review. The no-code marker exists because research and verification steps legitimately touch no file, and the gate must not push them into inventing one.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan b58439f4
+
+#### Scenario: A step that names no file
+- **WHEN** a step says "Do the thing" with no path and no no-code marker
+- **THEN** plan_create refuses
+- **AND** the refusal names the step and asks for the file it touches
+
+#### Scenario: A step that needs no code
+- **WHEN** the step reads "Investigate the importer (no-code research)"
+- **THEN** the step check passes
+
+#### Scenario: A bug fix without its proof
+- **WHEN** a `bug_fixing` plan names the symptom but no regression-test design
+- **THEN** plan_create refuses
+- **AND** the refusal asks for the test that will fail without the fix
+
+### Requirement: Requirements carry their reasoning and revision history
+Each requirement in a capability spec SHALL be able to carry a Why block, a Decisions list and a History list between its normative text and its scenarios. When a plan closes, the system SHALL append one History line per change (date, operation, plan id and title, note, link to the archived change), SHALL keep the History of a modified requirement, SHALL move a removed requirement with its reason and History to a Removed Requirements section, and SHALL archive the replaced text of every modified, removed or renamed requirement.
+
+**History:**
+- 2026-12-03 · added · plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · [change](../../changes/archive/2026-12-03-af28001d-openspec-specs-carry-their-reasoning-and/)
+
+#### Scenario: A modified requirement keeps its history
+- **WHEN** a plan with a MODIFIED delta for a requirement that has History closes
+- **THEN** the requirement shows the new text and its earlier History lines
+- **AND** a new History line names the date, 'modified', the plan and a link to the archive folder
+- **AND** the archive folder holds the old requirement block in previous.md
+
+#### Scenario: A removed requirement stays visible
+- **WHEN** a plan with a REMOVED delta closes
+- **THEN** the requirement is listed under Removed Requirements with its reason, date, plan and History
+
+#### Scenario: Old specs are unchanged
+- **WHEN** a spec without Why, Decisions or History blocks is read and rendered without a delta
+- **THEN** the rendered file is byte-identical to the input
+
+### Requirement: Spec deltas state why
+plan_create and plan_update SHALL refuse an ADDED or MODIFIED requirement whose why is missing or shorter than 40 characters, naming the capability and requirement. plan_update SHALL accept the same no-spec-impact declaration as plan_create for steps it adds.
+
+**History:**
+- 2026-12-03 · added · plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · [change](../../changes/archive/2026-12-03-af28001d-openspec-specs-carry-their-reasoning-and/)
+
+#### Scenario: A delta without a reason is refused
+- **WHEN** plan_create carries an added requirement without why
+- **THEN** the plan is refused and the message names the requirement and asks for its reason
+
+#### Scenario: Later steps can declare no impact
+- **WHEN** plan_update adds a step touching a governed file and carries spec_impact none with a reason
+- **THEN** the step is added
+
+### Requirement: Governed files exist
+Every governed_files entry in .coding/openspec/config.yaml SHALL name an existing file or a glob that matches at least one file, enforced by a repository test.
+
+**History:**
+- 2026-12-03 · added · plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · [change](../../changes/archive/2026-12-03-af28001d-openspec-specs-carry-their-reasoning-and/)
+
+#### Scenario: A dead entry fails the build
+- **WHEN** config.yaml lists a file that no longer exists
+- **THEN** governed_files_exist_in_the_repo fails and names the capability and path
+
+### Requirement: Closing a plan commits its spec merge
+When a plan with spec deltas or spec edits closes, the system SHALL write the merged spec files and the archive folder and SHALL commit exactly those files in one commit titled 'spec: close plan <id> <title>' on the lead checkout's current branch. A failed commit SHALL block the close and name the error and the files; a retried close SHALL not re-apply the deltas and SHALL commit what is still uncommitted.
+
+**Why:** Plan e18a1cf2 in FactoryGame closed, wrote specs/factories, specs/game-data and its archive folder, and left all of it uncommitted in the main checkout for a day. Leaving the commit to the lead's memory failed in practice; a close that cannot commit must say so instead of reporting success.
+
+**Decisions:**
+- The commit goes through a SpecCommitter seam over the Git trait so core tests use a recording fake.
+- Only the files the close wrote are committed, never other dirty files in the checkout; other uncommitted spec files show up in the hygiene report and the plan_list warning.
+- Superseded during plan 95b64c9b: "When a plan with spec deltas or spec edits closes, the system SHALL write the merged spec files and the archive folder and SHALL commit exactly those files in o…" — rejected because The scenario promised nothing under .coding/openspec stays uncommitted, which contradicts committing only the close's own files; unrelated dirty spec files are reported by the hygiene report instead.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · close commits its spec files and archive folder (revised during plan) · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: A close produces one spec commit
+- **WHEN** a plan with a spec delta closes
+- **THEN** exactly one commit 'spec: close plan <id> <title>' holds the changed spec.md files and the archive folder
+- **AND** none of the files the close wrote is left uncommitted
+
+#### Scenario: A failed commit blocks the close
+- **WHEN** the commit fails
+- **THEN** the plan stays open and the close reason names the git error and the written files
+
+### Requirement: Every source file has one owning capability
+config.yaml SHALL accept source_roots, ungoverned, strict_ownership and directory globs in governed_files. The system SHALL list source files under the source roots owned by no capability and not marked ungoverned, files owned by more than one capability, and capabilities whose spec owns no file. plan_create and plan_update SHALL warn about each unowned file a step names, and SHALL refuse such a step when strict_ownership is true.
+
+**Why:** FactoryGame's monsters capability had no governed_files, so three plans that changed creatures/*, dens.rs and noise.rs were never asked for a monsters delta and the spec said 'not built yet' for a year of work. The spec-impact gate only protects files someone remembered to list; a lint over the source tree finds the ones nobody owns.
+
+**Decisions:**
+- No source_roots configured means the unowned lint is off, so existing projects are not flooded with warnings.
+- Warn by default and refuse only in strict mode, because ownership maps are built up over time.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · ownership lint with globs, warnings at plan_create and strict mode · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: An unowned file is flagged at planning
+- **WHEN** a step names a file under a source root that no capability owns
+- **THEN** plan_create returns an ownership warning naming the file
+
+#### Scenario: Strict mode refuses
+- **WHEN** strict_ownership is true and a step names an unowned file
+- **THEN** plan_create is refused and the message names the file and both remedies
+
+#### Scenario: A directory glob owns a folder
+- **WHEN** governed_files lists 'crates/fg_sim/src/world/creatures/**'
+- **THEN** dens.rs under that folder counts as owned and touching it triggers the spec-impact gate
+
+### Requirement: Specs keep a spec-level History and prose edits go through the plan
+Each capability spec SHALL keep a '## History' section as its last section with one line per plan that touched the file (date, plan, plain-words summary, link to the archived change), whether the plan changed a requirement, the Purpose, a table or the open questions. Prose changes SHALL be carried by the plan as spec_edits naming capability, section, new text and a one-line change note, and SHALL be applied, archived and recorded at close; the Requirements, History and Removed Requirements sections SHALL not be editable this way.
+
+**Why:** In FactoryGame the Purpose text and roster tables changed with no History entry, because History existed only per requirement and prose was edited by hand. Carrying prose edits on the plan gives them a change note, an archived old version and a History line like any requirement change.
+
+**Decisions:**
+- One spec-level line per plan, not per edit, keeps the History readable.
+- An edit replaces a whole section body rather than patching lines, so the archived old body is exact.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · spec-level History section and plan-carried prose edits · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: A Purpose edit is recorded
+- **WHEN** a plan with a spec_edit for the Purpose closes
+- **THEN** the Purpose shows the new text
+- **AND** the spec's History section gains a line naming the plan and the change note
+- **AND** the archive folder keeps the old Purpose
+
+#### Scenario: Editing Requirements as prose is refused
+- **WHEN** a spec_edit names the Requirements section
+- **THEN** the plan tool refuses it and names the capability and section
+
+### Requirement: Requirements revised during a plan keep their rejected versions
+A plan_update that adds or modifies a requirement the same plan already added or modified SHALL carry revised_because. At close the versions SHALL collapse into one change whose requirement keeps the last version, lists every earlier version and the reason it was rejected in its Decisions block, and gets one History line for the plan noting 'revised during plan'.
+
+**Why:** The turret-aggro rule changed three times inside one FactoryGame plan: engineer-first, then most-damage-wins, then a damage-weighted chance with per-kind focus. Only the last version survived and the reasons for rejecting the first two were lost, which invites re-proposing them.
+
+**Decisions:**
+- The first operation wins, so a requirement added and then revised is still recorded as added.
+- Reasons are required at plan_update time, when the lead still knows them, not at close.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · revisions inside a plan keep superseded versions with reasons · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: Two revisions are kept
+- **WHEN** a requirement is written in plan_create and revised twice by plan_update with revised_because, and the plan closes
+- **THEN** its Decisions block lists both earlier versions with their rejection reasons
+- **AND** its History has one line for the plan ending '(revised during plan)'
+
+#### Scenario: A revision without a reason is refused
+- **WHEN** plan_update modifies a requirement this plan already changed without revised_because
+- **THEN** the update is refused naming the requirement
+
+### Requirement: A close-time drift pass gates the close
+Before a plan with spec changes closes, the system SHALL check each touched spec's merged text for statements contradicted by the new requirements, requirements that contradict each other, open questions the plan answered and table rows that changed meaning, using a deterministic stale-status check plus a cheap model when one is configured. Each item SHALL become a finding that blocks the close until the lead marks it fixed, which SHALL be accepted only when the quoted text is gone from the merged spec, or waived with a reason.
+
+**Why:** FactoryGame's monsters spec kept saying 'not built yet' through a year of merged monster work, and roster tables drifted from the requirements. Requirement deltas never touch that prose, so only a pass over the merged text at close catches it while the plan's author still has the context.
+
+**Decisions:**
+- A model failure never blocks a close; the deterministic check still runs.
+- Model findings must quote text that exists in the merged spec, so invented findings are dropped.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · close-time drift findings with fix or waive · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: A stale sentence blocks the close
+- **WHEN** a spec's Purpose says 'Monsters are not built yet.' and a plan adding a monsters requirement closes
+- **THEN** the close is blocked by a drift finding quoting that sentence
+
+#### Scenario: Fixing needs the text gone
+- **WHEN** the lead marks that finding fixed while the sentence is still in the merged spec
+- **THEN** the resolution is refused
+- **AND** after a Purpose spec_edit removes it, marking it fixed is accepted and the plan closes
+
+### Requirement: Already-merged plans can be backfilled
+plan_backfill_spec SHALL apply spec deltas and edits for a closed plan to the current specs, mark its History lines 'backfilled <date>' with the plan's merge commits, write an archive folder marked as a backfill and commit it. The system SHALL report closed plans whose touched files belong to a capability whose spec has no History entry for them, counting only plans that closed on or after that capability's spec.md was first committed; when that time is unknown the plan SHALL still be reported.
+
+**Why:** Plans that skipped their spec, like the three FactoryGame plans that changed monster behaviour, had no way to be recorded afterwards except hand edits without provenance. A backfill keeps the same History and archive trail, and the report shows where one is owed. A plan that closed before its capability had any spec owed nothing at the time, so listing it only buries the real debt.
+
+**Decisions:**
+- A backfill never reopens the plan.
+- Plans closed with an explicit no-spec-impact declaration still appear in the report, marked as such, because the declaration may have been wrong.
+- The cutoff comes from git (the spec.md's first commit), not a configured date, so each capability gets its own start and no setup is needed.
+- An unknown first-commit time counts the plan rather than hiding it.
+- Superseded during plan 95b64c9b: "plan_backfill_spec SHALL apply spec deltas and edits for a closed plan to the current specs, mark its History lines 'backfilled <date>' with the plan's merge co…" — rejected because Without a cutoff the report listed every plan closed before the capability had a spec (563 rows on Mnemo itself), so the hygiene line could never clear.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · the backfill report counts only plans closed after the capability's spec was first committed (revised during plan) · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: A backfill records an old plan
+- **WHEN** plan_backfill_spec runs for a closed plan with one added requirement
+- **THEN** the requirement's History line says 'backfilled <date>' and names the merge commits
+- **AND** a 'spec: backfill plan' commit holds the spec and the archive folder
+
+#### Scenario: The report lists owed backfills
+- **WHEN** a closed plan touched a file owned by a capability whose spec never mentions the plan, and it closed after that spec was first committed
+- **THEN** the hygiene report lists that plan and capability until it is backfilled
+
+#### Scenario: Plans from before the spec existed are not owed
+- **WHEN** a closed plan touched a file owned by a capability whose spec.md was first committed after the plan closed
+- **THEN** the hygiene report does not list that plan for that capability
+
+### Requirement: Spec changes and spec hygiene are shown in plain words
+plan_show and the plan's close notice SHALL list each spec change in plain words: capability, requirement or section, added, modified, removed, renamed or edited, and its change note. plan_list SHALL warn about uncommitted files under .coding/openspec, and the spec_hygiene tool SHALL print the full hygiene report.
+
+**Why:** The FactoryGame drift went unnoticed because nothing showed it: spec changes were only visible as raw deltas and uncommitted spec files only in git status. Plain-words lines in the places the lead already reads make the state impossible to miss.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: plan_show lists changes
+- **WHEN** a plan carries an added requirement and a Purpose edit
+- **THEN** plan_show lists both in plain words with their change notes
+
+#### Scenario: Uncommitted spec files are warned about
+- **WHEN** a file under .coding/openspec is uncommitted
+- **THEN** plan_list ends with a warning naming the count
+
+## History
+
+- 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Closing a plan commits its spec merge" — close commits its spec files and archive folder (revised during plan); added "Every source file has one owning capability" — ownership lint with globs, warnings at plan_create and strict mode; added "Specs keep a spec-level History and prose edits go through the plan" — spec-level History section and plan-carried prose edits; added "Requirements revised during a plan keep their rejected versions" — revisions inside a plan keep superseded versions with reasons; added "A close-time drift pass gates the close" — close-time drift findings with fix or waive; added "Already-merged plans can be backfilled" — the backfill report counts only plans closed after the capability's spec was first committed (revised during plan); added "Spec changes and spec hygiene are shown in plain words" — plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)

@@ -409,6 +409,40 @@ impl Store {
         Ok(out)
     }
 
+    /// The recorded oversize paths (plan f62b8b5b): project-relative,
+    /// `/`-separated source files over the index size cap that the
+    /// search walk still covers — the index pass's size partition,
+    /// rewritten whole by [`Store::replace_oversize`] when the set
+    /// changed. Sorted, so the comparison in the index pass is order-free.
+    pub fn oversize_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM cg_oversize ORDER BY path")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Rewrite the oversize-paths table in ONE transaction (plan
+    /// f62b8b5b): `paths` is the index pass's complete, sorted size
+    /// partition. Called only when the set changed, so an unchanged tree
+    /// pays no write transaction.
+    pub fn replace_oversize(&mut self, paths: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM cg_oversize", [])?;
+        {
+            let mut stmt = tx.prepare("INSERT OR IGNORE INTO cg_oversize (path) VALUES (?1)")?;
+            for p in paths {
+                stmt.execute(params![p])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Replace one file's rows with `data` in a single transaction. Deletes
     /// the file's old symbols/refs/edges first (both edge directions: a
     /// re-indexed file may have been the *target* of another file's import).

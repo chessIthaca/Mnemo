@@ -1,6 +1,7 @@
 +++
 title = "Mnemo2 team_dispatch asks Laya once per implementation dispatch, per routing mode"
 created = "2026-11-03"
+status = "superseded"
 +++
 
 src-tauri/src/mnemo2/dispatch_routing.rs plus team.rs: modes off, shadow, suggest and auto live in the global <config_dir>/mnemo2.toml [routing] (default off).

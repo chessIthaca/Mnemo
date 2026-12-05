@@ -1,6 +1,7 @@
 +++
 title = "Laya classifier integration — optional/opt-in, queued as a 5-item backlog chain"
 created = "2027-01-11"
+status = "superseded"
 +++
 
 DECISION (user-directed; queueing only, no implementation started this session). Mnemo adds Laya (https://huggingface.co/convaiinnovations/laya) as an OPTIONAL 'System 1' classifier: Apache 2.0, non-autoregressive, ~33 ms single forward pass, typed questions (choice / score / noul→yes-no) → calibrated probabilities; never generates text. Serving: laya-serve (pip install laya[serve]) exposes POST /v1/systemone with the TypeSafe-Jev request/response shape; binds 0.0.0.0:8000, no auth unless LAYA_API_KEY (Bearer). (laya[mcp] also exists if an MCP-shaped surface is ever wanted.) Design constraint: opt-in only — disabled/absent = zero behavior change; mirror the embedder pattern: Classifier trait beside src/memory/embedder.rs, build_classifier in src/provider/client_factory.rs:313, embedder_status-style IPC at src-tauri/src/ipc/state.rs:323, Laya section in Settings (sidecar download or endpoint URL + toggle).

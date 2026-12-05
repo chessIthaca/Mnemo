@@ -3,9 +3,9 @@
 // See LICENSE in the repository root.
 
 /**
- * The window's side of Laya's learnings offers.
+ * The window's side of the routing learnings offers.
  *
- * A shipped copy of Laya's routing decisions that this computer disagrees with
+ * A shipped copy of the routing decisions that this computer disagrees with
  * waits in the native host's offer list. The host emits the FULL list on
  * `LAYA_LEARNINGS_CHANNEL` whenever it changed, and both commands answer with
  * that same full list — `laya_learnings_decide` never emits, so its return value

@@ -21,20 +21,16 @@
 //! private state; all fields they touch are `pub(crate)` within the agent
 //! module (see [`super::loop_impl`]).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 
 use super::budget;
 use super::context::{self, TokenAccounting};
-use super::failure_triage;
 use super::loop_impl::{AgentLoop, TurnOutcome};
-use super::model_routing;
-use super::reflex::{ReflexAction, ReflexDecisionRow, ReflexOutcome};
-use super::step_lanes::{self, ClassifyHow, LaneState};
 use super::prompt;
 use super::recall_delta::DeltaDecision;
+use super::training;
 use super::StopReason;
 use super::MAX_BAD_JSON_RETRIES;
 use super::MAX_RETRIES;
@@ -114,51 +110,6 @@ pub(crate) const HARNESS_CORRECTION_PREFIX: &str = "[harness tool-call correctio
 /// the auto-recall query lookup so a nudge never hijacks the recall query.
 pub(crate) const HARNESS_ERROR_NUDGE_PREFIX: &str = "[harness tool-error nudge";
 
-/// The pre-prompt routing state for one classified `run_turn` call (backlog
-/// 091e694d): the counters its outcome row needs. `target` is reserved for the
-/// legacy per-iteration arm and is always `None` for route-once.
-///
-/// `Drop` writes the outcome row, so every exit path of `run_turn` lands it:
-/// a normal return, any of the early returns, and a `?` unwind alike. The
-/// write is best-effort (a log failure never affects a turn).
-pub(crate) struct TurnRoute {
-    /// Legacy per-iteration arm. First-prompt routing installs the picker's
-    /// state-scoped pin instead and ALWAYS leaves this `None`.
-    target: Option<model_routing::RouteTarget>,
-    /// Joins the decision row this turn already wrote.
-    turn_id: String,
-    /// The agent the turn ran on (the routing log's `agent_id`).
-    agent_id: String,
-    /// Provider-request iterations this turn ran.
-    iterations: u32,
-    /// Tool calls the model requested this turn.
-    tool_calls: u32,
-    /// Consecutive-tool-error count as of the last dispatch batch.
-    tool_errors: u32,
-    /// The terminal failure the harness recorded (see
-    /// [`model_routing::RouteOutcomeRow::outcome`]); `None` = none seen.
-    failure: Option<&'static str>,
-    /// Where the outcome row is appended (the routing gate's log path).
-    log_path: PathBuf,
-}
-
-impl Drop for TurnRoute {
-    fn drop(&mut self) {
-        model_routing::append_row(
-            &self.log_path,
-            &model_routing::RouteOutcomeRow {
-                ts: model_routing::now_millis(),
-                turn_id: self.turn_id.clone(),
-                agent_id: self.agent_id.clone(),
-                outcome: self.failure.unwrap_or("ok").to_string(),
-                iterations: self.iterations as usize,
-                tool_calls: self.tool_calls as usize,
-                tool_errors: self.tool_errors,
-            },
-        );
-    }
-}
-
 /// Loop-carried state for one [`AgentLoop::run_turn`] call: the counters,
 /// signals, and per-turn caches that survive across loop iterations. The
 /// phase methods take `&mut TurnState` so this state threads through them
@@ -186,21 +137,6 @@ pub(crate) struct TurnState {
     /// distinct final error naming the review report. Resets only on a
     /// successful `write_review_report`.
     review_report_failures: u32,
-    /// Harness auto-retries performed this turn — the per-turn budget
-    /// [`failure_triage::MAX_AUTO_RETRIES_PER_TURN`] for tier-1 retries
-    /// (confident `transient` read-only tool calls re-run by the harness
-    /// without a model roundtrip). Reset each turn.
-    auto_retries_this_turn: u32,
-    /// Classified failures on the guidance route (tier 2) awaiting their
-    /// disposition. A later failure-free successful batch is the retry
-    /// landing — they resolve `retry_succeeded`; the MAX_RETRIES abort
-    /// resolves them `cap_reached`. Leftover rows at turn end are dropped:
-    /// the outcome was never observed, and an unobserved disposition must
-    /// not be guessed into the training log.
-    pending_triage_rows: Vec<failure_triage::PendingFailureRow>,
-    /// The last classified failure class this turn — the MAX_RETRIES abort
-    /// message names it when present (absent = byte-identical message).
-    last_triage_class: Option<failure_triage::FailureClass>,
     /// Once the user answers DenyAll on any approval this turn, remaining
     /// tool calls auto-deny without prompting (Quality M1). Reset each turn.
     deny_all_latched: bool,
@@ -260,17 +196,157 @@ pub(crate) struct TurnState {
     /// counter) — a mismatch with the live version invalidates the cache
     /// even when the query text is unchanged.
     last_recall_store_version: u64,
-    /// Pre-prompt routing for THIS turn (backlog 091e694d): `Some` when the
-    /// turn was classified -- it carries the target every iteration's provider
-    /// resolution reads, and its `Drop` writes the outcome half of the routing
-    /// log. `None` (routing off or unwired, or the classifier answered
-    /// nothing) = no arm fires, no row is written, and model selection is
-    /// exactly today's.
-    route: Option<TurnRoute>,
     /// The budget layer's turn identity (backlog a25a5323): one id per turn,
     /// stamped on every spend row the turn writes, joining the ledger with
-    /// the routing/reflex logs' turn ids.
+    /// the routing log's turn ids.
     spend_turn_id: Option<String>,
+}
+
+/// A stable-in-process hash of one message's serialized form.
+///
+/// The reset key of the pinned-tail layout ([`CacheReuse::PrefixExtension`]): a
+/// pin records the hash of the history message it was placed after, and is
+/// dropped when that message is no longer the same one — a rewrite,
+/// compaction, `/clear`, resume or model switch. Pins live in memory only, so
+/// the hasher (and its stability across releases) never leaves the process.
+fn message_hash(message: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(message)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// One volatile-tail message pinned in the request under
+/// [`CacheReuse::PrefixExtension`].
+///
+/// ergo on Ollama reuses a cached request only when the new request starts with
+/// the ENTIRE previous one, so a tail already sent keeps its position in every
+/// later request of the conversation; a changed tail is appended at the end
+/// instead of replacing it (see [`CacheReuse`]). A pin is request scaffolding:
+/// it lives in memory on the session and is never written to the conversation.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedTail {
+    /// The index the message occupied in the request (history + earlier pins).
+    position: usize,
+    /// [`message_hash`] of the message just before `position` when it was
+    /// pinned — `0` when the tail landed at index 0 (no predecessor).
+    before: u64,
+    /// The message exactly as it was sent.
+    message: Message,
+}
+
+/// The per-session state of the pinned volatile tails
+/// ([`CacheReuse::PrefixExtension`]).
+///
+/// Kept on [`super::loop_impl::SessionState`] beside the recall-delta cache so
+/// it survives loop iterations and turns of the same conversation, and is never
+/// persisted. Cleared whenever the history no longer matches where the pins
+/// were placed (decision D4: a pin beyond the history length, or a different
+/// message right before it) and on any provider change.
+#[derive(Debug, Default)]
+pub(crate) struct TailPins {
+    /// The `kind:model` identity the pins were placed for; a model switch
+    /// drops them.
+    key: String,
+    /// The pinned tails, ascending by [`PinnedTail::position`].
+    pins: Vec<PinnedTail>,
+}
+
+impl TailPins {
+    /// How many volatile tails are currently pinned.
+    ///
+    /// Test-only: production never needs the number, it only inserts and drops
+    /// the pins; the layout tests assert that no pin disappears while the
+    /// history still matches.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.pins.len()
+    }
+}
+
+/// Whether the pinned tails still fit `history` — decision D4's reset rule.
+///
+/// [`PinnedTail::position`] is an index in the REQUEST (the history plus the
+/// pins before it), while `history` carries no pins, so the coordinates differ
+/// per pin:
+///
+/// - pin `i` (0-based) lands before history index `position - i`;
+/// - its predecessor — the message at request index `position - 1`, whose
+///   [`message_hash`] is the pin's `before` — is history message
+///   `position - 1 - i`, or, when two tails arrived with no history message
+///   between them, the previous pin's own message (request index
+///   `pins[i-1].position`).
+///
+/// A pin is invalid when it no longer lands inside the history, when the order
+/// broke, or when its predecessor is gone or is no longer the message it was
+/// pinned after; one invalid pin drops them all (the layout restarts with one
+/// tail at the end).
+fn pins_fit_history(pins: &[PinnedTail], history: &[Message]) -> bool {
+    for (index, pin) in pins.iter().enumerate() {
+        let Some(landed) = pin.position.checked_sub(index) else {
+            return false;
+        };
+        if landed > history.len() || index > 0 && pins[index - 1].position >= pin.position {
+            return false;
+        }
+        let Some(predecessor) = pin.position.checked_sub(1) else {
+            continue;
+        };
+        let successor_of_the_same_message = if index > 0 && predecessor == pins[index - 1].position
+        {
+            message_hash(&pins[index - 1].message) == pin.before
+        } else {
+            predecessor
+                .checked_sub(index)
+                .and_then(|history_index| history.get(history_index))
+                .map(message_hash)
+                == Some(pin.before)
+        };
+        if !successor_of_the_same_message {
+            return false;
+        }
+    }
+    true
+}
+
+
+/// The request-only messages one `install_system_messages` call added, with the
+/// index each occupied.
+///
+/// The caller removes them by index after the request (not by blind pops): a
+/// prefix-extension request interleaves its pinned tails with the conversation,
+/// and the conversation must come out of a request byte-identical to the way it
+/// went in (decision D3).
+#[derive(Debug, Default)]
+pub(crate) struct RequestScaffolding {
+    /// `(index, message)` pairs, ascending by index.
+    entries: Vec<(usize, Message)>,
+}
+
+impl RequestScaffolding {
+    /// Remove every scaffolding message from `messages`, restoring the
+    /// conversation exactly as it was before the request. Descending order, so
+    /// each removal cannot shift a later index.
+    pub(crate) fn remove(&self, messages: &mut Vec<Message>) {
+        for (index, _) in self.entries.iter().rev() {
+            if *index < messages.len() {
+                messages.remove(*index);
+            }
+        }
+    }
+
+    /// The message list without this request's scaffolding — the conversation a
+    /// snapshot (export, resume, transcript) must see.
+    pub(crate) fn history(&self, messages: &[Message]) -> Vec<Message> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.entries.iter().any(|(at, _)| at == index))
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
 }
 
 /// The per-turn plumbing threaded from `run_turn` through the turn helpers
@@ -327,9 +403,6 @@ impl TurnState {
             tool_error_count: 0,
             bad_json_count: 0,
             review_report_failures: 0,
-            auto_retries_this_turn: 0,
-            pending_triage_rows: Vec::new(),
-            last_triage_class: None,
             deny_all_latched: false,
             stop_reason: None,
             compact_announced: false,
@@ -339,7 +412,6 @@ impl TurnState {
             last_recalled_user_query: None,
             last_recall_results: None,
             last_recall_store_version: 0,
-            route: None,
             spend_turn_id: None,
         }
     }
@@ -473,16 +545,9 @@ impl AgentLoop {
         // the field docs). The phase methods thread it as `&mut`.
         let mut state = TurnState::fresh();
 
-        // Pre-prompt routing (backlog 091e694d): classify this turn's task
-        // text ONCE, here, before the first request is built -- a trivial
-        // first message does not become architectural at iteration 7, and
-        // re-classifying per iteration would thrash models mid-turn. The
-        // decision lives in `state.route`; each iteration's provider
-        // resolution reads its target.
-        state.route = self.route_turn_start(messages, agent_id, fanin_tx).await;
         // The budget layer's turn identity (backlog a25a5323): minted once
         // per turn, stamped on every spend row this turn writes.
-        state.spend_turn_id = Some(model_routing::new_turn_id(&agent_id.to_string()));
+        state.spend_turn_id = Some(training::new_turn_id(&agent_id.to_string()));
 
         loop {
             // A swap deferred mid-run (a smaller-context model pick) is
@@ -533,13 +598,6 @@ impl AgentLoop {
                 });
             }
 
-            // Routing log (backlog 091e694d): count this provider iteration —
-            // placed after the deferred-swap early exit above, so a swap that
-            // ends the turn before any request is built never counts as one
-            // (review L1: the row reports provider-request iterations).
-            if let Some(route) = state.route.as_mut() {
-                route.iterations = route.iterations.saturating_add(1);
-            }
             if swap.rewrote {
                 // The pre-swap summary replaced `messages` inside the
                 // already-counted prefix, which invalidates the incremental
@@ -570,11 +628,6 @@ impl AgentLoop {
 
             // The provider + context manager for THIS iteration's request
             // (re-resolved every iteration — see resolve_iteration_provider).
-            // The escalation-lane target (backlog ad56c7bd) composes OVER the
-            // turn-level pre-prompt route for this iteration only: the lane
-            // decision is step-granular (more specific), and `state.route`
-            // keeps feeding the turn-level outcome rows untouched.
-            let lane_target = self.step_lane_target(agent_id).await;
             // Budget-layer reads (backlog a25a5323), once per iteration: the
             // live plan scope feeds the cap gate AND the spend ledger (rows
             // are written regardless of the budget flag — it gates only the
@@ -593,7 +646,6 @@ impl AgentLoop {
                 }
                 _ => self.workflow.plan_scope().await,
             };
-            let retry_pending = self.take_pending_lane_retry();
             // The deterministic budget gate: when a cap is reached, PAUSE the
             // plan through a pending question — never a hard kill (the plan
             // file is the resumption document). `Some` means the turn ends
@@ -601,7 +653,6 @@ impl AgentLoop {
             if let Some(outcome) = self
                 .budget_gate(
                     plan_scope.as_ref(),
-                    retry_pending,
                     fanin_tx,
                     agent_id,
                     cmd_rx,
@@ -621,21 +672,13 @@ impl AgentLoop {
                 let turn_id = state
                     .spend_turn_id
                     .clone()
-                    .unwrap_or_else(|| model_routing::new_turn_id(&agent_id.to_string()));
+                    .unwrap_or_else(|| training::new_turn_id(&agent_id.to_string()));
                 self.set_spend_attribution(budget::SpendAttribution {
                     plan_id: plan_id.clone(),
                     turn_id,
                     step_index: *step_index,
-                    lane: lane_target.map(|t| t.label().to_string()),
-                    reason: if retry_pending {
-                        budget::BudgetReason::Retry
-                    } else if matches!(lane_target, Some(model_routing::RouteTarget::Escalate)) {
-                        budget::BudgetReason::Escalate
-                    } else if lane_target.is_some() {
-                        budget::BudgetReason::Route
-                    } else {
-                        budget::BudgetReason::Default
-                    },
+                    lane: None,
+                    reason: budget::BudgetReason::Default,
                 });
             } else {
                 // No live plan (round-1 finding L1): clear any stamp left by
@@ -644,13 +687,8 @@ impl AgentLoop {
                 // billed to a finished plan.
                 self.clear_spend_attribution();
             }
-            let (provider, context_manager) = self
-                .resolve_iteration_provider(
-                    lane_target.or(state.route.as_ref().and_then(|r| r.target)),
-                    fanin_tx,
-                    agent_id,
-                )
-                .await;
+            let (provider, context_manager) =
+                self.resolve_iteration_provider(fanin_tx, agent_id).await;
             // The workflow tool filter, read at the TOP of the iteration: the
             // token accounting must see the tools-schema overhead before its
             // first consumer this iteration (the update() below feeds the ctx
@@ -788,26 +826,30 @@ impl AgentLoop {
 
             // Build + install the system prompt (stable head + volatile
             // tail + session primer + hidden tool groups) — see
-            // install_system_messages. It pushes the tail + CONTEXT_FOOTER as
-            // the last two messages (user- or system-role per vendor), popped
-            // right after the request below.
+            // install_system_messages. It pushes the tail in this model's
+            // prompt-cache layout (last-message-anchor: tail + CONTEXT_FOOTER as
+            // the last two messages, user- or system-role per vendor;
+            // prefix-extension: no footer, tails pinned in place), removed
+            // again right after the request below.
             // Token-optimizer lever 7 (backlog e4a50d22): tick the request
             // clock and build this request's steering note (if any) BEFORE the
             // tail is installed. `None` when both nudge flags are off, so the
             // flag-off tail is byte-identical to today's.
             let nudge =
                 self.nudge_for_request(token_count, context_manager.max_tokens(), messages.len());
-            self.install_system_messages(
-                messages,
-                &provider,
-                memory_context.as_deref(),
-                &tool_filter,
-                nudge.as_deref(),
-            )
-            .await;
+            let scaffolding = self
+                .install_system_messages(
+                    messages,
+                    &provider,
+                    memory_context.as_deref(),
+                    &tool_filter,
+                    nudge.as_deref(),
+                )
+                .await;
             // The provider request (connection establishment + first byte)
             // is interruptible — see request_stream. The future borrows
-            // `messages` immutably, so the pops below run after it returns.
+            // `messages` immutably, so the scaffolding removal below runs after
+            // it returns.
             let mut buffered_steers: Vec<crate::runtime::SteerPayload> = Vec::new();
             let stream_result = self
                 .request_stream(
@@ -823,10 +865,14 @@ impl AgentLoop {
                     &tool_schemas,
                     &mut buffered_steers,
                     prep_started,
+                    &scaffolding,
                 )
                 .await;
-            messages.pop(); // CONTEXT_FOOTER (the stable last message)
-            messages.pop(); // volatile tail
+            // Restore the conversation exactly as it was before the request —
+            // by index, so a prefix-extension request's interleaved tails come
+            // out cleanly. Runs before the `?` below, so it also covers an
+            // errored request.
+            scaffolding.remove(messages);
             // If a hard signal arrived during the provider request, end the
             // turn now — no stream started, so there's no partial output to
             // keep. Emit Finished + carry the stop reason. InterruptWithSteers
@@ -871,12 +917,6 @@ impl AgentLoop {
             let (stream, estimated_prompt_tokens) = match stream_result {
                 Ok(ok) => ok,
                 Err(err) => {
-                    // Routing log (backlog 091e694d): the provider stream failed
-                    // before producing output -- the `Err` the caller retries.
-                    // Record it before unwinding.
-                    if let Some(route) = state.route.as_mut() {
-                        route.failure = Some("error");
-                    }
                     return Err(err);
                 }
             };
@@ -1165,9 +1205,6 @@ impl AgentLoop {
             // MAX_RETRIES abort so the distinct message wins when both trip
             // (three consecutive report failures with nothing in between).
             if state.review_report_failures >= REVIEW_REPORT_MAX_FAILURES {
-                if let Some(route) = state.route.as_mut() {
-                    route.failure = Some("aborted");
-                }
                 let _ = fanin_tx
                     .send((
                         agent_id,
@@ -1202,32 +1239,13 @@ impl AgentLoop {
             // forwarder also latches against that, but the emission contract
             // is: one terminal outcome per turn failure.
             if state.tool_error_count >= MAX_RETRIES {
-                if let Some(route) = state.route.as_mut() {
-                    route.failure = Some("aborted");
-                }
-                // Failure triage: the turn aborts with classified failures
-                // whose retry never landed — resolve them as `cap_reached`,
-                // and name the last classified class in the abort message
-                // (absent when triage is off => byte-identical message).
-                for pending in state.pending_triage_rows.drain(..) {
-                    failure_triage::resolve_failure(
-                        pending,
-                        failure_triage::TriageDisposition::CapReached,
-                    );
-                }
-                let classified = match state.last_triage_class {
-                    Some(class) => {
-                        format!(" Last classified failure: {}.", class.label())
-                    }
-                    None => String::new(),
-                };
                 let _ = fanin_tx
                     .send((
                         agent_id,
                         AgentEvent::Error {
                             error: format!(
                                 "Aborting turn: {MAX_RETRIES} consecutive tool errors \
-                                 (the model may be stuck).{classified}"
+                                 (the model may be stuck)."
                             ),
                             retrying: false,
                         },
@@ -1245,565 +1263,16 @@ impl AgentLoop {
         }
     }
 
-    /// Classify a session's first prompt, or schedule its later drift nudge
-    /// (backlog 091e694d), and return the classified turn's outcome state.
-    ///
-    /// Runs before the first request is built. All gates must
-    /// hold: the loop carries a routing gate with a live classifier in the
-    /// shared slot, the `[general.laya] routing` opt-in is on (the resolver's
-    /// live policy), and the conversation has a user message to classify. A
-    /// session that routes once at dispatch (`skip_turn_routing`, set by
-    /// Mnemo2 for its lead and workers) enters neither this per-turn router
-    /// nor the per-step reflex lane. The decision row is written here; the
-    /// outcome row is written by the returned state's `Drop`.
-    ///
-    /// `None` -- no new first-prompt row -- when routing is settled/off, any
-    /// gate is off, or the classifier gives no usable answer. The classifier
-    /// call answers `None` on every failure path and the log write is
-    /// best-effort.
-    async fn route_turn_start(
-        &self,
-        messages: &[Message],
-        agent_id: AgentId,
-        fanin_tx: &mpsc::Sender<(AgentId, AgentEvent)>,
-    ) -> Option<TurnRoute> {
-        // Spawned sessions and Mnemo2 workers/leads never enter the
-        // per-turn router. In particular they write no routing.jsonl rows.
-        if self.is_subagent()
-            || self
-                .skip_turn_routing
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
-        let resolver = Arc::clone(self.model_resolver.as_ref()?);
-        let policy = resolver.routing_policy()?;
-        let text = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
-            .map(|m| m.content.as_text())
-            .unwrap_or_default();
-
-        let (route_state, classification_epoch) = self.route_once_with_epoch();
-        match route_state {
-            super::loop_impl::RouteOnce::Off { .. } => return None,
-            super::loop_impl::RouteOnce::Settled { label, .. } => {
-                self.spawn_drift_check(
-                    text,
-                    label,
-                    policy,
-                    agent_id,
-                    fanin_tx,
-                    classification_epoch,
-                )
-                .await;
-                return None;
-            }
-            super::loop_impl::RouteOnce::Pending => {}
-        }
-
-        if text.split_whitespace().count() < 3 {
-            self.route_session
-                .lock()
-                .expect("route-session lock poisoned")
-                .route_once = super::loop_impl::RouteOnce::Off { reason: "too_short" };
-            return None;
-        }
-        let Some(gate) = self.routing.as_ref() else {
-            self.route_session
-                .lock()
-                .expect("route-session lock poisoned")
-                .route_once = super::loop_impl::RouteOnce::Off { reason: "offline" };
-            return None;
-        };
-        let Some(classifier) = gate.classifier() else {
-            self.route_session
-                .lock()
-                .expect("route-session lock poisoned")
-                .route_once = super::loop_impl::RouteOnce::Off { reason: "offline" };
-            return None;
-        };
-        let log_path = gate.log_path().to_path_buf();
-        let session_log_path = gate.session_log_path().to_path_buf();
-        let Some(decision) = model_routing::classify_task_text(
-            classifier.as_ref(),
-            &text,
-            policy.offered,
-            policy.first_prompt_min_confidence,
-        )
-        .await
-        else {
-            let mut state = self
-                .route_session
-                .lock()
-                .expect("route-session lock poisoned");
-            if state.epoch == classification_epoch
-                && matches!(state.route_once, super::loop_impl::RouteOnce::Pending)
-            {
-                state.route_once = super::loop_impl::RouteOnce::Off { reason: "offline" };
-            }
-            return None;
-        };
-
-        let shadow = !policy.enforce;
-        let resolved = match decision.target {
-            Some(target) => self.resolve_routed_model(target).await,
-            None => None,
-        };
-        let mut enforced_model = None;
-        let mut model_changed = None;
-        let mut notice = None;
-        let mut skip = if decision.confidence < policy.first_prompt_min_confidence {
-            Some("below_gate")
-        } else if decision.target.is_none() {
-            Some("unknown_label")
-        } else {
-            None
-        };
-        let mut superseded = false;
-
-        {
-            // F1: the classifier and target-resolution awaits are over. Commit
-            // the provider pin AND Settled only if this is still the same
-            // Pending session. Both are synchronous under this one lock; the
-            // event sends happen after releasing it, so no guard crosses await.
-            let mut state = self
-                .route_session
-                .lock()
-                .expect("route-session lock poisoned");
-            if state.epoch != classification_epoch
-                || !matches!(state.route_once, super::loop_impl::RouteOnce::Pending)
-            {
-                superseded = true;
-                skip = Some("superseded");
-            } else {
-                if decision.target.is_some() {
-                    if let Some(model_ref) = resolved.clone() {
-                        if shadow {
-                            skip = Some("shadow");
-                            notice = Some(format!(
-                                "Laya would pick {} ({:.2})",
-                                model_ref.model, decision.confidence
-                            ));
-                        } else if let Some((provider, context_manager)) =
-                            resolver.build_turn_provider(&model_ref, self.fill_rate)
-                        {
-                            if self.swap_needs_compaction(&context_manager) {
-                                // First-prompt routing never defers: a pending
-                                // routed swap could reinstall Laya's model after
-                                // a later manual pick. Keep the session model.
-                                skip = Some("needs_compaction");
-                            } else {
-                                let spec =
-                                    format!("{}/{}", model_ref.endpoint, model_ref.model);
-                                let effort = resolver.display_effort_for(&model_ref);
-                                let endpoint = Some(model_ref.endpoint.clone());
-                                self.pin_routed_provider(provider, context_manager);
-                                // The route itself announces the change. Seed the
-                                // served-effective deduper so the first request
-                                // does not emit a second identical ModelChanged.
-                                self.note_served_effective(
-                                    &model_ref.model,
-                                    endpoint.as_deref(),
-                                    effort.as_deref(),
-                                );
-                                model_changed = Some(AgentEvent::ModelChanged {
-                                    model: model_ref.model.clone(),
-                                    provider: endpoint,
-                                    reasoning_effort: effort,
-                                });
-                                notice = Some(format!(
-                                    "Laya → {} ({:.2})",
-                                    model_ref.model, decision.confidence
-                                ));
-                                enforced_model = Some(spec);
-                                skip = None;
-                            }
-                        } else {
-                            skip = Some("no_target");
-                        }
-                    } else {
-                        skip = if decision.target == Some(model_routing::RouteTarget::Routine) {
-                            Some("kept")
-                        } else {
-                            Some("no_target")
-                        };
-                    }
-                }
-
-                state.route_once = super::loop_impl::RouteOnce::Settled {
-                    label: Some(decision.label.clone()),
-                    confidence: Some(decision.confidence),
-                    model: enforced_model.clone(),
-                };
-            }
-        }
-
-        if let Some(event) = model_changed {
-            let _ = fanin_tx.send((agent_id, event)).await;
-        }
-        if let Some(text) = notice {
-            let _ = fanin_tx
-                .send((
-                    agent_id,
-                    AgentEvent::RoutingNotice {
-                        kind: "routed".to_string(),
-                        text,
-                    },
-                ))
-                .await;
-        }
-
-        let agent = agent_id.to_string();
-        let turn_id = model_routing::new_turn_id(&agent);
-        let selected_spec = if superseded || skip == Some("needs_compaction") {
-            None
-        } else {
-            resolved
-                .as_ref()
-                .map(|m| format!("{}/{}", m.endpoint, m.model))
-        };
-        model_routing::append_row(
-            &log_path,
-            &model_routing::RouteDecisionRow {
-                ts: model_routing::now_millis(),
-                turn_id: turn_id.clone(),
-                agent_id: agent.clone(),
-                shadow,
-                label: decision.label.clone(),
-                confidence: decision.confidence,
-                threshold: policy.first_prompt_min_confidence,
-                target: decision.target.map(|t| t.label().to_string()),
-                lane: None,
-                step_index: None,
-                enforced: enforced_model.is_some(),
-                model: selected_spec.clone(),
-                task_text: model_routing::cap_task_text(&text),
-                probabilities: decision.probabilities.clone(),
-            },
-        );
-        model_routing::append_row(
-            &session_log_path,
-            &model_routing::SessionRoutingRow::Route {
-                ts: model_routing::now_millis(),
-                agent_id: agent.clone(),
-                label: decision.label.clone(),
-                confidence: decision.confidence,
-                threshold: policy.first_prompt_min_confidence,
-                cleared: decision.target.is_some(),
-                enforced: enforced_model.is_some(),
-                model: selected_spec,
-                skip: skip.map(str::to_string),
-            },
-        );
-        Some(TurnRoute {
-            // Route-once installs a state-scoped picker pin above. Never arm
-            // the legacy per-iteration routed branch for a first prompt.
-            target: None,
-            turn_id,
-            agent_id: agent,
-            iterations: 0,
-            tool_calls: 0,
-            tool_errors: 0,
-            failure: None,
-            log_path,
-        })
-    }
-
-    /// Spawn the one-shot background drift check for an already settled
-    /// session. The task owns only snapshots and atomics — never the loop or
-    /// its RouteOnce mutex — so the provider turn finishes without waiting.
-    async fn spawn_drift_check(
-        &self,
-        text: String,
-        settled_label: Option<String>,
-        policy: model_routing::RoutingPolicy,
-        agent_id: AgentId,
-        fanin_tx: &mpsc::Sender<(AgentId, AgentEvent)>,
-        settled_epoch: u64,
-    ) {
-        if text.split_whitespace().count() < 3
-            || self
-                .route_session
-                .lock()
-                .expect("route-session lock poisoned")
-                .nudge_sent
-        {
-            return;
-        }
-        let Some(settled_label) = settled_label else {
-            return;
-        };
-        if super::route_question::label_above(&settled_label, policy.offered).is_none() {
-            return;
-        }
-        let Some(gate) = self.routing.as_ref() else {
-            return;
-        };
-        let Some(classifier) = gate.classifier() else {
-            return;
-        };
-        let Some(resolver) = self.model_resolver.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let context = crate::model_resolver::ModelContext {
-            route: self.policy().route().await,
-            is_subagent: false,
-        };
-        let session_log_path = gate.session_log_path().to_path_buf();
-        let route_session = Arc::clone(&self.route_session);
-        let fanin_tx = fanin_tx.clone();
-        tokio::spawn(async move {
-            let Some(decision) = model_routing::classify_task_text(
-                classifier.as_ref(),
-                &text,
-                policy.offered,
-                policy.first_prompt_min_confidence,
-            )
-            .await
-            else {
-                return;
-            };
-            let Some(target) = decision.target else {
-                return;
-            };
-            // Any offered higher label counts, not merely the immediately next
-            // rung (trivial → hard must work when routine is offered too).
-            let mut cursor = settled_label.as_str();
-            let mut harder = false;
-            while let Some(next) = super::route_question::label_above(cursor, policy.offered) {
-                if next == decision.label {
-                    harder = true;
-                    break;
-                }
-                cursor = next;
-            }
-            if !harder {
-                return;
-            }
-            let Some(model_ref) = resolver.resolve_routed(target, context) else {
-                return;
-            };
-            // Reserve channel capacity first, then claim + append + send under
-            // one lock; no stale task can publish after Clear, and a full
-            // channel never swallows the one nudge.
-            let _ = AgentLoop::claim_and_publish_nudge(
-                &route_session,
-                &decision.label,
-                Some(settled_epoch),
-                super::loop_impl::NudgeNotice {
-                    agent_id,
-                    reason: "drift",
-                    text: format!("this got harder; consider {}", model_ref.model),
-                    log_path: Some(session_log_path),
-                    fanin_tx,
-                },
-            )
-            .await;
-        });
-    }
-
-    /// Resolve a routing target against the CURRENT workflow context (backlog
-    /// 091e694d) -- the same resolver call the per-iteration arm makes, so the
-    /// decision row's `enforced` / `model` describe what the arm will do unless
-    /// the context changes mid-turn.
-    async fn resolve_routed_model(
-        &self,
-        target: model_routing::RouteTarget,
-    ) -> Option<crate::config::ModelRef> {
-        let resolver = self.model_resolver.as_ref()?;
-        // 2b.3: the context rides the policy's live route consult (the
-        // state/skill/kind derivation lives app-side).
-        let ctx = crate::model_resolver::ModelContext {
-            route: self.policy().route().await,
-            is_subagent: self.is_subagent(),
-        };
-        resolver.resolve_routed(target, ctx)
-    }
-
-    /// The escalation-lane route target for the plan step the agent is on now
-    /// (backlog ad56c7bd) — ONE compound-reflex call per step per attempt.
-    ///
-    /// A session that routes once at dispatch (`skip_turn_routing`, set by
-    /// Mnemo2 for its lead and workers) enters neither the per-turn router
-    /// nor this lane. Every miss keeps the iteration's pre-existing model:
-    /// no handle, the reflex flag off, a session routed once at dispatch,
-    /// a spawned agent, no live routing policy, no active step, a
-    /// below-gate / malformed / unknown-label answer, and an unset or
-    /// dangling `[general.routing]` lane target all return `None` (the
-    /// resolver's own fall-through is the last guard). Shadow mode
-    /// (`enforce` off) classifies and logs but returns `None` — the ladder
-    /// is validated on the corpus before it may ever switch a model. Rows
-    /// are written best-effort; a log failure never fails the turn.
-    async fn step_lane_target(&self, agent_id: AgentId) -> Option<model_routing::RouteTarget> {
-        // Fast exits, cheapest first: no handle, flag off, a session routed
-        // once at dispatch, a spawned agent, or no live routing policy ->
-        // ZERO classifier calls, byte-identical.
-        let handle = self.reflex.as_ref()?;
-        if !handle.is_enabled() {
-            return None;
-        }
-        // A session that routes once at dispatch (skip_turn_routing — set
-        // by Mnemo2 for its lead and workers) enters neither the per-turn
-        // router nor this lane.
-        if self
-            .skip_turn_routing
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
-        if self.is_subagent() {
-            return None;
-        }
-        let policy = self.model_resolver.as_ref()?.routing_policy()?;
-        // The live step, via the neutral handle (2b.3 — the guard lives
-        // app-side); the plan's IDENTITY
-        // is its id, never its title -- agent-generated titles repeat, and the
-        // memo must never serve a new plan a decision made for its
-        // predecessor (ad56c7bd review finding L1).
-        let (plan_id, step_index, step_text) = self.workflow.lane_step_snapshot().await?;
-        let epoch = self
-            .escalation_epoch
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // The memo: the same step under the same epoch is never asked twice.
-        let how = {
-            let memo = self.lane_state.lock().ok()?;
-            step_lanes::needs_classify(memo.as_ref(), &plan_id, step_index, epoch)
-        };
-        if how == ClassifyHow::Reuse {
-            let memo = self.lane_state.lock().ok()?;
-            return memo.as_ref().and_then(|s| s.effective_target());
-        }
-        // A re-classification (a failed cycle re-armed the ladder) names the
-        // verdict in the state text; a first attempt never sees one.
-        let failure = match how {
-            ClassifyHow::ReClassify => self.lane_failure.lock().ok().and_then(|f| f.clone()),
-            ClassifyHow::Fresh | ClassifyHow::Reuse => None,
-        };
-        let state_text = step_lanes::state_text(&step_text, failure.as_deref());
-        let outcome = handle.decide(&state_text).await;
-        let shadow = !policy.enforce;
-        let agent = agent_id.to_string();
-        let turn_id = model_routing::new_turn_id(&agent);
-        let log_path = self.routing.as_ref().map(|g| g.log_path().to_path_buf());
-        match &outcome {
-            ReflexOutcome::Decided { decision } => {
-                let rung = step_lanes::rung_from_decision(decision);
-                let target = rung.to_route_target();
-                // Shadow never selects a model; enforce resolves NOW so the
-                // row can name it and the miss below can be memoized.
-                let routed = if shadow {
-                    None
-                } else {
-                    self.resolve_routed_model(target).await
-                };
-                // The budget layer counts this arm (backlog a25a5323): an
-                // ENFORCED Escalate-rung decision — once per decision, never
-                // per memo reuse (a long step must not multiply its count),
-                // and never in shadow (shadow routes nothing).
-                if !shadow
-                    && routed.is_some()
-                    && matches!(&target, model_routing::RouteTarget::Escalate)
-                {
-                    self.with_plan_spend(|spend| {
-                        spend.note_plan(&plan_id);
-                        spend.note_escalation();
-                    });
-                }
-                // The decision half of the fine-tuning corpus, joined to the
-                // routing row below by `turn_id`.
-                handle.log_decision(&ReflexDecisionRow::new(
-                    &turn_id,
-                    &agent,
-                    &state_text,
-                    decision,
-                ));
-                if let Some(path) = &log_path {
-                    model_routing::append_row(
-                        path,
-                        &step_lanes::decided_row(
-                            &turn_id,
-                            &agent,
-                            step_index,
-                            decision,
-                            &state_text,
-                            shadow,
-                            routed.as_ref(),
-                        ),
-                    );
-                }
-                let mut state =
-                    LaneState::decided(plan_id, step_index, decision, shadow, epoch);
-                // Memoize the miss (the pre-prompt contract): a rung whose
-                // target is unset or dangling is not armed at all.
-                if routed.is_none() {
-                    state.target = None;
-                }
-                if let Ok(mut memo) = self.lane_state.lock() {
-                    *memo = Some(state);
-                }
-                // Harness-run deterministic verify (the cost-saving chain's
-                // verification item): a decided `verify` action re-runs the
-                // configured checks harness-side and stashes the compact
-                // evidence note for the next request's volatile tail. This is
-                // EVIDENCE, not routing — it fires regardless of shadow /
-                // enforce, and the model never sees the decision itself.
-                // (`retry` / `escalate` need no code here: the escalate
-                // action already overrides the rung and a classified failure
-                // already re-arms the ladder — shipped with backlog ad56c7bd.)
-                if matches!(&decision.action, ReflexAction::Verify) {
-                    if let Some(verify) = self.step_verify.as_ref() {
-                        if let Some((command, outcome)) = verify.run_checks().await {
-                            self.set_verify_note(verify.evidence_note(&command, &outcome));
-                        }
-                    }
-                }
-                routed.is_some().then_some(target)
-            }
-            ReflexOutcome::Fallback { reason } => {
-                // A no-answer writes nothing (the pre-prompt contract); the
-                // other reasons are the calibration signal.
-                if step_lanes::fallback_is_loggable(reason) {
-                    if let Some(path) = &log_path {
-                        model_routing::append_row(
-                            path,
-                            &step_lanes::fallback_row(
-                                &turn_id,
-                                &agent,
-                                step_index,
-                                reason,
-                                &state_text,
-                                shadow,
-                            ),
-                        );
-                    }
-                }
-                if let Ok(mut memo) = self.lane_state.lock() {
-                    *memo = Some(LaneState::fallback(
-                        plan_id,
-                        step_index,
-                        reason,
-                        shadow,
-                        epoch,
-                    ));
-                }
-                None
-            }
-        }
-    }
-
     /// The deterministic budget gate (backlog a25a5323, the cost-saving
     /// chain's budget item): called at every plan-step boundary, after the
-    /// lane decision and before the request resolves. Counts the pending
-    /// failed-cycle retry against the live step and, when a cap is reached,
+    /// lane decision and before the request resolves. Counts the plan's
+    /// spend and, when a cap is reached,
     /// PAUSES the plan through a pending question (continue for this plan /
     /// double the reached cap / end the turn) — never a hard kill: plans are
     /// crash-resumable and the plan file is the resumption document.
     ///
     /// `plan_scope` is the caller's single workflow read (the same one the
-    /// spend attribution uses) and the caller also drains the pending retry
-    /// flag, so one read serves both. Returns `Some(outcome)` when the turn
+    /// spend attribution uses). Returns `Some(outcome)` when the turn
     /// ends here (the human chose to end, a hard stop arrived while paused,
     /// or the question channel closed); `None` to continue the turn. With no
     /// live plan or the budget disabled this is a cheap no-op — no counters
@@ -1811,7 +1280,6 @@ impl AgentLoop {
     async fn budget_gate(
         &self,
         plan_scope: Option<&(String, Option<usize>)>,
-        retry_pending: bool,
         fanin_tx: &mpsc::Sender<(AgentId, AgentEvent)>,
         agent_id: AgentId,
         cmd_rx: &mut mpsc::Receiver<AgentCommand>,
@@ -1823,18 +1291,9 @@ impl AgentLoop {
             return None;
         }
         // No live plan (chat turns, subagents): nothing to cap.
-        let (plan_id, step_index) = plan_scope?;
-        // Counters: point them at this plan (a new plan resets everything),
-        // then apply the pending failed-cycle retry to the step that runs
-        // next.
-        self.with_plan_spend(|spend| {
-            spend.note_plan(plan_id);
-            if retry_pending {
-                if let Some(step) = step_index {
-                    spend.note_lane_retry(*step);
-                }
-            }
-        });
+        let (plan_id, _) = plan_scope?;
+        // Point the counters at this plan (a new plan resets everything).
+        self.with_plan_spend(|spend| spend.note_plan(plan_id));
         let hit = self.with_plan_spend(|spend| spend.cap_reached(&cfg))?;
         // PAUSE: ask, never kill. The question carries the real numbers.
         let (answer_tx, answer_rx) = oneshot::channel();
@@ -1842,7 +1301,7 @@ impl AgentLoop {
             .send((
                 agent_id,
                 AgentEvent::UserQuestion {
-                    question_id: format!("budget-{}", model_routing::new_turn_id("budget")),
+                    question_id: format!("budget-{}", training::new_turn_id("budget")),
                     question: hit.question(),
                     options: vec![
                         crate::runtime::QuestionOption {
@@ -2440,18 +1899,6 @@ impl AgentLoop {
         // WHICH calls to stop repeating. Filled only for non-denial
         // failures, mirroring `batch_had_error`.
         let mut failed_tools: Vec<String> = Vec::new();
-        // Failure triage (Laya, opt-in; backlog 1a4049c1): classify the
-        // batch's first non-denial failure ONCE. The class steers the harness
-        // auto-retry below (tier 1), the guidance appended to the fed-back
-        // failure (tier 2), and the turn-level abort message (which names
-        // it). No gate / flag off / no usable answer / a denial => stays
-        // `None` and every branch below keeps its pre-classifier behavior
-        // byte-for-byte.
-        let mut batch_triage: Option<failure_triage::FailureTriage> = None;
-        // One classification per failed batch => at most one training-log
-        // row for it (either the tier-1 retry row or the tier-2 guidance
-        // row), never both.
-        let mut batch_triage_logged = false;
         // Add the assistant message with tool calls. `recorded_calls` is what
         // history records; `tool_calls` is what actually runs — a mixed
         // bad-JSON batch (plan d3aedfee) records the whole sanitized batch
@@ -2540,7 +1987,7 @@ impl AgentLoop {
                 ))
                 .await;
 
-            let (mut result, mut buffered) = self
+            let (result, buffered) = self
                 .execute_tool_call(
                     tc,
                     fanin_tx,
@@ -2550,120 +1997,6 @@ impl AgentLoop {
                     &mut stop_signal,
                 )
                 .await;
-
-            // Failure triage (Laya, opt-in; backlog 1a4049c1): classify the
-            // batch's first non-denial failure ONCE. The class steers the
-            // harness auto-retry below (tier 1), the guidance appended to
-            // the fed-back failure (tier 2), and the turn-level abort message
-            // (which names it). No gate / flag off / no usable answer / a
-            // denial => `batch_triage` stays `None` and every branch below
-            // keeps its pre-classifier behavior byte-for-byte.
-            if !result.success
-                && !is_domain_tool_error(&result)
-                && !super::route_question::is_steering_redirect(&result)
-                && !is_user_denial_tool_output(&result.output)
-                && batch_triage.is_none()
-                && stop_signal.is_none()
-            {
-                if let Some(gate) = &self.failure_triage {
-                    let triage = gate.triage(&result.output).await;
-                    if let failure_triage::FailureTriage::Classified { class, .. } = &triage {
-                        state.last_triage_class = Some(*class);
-                        // A failed cycle the ladder may escalate on (backlog
-                        // ad56c7bd): a confident permanent/flaky_test verdict
-                        // re-arms this step's lane classification.
-                        self.note_lane_escalation(*class);
-                    }
-                    batch_triage = Some(triage);
-                }
-            }
-
-            // Tier 1 — harness auto-retry, NO model roundtrip: a confident
-            // `transient` classification of a READ-ONLY tool call is re-run
-            // by the harness itself with the identical arguments (read-only
-            // tools are approval-free, so the re-run cannot double-apply a
-            // side effect), bounded to one retry per call and
-            // [`failure_triage::MAX_AUTO_RETRIES_PER_TURN`] per turn. A
-            // swallowed success feeds the model only the successful result
-            // plus a one-line note and never counts as a tool error; a failed
-            // retry falls through to the normal feed-back below.
-            let mut auto_retried = false;
-            if !result.success && !batch_triage_logged && stop_signal.is_none() {
-                if let (
-                    Some(gate),
-                    Some(failure_triage::FailureTriage::Classified { class, confidence }),
-                ) = (&self.failure_triage, &batch_triage)
-                {
-                    let (class, confidence) = (*class, *confidence);
-                    if failure_triage::should_auto_retry(
-                        class,
-                        &tc.name,
-                        0,
-                        state.auto_retries_this_turn,
-                    ) {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            failure_triage::AUTO_RETRY_BACKOFF_MS,
-                        ))
-                        .await;
-                        let mut retry_stop: Option<StopReason> = None;
-                        let (retry_result, retry_buffered) = self
-                            .execute_tool_call(
-                                tc,
-                                fanin_tx,
-                                agent_id,
-                                cmd_rx,
-                                &mut state.deny_all_latched,
-                                &mut retry_stop,
-                            )
-                            .await;
-                        buffered.extend(retry_buffered);
-                        if retry_stop.is_some() {
-                            // The retry is this call's final word — merge its
-                            // stop signal exactly like the first attempt's.
-                            stop_signal = retry_stop;
-                        }
-                        state.auto_retries_this_turn += 1;
-                        batch_triage_logged = true;
-                        let pending = gate.log_failure(
-                            failure_triage::FailureSite::ToolBatch,
-                            Some(tc.name.as_str()),
-                            &result.output,
-                            class,
-                            confidence,
-                            failure_triage::TriageAction::AutoRetry,
-                        );
-                        if retry_result.success {
-                            failure_triage::resolve_failure(
-                                pending,
-                                failure_triage::TriageDisposition::RetrySucceeded,
-                            );
-                            auto_retried = true;
-                        } else {
-                            failure_triage::resolve_failure(
-                                pending,
-                                failure_triage::TriageDisposition::RetryFailed,
-                            );
-                        }
-                        result = retry_result;
-                    } else {
-                        // Tier 2 — the model still decides, but with the
-                        // classification named: queue the training-log row
-                        // (its disposition resolves when a later failure-free
-                        // batch succeeds, or as `cap_reached` at the abort).
-                        state
-                            .pending_triage_rows
-                            .push(gate.log_failure(
-                                failure_triage::FailureSite::ToolBatch,
-                                Some(tc.name.as_str()),
-                                &result.output,
-                                class,
-                                confidence,
-                                failure_triage::TriageAction::Guidance,
-                            ));
-                        batch_triage_logged = true;
-                    }
-                }
-            }
 
             // 2a.8: the policy's per-tool hook — one consult per executed
             // tool call, the attempt-final result (an auto-retry replaces
@@ -2884,34 +2217,9 @@ impl AgentLoop {
                 )
                 .await;
             let tool_content = if result.success {
-                if auto_retried {
-                    // Tier-1 transparency: the model sees the SUCCESS (the
-                    // swallowed failure would only cost a repair roundtrip),
-                    // with a one-line note so it knows the result took an
-                    // extra beat and a transient blip was in play.
-                    format!(
-                        "{capped}\n[harness note] (auto-retried once after a transient failure)"
-                    )
-                } else {
-                    capped
-                }
+                capped
             } else {
                 format!("[tool error] {capped}")
-            };
-            // The model-facing content: a classified failure carries its
-            // guidance note (tier 2). The repeat-failure breaker below keeps
-            // comparing the RAW marker (`tool_content`), so triage never
-            // disturbs repeat detection.
-            let feed_content = match (&batch_triage, result.success) {
-                (Some(failure_triage::FailureTriage::Classified { class, .. }), false)
-                    if !is_user_denial_tool_output(&result.output) =>
-                {
-                    format!(
-                        "{tool_content}\n[harness triage] {}",
-                        failure_triage::guidance_note(*class)
-                    )
-                }
-                _ => tool_content.clone(),
             };
 
             // Repeat-failure circuit breaker (tool-call robustness): when
@@ -2948,111 +2256,9 @@ impl AgentLoop {
             // as an odd success - the retry-loop root cause.
             let tool_message = Message {
                 tool_is_error: !result.success,
-                ..Message::tool_result(tc.id.clone(), tc.name.clone(), feed_content)
+                ..Message::tool_result(tc.id.clone(), tc.name.clone(), tool_content)
             };
             messages.push(tool_message);
-
-            // Route-once stuck signal (main sessions only): three
-            // consecutive failed-or-repeated calls may produce ONE suggestion.
-            // They never arm a provider switch. The separate previous signature
-            // only selects the wording; Strikes owns the exactly-once streak.
-            if !self.is_subagent() {
-                let signature =
-                    super::route_question::call_signature(
-                        &tc.name,
-                        &serde_json::from_str(&tc.arguments)
-                            .unwrap_or_else(|_| serde_json::Value::String(tc.arguments.clone())),
-                    );
-                let (trigger, repeated) = {
-                    let mut previous = self
-                        .last_route_tool_signature
-                        .lock()
-                        .expect("last tool signature lock poisoned");
-                    let repeated = previous.as_deref() == Some(signature.as_str());
-                    let trigger = self
-                        .strikes
-                        .lock()
-                        .expect("route strikes lock poisoned")
-                        .observe(signature.clone(), !result.success);
-                    *previous = Some(signature);
-                    (trigger, repeated)
-                };
-                if trigger {
-                    let (route_state, route_epoch) = self.route_once_with_epoch();
-                    let (settled_label, settled_model) = match route_state {
-                        super::loop_impl::RouteOnce::Settled {
-                            label: Some(label),
-                            model,
-                            ..
-                        } => (Some(label), model),
-                        _ => (None, None),
-                    };
-                    let policy = self
-                        .model_resolver
-                        .as_ref()
-                        .and_then(|resolver| resolver.routing_policy());
-                    if let (Some(settled), Some(policy)) = (settled_label, policy) {
-                        let above = super::route_question::label_above(&settled, policy.offered);
-                        // `escalate` has no Laya label. A strike on the highest
-                        // ordinary tier therefore carries the ladder tier id
-                        // itself through the otherwise unchanged nudge path.
-                        let top_escalation = above.is_none()
-                            && super::route_question::tier_for_label(&settled) == Some("high");
-                        let to_label = above.or(top_escalation.then_some("escalate"));
-                        let target = to_label.and_then(|to_label| {
-                            if top_escalation {
-                                Some(model_routing::RouteTarget::Escalate)
-                            } else {
-                                super::route_question::tier_for_label(to_label)
-                                    .and_then(model_routing::RouteTarget::from_tier_id)
-                            }
-                        });
-                        if let (Some(to_label), Some(target)) = (to_label, target) {
-                            if let Some(model_ref) = self.resolve_routed_model(target).await {
-                                let target_spec = if model_ref.endpoint.is_empty() {
-                                    model_ref.model.clone()
-                                } else {
-                                    format!("{}/{}", model_ref.endpoint, model_ref.model)
-                                };
-                                let current_spec = self.current_model_spec();
-                                let folded_onto_current = top_escalation
-                                    && (settled_model.as_deref() == Some(target_spec.as_str())
-                                        || current_spec == target_spec
-                                        || current_spec == model_ref.model);
-                                if !folded_onto_current {
-                                    let reason = if repeated {
-                                        "repeat_failure"
-                                    } else {
-                                        "tool_failures"
-                                    };
-                                    let text = if repeated {
-                                        format!("going in circles; consider {}", model_ref.model)
-                                    } else {
-                                        format!("tools keep failing; consider {}", model_ref.model)
-                                    };
-                                    let log_path = self
-                                        .routing
-                                        .as_ref()
-                                        .map(|gate| gate.session_log_path().to_path_buf());
-                                    let _ = AgentLoop::claim_and_publish_nudge(
-                                        &self.route_session,
-                                        to_label,
-                                        Some(route_epoch),
-                                        super::loop_impl::NudgeNotice {
-                                            agent_id,
-                                            reason,
-                                            text,
-                                            log_path,
-                                            fanin_tx: fanin_tx.clone(),
-                                        },
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
 
             let _ = fanin_tx
                 .send((
@@ -3096,14 +2302,6 @@ impl AgentLoop {
             }
         }
 
-        // Routing log (backlog 091e694d): this batch's requested tool calls
-        // and the running consecutive-error count -- the corpus's effort and
-        // failure gradient.
-        let batch_errors = state.tool_error_count;
-        if let Some(route) = state.route.as_mut() {
-            route.tool_calls = route.tool_calls.saturating_add(tool_calls.len() as u32);
-            route.tool_errors = batch_errors;
-        }
 
         // Apply the per-interaction error accounting ONCE per batch
         // (backlog 7f72d3d7): any non-denial failure makes the batch ONE
@@ -3116,15 +2314,6 @@ impl AgentLoop {
             state.tool_error_count += 1;
         } else if batch_had_success {
             state.tool_error_count = 0;
-            // Failure triage: a failure-free successful batch is the model's
-            // retry landing — the turn's pending classified failures (the
-            // guidance route) are now observed as `retry_succeeded`.
-            for pending in state.pending_triage_rows.drain(..) {
-                failure_triage::resolve_failure(
-                    pending,
-                    failure_triage::TriageDisposition::RetrySucceeded,
-                );
-            }
         }
 
         // Repeat-failure circuit breaker: push the queued corrective
@@ -3262,7 +2451,6 @@ impl AgentLoop {
     /// model/effort changes. Extracted from run_turn (quality review HIGH 1).
     async fn resolve_iteration_provider(
         &self,
-        route: Option<model_routing::RouteTarget>,
         fanin_tx: &mpsc::Sender<(AgentId, AgentEvent)>,
         agent_id: AgentId,
     ) -> (Arc<dyn LlmClient>, context::ContextManager) {
@@ -3283,17 +2471,9 @@ impl AgentLoop {
             // plan-kind locals retired with the route consult inside the
             // resolve chain (the derivation lives app-side).
             let skill_name = self.workflow.active_skill_name().await;
-            // `route` is the turn's pre-prompt routing decision (backlog
-            // 091e694d): the routed variant applies it above the
-            // state/subagent chain and below the explicit-pin arms; with no
-            // route the plain chain runs unchanged.
-            let resolved = match route {
-                Some(target) => {
-                    self.resolve_turn_provider_routed(skill_name.as_deref(), Some(target))
-                        .await
-                }
-                None => self.resolve_turn_provider(skill_name.as_deref()).await,
-            };
+            // `route` is gone with the Laya removal: the plain chain runs on
+            // every iteration.
+            let resolved = self.resolve_turn_provider(skill_name.as_deref()).await;
             match resolved {
                 Some((p, cm)) => (p, cm),
                 None => (Arc::clone(&default_provider), default_context_manager.clone()),
@@ -4190,10 +3370,17 @@ impl AgentLoop {
     /// Build and install the system prompt for this iteration: the stable head
     /// (preamble + constitution + session primer + hidden tool-group index) into
     /// messages[0], and the volatile tail (workflow state + recalled memories)
-    /// plus the byte-stable CONTEXT_FOOTER as the last two messages, popped
-    /// right after the request returns. Their ROLE follows
-    /// [`Self::tail_is_user_role`]: user for DeepSeek-vendor/Local, system
-    /// otherwise — the same two messages either way.
+    /// in the layout the model's prompt cache reuses
+    /// ([`CacheReuse`]) — removed again right after the request returns by
+    /// [`RequestScaffolding::remove`]. Returns the scaffolding it installed.
+    ///
+    /// The two layouts:
+    /// - [`CacheReuse::LastMessageAnchor`] (DeepSeek and every other measured
+    ///   provider): the tail and the byte-stable [`prompt::CONTEXT_FOOTER`] as
+    ///   the last two messages.
+    /// - [`CacheReuse::PrefixExtension`] (ergo on Ollama): no footer, and every
+    ///   tail already sent stays pinned at its position so each request is an
+    ///   exact prefix of the next (see [`Self::install_pinned_tail`]).
     ///
     /// Neither placement touches messages[0], which is what a provider's prompt
     /// cache keys on: folding the tail into the head (the previous strategy for
@@ -4209,7 +3396,7 @@ impl AgentLoop {
         memory_context: Option<&str>,
         tool_filter: &crate::tool::ToolFilter,
         nudge: Option<&str>,
-    ) {
+    ) -> RequestScaffolding {
         // Build the system prompt head + volatile tail. (The workflow
         // tool filter was already read at the top of the iteration —
         // the token accounting consumes it first.)
@@ -4380,21 +3567,122 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // so the cached conversation prefix is never touched. A `None` nudge
         // leaves the tail byte-identical to its pre-lever form.
         crate::agent::optimizer::append_nudge(&mut volatile_tail, nudge);
-        // Harness-run deterministic verify (the cost-saving chain's
-        // verification item): a decided `action=verify` reflex call stashed a
-        // one-shot evidence note — it rides the volatile tail exactly like
-        // the lever-7 nudge (drained here, so it is delivered once and the
-        // cached prefix is never touched; an empty slot leaves the tail
-        // byte-identical).
-        let verify_note = self.take_verify_note();
-        crate::agent::optimizer::append_nudge(&mut volatile_tail, verify_note.as_deref());
-        if tail_as_user {
-            messages.push(Message::user_text(volatile_tail));
-            messages.push(Message::user_text(prompt::CONTEXT_FOOTER));
+        let tail = if tail_as_user {
+            Message::user_text(volatile_tail)
         } else {
-            messages.push(Message::system(volatile_tail));
-            messages.push(Message::system(prompt::CONTEXT_FOOTER));
+            Message::system(volatile_tail)
+        };
+        // The two prompt-cache reuse rules disagree on where the tail may go
+        // (policy::CacheReuse): a last-message-anchor model needs the constant
+        // footer as the final message, a prefix-extension model needs every
+        // request to start with all of the previous one.
+        let cache_reuse =
+            crate::provider::policy::ProviderPolicy::for_kind_and_model(
+                provider.kind(),
+                provider.model(),
+            )
+            .cache_reuse;
+        if cache_reuse == crate::provider::policy::CacheReuse::PrefixExtension {
+            return self.install_pinned_tail(messages, provider, tail);
         }
+        let footer = if tail_as_user {
+            Message::user_text(prompt::CONTEXT_FOOTER)
+        } else {
+            Message::system(prompt::CONTEXT_FOOTER)
+        };
+        let tail_at = messages.len();
+        let footer_at = tail_at + 1;
+        messages.push(tail.clone());
+        messages.push(footer.clone());
+        RequestScaffolding {
+            entries: vec![(tail_at, tail), (footer_at, footer)],
+        }
+    }
+
+    /// Install the volatile tail under [`CacheReuse::PrefixExtension`] (ergo on
+    /// Ollama): the append-only layout, where each request begins with the
+    /// whole previous request of the same conversation.
+    ///
+    /// ergo reuses a cached request only when the new one starts with ALL of it
+    /// — a tail that moves or changes costs the entire cache (measured in
+    /// FactoryGame: 1 hit in 256 requests while deepseek/glm on the same
+    /// endpoint hit 87-94%; probes in `scripts/probe-ollama-cache.mjs`, see
+    /// [`CacheReuse`]). So:
+    ///
+    /// - every tail already sent is re-inserted at the position it was first
+    ///   sent at (ascending, so each index is still the one it landed on), and
+    /// - the freshly built tail is appended only when its text differs from the
+    ///   newest pinned tail — an unchanged tail leaves the request exactly the
+    ///   previous request plus the messages that arrived since, and a changed
+    ///   one adds a single message at the end.
+    ///
+    /// No [`prompt::CONTEXT_FOOTER`] is sent: it only serves the last-message
+    /// rule. The pins are request scaffolding (in-memory session state, never
+    /// persisted, never part of the conversation) and are dropped when the
+    /// history no longer matches where they were placed — a pin beyond the
+    /// history length, or a different message right before it (compaction,
+    /// `/clear`, resume, a rewrite of an earlier message) — and on any provider
+    /// change.
+    fn install_pinned_tail(
+        &self,
+        messages: &mut Vec<Message>,
+        provider: &Arc<dyn LlmClient>,
+        tail: Message,
+    ) -> RequestScaffolding {
+        let key = format!("{}:{}", provider.kind().as_str(), provider.model());
+        let pins = {
+            let mut state = self
+                .session
+                .tail_pins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.key != key {
+                *state = TailPins {
+                    key,
+                    pins: Vec::new(),
+                };
+            }
+            std::mem::take(&mut state.pins)
+        };
+        // Decision D4, validated in REQUEST coordinates: each pin must still sit
+        // after the message it was pinned after (a history message counted from
+        // the end of the pins before it, or the previous pin's message).
+        let mut pins = if pins_fit_history(&pins, messages) {
+            pins
+        } else {
+            Vec::new()
+        };
+
+
+        let mut scaffolding = RequestScaffolding::default();
+        for pin in &pins {
+            messages.insert(pin.position, pin.message.clone());
+            scaffolding.entries.push((pin.position, pin.message.clone()));
+        }
+
+        let unchanged = pins.last().is_some_and(|pin| {
+            pin.message.role == tail.role
+                && pin.message.content.as_text() == tail.content.as_text()
+        });
+        if !unchanged {
+            let position = messages.len();
+            let before = messages.last().map(message_hash).unwrap_or(0);
+            messages.push(tail.clone());
+            scaffolding.entries.push((position, tail.clone()));
+            pins.push(PinnedTail {
+                position,
+                before,
+                message: tail,
+            });
+        }
+
+        let mut state = self
+            .session
+            .tail_pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pins = pins;
+        scaffolding
     }
 
     /// Build + fire-and-forget-record one request_stats row (R21). The
@@ -4861,6 +4149,7 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         tool_schemas: &[crate::provider::ToolSchema],
         buffered_steers: &mut Vec<crate::runtime::SteerPayload>,
         prep_started: std::time::Instant,
+        scaffolding: &RequestScaffolding,
     ) -> Result<
         (futures::stream::BoxStream<'a, LlmEvent>, u32),
         crate::error::Error,
@@ -4883,7 +4172,7 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // next break point — the stream hasn't started yet).
         //
         // The future borrows `messages` immutably, so it's scoped in a
-        // block — dropped before the `messages.pop()` calls below.
+        // block — dropped before the caller removes the scaffolding below.
         // Park the local prep window (loop top → here, including any
         // auto-compaction above) on the provider; the request's trace
         // record gets stamped with it as `prep_ms`. Deliberately excludes
@@ -4931,7 +4220,7 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // success or failure — the L3 serialized-prefix cache does not cover
         // this path. The lazy alternative (a closure consumed only by the
         // Error arm) is impossible: the closure would hold a shared borrow of
-        // `messages` across the caller's scaffolding pops, which need a
+        // `messages` across the caller's scaffolding removal, which needs a
         // unique borrow.
         let estimated_prompt_tokens =
             crate::provider::estimate_prompt_tokens(messages, tool_schemas) as u32;
@@ -4954,7 +4243,14 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
             // The volatile tail + CONTEXT_FOOTER are pushed for THIS request
             // only and popped after it; an export must not carry them, or a
             // host that saves/resumes the export makes them permanent history.
-            let history_at_request = prompt::strip_request_scaffolding(messages.to_vec());
+            // The volatile tail (+ CONTEXT_FOOTER where that layout applies)
+            // is installed for THIS request only and removed after it; an
+            // export must not carry it, or a host that saves/resumes the export
+            // makes it permanent history. A prefix-extension request spreads
+            // its pinned tails through the history, so drop everything this
+            // request's scaffolding added — by index — before stripping the
+            // footer the other layout carries.
+            let history_at_request = prompt::strip_request_scaffolding(scaffolding.history(messages));
             tokio::pin!(complete_fut);
             loop {
                 tokio::select! {
@@ -5604,88 +4900,6 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
                 valid_subset.push(tc.clone());
             } else {
                 bad_calls.push(tc);
-            }
-        }
-        // Failure triage (Laya, opt-in; plan 02deea7c): a confident
-        // `permanent` reading of the malformed-arguments failure aborts the
-        // repair loop EARLY — the model roundtrip IS the bad-JSON retry, so
-        // no harness auto-retry exists here; the classification only decides
-        // whether more repair attempts are worth their roundtrips. Every
-        // other class, and any fallback, keeps today's ladder byte-identical.
-        // One row per strike, resolved immediately with `escalated` (the
-        // abort skips any further repair attempt — off-policy for the
-        // trainer, same as the provider skip).
-        if let Some(gate) = &self.failure_triage {
-            let error_text = match bad_calls.first() {
-                Some(tc) => format!(
-                    "tool-call arguments failed to parse as JSON (finish reason \
-                     {finish_reason:?}): {}",
-                    tc.arguments
-                ),
-                None => format!(
-                    "tool-call arguments failed to parse as JSON (finish reason \
-                     {finish_reason:?})"
-                ),
-            };
-            if let failure_triage::FailureTriage::Classified {
-                class: failure_triage::FailureClass::Permanent,
-                confidence,
-            } = gate.triage(&error_text).await
-            {
-                // The step's cycle just failed permanently (backlog ad56c7bd):
-                // the next step boundary re-classifies and may escalate.
-                self.note_lane_escalation(failure_triage::FailureClass::Permanent);
-                let pending = gate.log_failure(
-                    failure_triage::FailureSite::BadJsonRepair,
-                    bad_calls.first().map(|tc| tc.name.as_str()),
-                    &error_text,
-                    failure_triage::FailureClass::Permanent,
-                    confidence,
-                    failure_triage::TriageAction::AbortEarly,
-                );
-                failure_triage::resolve_failure(
-                    pending,
-                    failure_triage::TriageDisposition::Escalated,
-                );
-                // UI-only (backlog 63cbc20f): end every announced card
-                // before the final error — same discipline as the cap arm
-                // below.
-                for tc in tool_calls {
-                    let _ = fanin_tx
-                        .send((
-                            agent_id,
-                            AgentEvent::ToolResult {
-                                tool_call_id: tc.id.clone(),
-                                result: ToolResult::error(
-                                    "arguments malformed or truncated — not run",
-                                ),
-                            },
-                        ))
-                        .await;
-                }
-                let _ = fanin_tx
-                    .send((
-                        agent_id,
-                        AgentEvent::Error {
-                            error: format!(
-                                "Aborted after {} malformed-arguments failures — \
-                                 classified permanent: repair attempts cannot help \
-                                 ({}).",
-                                state.bad_json_count,
-                                failure_triage::skip_hint(
-                                    failure_triage::FailureClass::Permanent
-                                )
-                            ),
-                            retrying: false,
-                        },
-                    ))
-                    .await;
-                return Some(TurnOutcome {
-                    finish_reason: FinishReason::Stop,
-                    text: text.to_string(),
-                    tool_calls_made: 0,
-                    stop_reason: state.stop_reason.take(),
-                });
             }
         }
         if state.bad_json_count >= MAX_BAD_JSON_RETRIES {
@@ -6340,18 +5554,14 @@ mod workflow_event_tests {
     }
 }
 
-/// The pre-request helpers' own behaviour (plan 518f76dc review C §3 rows
-/// 6-8): the routed-lane fallback, the budget pause's numbers, and the
-/// no-lane guard. Kept apart from `workflow_event_tests`, which owns the
-/// workflow-event contract.
+/// The pre-request helpers' own behaviour (plan 518f76dc review C §3 row 7):
+/// the budget pause carries the real spent/cap numbers.
 #[cfg(test)]
 mod turn_helper_tests {
     use super::*;
     use crate::agent::loop_impl::AgentLoopConfig;
     use crate::agent::workflow_handle::UnwiredWorkflow;
-    use crate::config::endpoints::{Endpoint, TierLadder};
-    use crate::config::{BudgetConfig, Config, SafetyMode};
-    use crate::model_resolver::ConfigModelResolver;
+    use crate::config::{BudgetConfig, SafetyMode};
     use crate::provider::{Capabilities, ProviderKind, ToolChoice};
     use crate::tool::agent::sandbox::Sandbox;
     use crate::tool::ToolRegistry;
@@ -6417,73 +5627,6 @@ mod turn_helper_tests {
         )
     }
 
-    /// A loop whose resolver serves the tier ladder — `trivial` pointed at
-    /// `probe-endpoint/cheap-model` when `cheap` is set, an empty ladder
-    /// otherwise.
-    fn lane_loop(cheap: bool) -> AgentLoop {
-        let ladder = if cheap {
-            let mut ladder = TierLadder::default();
-            ladder
-                .tiers
-                .iter_mut()
-                .find(|tier| tier.id == "trivial")
-                .expect("the default ladder has a trivial rung")
-                .models = vec!["probe-endpoint/cheap-model".to_string()];
-            ladder
-        } else {
-            TierLadder::default()
-        };
-        let config = Config {
-            endpoints: vec![Endpoint {
-                name: "probe-endpoint".to_string(),
-                base_url: "http://127.0.0.1:1/v1/".to_string(),
-                ..Endpoint::default()
-            }],
-            tiers: ladder,
-            ..Config::default()
-        };
-        let resolver = ConfigModelResolver::new(
-            Arc::new(RwLock::new(config)),
-            Arc::new(crate::provider::trace::LlmRequestLog::new()),
-        );
-        test_loop().with_model_resolver(Arc::new(resolver))
-    }
-
-    /// A lane whose rung carries a model routes the turn to that model; a
-    /// lane with no target — or a loop with no resolver at all — reports
-    /// `None`, and the caller keeps the agent's own resolved model (plan
-    /// 518f76dc review C §3 row 6).
-    #[tokio::test]
-    async fn turn_resolve_routed_model_falls_back_to_the_agent_model() {
-        let routed = lane_loop(true);
-        let model = routed
-            .resolve_routed_model(model_routing::RouteTarget::Trivial)
-            .await
-            .expect("a configured lane resolves to its model");
-        assert_eq!(model.endpoint, "probe-endpoint");
-        assert_eq!(model.model, "cheap-model");
-
-        // The same loop with no lane target configured: the caller keeps the
-        // agent's resolved model.
-        let unconfigured = lane_loop(false);
-        assert!(
-            unconfigured
-                .resolve_routed_model(model_routing::RouteTarget::Trivial)
-                .await
-                .is_none(),
-            "a lane with no target must report None so the agent model wins"
-        );
-
-        // A loop without a resolver at all: the same fallback.
-        assert!(
-            test_loop()
-                .resolve_routed_model(model_routing::RouteTarget::Trivial)
-                .await
-                .is_none(),
-            "a loop with no resolver keeps the agent model"
-        );
-    }
-
     /// A plan that has spent its token cap pauses the turn with a question
     /// carrying the REAL spent/cap numbers (the model and the human both read
     /// that text), and choosing to end the turn stops it (plan 518f76dc
@@ -6509,7 +5652,7 @@ mod turn_helper_tests {
         let (_cmd_tx, mut cmd_rx) = mpsc::channel::<AgentCommand>(4);
         let mut state = TurnState::fresh();
 
-        let gate = agent.budget_gate(Some(&scope), false, &fanin_tx, 7, &mut cmd_rx, &mut state);
+        let gate = agent.budget_gate(Some(&scope), &fanin_tx, 7, &mut cmd_rx, &mut state);
         let answer = async {
             let (_, event) = fanin_rx.recv().await.expect("the gate asks the human");
             let AgentEvent::UserQuestion {
@@ -6546,15 +5689,74 @@ mod turn_helper_tests {
         assert_eq!(denial.tool_calls_made, 0);
     }
 
-    /// An agent with no live plan is not a step lane: `step_lane_target`
-    /// reports `None`, so the turn routes nothing and the step ladder is
-    /// never consulted (plan 518f76dc review C §3 row 8).
-    #[tokio::test]
-    async fn turn_step_lane_target_returns_none_for_a_non_lane_agent() {
-        let agent = test_loop();
+    /// A tail message pinned after `history[predecessor]` — the pin record a
+    /// successful `install_pinned_tail` leaves behind.
+    fn pin_at(position: usize, predecessor: &Message, tail: &str) -> PinnedTail {
+        PinnedTail {
+            position,
+            before: message_hash(predecessor),
+            message: Message::user_text(tail),
+        }
+    }
+
+    #[test]
+    fn two_pins_validate_in_request_coordinates() {
+        // Review finding pin-validation-coords: a pin's position is a REQUEST
+        // index (history + the pins before it), so pin 1 at request index 5 is
+        // pinned after history[3], not history[4]. Checking it against
+        // history[position - 1] reset every pin on the request after the first
+        // tail change — a full cache miss on every later request.
+        let head = Message::system("HEAD");
+        let mut history = vec![
+            head,
+            Message::user_text("hi"),
+            Message::assistant_text("ok"),
+            Message::user_text("again"),
+        ];
+        let pins = vec![
+            pin_at(2, &history[1], "TAIL-1"),
+            pin_at(5, &history[3], "TAIL-2"),
+        ];
         assert!(
-            agent.step_lane_target(7).await.is_none(),
-            "no live plan step means no lane target"
+            pins_fit_history(&pins, &history),
+            "two pins stay valid while the history keeps their predecessors"
+        );
+        // The same history plus the replies that carried them keeps holding.
+        history.push(Message::assistant_text("done"));
+        history.push(Message::user_text("next"));
+        assert!(pins_fit_history(&pins, &history));
+
+        // Rewriting the message pin 1 was pinned after drops both.
+        history[3] = Message::user_text("a different message");
+        assert!(!pins_fit_history(&pins, &history));
+    }
+
+    #[test]
+    fn a_pin_after_another_pin_compares_that_pin() {
+        // Two tail changes with no history message between them: pin 1 sits
+        // directly after pin 0, so its `before` hashes the PIN message — there
+        // is no history message to compare against.
+        let history = vec![Message::system("HEAD"), Message::user_text("hi")];
+        let first = pin_at(2, &history[1], "TAIL-1");
+        let second = PinnedTail {
+            position: 3,
+            before: message_hash(&first.message),
+            message: Message::user_text("TAIL-2"),
+        };
+        assert!(pins_fit_history(&[first.clone(), second.clone()], &history));
+
+        // A different first tail means the second is no longer where it was.
+        let other = pin_at(2, &history[1], "TAIL-OTHER");
+        assert!(!pins_fit_history(&[other, second], &history));
+    }
+
+    #[test]
+    fn a_pin_beyond_the_history_is_invalid() {
+        let history = vec![Message::system("HEAD"), Message::user_text("hi")];
+        let pins = vec![pin_at(4, &history[1], "TAIL")];
+        assert!(
+            !pins_fit_history(&pins, &history),
+            "a pin past the end of the history cannot be re-inserted"
         );
     }
 }

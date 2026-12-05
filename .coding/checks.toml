@@ -6,14 +6,16 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # A worker's run skips a command when no changed file matches its globs
 # (repo-relative, '/' separators, ** allowed). A command without an entry always
 # runs; a changed file no entry lists (that is not Markdown) runs everything, as
-# does a change to this file. The lead's own run runs every command in its
-# scope; a merge train skips by the union of its members' changes. The npm
-# workspace mnemo2 reads mnemo2/ and the root package files, and its vitest
-# config imports scripts/test-tmp.mjs. The Rust crates embed files from
-# mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills and tests/, and the
-# app's frontendDist (target/mnemo2-dist) is built from mnemo2/. The commands
-# the [scope] table below marks lead or on_request have no entry: they are
-# never path-filtered.
+# does a change to this file. A change that is only Markdown skips every command
+# except one whose globs match a changed Markdown path, which runs. The lead's
+# own run runs every command in its scope; a merge train skips by the union of
+# its members' changes. The npm workspace mnemo2 reads mnemo2/ and the root
+# package files, and its vitest config imports scripts/test-tmp.mjs. The Rust
+# crates embed files from mnemo2/plugin, mnemo2/claude-desktop-mod, .coding/skills
+# and tests/, and the app's frontendDist (target/mnemo2-dist) is built from
+# mnemo2/. The commands the [scope] table below marks lead or on_request have no
+# entry: they are never path-filtered.
+
 "npm test --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "npm run check --workspace mnemo2" = ["mnemo2/**", "package.json", "package-lock.json", "scripts/**"]
 "cargo test --workspace --no-fail-fast" = ["src/**", "src-tauri/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs", "vendor/**", ".cargo/**", "rust-toolchain.toml", "mnemo2/plugin/**", "mnemo2/claude-desktop-mod/**", ".coding/skills/**", "scripts/**"]
@@ -59,9 +61,19 @@ ran = "{name} ... "
 
 [mutation]
 # {diff} = a unified diff file of the change, {out} = an output folder.
-command = "cargo mutants --in-diff {diff} --no-shuffle --jobs 2 --timeout 600 --output {out}"
+# Not --in-place: a run killed half way (2026-12-02, knnOverlayS1) leaves the
+# applied mutant in the worker's checkout, and the check fails the worker. The
+# default copy keeps the checkout untouched. --jobs 1 builds one copy instead
+# of two, and --jobserver-tasks 16 caps every build and test at 16 of the 48
+# threads so the machine stays usable.
+command = "cargo mutants --in-diff {diff} --no-shuffle --jobs 1 --jobserver-tasks 16 --timeout 600 --output {out}"
 # A file under {out} listing the missed mutants, one per line.
 missed = "{out}/mutants.out/missed.txt"
+# auto = false: Mnemo never runs this after a worker's turn; the lead asks with
+# team_mutation_check for critical changes (2026-12-02: the automatic run cost
+# ~1h CPU per high-risk tip for a few findings). Omit it or set true to run
+# after every high-risk turn.
+auto = false
 # Optional: the post-merge background sweep. Mnemo2 queues each successful
 # team_merge and, when nothing else needs the machine, sweeps the merged change
 # (diff <merge>^1..<merge>) in <workspace>/.worktrees/mutation-sweep -- one job,
@@ -69,6 +81,11 @@ missed = "{out}/mutants.out/missed.txt"
 # waiting shell command needs the machine. Survivors become one "likely
 # untested" backlog item per merge, never a finding on a worker. Remove this
 # key and the sweep is off.
+#
+# OFF since 2026-12-02: its four backlog items were never triaged (one listed
+# 182 survivors, mostly to_json/Default noise), so the overnight CPU bought
+# nothing. To turn it back on, uncomment the `sweep` line at the end of this
+# table once someone works through its backlog.
 #
 # Verified with cargo-mutants 27.1.0 (2026-11-30):
 # * No --jobs: cargo-mutants rejects --jobs together with --in-place (in-place
@@ -90,4 +107,4 @@ missed = "{out}/mutants.out/missed.txt"
 # * --timeout 300, not 90: a workspace build relinks several test binaries, so
 #   a 90 s cap would report slow builds as timeouts.
 # * {tests} is the filter for the changed modules; empty means every test.
-sweep = "cargo mutants --in-diff {diff} --workspace --test-workspace=true --in-place --no-shuffle --timeout 300 --output {out} --cargo-arg=--lib --cargo-arg=--bins -- -- {tests}"
+# sweep = "cargo mutants --in-diff {diff} --workspace --test-workspace=true --in-place --no-shuffle --timeout 300 --output {out} --cargo-arg=--lib --cargo-arg=--bins -- -- {tests}"

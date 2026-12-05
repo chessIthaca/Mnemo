@@ -198,7 +198,7 @@ export function createTauriSafetyTransport(bindings: SafetyTransportBindings): S
   };
 }
 
-// ── Preview seam (mirrors lib/layaSettings.ts) ──────────────────────────────
+// ── Preview seam (mirrors lib/routingSettings.ts) ───────────────────────────
 
 /** The dev-only transport `src/test/previewSafety.ts` wires up in a browser. */
 let previewSafetyTransport: SafetyTransport | null = null;

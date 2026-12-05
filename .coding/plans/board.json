@@ -5640,6 +5640,1716 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Only the external-lead capability's agent-worker behaviour changes, and its delta is attached; routing, tier ladder and worker brief behaviour in the shared team files is unchanged."
+    },
+    {
+      "id": "8bdbe2cc",
+      "status": "open",
+      "created_at_ms": 1796125708729,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Display-only: team.rs gains a read-only accessor for agent transcript images; no routing, dispatch or external-lead behavior changes."
+    },
+    {
+      "id": "4a17b387",
+      "status": "closed",
+      "created_at_ms": 1796128116862,
+      "closed_at_ms": 1796130689584,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-4a17b387-20261201-131129.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "worker-brief",
+          "added": [
+            {
+              "requirement": "Agent prompts allow only Mnemo's read tools",
+              "text": "The prompt of an agent worker SHALL tell the agent to commit on its branch in its own checkout, SHALL name Mnemo's read tools (memory_search with the worker's id, search, search_read, graph_context, graph_impact) with the ToolSearch line that loads them, SHALL forbid every other Mnemo tool, and SHALL NOT ask it to change directory into a checkout.",
+              "scenarios": [
+                {
+                  "name": "Agent prompt with read tools",
+                  "when": [
+                    "an agent-tier step is dispatched"
+                  ],
+                  "then": [
+                    "the claude_agent prompt names the branch and the read tools with their ToolSearch line"
+                  ],
+                  "and": [
+                    "it allows no team_*, plan_* or writing tool and has no cd rule"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [
+            {
+              "requirement": "Agent prompts use no Mnemo tools",
+              "reason": "Agents should use Mnemo's read-only memory and code-search tools; only the team, plan and writing tools stay off limits."
+            }
+          ],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "Read tools never take the lead's notices",
+              "text": "Mnemo2 SHALL NOT drain or append the external lead's queued notices on memory_search, search, search_read or the graph tools, and a memory_search that names a worker_id SHALL NOT count as the lead's recall.",
+              "scenarios": [
+                {
+                  "name": "Agent reads while a notice waits",
+                  "when": [
+                    "a notice is queued for the external lead",
+                    "an agent calls memory_search"
+                  ],
+                  "then": [
+                    "the answer carries no notice"
+                  ],
+                  "and": [
+                    "the lead's next team tool call or waiter delivers it"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only worker-brief and external-lead behaviour changes, with deltas attached; dispatch routing and the tier ladder are untouched."
+    },
+    {
+      "id": "2f7266a1",
+      "status": "open",
+      "created_at_ms": 1796128384874,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Memory tab and indexer changes only; no capability spec governs these files."
+    },
+    {
+      "id": "0a63d58c",
+      "status": "open",
+      "created_at_ms": 1796131126417,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Memory tab read path only; no capability spec governs memory_view.rs."
+    },
+    {
+      "id": "d4d7605c",
+      "status": "open",
+      "created_at_ms": 1796197334723,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "dispatch-routing",
+          "added": [
+            {
+              "requirement": "Imported routing labels",
+              "text": "The system SHALL accept judged or synthetic tier labels only as `label_import` rows in the routing log, each carrying a case id recomputed from its text, a ladder tier other than escalate, its origin and its judge, and MUST NOT count them as evaluation cases or as real labels.",
+              "scenarios": [
+                {
+                  "name": "Dry-run import",
+                  "when": [
+                    "the lead imports a label file without --write"
+                  ],
+                  "then": [
+                    "nothing is appended",
+                    "per-tier counts and per-line rejects are printed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Escalate is rejected",
+                  "when": [
+                    "an import line names the escalate or custom tier"
+                  ],
+                  "then": [
+                    "that line is rejected with a reason and the other lines still import"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "kNN overlay over the routing log",
+              "text": "The system SHALL first ask a kNN index over labelled rows of `dispatch_routing.jsonl` within a 500 ms sub-budget, using its answer only when at least `knn_min_rows` (30) workers carry a real label and the top label's weighted share is at least `knn_min_share` (0.80); otherwise Laya answers. Real labels (outcome, lead or user reroute, lead override) SHALL weigh 1.0 and imported `label_import` rows 0.5, and an imported label whose text already has a real label MUST NOT vote. Each route row SHALL record its source (knn or laya).",
+              "scenarios": [
+                {
+                  "name": "Too few labels",
+                  "when": [
+                    "fewer than 30 workers carry a real label, however many label_import rows exist"
+                  ],
+                  "then": [
+                    "Laya answers and the route row's source is laya"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Imported labels count half",
+                  "when": [
+                    "the five nearest neighbours are two real routine labels and three imported high labels"
+                  ],
+                  "then": [
+                    "the overlay votes routine with a share of 2/3.5"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Real label wins over an import",
+                  "when": [
+                    "a label_import row and a really-labelled route row share the same text"
+                  ],
+                  "then": [
+                    "only the real label is indexed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "dispatch-routing",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Routing decisions travel with the repository and the installer",
+              "text": "A project that keeps a `.coding/laya/` folder SHALL carry its own routing decisions in `.coding/laya/dispatch_routing.jsonl`, as verbatim rows of the routing log whose plan belongs to that project, and the Mnemo2 installer SHALL ship that file. A `label_import` row, which carries no plan field, SHALL travel with that project only when its `source_ref` names one of that project's plans (`plan:<plan_id>#<step>`); imported labels sourced from `route:` rows or `synthetic` specs SHALL stay machine-local. When a project opens, the system SHALL import a shipped copy by appending only, SHALL import silently when this computer has no decisions the copy lacks, and SHALL ask the user before importing when it has.",
+              "scenarios": [
+                {
+                  "name": "A fresh computer imports silently",
+                  "when": [
+                    "a project opens on a computer whose routing log lacks the shipped rows and has none of its own"
+                  ],
+                  "then": [
+                    "the rows are appended to the routing log without a question"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A conflicting copy asks",
+                  "when": [
+                    "a project opens and this computer has decisions the shipped copy lacks, and the copy has decisions this computer lacks"
+                  ],
+                  "then": [
+                    "the user is asked whether to update"
+                  ],
+                  "and": [
+                    "updating appends the missing rows and removes nothing",
+                    "declining leaves the log unchanged and the same copy does not ask again"
+                  ]
+                },
+                {
+                  "name": "Only opted-in projects export",
+                  "when": [
+                    "a worker merges in a project without a .coding/laya folder"
+                  ],
+                  "then": [
+                    "no decision rows are written into that project"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Imported labels travel only with their plan",
+                  "when": [
+                    "a learnings export runs for a project that keeps .coding/laya",
+                    "a label_import row's source_ref is plan:<plan_id>#<step> for one of that project's plans"
+                  ],
+                  "then": [
+                    "that row is written verbatim into the project's .coding/laya/dispatch_routing.jsonl"
+                  ],
+                  "and": [
+                    "a label_import row sourced from route: or synthetic stays out of the project's copy"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "d54b7731",
+      "status": "closed",
+      "created_at_ms": 1796212474439,
+      "closed_at_ms": 1796213471488,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d54b7731-20261202-121111.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "No OpenSpec capability governs the proof/mutation files. This adds an opt-out config key whose default keeps today's behaviour."
+    },
+    {
+      "id": "d8810c85",
+      "status": "closed",
+      "created_at_ms": 1796227165253,
+      "closed_at_ms": 1796244505216,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d8810c85-20261202-204825.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "dispatch-routing",
+          "added": [
+            {
+              "requirement": "Hosted classifier backend",
+              "text": "The system SHALL let the user point the Laya classifier at a hosted Jev-compatible service by saving its base URL in `[general.laya] hosted_url` and its API key in keys.toml under `laya-hosted`. While enabled with a hosted URL, every classifier call MUST go to that service with `Authorization: Bearer <key>`, and the system MUST NOT install or start the local laya-serve. The key MUST NOT be returned by any command, logged or printed.",
+              "scenarios": [
+                {
+                  "name": "Hosted mode skips the sidecar",
+                  "when": [
+                    "Laya is enabled and a hosted URL and key are saved"
+                  ],
+                  "then": [
+                    "classifications are sent to the hosted URL with the bearer key"
+                  ],
+                  "and": [
+                    "no laya-serve is downloaded or started"
+                  ]
+                },
+                {
+                  "name": "The key is write-only",
+                  "when": [
+                    "Settings reads the Laya status after a key was saved"
+                  ],
+                  "then": [
+                    "it learns only that a key is set, never the key"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The eval defaults to the hosted service",
+                  "when": [
+                    "mnemo2_route_eval runs without --laya-url and Settings has a hosted classifier"
+                  ],
+                  "then": [
+                    "it scores the hosted service using the saved key"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tier-ladder",
+          "added": [
+            {
+              "requirement": "Where Laya runs",
+              "text": "The Tiers page SHALL let the user choose whether Laya runs on this computer or on a hosted Jev-compatible service. For the hosted choice it SHALL offer a URL field, a write-only key field and a connection test, and it MUST state that classified text is sent to that service.",
+              "scenarios": [
+                {
+                  "name": "Configure a hosted service",
+                  "when": [
+                    "the user picks Hosted service, enters a URL and key and saves"
+                  ],
+                  "then": [
+                    "the URL is saved and the key field clears, showing that a key is saved"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Keep the saved key",
+                  "when": [
+                    "the user saves the hosted choice with the key field empty"
+                  ],
+                  "then": [
+                    "the previously saved key is kept"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "d834ee41",
+      "status": "closed",
+      "created_at_ms": 1796249458218,
+      "closed_at_ms": 1796267408751,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d834ee41-20261203-031008.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "dispatch-routing",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Routing modes",
+              "text": "The system SHALL keep the routing modes off, shadow, suggest and auto in the `[routing]` table of the global `mnemo2.toml`, with off as the default. A mode SHALL only decide whether the kNN routing hint is shown: off hides it and every other mode shows it. Route, outcome and reroute rows MUST be written to `dispatch_routing.jsonl` in every mode.",
+              "scenarios": [
+                {
+                  "name": "Default mode",
+                  "when": [
+                    "`mnemo2.toml` has no `[routing]` table"
+                  ],
+                  "then": [
+                    "dispatch routing runs in off mode and no hint line is shown"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Off mode still learns",
+                  "when": [
+                    "routing mode is off and a worker is dispatched and later merges"
+                  ],
+                  "then": [
+                    "a route row with the step text and an outcome row are appended to the routing log"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Explicit choice wins",
+              "text": "The system SHALL run a dispatch at the tier or model the lead names, and the kNN hint MUST NOT override it. A dispatch with tier `auto` SHALL use the kNN vote when it clears, and `fallback_tier` otherwise; it MUST NOT be refused for lack of a classifier.",
+              "scenarios": [
+                {
+                  "name": "Lead names a tier",
+                  "when": [
+                    "the lead dispatches with tier `routine` and the kNN vote clears on high"
+                  ],
+                  "then": [
+                    "the worker runs on the routine tier",
+                    "the dispatch result shows one Routing hint line naming high"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Auto without a clearing vote",
+                  "when": [
+                    "the lead dispatches with tier `auto` and the kNN vote does not clear"
+                  ],
+                  "then": [
+                    "the worker runs on the fallback tier"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "kNN overlay over the routing log",
+              "text": "The system SHALL answer routing questions only from a kNN index over labelled rows of `dispatch_routing.jsonl`, within a 500 ms budget, and SHALL use its vote only when at least `knn_min_rows` (30) labelled workers exist and the top label share is at least `knn_min_share` (0.80). Each route row SHALL record the hint's label and share when one cleared.",
+              "scenarios": [
+                {
+                  "name": "Too few labels",
+                  "when": [
+                    "fewer than 30 workers carry a label"
+                  ],
+                  "then": [
+                    "no hint is given and tier auto uses the fallback tier"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Escalation and fix-round step-down",
+              "text": "The system SHALL escalate a worker one tier up on a second failed review round on the same finding, a route-fix round that leaves its finding open, a strike streak, or a high-severity audit finding after a fix round. A route-fix round with tier `auto` SHALL keep the worker's current tier.",
+              "scenarios": [
+                {
+                  "name": "Escalation outside auto mode",
+                  "when": [
+                    "routing mode is shadow and a worker's finding stays open after a route-fix round"
+                  ],
+                  "then": [
+                    "the lead gets a notice suggesting team_resume with the next tier up"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [
+            {
+              "requirement": "One classification per dispatch",
+              "reason": "Laya is removed; dispatches are no longer classified by a model."
+            },
+            {
+              "requirement": "Confidence gates read the top probability",
+              "reason": "Laya is removed; only the kNN share gate remains."
+            },
+            {
+              "requirement": "Non-gating classification never blocks dispatch",
+              "reason": "There is no background classification any more."
+            },
+            {
+              "requirement": "Drift nudges read only new guidance",
+              "reason": "The drift check was classifier-only and is removed with Laya."
+            },
+            {
+              "requirement": "Hosted classifier backend",
+              "reason": "Laya, including its hosted Jev mode, is removed from the product."
+            }
+          ],
+          "renamed": []
+        },
+        {
+          "capability": "tier-ladder",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "One Tiers page",
+              "text": "The system SHALL configure the ladder and the routing hint on one Settings > Tiers page in Mnemo2. The page MUST NOT offer any Laya install, hosted service or Laya feature settings.",
+              "scenarios": [
+                {
+                  "name": "Routing hint block",
+                  "when": [
+                    "the user opens Settings > Tiers"
+                  ],
+                  "then": [
+                    "the page shows how many finished steps the hint has learned from and when hints start"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [
+            {
+              "requirement": "Where Laya runs",
+              "reason": "Laya is removed from the product."
+            }
+          ],
+          "renamed": []
+        },
+        {
+          "capability": "settings-dialog",
+          "added": [],
+          "modified": [],
+          "removed": [
+            {
+              "requirement": "Laya needs one decision from the user",
+              "reason": "Laya is removed from the product."
+            },
+            {
+              "requirement": "The Laya check runs itself and shows progress",
+              "reason": "The Laya check is removed with Laya."
+            }
+          ],
+          "renamed": []
+        },
+        {
+          "capability": "dispatch-routing",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Agent tiers are decided before fold-down",
+              "text": "Whether a dispatch goes to a Claude Code agent SHALL be decided from the tier routing settled on (the lead's explicit tier, or for tier auto the cleared kNN hint or the fallback tier) before an empty tier folds down.",
+              "scenarios": [
+                {
+                  "name": "Empty agent tier",
+                  "when": [
+                    "the high tier has claude_agent opus and no models",
+                    "Claude Code leads and dispatches on high"
+                  ],
+                  "then": [
+                    "the step is handed to the Claude Code agent"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Offline fallback follows the review risk",
+              "text": "When a dispatch has tier auto (or no tier in auto mode) and no kNN hint clears, the system SHALL run a review_risk high dispatch or a bug_fixing plan's step on the high tier and any other dispatch on the configured fallback tier, and the dispatch answer SHALL name the tier it fell back to.",
+              "scenarios": [
+                {
+                  "name": "High-risk dispatch without a clearing hint",
+                  "when": [
+                    "the lead dispatches with tier auto and review_risk high",
+                    "no kNN hint clears"
+                  ],
+                  "then": [
+                    "the worker runs on the high tier"
+                  ],
+                  "and": [
+                    "the answer says there was no clear routing hint and names the high tier as the fallback"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tier-ladder",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Five fixed tiers",
+              "text": "The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id, a name, a definition, an ordered model list and an optional reasoning effort. Escalate SHALL never be a kNN routing hint answer, and the lead's team_dispatch SHALL refuse it for fresh work; team_resume and team_route_fix MAY move an existing worker to it.",
+              "scenarios": [
+                {
+                  "name": "Routing never picks escalate",
+                  "when": [
+                    "the lead dispatches with tier auto and the kNN hint clears"
+                  ],
+                  "then": [
+                    "the chosen tier is one of trivial, routine, medium or high"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Lead picks escalate for fresh work",
+                  "when": [
+                    "the lead calls team_dispatch with tier escalate"
+                  ],
+                  "then": [
+                    "the dispatch is refused as escalation only, never a first pick"
+                  ],
+                  "and": [
+                    "no worker is provisioned"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tier-ladder",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Five fixed tiers",
+              "text": "The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id, a name, a definition, an ordered model list and an optional reasoning effort. Escalate SHALL never be a kNN routing hint answer, and the lead's team_dispatch SHALL refuse it for fresh work; team_resume and team_route_fix MAY move an existing worker to it.",
+              "scenarios": [
+                {
+                  "name": "Routing never picks escalate",
+                  "when": [
+                    "the lead dispatches with tier auto and the kNN hint clears"
+                  ],
+                  "then": [
+                    "the chosen tier is one of trivial, routine, medium or high"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Lead picks escalate for fresh work",
+                  "when": [
+                    "the lead calls team_dispatch with tier escalate"
+                  ],
+                  "then": [
+                    "the dispatch is refused as escalation only, never a first pick"
+                  ],
+                  "and": [
+                    "no worker is provisioned"
+                  ]
+                },
+                {
+                  "name": "Escalating an existing worker",
+                  "when": [
+                    "the lead calls team_resume on an idle worker with tier escalate"
+                  ],
+                  "then": [
+                    "the worker restarts on the escalate tier, folding down when it has no model"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "a8799979",
+      "status": "closed",
+      "created_at_ms": 1796251166950,
+      "closed_at_ms": 1796251617120,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a8799979-20261202-224657.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Wording of the MCP initialize instructions only; no specified behaviour changes."
+    },
+    {
+      "id": "f62b8b5b",
+      "status": "closed",
+      "created_at_ms": 1796282130252,
+      "closed_at_ms": 1796283813110,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-f62b8b5b-20261203-074333.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "code-search",
+          "added": [
+            {
+              "requirement": "Search covers large source files and names what it skips",
+              "text": "The search and search_read tools SHALL search every non-ignored file up to the search walk ceiling (16 MB), whatever the code graph's own 1 MB index cap, on both the tree-walk and the index-served path. A file they skip for size MUST be named in the answer, and a glob that matched only such files MUST say so instead of answering that the glob matched no files.",
+              "scenarios": [
+                {
+                  "name": "Token in a file over the index cap",
+                  "when": [
+                    "a source file of 1.2 MB contains a token that no other file contains",
+                    "search runs for that token, literal or regex, with or without a glob naming the file"
+                  ],
+                  "then": [
+                    "the answer lists that file and the matching line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Index-served literal query",
+                  "when": [
+                    "the content index serves a literal query",
+                    "a source file over the 1 MB index cap contains the literal"
+                  ],
+                  "then": [
+                    "the answer still lists the match in that file"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "File over the walk ceiling",
+                  "when": [
+                    "a file above the search walk ceiling matches the glob"
+                  ],
+                  "then": [
+                    "the answer names it as skipped: \"skipped N file(s) over X MB: ...\""
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Glob naming only oversize files",
+                  "when": [
+                    "a glob matches only files above the walk ceiling"
+                  ],
+                  "then": [
+                    "the answer names those files as over the ceiling and does not say the glob matched no files"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Search tool coverage fix; no OpenSpec capability governs these files' specified behavior."
+    },
+    {
+      "id": "7aecac3f",
+      "status": "closed",
+      "created_at_ms": 1796282304529,
+      "closed_at_ms": 1796283649026,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-7aecac3f-20261203-074049.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Test-file reorganisation only; no specified behaviour changes."
+    },
+    {
+      "id": "af28001d",
+      "status": "closed",
+      "created_at_ms": 1796282946277,
+      "closed_at_ms": 1796289445656,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-af28001d-20261203-091725.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "Requirements carry their reasoning and revision history",
+              "text": "Each requirement in a capability spec SHALL be able to carry a Why block, a Decisions list and a History list between its normative text and its scenarios. When a plan closes, the system SHALL append one History line per change (date, operation, plan id and title, note, link to the archived change), SHALL keep the History of a modified requirement, SHALL move a removed requirement with its reason and History to a Removed Requirements section, and SHALL archive the replaced text of every modified, removed or renamed requirement.",
+              "scenarios": [
+                {
+                  "name": "A modified requirement keeps its history",
+                  "when": [
+                    "a plan with a MODIFIED delta for a requirement that has History closes"
+                  ],
+                  "then": [
+                    "the requirement shows the new text and its earlier History lines"
+                  ],
+                  "and": [
+                    "a new History line names the date, 'modified', the plan and a link to the archive folder",
+                    "the archive folder holds the old requirement block in previous.md"
+                  ]
+                },
+                {
+                  "name": "A removed requirement stays visible",
+                  "when": [
+                    "a plan with a REMOVED delta closes"
+                  ],
+                  "then": [
+                    "the requirement is listed under Removed Requirements with its reason, date, plan and History"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Old specs are unchanged",
+                  "when": [
+                    "a spec without Why, Decisions or History blocks is read and rendered without a delta"
+                  ],
+                  "then": [
+                    "the rendered file is byte-identical to the input"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Spec deltas state why",
+              "text": "plan_create and plan_update SHALL refuse an ADDED or MODIFIED requirement whose why is missing or shorter than 40 characters, naming the capability and requirement. plan_update SHALL accept the same no-spec-impact declaration as plan_create for steps it adds.",
+              "scenarios": [
+                {
+                  "name": "A delta without a reason is refused",
+                  "when": [
+                    "plan_create carries an added requirement without why"
+                  ],
+                  "then": [
+                    "the plan is refused and the message names the requirement and asks for its reason"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Later steps can declare no impact",
+                  "when": [
+                    "plan_update adds a step touching a governed file and carries spec_impact none with a reason"
+                  ],
+                  "then": [
+                    "the step is added"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Governed files exist",
+              "text": "Every governed_files entry in .coding/openspec/config.yaml SHALL name an existing file or a glob that matches at least one file, enforced by a repository test.",
+              "scenarios": [
+                {
+                  "name": "A dead entry fails the build",
+                  "when": [
+                    "config.yaml lists a file that no longer exists"
+                  ],
+                  "then": [
+                    "governed_files_exist_in_the_repo fails and names the capability and path"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "a7fd9b84",
+      "status": "closed",
+      "created_at_ms": 1796290114569,
+      "closed_at_ms": 1796290670858,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a7fd9b84-20261203-093750.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only the gate's file mapping in config.yaml changes (config.yaml itself is not governed), and the plan_board.rs edit removes an identical repeated pure validation call — no specified behavior of plan-board or worker-brief changes."
+    },
+    {
+      "id": "0993bfcd",
+      "status": "closed",
+      "created_at_ms": 1796303479183,
+      "closed_at_ms": 1796303781970,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0993bfcd-20261203-131621.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Window refresh timing for agent workers; no OpenSpec requirement describes how often Mission Control resyncs."
+    },
+    {
+      "id": "95b64c9b",
+      "status": "closed",
+      "created_at_ms": 1796374450638,
+      "closed_at_ms": 1796401608854,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-95b64c9b-20261204-162648.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "Closing a plan commits its spec merge",
+              "text": "When a plan with spec deltas or spec edits closes, the system SHALL write the merged spec files and the archive folder and SHALL commit exactly those files in one commit titled 'spec: close plan <id> <title>' on the lead checkout's current branch. A failed commit SHALL block the close and name the error and the files; a retried close SHALL not re-apply the deltas and SHALL commit what is still uncommitted.",
+              "why": "Plan e18a1cf2 in FactoryGame closed, wrote specs/factories, specs/game-data and its archive folder, and left all of it uncommitted in the main checkout for a day. Leaving the commit to the lead's memory failed in practice; a close that cannot commit must say so instead of reporting success.",
+              "decisions": [
+                "The commit goes through a SpecCommitter seam over the Git trait so core tests use a recording fake.",
+                "Only the files the close wrote are committed, never other dirty files in the checkout."
+              ],
+              "change": "close commits its spec files and archive folder",
+              "scenarios": [
+                {
+                  "name": "A close produces one spec commit",
+                  "when": [
+                    "a plan with a spec delta closes"
+                  ],
+                  "then": [
+                    "exactly one commit 'spec: close plan <id> <title>' holds the changed spec.md files and the archive folder"
+                  ],
+                  "and": [
+                    "nothing is left uncommitted under .coding/openspec"
+                  ]
+                },
+                {
+                  "name": "A failed commit blocks the close",
+                  "when": [
+                    "the commit fails"
+                  ],
+                  "then": [
+                    "the plan stays open and the close reason names the git error and the written files"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Every source file has one owning capability",
+              "text": "config.yaml SHALL accept source_roots, ungoverned, strict_ownership and directory globs in governed_files. The system SHALL list source files under the source roots owned by no capability and not marked ungoverned, files owned by more than one capability, and capabilities whose spec owns no file. plan_create and plan_update SHALL warn about each unowned file a step names, and SHALL refuse such a step when strict_ownership is true.",
+              "why": "FactoryGame's monsters capability had no governed_files, so three plans that changed creatures/*, dens.rs and noise.rs were never asked for a monsters delta and the spec said 'not built yet' for a year of work. The spec-impact gate only protects files someone remembered to list; a lint over the source tree finds the ones nobody owns.",
+              "decisions": [
+                "No source_roots configured means the unowned lint is off, so existing projects are not flooded with warnings.",
+                "Warn by default and refuse only in strict mode, because ownership maps are built up over time."
+              ],
+              "change": "ownership lint with globs, warnings at plan_create and strict mode",
+              "scenarios": [
+                {
+                  "name": "An unowned file is flagged at planning",
+                  "when": [
+                    "a step names a file under a source root that no capability owns"
+                  ],
+                  "then": [
+                    "plan_create returns an ownership warning naming the file"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Strict mode refuses",
+                  "when": [
+                    "strict_ownership is true and a step names an unowned file"
+                  ],
+                  "then": [
+                    "plan_create is refused and the message names the file and both remedies"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A directory glob owns a folder",
+                  "when": [
+                    "governed_files lists 'crates/fg_sim/src/world/creatures/**'"
+                  ],
+                  "then": [
+                    "dens.rs under that folder counts as owned and touching it triggers the spec-impact gate"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Specs keep a spec-level History and prose edits go through the plan",
+              "text": "Each capability spec SHALL keep a '## History' section as its last section with one line per plan that touched the file (date, plan, plain-words summary, link to the archived change), whether the plan changed a requirement, the Purpose, a table or the open questions. Prose changes SHALL be carried by the plan as spec_edits naming capability, section, new text and a one-line change note, and SHALL be applied, archived and recorded at close; the Requirements, History and Removed Requirements sections SHALL not be editable this way.",
+              "why": "In FactoryGame the Purpose text and roster tables changed with no History entry, because History existed only per requirement and prose was edited by hand. Carrying prose edits on the plan gives them a change note, an archived old version and a History line like any requirement change.",
+              "decisions": [
+                "One spec-level line per plan, not per edit, keeps the History readable.",
+                "An edit replaces a whole section body rather than patching lines, so the archived old body is exact."
+              ],
+              "change": "spec-level History section and plan-carried prose edits",
+              "scenarios": [
+                {
+                  "name": "A Purpose edit is recorded",
+                  "when": [
+                    "a plan with a spec_edit for the Purpose closes"
+                  ],
+                  "then": [
+                    "the Purpose shows the new text",
+                    "the spec's History section gains a line naming the plan and the change note"
+                  ],
+                  "and": [
+                    "the archive folder keeps the old Purpose"
+                  ]
+                },
+                {
+                  "name": "Editing Requirements as prose is refused",
+                  "when": [
+                    "a spec_edit names the Requirements section"
+                  ],
+                  "then": [
+                    "the plan tool refuses it and names the capability and section"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Requirements revised during a plan keep their rejected versions",
+              "text": "A plan_update that adds or modifies a requirement the same plan already added or modified SHALL carry revised_because. At close the versions SHALL collapse into one change whose requirement keeps the last version, lists every earlier version and the reason it was rejected in its Decisions block, and gets one History line for the plan noting 'revised during plan'.",
+              "why": "The turret-aggro rule changed three times inside one FactoryGame plan: engineer-first, then most-damage-wins, then a damage-weighted chance with per-kind focus. Only the last version survived and the reasons for rejecting the first two were lost, which invites re-proposing them.",
+              "decisions": [
+                "The first operation wins, so a requirement added and then revised is still recorded as added.",
+                "Reasons are required at plan_update time, when the lead still knows them, not at close."
+              ],
+              "change": "revisions inside a plan keep superseded versions with reasons",
+              "scenarios": [
+                {
+                  "name": "Two revisions are kept",
+                  "when": [
+                    "a requirement is written in plan_create and revised twice by plan_update with revised_because, and the plan closes"
+                  ],
+                  "then": [
+                    "its Decisions block lists both earlier versions with their rejection reasons"
+                  ],
+                  "and": [
+                    "its History has one line for the plan ending '(revised during plan)'"
+                  ]
+                },
+                {
+                  "name": "A revision without a reason is refused",
+                  "when": [
+                    "plan_update modifies a requirement this plan already changed without revised_because"
+                  ],
+                  "then": [
+                    "the update is refused naming the requirement"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A close-time drift pass gates the close",
+              "text": "Before a plan with spec changes closes, the system SHALL check each touched spec's merged text for statements contradicted by the new requirements, requirements that contradict each other, open questions the plan answered and table rows that changed meaning, using a deterministic stale-status check plus a cheap model when one is configured. Each item SHALL become a finding that blocks the close until the lead marks it fixed, which SHALL be accepted only when the quoted text is gone from the merged spec, or waived with a reason.",
+              "why": "FactoryGame's monsters spec kept saying 'not built yet' through a year of merged monster work, and roster tables drifted from the requirements. Requirement deltas never touch that prose, so only a pass over the merged text at close catches it while the plan's author still has the context.",
+              "decisions": [
+                "A model failure never blocks a close; the deterministic check still runs.",
+                "Model findings must quote text that exists in the merged spec, so invented findings are dropped."
+              ],
+              "change": "close-time drift findings with fix or waive",
+              "scenarios": [
+                {
+                  "name": "A stale sentence blocks the close",
+                  "when": [
+                    "a spec's Purpose says 'Monsters are not built yet.' and a plan adding a monsters requirement closes"
+                  ],
+                  "then": [
+                    "the close is blocked by a drift finding quoting that sentence"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Fixing needs the text gone",
+                  "when": [
+                    "the lead marks that finding fixed while the sentence is still in the merged spec"
+                  ],
+                  "then": [
+                    "the resolution is refused"
+                  ],
+                  "and": [
+                    "after a Purpose spec_edit removes it, marking it fixed is accepted and the plan closes"
+                  ]
+                }
+              ]
+            },
+            {
+              "requirement": "Already-merged plans can be backfilled",
+              "text": "plan_backfill_spec SHALL apply spec deltas and edits for a closed plan to the current specs, mark its History lines 'backfilled <date>' with the plan's merge commits, write an archive folder marked as a backfill and commit it. The system SHALL report closed plans whose touched files belong to a capability whose spec has no History entry for them.",
+              "why": "Plans that skipped their spec, like the three FactoryGame plans that changed monster behaviour, had no way to be recorded afterwards except hand edits without provenance. A backfill keeps the same History and archive trail, and the report shows where one is owed.",
+              "decisions": [
+                "A backfill never reopens the plan.",
+                "Plans closed with an explicit no-spec-impact declaration still appear in the report, marked as such, because the declaration may have been wrong."
+              ],
+              "change": "backfill tool and backfill report",
+              "scenarios": [
+                {
+                  "name": "A backfill records an old plan",
+                  "when": [
+                    "plan_backfill_spec runs for a closed plan with one added requirement"
+                  ],
+                  "then": [
+                    "the requirement's History line says 'backfilled <date>' and names the merge commits",
+                    "a 'spec: backfill plan' commit holds the spec and the archive folder"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The report lists owed backfills",
+                  "when": [
+                    "a closed plan touched a file owned by a capability whose spec never mentions the plan"
+                  ],
+                  "then": [
+                    "the hygiene report lists that plan and capability until it is backfilled"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "Spec changes and spec hygiene are shown in plain words",
+              "text": "plan_show and the plan's close notice SHALL list each spec change in plain words: capability, requirement or section, added, modified, removed, renamed or edited, and its change note. plan_list SHALL warn about uncommitted files under .coding/openspec, and the spec_hygiene tool SHALL print the full hygiene report.",
+              "why": "The FactoryGame drift went unnoticed because nothing showed it: spec changes were only visible as raw deltas and uncommitted spec files only in git status. Plain-words lines in the places the lead already reads make the state impossible to miss.",
+              "change": "plain-words spec changes and hygiene report",
+              "scenarios": [
+                {
+                  "name": "plan_show lists changes",
+                  "when": [
+                    "a plan carries an added requirement and a Purpose edit"
+                  ],
+                  "then": [
+                    "plan_show lists both in plain words with their change notes"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Uncommitted spec files are warned about",
+                  "when": [
+                    "a file under .coding/openspec is uncommitted"
+                  ],
+                  "then": [
+                    "plan_list ends with a warning naming the count"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [
+            {
+              "requirement": "Spec files change only through a plan",
+              "text": "team_merge SHALL refuse a worker whose diff changes .coding/openspec/specs/**/*.md unless the worker's plan step declares each touched capability with a 'Spec edit: <capability> — <note>' line; a declared edit SHALL be recorded on the plan and named in the spec's History at close.",
+              "why": "Hand edits to spec prose bypass the History and archive trail, which is how FactoryGame's Purpose text and tables changed silently. Declared edits keep the escape hatch for bulk prose work while every change still gets a note and a History line.",
+              "change": "undeclared spec file edits are refused at merge",
+              "scenarios": [
+                {
+                  "name": "An undeclared spec edit is refused",
+                  "when": [
+                    "a worker's diff edits specs/monsters/spec.md and its step has no 'Spec edit: monsters' line"
+                  ],
+                  "then": [
+                    "team_merge refuses and points to plan_update spec_edits"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A declared edit merges and is recorded",
+                  "when": [
+                    "the step declares 'Spec edit: monsters — roster table updated'"
+                  ],
+                  "then": [
+                    "the merge proceeds and the plan's close History names the note"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A merge under no spec impact confirms behaviour signals",
+              "text": "When a worker's plan declared no spec impact and its diff adds public types or fields, changes a save-format version or adds keys to configured data files, team_merge SHALL refuse until the lead gives spec_impact_reason, SHALL record that reason as a plan decision with the signals, and SHALL then merge. Files owned by no capability SHALL be named as a warning in the merge result.",
+              "why": "Plans declared spec_impact none and still added public types, save-format bumps and data-file keys in FactoryGame, so behaviour changed with no spec trail. Asking at merge, when the diff is known, turns a planning-time guess into a checked decision with a recorded reason.",
+              "decisions": [
+                "Test files are not signals.",
+                "A broken config or diff read never blocks a merge; the result says the check could not run."
+              ],
+              "change": "behaviour signals need a confirmed reason under no spec impact",
+              "scenarios": [
+                {
+                  "name": "A new public type needs a reason",
+                  "when": [
+                    "a no-spec-impact plan's worker adds a pub struct and team_merge has no spec_impact_reason"
+                  ],
+                  "then": [
+                    "the merge is refused and lists the signal"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The reason is recorded",
+                  "when": [
+                    "team_merge is retried with a spec_impact_reason"
+                  ],
+                  "then": [
+                    "the plan gains a decision with the reason and the signals",
+                    "the merge proceeds"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "team_status shows spec hygiene",
+              "text": "team_status SHALL include a spec_hygiene line counting unowned files, uncommitted spec files, open drift findings and plans needing backfill whenever any count is non-zero, computed at most once a minute.",
+              "why": "The lead reads team_status constantly but never looked at git status of .coding/openspec or at ownership gaps, which is how FactoryGame's uncommitted spec merge and unowned monster code went unnoticed. A one-line summary there makes the debt visible without slowing the call.",
+              "change": "spec_hygiene line in team_status",
+              "scenarios": [
+                {
+                  "name": "Hygiene debt is shown",
+                  "when": [
+                    "a spec file is uncommitted"
+                  ],
+                  "then": [
+                    "team_status carries spec_hygiene with 'uncommitted spec files 1'"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A clean project shows nothing",
+                  "when": [
+                    "all counts are zero"
+                  ],
+                  "then": [
+                    "team_status has no spec_hygiene field"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "Spec hygiene tools are available to the lead",
+              "text": "The MCP server SHALL expose plan_spec_finding, plan_backfill_spec and spec_hygiene to the lead alongside the other plan tools, and team_merge SHALL accept spec_impact_reason.",
+              "why": "Drift findings, backfills and the hygiene report are only enforceable if the lead can act on them from Claude Code; a gate whose remedy tool is not reachable would just block plans.",
+              "change": "new plan tools and the team_merge argument",
+              "scenarios": [
+                {
+                  "name": "The tools are listed",
+                  "when": [
+                    "the lead lists Mnemo's tools"
+                  ],
+                  "then": [
+                    "plan_spec_finding, plan_backfill_spec and spec_hygiene are present"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-brief",
+          "added": [
+            {
+              "requirement": "Workers see the plan's spec edits",
+              "text": "A worker's plan brief SHALL include the plan's spec_edits (capability, section, change note) next to its spec deltas.",
+              "why": "Spec prose edits are part of the plan's intended behaviour; a worker that cannot see a Purpose rewrite may implement against the old wording or try to edit spec.md by hand, which the merge gate now refuses.",
+              "change": "spec edits in the worker brief",
+              "scenarios": [
+                {
+                  "name": "A brief lists spec edits",
+                  "when": [
+                    "a plan carries a Purpose spec_edit and a worker is dispatched"
+                  ],
+                  "then": [
+                    "the worker's brief names the capability, the section and the change note"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "config-files",
+          "added": [
+            {
+              "requirement": "OpenSpec hygiene keys are documented",
+              "text": "docs/CONFIGURATION.md SHALL document the .coding/openspec/config.yaml keys source_roots, ungoverned, strict_ownership, behaviour_signals.data_files and behaviour_signals.version_patterns, and directory globs in governed_files, each with its default and an example.",
+              "why": "New config keys that only exist in code are not usable: a project lead must know to set source_roots before the ownership lint does anything, and the FactoryGame monsters gap was exactly a missing config entry nobody knew to add.",
+              "change": "documents the OpenSpec hygiene config keys",
+              "scenarios": [
+                {
+                  "name": "The keys are documented",
+                  "when": [
+                    "a user reads docs/CONFIGURATION.md"
+                  ],
+                  "then": [
+                    "each new OpenSpec key is listed with its default and an example"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Already-merged plans can be backfilled",
+              "text": "plan_backfill_spec SHALL apply spec deltas and edits for a closed plan to the current specs, mark its History lines 'backfilled <date>' with the plan's merge commits, write an archive folder marked as a backfill and commit it. The system SHALL report closed plans whose touched files belong to a capability whose spec has no History entry for them, counting only plans that closed on or after that capability's spec.md was first committed; when that time is unknown the plan SHALL still be reported.",
+              "why": "Plans that skipped their spec, like the three FactoryGame plans that changed monster behaviour, had no way to be recorded afterwards except hand edits without provenance. A backfill keeps the same History and archive trail, and the report shows where one is owed. A plan that closed before its capability had any spec owed nothing at the time, so listing it only buries the real debt.",
+              "decisions": [
+                "A backfill never reopens the plan.",
+                "Plans closed with an explicit no-spec-impact declaration still appear in the report, marked as such, because the declaration may have been wrong.",
+                "The cutoff comes from git (the spec.md's first commit), not a configured date, so each capability gets its own start and no setup is needed.",
+                "An unknown first-commit time counts the plan rather than hiding it."
+              ],
+              "change": "the backfill report counts only plans closed after the capability's spec was first committed",
+              "revised_because": "Without a cutoff the report listed every plan closed before the capability had a spec (563 rows on Mnemo itself), so the hygiene line could never clear.",
+              "scenarios": [
+                {
+                  "name": "A backfill records an old plan",
+                  "when": [
+                    "plan_backfill_spec runs for a closed plan with one added requirement"
+                  ],
+                  "then": [
+                    "the requirement's History line says 'backfilled <date>' and names the merge commits"
+                  ],
+                  "and": [
+                    "a 'spec: backfill plan' commit holds the spec and the archive folder"
+                  ]
+                },
+                {
+                  "name": "The report lists owed backfills",
+                  "when": [
+                    "a closed plan touched a file owned by a capability whose spec never mentions the plan, and it closed after that spec was first committed"
+                  ],
+                  "then": [
+                    "the hygiene report lists that plan and capability until it is backfilled"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Plans from before the spec existed are not owed",
+                  "when": [
+                    "a closed plan touched a file owned by a capability whose spec.md was first committed after the plan closed"
+                  ],
+                  "then": [
+                    "the hygiene report does not list that plan for that capability"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Closing a plan commits its spec merge",
+              "text": "When a plan with spec deltas or spec edits closes, the system SHALL write the merged spec files and the archive folder and SHALL commit exactly those files in one commit titled 'spec: close plan <id> <title>' on the lead checkout's current branch. A failed commit SHALL block the close and name the error and the files; a retried close SHALL not re-apply the deltas and SHALL commit what is still uncommitted.",
+              "why": "Plan e18a1cf2 in FactoryGame closed, wrote specs/factories, specs/game-data and its archive folder, and left all of it uncommitted in the main checkout for a day. Leaving the commit to the lead's memory failed in practice; a close that cannot commit must say so instead of reporting success.",
+              "decisions": [
+                "The commit goes through a SpecCommitter seam over the Git trait so core tests use a recording fake.",
+                "Only the files the close wrote are committed, never other dirty files in the checkout; other uncommitted spec files show up in the hygiene report and the plan_list warning."
+              ],
+              "revised_because": "The scenario promised nothing under .coding/openspec stays uncommitted, which contradicts committing only the close's own files; unrelated dirty spec files are reported by the hygiene report instead.",
+              "scenarios": [
+                {
+                  "name": "A close produces one spec commit",
+                  "when": [
+                    "a plan with a spec delta closes"
+                  ],
+                  "then": [
+                    "exactly one commit 'spec: close plan <id> <title>' holds the changed spec.md files and the archive folder"
+                  ],
+                  "and": [
+                    "none of the files the close wrote is left uncommitted"
+                  ]
+                },
+                {
+                  "name": "A failed commit blocks the close",
+                  "when": [
+                    "the commit fails"
+                  ],
+                  "then": [
+                    "the plan stays open and the close reason names the git error and the written files"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A merge train checks reviewed workers together",
+              "text": "When a machine's check run frees after a wait and other local reviewed workers still wait for their missing checks, Mnemo SHALL put the reused train checkout on the lead tip, merge each waiting worker's tip into it in queue order, run the worker-scope checks once there — skipping the commands no member's merged files can affect, with no flake rerun — and, on a pass, record every command as passed on each member's own tip; on a failure it SHALL record nothing and let every member run alone in queue order. A worker whose tip conflicts with the train SHALL leave it and run alone next, and a remote worker SHALL never join a train.",
+              "why": "The machine runs one full check run at a time, so a queue of N reviewed workers used to cost N full runs even when their changes shared almost nothing. Merging the members into one throwaway checkout and running the battery once makes the queue cost one run for the ordinary case, and recording the result on each member's own tip keeps the merge gate's rule intact. A passing train satisfies only the checks gate; the review, findings and spec gates still apply to each member at its own merge.",
+              "decisions": [
+                "A train forms only at the moment a run's turn comes after a wait in line; a run that can start at once never waits for company.",
+                "The train checkout is `<workspace>/.worktrees/check-train`, never a `pool-<n>` name, so the pool bookkeeping never counts, reuses or trims it."
+              ],
+              "change": "a passing train meets each member's checks gate only; the other merge gates, the spec gates included, still apply",
+              "scenarios": [
+                {
+                  "name": "Several workers wait for checks",
+                  "when": [
+                    "a run's turn comes after a wait and two more local workers wait for their missing checks"
+                  ],
+                  "then": [
+                    "their tips are merged into the train checkout in queue order"
+                  ],
+                  "and": [
+                    "the worker-scope checks run once there"
+                  ]
+                },
+                {
+                  "name": "The train passes",
+                  "when": [
+                    "the train's run passes"
+                  ],
+                  "then": [
+                    "each command is recorded as passed on each member's own tip"
+                  ],
+                  "and": [
+                    "no member's merge is refused for missing checks, while its other merge gates still apply"
+                  ]
+                },
+                {
+                  "name": "The train fails",
+                  "when": [
+                    "the train's run fails"
+                  ],
+                  "then": [
+                    "nothing is recorded on any member"
+                  ],
+                  "and": [
+                    "every member runs its checks alone, in queue order"
+                  ]
+                },
+                {
+                  "name": "A member conflicts with the train",
+                  "when": [
+                    "a member's tip conflicts with the train checkout"
+                  ],
+                  "then": [
+                    "that member leaves the train and runs alone next"
+                  ],
+                  "and": [
+                    "the other members stay in the train"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "merge-gate",
+          "section": "Purpose",
+          "text": "What must be true before a worker's branch joins the lead's local working branch, and what the merge itself does: the gates read at the merge-time tip, including the spec gates (spec files change only through a plan's declared spec changes, and a plan that declared no spec impact needs a written spec_impact_reason when its diff shows specified behaviour), the merge of the exact reviewed commit with a merge commit, the branch and checkout cleanup a clean merge performs, the conflict halt, the records a merge writes and a revert keeps, and the merge train that checks several reviewed workers in one run. A merge halts on conflict and never touches `main`. `external-lead` owns the integrate path that brings a branch into a worker; `regression-proof` owns the proof that the regression test is red at the merged tip; `review-findings` owns how the review and its findings are written down; `check-runs` owns how a check run is scheduled and executed; `agent-workers` owns the worktree pool and its placement that a merge releases.",
+          "change": "the Purpose names the spec gates: declared spec edits and the spec-impact reason"
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "merge-gate",
+          "excerpt": "What must be true before a worker's branch joins the lead's local working branch, and what the merge itself does: the gates read at the merge-time tip, the merge of the exact reviewed commit with a me",
+          "explanation": "The purpose enumerates the capability's merge gates and records but omits the added spec-edit declaration and spec-impact-reason requirements, so it no longer states all conditions a merge must satisfy.",
+          "status": "fixed",
+          "reason": "The Purpose spec_edit now names the spec gates (declared spec edits, spec_impact_reason)."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "merge-gate",
+          "excerpt": "**AND** every member can merge",
+          "explanation": "A train member can still be refused by the new spec-edit or spec-impact gates after a passing train, so a passing train no longer guarantees that every member can merge.",
+          "status": "fixed",
+          "reason": "Modified the train requirement: a passing train meets only the checks gate; the other gates still apply."
+        },
+        {
+          "id": "d3",
+          "kind": "conflicting_requirements",
+          "capability": "plan-board",
+          "excerpt": "- Only the files the close wrote are committed, never other dirty files in the checkout.",
+          "explanation": "This conflicts with the close scenario's guarantee that nothing under .coding/openspec is left uncommitted, because any unrelated dirty spec file would remain uncommitted by design.",
+          "status": "fixed",
+          "reason": "The close scenario now promises only that the close's own files are committed; other dirty spec files go to the hygiene report."
+        }
+      ],
+      "drift_hash": "069502c6f637f81c1104cec15aaf5192e509059448e7a0965ed356f1ce11a4d2",
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "adae23e3",
+      "status": "closed",
+      "created_at_ms": 1796412196887,
+      "closed_at_ms": 1796413674283,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-adae23e3-20261204-194754.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "check-runs",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A run skips the commands a change cannot affect",
+              "text": "A run SHALL read the change it is checking against the merge base and skip a command whose `[paths]` globs match no changed path. For a Markdown-only change a run SHALL skip every command except one whose `[paths]` globs match a changed path, which SHALL run. A run SHALL NOT skip anything when the change is unknown or empty, when `.coding/checks.toml` itself changed, or when any non-Markdown path matches no command's globs at all.",
+              "why": "The slowest part of a worker's turn was running the whole battery for a diff that touched one frontend file or one paragraph of documentation, so path scoping skips what a change cannot affect. Skipping every command for any Markdown-only diff was too broad: the Rust crates embed Markdown (mnemo2/plugin skills, .coding/skills) that tests guard, so SKILL.md edits merged untested. A glob that names a Markdown path is the checks file saying that Markdown matters; ignoring it was rejected, and so was dropping the docs-only skip altogether, which would rerun the battery for every plain docs edit. The three fallbacks still run everything, so a wrong skip can only come from a glob the checks file itself declares.",
+              "decisions": [
+                "Markdown-only diffs keep the documentation-only skip reason for commands no glob claims, including commands without a [paths] entry; only a positive glob match turns a command back on."
+              ],
+              "change": "a Markdown-only change now runs the commands whose [paths] globs match it",
+              "scenarios": [
+                {
+                  "name": "A Markdown-only change",
+                  "when": [
+                    "a worker's diff touches only Markdown that no command's globs match"
+                  ],
+                  "then": [
+                    "every command is skipped for that reason"
+                  ],
+                  "and": [
+                    "the run reports the skips instead of a bare pass"
+                  ]
+                },
+                {
+                  "name": "Markdown a command claims",
+                  "when": [
+                    "a worker's diff touches only Markdown under mnemo2/plugin/skills/",
+                    "and a command's [paths] globs include mnemo2/plugin/**"
+                  ],
+                  "then": [
+                    "that command runs"
+                  ],
+                  "and": [
+                    "every other command is skipped as documentation-only"
+                  ]
+                },
+                {
+                  "name": "The checks file changed",
+                  "when": [
+                    "a diff changes `.coding/checks.toml`"
+                  ],
+                  "then": [
+                    "nothing is skipped"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A path no command claims",
+                  "when": [
+                    "a diff changes a non-Markdown path that no command's globs match"
+                  ],
+                  "then": [
+                    "every command runs"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "f03b42dce4d2fcb5504708cbc546247cf17c9aa91d1d24f9b09326b8a09a1641",
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "b334db25",
+      "status": "closed",
+      "created_at_ms": 1796474208659,
+      "closed_at_ms": 1796474597779,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b334db25-20261205-124317.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds one test pinning existing recovery behaviour; no specified behaviour changes."
+    },
+    {
+      "id": "b3027e90",
+      "status": "closed",
+      "created_at_ms": 1796474809495,
+      "closed_at_ms": 1796477930959,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b3027e90-20261205-133850.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "llm-providers",
+          "added": [
+            {
+              "requirement": "A model's prompt-cache rule decides how the request tail is laid out",
+              "text": "Each provider policy SHALL declare its prompt-cache reuse rule. For a last-message-anchor model the request SHALL end with the volatile tail and then the constant context footer, both removed after the request. For a prefix-extension model each request SHALL begin with the whole previous request of the same conversation: a volatile tail already sent SHALL stay at its position, a new tail SHALL be appended only when its text changed, no context footer SHALL be sent, and the pins SHALL be dropped when the history no longer matches where they were placed. In both layouts the stored conversation SHALL never contain the tail or the footer.",
+              "why": "Provider caches follow different reuse rules. DeepSeek reuses a prefix only when the last message is byte-identical to the previous request's, which the trailing footer guarantees. ergo on Ollama reuses a cached request only when the next request starts with all of it, so the moving tail made every turn a full miss (1 hit in 256 requests, 17.1M tokens re-billed). A single global layout can't satisfy both, so the rule is data on the per-model policy.",
+              "decisions": [
+                "The rule is a field on ProviderPolicy, chosen per model id, not a config option; ergo is the only prefix-extension model so far.",
+                "Sending the tail as a user message or folding it into the last message was measured and does not help ergo (0 cached): position, not role, is what matters.",
+                "Pinned tails are request scaffolding kept in memory, so exports and resumed conversations are unchanged."
+              ],
+              "change": "per-model cache layout; append-only requests for prefix-extension caches",
+              "scenarios": [
+                {
+                  "name": "An unchanged tail keeps requests append-only",
+                  "when": [
+                    "an ergo conversation makes three requests with the same volatile tail"
+                  ],
+                  "then": [
+                    "each request is an exact prefix of the next"
+                  ],
+                  "and": [
+                    "no request contains the context footer"
+                  ]
+                },
+                {
+                  "name": "A changed tail is appended",
+                  "when": [
+                    "the volatile tail text changes between two ergo requests"
+                  ],
+                  "then": [
+                    "the earlier request is still an exact prefix of the later one",
+                    "the later request ends with the new tail"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "DeepSeek keeps its layout",
+                  "when": [
+                    "a deepseek conversation makes a request"
+                  ],
+                  "then": [
+                    "the request ends with the volatile tail and then the context footer, as before"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "llm-providers",
+          "section": "Purpose",
+          "text": "What turns a model call into the event stream the engine consumes, and the provider-specific policy around it: the delta accumulator that rebuilds one message from streamed fragments, the repetition guard, the per-vendor reasoning policy, the per-model prompt-cache rule that decides how the request tail is laid out, the strict-schema normalization, the two vendor adapters' mapping of their wire formats, and the bounded, redacted trace of every request and response. What the Trace tab shows of those records is the llm-trace capability's subject; this capability owns the recorder.",
+          "change": "The Purpose now names the per-model prompt-cache layout of the request tail."
+        },
+        {
+          "capability": "llm-providers",
+          "section": "Purpose",
+          "text": "How a model call becomes the event stream the engine consumes, plus the provider-specific policy around it: the per-model prompt-cache rule that decides how the request tail is laid out (footer-anchored or append-only), the delta accumulator that rebuilds one message from streamed fragments, the repetition guard, the per-vendor reasoning policy, the strict-schema normalization, the two vendor adapters' mapping of their wire formats, and the bounded, redacted trace of every request and response. What the Trace tab shows of those records is the llm-trace capability's subject; this capability owns the recorder.",
+          "change": "The Purpose now names the per-model prompt-cache layout of the request tail."
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "llm-providers",
+          "excerpt": "What turns a model call into the event stream the engine consumes, and the provider-specific policy around it: the delta accumulator that rebuilds one message from streamed fragments, the repetition g",
+          "explanation": "The purpose's enumeration of provider-specific policy omits the newly added per-model prompt-cache layout, so it no longer fully describes what this capability owns.",
+          "status": "fixed",
+          "reason": "The Purpose was rewritten to name the per-model prompt-cache layout."
+        }
+      ],
+      "drift_hash": "c134b9f44290029f9fcd8ccbb25e0416a1629bba4022c3681257282b5f719ab0",
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "86a60b45",
+      "status": "closed",
+      "created_at_ms": 1796477488469,
+      "closed_at_ms": 1796478479526,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-86a60b45-20261205-134759.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds tests only; no behaviour changes."
+    },
+    {
+      "id": "501e5996",
+      "status": "closed",
+      "created_at_ms": 1796478619428,
+      "closed_at_ms": 1796479668109,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-501e5996-20261205-140748.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump and dependency updates; no behaviour changes."
     }
   ]
 }

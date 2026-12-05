@@ -6,9 +6,9 @@
 //! the machine.
 //!
 //! Several instances run side by side on one machine, and a heavyweight
-//! backend (today Laya's Python `laya-serve`, later the model host) must not
-//! be duplicated per instance. This module is the generic mechanism behind
-//! that, modelled on a lease directory under `<config>/run/<service>/`:
+//! backend (the shared models host) must not be duplicated per instance. This
+//! module is the generic mechanism behind that, modelled on a lease directory
+//! under `<config>/run/<service>/`:
 //!
 //! - `service.json` is the descriptor written by the ONE instance that
 //!   spawned the service: [`ServiceInfo`] (pid, port, token, version,
@@ -19,18 +19,12 @@
 //!   is dead is stale and gets pruned ([`live_leases`]).
 //! - `spawn.lock` serialises the spawn decision, so two instances starting at
 //!   the same moment produce one server and one attach, never two servers.
-//! - The watchdog ([`run_watchdog`]) is a detached process started by the
-//!   spawning instance. It polls [`live_leases`] and ends the server tree
-//!   45–60 s after the last lease disappears (the idle budget, counted in
-//!   poll quanta), so a crash of every instance never leaves the service
-//!   running forever. It exits when `service.json` disappears or names a
-//!   different pid, so a stale watchdog can never kill a newer server.
 //!
 //! Detaching is what makes the service outlive its first instance: the
 //! spawning instance must not put the child in its Windows kill-on-close job.
 //! On Windows the child is spawned with `CREATE_NO_WINDOW |
 //! CREATE_NEW_PROCESS_GROUP` — a HIDDEN console the child and every
-//! console-subsystem grandchild (uv, python) inherit, where a console-less
+//! console-subsystem grandchild inherit, where a console-less
 //! `DETACHED_PROCESS` would make each grandchild pop a NEW Terminal window;
 //! on Unix with `process_group(0)` (its own process group, so a group kill
 //! reaches its descendants) — deliberately NOT `setsid`/`pre_exec`, which
@@ -42,7 +36,7 @@
 //! task (`tokio::task::spawn_blocking`) rather than this module depending on a
 //! runtime.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,24 +51,15 @@ const SPAWN_LOCK_STALE: Duration = Duration::from_secs(60);
 /// unlocked is the deliberate SpawnLock behaviour (the MCP helper's
 /// `SpawnLock`): a stuck lock must never block the app's startup — but the
 /// closure is told `locked == false`, and a caller that did NOT win the lock
-/// must never publish a shared service (an unlocked publisher could never be
-/// cleaned up by the one watchdog the lock guarantees).
+/// must never publish a shared service (an unlocked publisher would leave a
+/// service nobody accounts for).
 pub const SPAWN_LOCK_WAIT: Duration = Duration::from_secs(30);
-
-/// The watchdog's default poll interval.
-pub const WATCHDOG_POLL: Duration = Duration::from_secs(15);
-
-/// The watchdog's default idle budget: this long without a live lease ends
-/// the service. The budget is counted in poll quanta, so the kill lands
-/// 45–60 s after the last lease disappears (the first silent tick may come
-/// any time in the first 15 s window).
-pub const WATCHDOG_IDLE: Duration = Duration::from_secs(60);
 
 /// The service descriptor (`service.json`) — written by the instance that
 /// spawned the service, read by every instance that may attach to it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ServiceInfo {
-    /// The server process id (the watchdog kills and watches this one).
+    /// The server process id (the kill and liveness paths use this one).
     pub pid: u32,
     /// The loopback port the server answers on.
     pub port: u16,
@@ -323,8 +308,8 @@ fn lock_age(path: &Path) -> Option<Duration> {
 /// `create_new` attempt below is the atomic arbiter). After [`SPAWN_LOCK_WAIT`]
 /// `f` runs anyway, but with `locked == false`: a stuck lock must never block
 /// an instance's startup, AND a caller that did not win the lock must never
-/// publish a shared service (without the lock there is no guarantee exactly
-/// one watchdog watches it).
+/// publish a shared service (without the lock there is no guarantee exactly one
+/// instance publishes it).
 pub fn with_spawn_lock<T>(
     dir: &Path,
     f: impl FnOnce(bool) -> io::Result<T>,
@@ -427,10 +412,9 @@ pub use crate::process_tree::detach_command as detach;
 #[cfg(windows)]
 pub use crate::process_tree::{DETACHED_CREATION_FLAGS, DETACHED_PROCESS};
 
-
-/// Kill a detached service's whole tree (the watchdog has no job object to
-/// lean on): `taskkill /T /F` on Windows, a group kill plus a root kill on
-/// Unix. Returns whether the root could be signalled.
+/// Kill a detached service's whole tree (there is no job object to lean on):
+/// `taskkill /T /F` on Windows, a group kill plus a root kill on Unix.
+/// Returns whether the root could be signalled.
 ///
 /// UNSAFE for a stale pid by design: callers that only know a recorded pid
 /// must use [`kill_service_tree`], which proves the process identity first.
@@ -504,192 +488,9 @@ pub fn kill_service_tree(pid: u32, created: &str) -> bool {
     }
 }
 
-/// `name.exe` on Windows, `name` elsewhere — the installed-binary naming the
-/// host layer shares with the Laya launcher.
-fn exe_name(name: &str) -> String {
-    crate::host::laya::exe_name(std::env::consts::OS, name)
-}
-
-/// The installed `mnemo2-mcp` binary the watchdog runs as.
-///
-/// It is the right host: a console binary (no Tauri/GUI initialisation) that
-/// already dispatches subcommands, and the bundlers ship it next to the app
-/// binary on Windows and inside `Mnemo2.app/Contents/MacOS` on macOS — so the
-/// GUI instance finds it as a sibling of its own executable. `MNEMO2_MCP_EXE`
-/// overrides the lookup (a portable install, a test harness).
-pub fn watchdog_binary() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("MNEMO2_MCP_EXE") {
-        let path = PathBuf::from(value);
-        return path.is_file().then_some(path);
-    }
-    let me = std::env::current_exe().ok()?;
-    let sibling = me.parent()?.join(exe_name("mnemo2-mcp"));
-    sibling.is_file().then_some(sibling)
-}
-
-/// The argv of one watchdog process for the service in `dir`.
-pub fn watchdog_args(dir: &Path, server_pid: u32) -> Vec<String> {
-    vec![
-        "laya-watchdog".to_string(),
-        "--run-dir".to_string(),
-        dir.display().to_string(),
-        "--server-pid".to_string(),
-        server_pid.to_string(),
-    ]
-}
-
-/// Spawn `binary` detached with `args`, stdin/stdout discarded and stderr in
-/// `<dir>/watchdog.log`. Dropping the `Child` leaves it running; a helper
-/// thread reaps it when it exits so it never becomes a zombie.
-pub fn spawn_detached(binary: &Path, args: &[String], dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let log = File::create(dir.join("watchdog.log"))?;
-    let mut cmd = Command::new(binary);
-    cmd.args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log));
-    detach(&mut cmd);
-    let mut child = cmd.spawn().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("spawning {} failed: {err}", binary.display()),
-        )
-    })?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
-/// The watchdog loop: hold the service in `dir` open while a live instance
-/// leases it, and end it once nobody has for `idle`.
-///
-/// Exits (never panics) when `service.json` is gone, when it names a different
-/// pid than the server this watchdog was started for (a respawn), when that
-/// server is already dead, or after it killed an idle server. Removing the
-/// descriptor happens only when it still names our pid.
-pub fn run_watchdog(dir: &Path, server_pid: u32, poll: Duration, idle: Duration) -> io::Result<()> {
-    let mut empty_for = Duration::ZERO;
-    loop {
-        let Some(info) = read_service(dir) else {
-            // The service was stopped and cleaned up (or replaced).
-            return Ok(());
-        };
-        if info.pid != server_pid {
-            // A newer server owns the directory now: never kill it.
-            return Ok(());
-        }
-        if !crate::process_tree::pid_alive(info.pid) {
-            remove_service_if_pid(dir, server_pid);
-            return Ok(());
-        }
-        if live_leases(dir).is_empty() {
-            empty_for += poll;
-            if empty_for >= idle {
-                // Prove the pid is still the server this watchdog was started
-                // for before signalling anything (the pid-reuse guard).
-                kill_service_tree(info.pid, &info.created);
-                remove_service_if_pid(dir, server_pid);
-                return Ok(());
-            }
-        } else {
-            empty_for = Duration::ZERO;
-        }
-        std::thread::sleep(poll);
-    }
-}
-
-/// Parse and run the `laya-watchdog` command line (the hidden `mnemo2-mcp`
-/// subcommand): `--run-dir <dir> --server-pid <pid>` plus optional
-/// `--poll-ms`/`--idle-ms` (defaults [`WATCHDOG_POLL`]/[`WATCHDOG_IDLE`]).
-/// `Err` carries a one-line reason for the console.
-///
-/// The `--run-dir` must be a service directory — `<config>/run/<service>` —
-/// so a stray process cannot point the watchdog at an arbitrary directory,
-/// and the only pid ever signalled is the one `service.json` names, whose
-/// recorded creation time must match (see [`kill_service_tree`]).
-pub fn run_watchdog_command(args: &[String]) -> Result<(), String> {
-    let mut dir: Option<PathBuf> = None;
-    let mut server_pid: Option<u32> = None;
-    let mut poll = WATCHDOG_POLL;
-    let mut idle = WATCHDOG_IDLE;
-    let mut rest = args.iter();
-    while let Some(flag) = rest.next() {
-        let (flag, inline) = match flag.split_once('=') {
-            Some((flag, value)) => (flag, Some(value.to_string())),
-            None => (flag.as_str(), None),
-        };
-        let mut value = || {
-            inline
-                .clone()
-                .or_else(|| rest.next().cloned())
-                .ok_or_else(|| format!("{flag} needs a value"))
-        };
-        match flag {
-            "--run-dir" => dir = Some(PathBuf::from(value()?)),
-            "--server-pid" => {
-                server_pid = Some(
-                    value()?
-                        .parse()
-                        .map_err(|err| format!("--server-pid is not a pid: {err}"))?,
-                )
-            }
-            "--poll-ms" => {
-                poll = Duration::from_millis(
-                    value()?
-                        .parse()
-                        .map_err(|err| format!("--poll-ms is not a number: {err}"))?,
-                )
-            }
-            "--idle-ms" => {
-                idle = Duration::from_millis(
-                    value()?
-                        .parse()
-                        .map_err(|err| format!("--idle-ms is not a number: {err}"))?,
-                )
-            }
-            other => return Err(format!("laya-watchdog: unknown argument {other}")),
-        }
-    }
-    let dir = dir.ok_or_else(|| "laya-watchdog: --run-dir is required".to_string())?;
-    if !is_service_dir(&dir) {
-        return Err(format!(
-            "laya-watchdog: --run-dir must be a service directory \
-             (<config>/run/<service>): {}",
-            dir.display()
-        ));
-    }
-    let server_pid =
-        server_pid.ok_or_else(|| "laya-watchdog: --server-pid is required".to_string())?;
-    run_watchdog(&dir, server_pid, poll, idle)
-        .map_err(|err| format!("laya-watchdog: {err}: {}", dir.display()))
-}
-
-/// Is `dir` shaped like a service directory — `<config>/run/<service>`, with
-/// a plain single-component service name? This is the `laya-watchdog` command
-/// line's guard: the watchdog must only ever operate on the lease area, never
-/// on an arbitrary directory a caller names.
-fn is_service_dir(dir: &Path) -> bool {
-    let under_run = dir
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "run");
-    let plain_name = dir.file_name().is_some_and(|name| {
-        name.to_str().is_some_and(|name| {
-            !name.is_empty()
-                && !name.starts_with('.')
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        })
-    });
-    under_run && plain_name
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::net::TcpListener;
     use std::process::Child;
     use std::time::{Duration, Instant};
@@ -697,10 +498,8 @@ mod tests {
     use super::*;
 
     /// A process that stays alive until it is killed — the stand-in for a
-    /// service process in the liveness and watchdog tests.
-    /// A process that stays alive until it is killed — the stand-in for a
-    /// service process in the liveness and watchdog tests. Windows: no
-    /// console window for the stub either (see [`detach`]).
+    /// service process in the liveness tests. Windows: no console window for
+    /// the stub either (see [`detach`]).
     pub(crate) fn long_lived_child() -> Child {
         #[cfg(windows)]
         {
@@ -755,7 +554,8 @@ mod tests {
     }
 
     /// A well-formed descriptor for `pid`: the creation identity is the REAL
-    /// one, so the watchdog's identity checks behave exactly as in production.
+    /// one, so the identity checks behave exactly as in production.
+    #[cfg(unix)]
     fn test_service(pid: u32, port: u16, models: &[&str]) -> ServiceInfo {
         ServiceInfo {
             pid,
@@ -771,8 +571,8 @@ mod tests {
     #[test]
     fn service_descriptor_round_trips_atomically() {
         let dir = tempfile::tempdir().unwrap();
-        let service = service_dir(dir.path(), "laya");
-        assert_eq!(service, dir.path().join("run").join("laya"));
+        let service = service_dir(dir.path(), "models");
+        assert_eq!(service, dir.path().join("run").join("models"));
         write_service(
             &service,
             &ServiceInfo {
@@ -826,8 +626,8 @@ mod tests {
     }
 
     /// Regression (leaseGenerations): a newer lease of the same pid rewrites
-    /// the same file; the older guard's drop must not delete it, or the
-    /// watchdog would kill a server another lease still uses.
+    /// the same file; the older guard's drop must not delete it, or one
+    /// instance's exit would end the server another lease still uses.
     #[test]
     fn a_newer_lease_of_the_same_pid_survives_an_older_guards_drop() {
         let dir = tempfile::tempdir().unwrap();
@@ -852,7 +652,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let service = service_dir(dir.path(), "laya");
+        let service = service_dir(dir.path(), "models");
         write_service(&service, &test_service(4242, 8123, &["english"])).unwrap();
         // The guard must stay bound until after the mode checks below: its
         // Drop removes lease-4242.json, and the metadata read inside `mode`
@@ -933,135 +733,6 @@ mod tests {
         server.join().unwrap();
         // Nothing listens any more: a refused connection is a failed probe.
         assert!(!http_post_ok(port, "/v1/systemone", "{}", timeout));
-    }
-
-    /// Regression: a crash of every instance used to leave the shared server
-    /// running forever. The watchdog ends it once no live lease remains.
-    #[test]
-    fn watchdog_stops_service_after_idle() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service_dir(dir.path(), "laya");
-        let stub = StubChild(long_lived_child());
-        let pid = stub.pid();
-        write_service(&service, &test_service(pid, 1, &["english"])).unwrap();
-        let watch_dir = service.clone();
-        let watchdog = std::thread::spawn(move || {
-            run_watchdog(
-                &watch_dir,
-                pid,
-                Duration::from_millis(25),
-                Duration::from_millis(100),
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && read_service(&service).is_some() {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        watchdog.join().expect("the watchdog thread").unwrap();
-        assert!(read_service(&service).is_none(), "service.json survived");
-        assert!(wait_dead(pid, Duration::from_secs(10)), "stub {pid} survived");
-    }
-
-    /// Regression (watchdogHardening): the descriptor's recorded creation time
-    /// no longer matches the pid (the pid was reused) — the watchdog must
-    /// remove the descriptor without signalling anything.
-    #[test]
-    fn watchdog_skips_the_kill_when_the_pid_was_reused() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service_dir(dir.path(), "laya");
-        let stub = StubChild(long_lived_child());
-        let pid = stub.pid();
-        let mut info = test_service(pid, 1, &["english"]);
-        info.created = "a-creation-time-from-a-dead-process".into();
-        write_service(&service, &info).unwrap();
-        run_watchdog(
-            &service,
-            pid,
-            Duration::from_millis(25),
-            Duration::from_millis(100),
-        )
-        .unwrap();
-        assert!(read_service(&service).is_none(), "service.json survived");
-        assert!(
-            crate::process_tree::pid_alive(pid),
-            "the reused pid was killed anyway"
-        );
-    }
-
-    /// A stale watchdog (its server was replaced) must never kill the newer
-    /// server: it exits on the pid mismatch instead.
-    #[test]
-    fn watchdog_exits_when_the_service_names_another_pid() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service_dir(dir.path(), "laya");
-        let stub = StubChild(long_lived_child());
-        let pid = stub.pid();
-        write_service(&service, &test_service(pid, 1, &["english"])).unwrap();
-        // Started for a different server than the one the descriptor names.
-        run_watchdog(
-            &service,
-            pid + 1,
-            Duration::from_millis(25),
-            Duration::from_millis(50),
-        )
-        .unwrap();
-        assert!(read_service(&service).is_some(), "the descriptor was removed");
-        assert!(
-            crate::process_tree::pid_alive(pid),
-            "the newer server was killed"
-        );
-    }
-
-    #[test]
-    fn watchdog_command_line_parses_the_required_flags() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service_dir(dir.path(), "laya");
-        write_service(&service, &test_service(0, 1, &[])).unwrap();
-        // pid 0 = no such server: the watchdog cleans the descriptor and exits.
-        let args: Vec<String> = vec![
-            "--run-dir".to_string(),
-            service.display().to_string(),
-            "--server-pid".to_string(),
-            "0".to_string(),
-            "--poll-ms".to_string(),
-            "10".to_string(),
-            "--idle-ms".to_string(),
-            "20".to_string(),
-        ];
-        run_watchdog_command(&args).expect("the watchdog command runs");
-        assert!(read_service(&service).is_none());
-        assert!(run_watchdog_command(&["--run-dir".to_string()]).is_err());
-        assert!(run_watchdog_command(&[]).is_err());
-    }
-
-    /// Regression (watchdogHardening): a run dir outside the service area
-    /// (`<config>/run/<service>`) is refused, so a stray process cannot aim
-    /// the watchdog at an arbitrary directory.
-    #[test]
-    fn watchdog_command_refuses_a_run_dir_outside_the_service_area() {
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().display().to_string();
-        let outside = vec![
-            "--run-dir".to_string(),
-            plain.clone(),
-            "--server-pid".to_string(),
-            "1".to_string(),
-        ];
-        assert!(run_watchdog_command(&outside).is_err());
-        let dot = vec![
-            "--run-dir".to_string(),
-            format!("{plain}/run/.hidden"),
-            "--server-pid".to_string(),
-            "1".to_string(),
-        ];
-        assert!(run_watchdog_command(&dot).is_err());
-        let traversal = vec![
-            "--run-dir".to_string(),
-            format!("{plain}/run/laya/.."),
-            "--server-pid".to_string(),
-            "1".to_string(),
-        ];
-        assert!(run_watchdog_command(&traversal).is_err());
     }
 
     /// Regression (detachedConsoleWindows): a detached child must carry a

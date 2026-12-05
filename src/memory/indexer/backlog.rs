@@ -106,6 +106,7 @@ pub(super) fn scan_backlog(
             key: format!("backlog:{}", item.id),
             title: truncate_title(&format!("PLAN: backlog {}", item.id)),
             content: budgeted_digest(&gist, &pointer, budget),
+            data: None,
         });
     }
 }

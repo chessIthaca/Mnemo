@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE in the repository root.
 
-//! Worker control: messages and steers, drift checks, pause, stop,
+//! Worker control: messages and steers, pause, stop,
 //! resume, model changes and compaction - everything that drives a live
 //! worker session from the outside.
 
@@ -18,9 +18,7 @@ use mnemo::headless::session::ModelSwitch;
 use tokio::sync::Mutex;
 
 use crate::mnemo2::phase3;
-use crate::mnemo2::dispatch_routing::{
-    DispatchRoutingRow, RoutingMode, TEXT_MAX_CHARS, classify_dispatch,
-};
+use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
 
 use serde_json::{Value, json};
 
@@ -32,10 +30,7 @@ use super::{
     cleanup_agent_worktree, merge_conflicts_only, merge_record_from_git, now_key, status_name,
     unix_ms,
 };
-use super::nudge::{
-    NUDGE_STRIKE_LIMIT, claim_nudge, deliver_nudge, drift_text, message_can_show_drift,
-    nudge_ignored_row,
-};
+use super::nudge::{NUDGE_STRIKE_LIMIT, nudge_ignored_row};
 use super::pump::{pump_worker, snapshot_model};
 use super::record::{
     ChangeSource, InboxEntry, InboxKind, MessageSender, WorkerRecord, WorkerStatus, append_inbox,
@@ -44,8 +39,7 @@ use super::record::{
     session_model_spec, with_launch_token,
 };
 use super::routing::{
-    NUDGE_LADDER, final_tier, logs_label, logs_routing, next_tier_above, outcome_row,
-    reroute_destination, tier_is_above,
+    NUDGE_LADDER, final_tier, logs_label, logs_routing, outcome_row, reroute_destination,
 };
 
 /// The refusal of a resume while Mnemo2 shuts the team down.
@@ -317,157 +311,7 @@ impl TeamRuntime {
         })
         .await;
         self.persist().await?;
-        // `record` was read before this message joined the inbox.
-        if message_can_show_drift(&record, sender) {
-            self.spawn_drift_check(worker_id, &text).await;
-        }
         self.worker(worker_id).await
-    }
-
-    /// The drift nudge (design §4.6): a delivered lead or user message that
-    /// [`message_can_show_drift`] lets through and that Laya reads, together
-    /// with the worker's step, a tier above both the worker's own and the tier
-    /// Laya gave that step at dispatch nudges the lead — in the background, so
-    /// it never blocks or fails the message. Comparing the step too is what
-    /// keeps a message that only narrows the step from reading as new work.
-    /// Off in routing mode `off` (no classifier calls) and when nudges are
-    /// disabled.
-    async fn spawn_drift_check(&self, worker_id: &str, text: &str) {
-        let settings = self
-            .routing
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if settings.mode == RoutingMode::Off || !settings.nudges {
-            return;
-        }
-        if text.split_whitespace().count() < settings.min_words {
-            return;
-        }
-        let Some(classifier) = self
-            .classifier
-            .as_ref()
-            .and_then(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone())
-        else {
-            return;
-        };
-        // The pre-checks run without detaching: a worker without a routing
-        // record, already nudged, or on the top enabled tier never spends
-        // a classifier call on drift. The enabled set is built from this
-        // worker's own model, so a nudge never suggests the model it runs.
-        let (enabled, worth_asking, plan_id, plan_step, laya_tier) = {
-            let records = self.records.lock().await;
-            let Some(worker) = records.iter().find(|worker| worker.id == worker_id) else {
-                return;
-            };
-            let Some(routing) = worker.routing.as_ref() else {
-                return;
-            };
-            let enabled = self.direct_nudge_tiers(worker.model.as_deref());
-            (
-                enabled,
-                routing.nudged.is_none()
-                    && next_tier_above(enabled, &final_tier(worker)).is_some(),
-                worker.plan_id.clone(),
-                worker.plan_step,
-                routing.laya_tier.clone(),
-            )
-        };
-        if !worth_asking {
-            return;
-        }
-        // The step text is classified with the message: a message that only
-        // narrows the step must not read as new work. A record whose plan step
-        // is gone falls back to the message alone; the dispatch tier still
-        // gates it, and without either there is nothing to compare.
-        let step_text = plan_id.as_deref().zip(plan_step).and_then(|(plan_id, step)| {
-            self.board().and_then(|board| {
-                board
-                    .get(plan_id)
-                    .ok()
-                    .and_then(|plan| plan.steps.get(step).map(|board_step| board_step.text.clone()))
-            })
-        });
-        if step_text.is_none() && laya_tier.is_none() {
-            return;
-        }
-        let records = self.records.clone();
-        let signals = self.signals.clone();
-        let routing_log_path = self.routing_log_path.clone();
-        let permit = self.routing_permit.clone();
-        let route_knn = self.route_knn.clone();
-        let worker_id = worker_id.to_string();
-        let message: String = text.chars().take(TEXT_MAX_CHARS).collect();
-        let text = step_text
-            .as_deref()
-            .map_or_else(|| message.clone(), |step| drift_text(step, &message));
-        let mode = settings.mode;
-        tokio::spawn(async move {
-            // The same 3 s timeout and one-at-a-time permit as dispatch,
-            // without holding the merge lock: a message never waits on
-            // Laya. A record without a dispatch label classifies the step
-            // alone first, once, under the same budget.
-            let classified = async {
-                let _permit = permit.acquire().await;
-                let step_tier = match laya_tier {
-                    Some(tier) => tier,
-                    None => classify_dispatch(
-                        classifier.as_ref(),
-                        route_knn.as_deref(),
-                        step_text.as_deref()?,
-                        enabled,
-                        &settings,
-                    )
-                    .await?
-                    .tier?
-                    .to_string(),
-                };
-                let decision = classify_dispatch(
-                    classifier.as_ref(),
-                    route_knn.as_deref(),
-                    &text,
-                    enabled,
-                    &settings,
-                )
-                .await?;
-                Some((step_tier, decision))
-            };
-            let (step_tier, decision) =
-                match tokio::time::timeout(std::time::Duration::from_secs(3), classified).await {
-                    Ok(Some(classified)) => classified,
-                    _ => return,
-                };
-            if !decision.cleared {
-                return;
-            }
-            let Some(to_tier) = decision.tier else {
-                return;
-            };
-            // Above the worker's tier AND above the tier the step was given at
-            // dispatch: reading no harder than the step a message narrows adds
-            // no work. The worker's own tier is re-checked by `claim_nudge`.
-            if !tier_is_above(&step_tier, to_tier) {
-                return;
-            }
-            let Some(claim) =
-                claim_nudge(&records, &worker_id, enabled, mode, Some(to_tier)).await
-            else {
-                return;
-            };
-            let detail = format!(
-                "this got harder (step plus message reads as {}, {:.2}, above the step's {})",
-                decision.label, decision.confidence, step_tier
-            );
-            deliver_nudge(
-                &signals,
-                &routing_log_path,
-                &worker_id,
-                &claim,
-                "drift",
-                &detail,
-                "",
-            );
-        });
     }
 
     /// Pause the worker's current turn without ending its session.
@@ -553,20 +397,19 @@ impl TeamRuntime {
         let before = self.worker(worker_id).await?;
         let record = self.stop_inner(worker_id).await?;
         if !matches!(before.status, WorkerStatus::Stopped) {
-            // A hand reroute is a learning in every mode, so a rerouted
-            // worker's outcome row is written even off; the nudge row is
-            // Laya-derived and keeps the `logs_routing` gate.
-            if logs_label(&record, self.routing_mode()) {
+            // Label rows and nudge rows follow the record.
+            if logs_label(&record) {
                 if let Some(row) = outcome_row(&record, "stopped") {
                     self.append_dispatch_routing_row(&row);
                 }
             }
-            if logs_routing(&record, self.routing_mode()) {
+            if logs_routing(&record) {
                 if let Some(row) = nudge_ignored_row(&record) {
                     self.append_dispatch_routing_row(&row);
                 }
             }
         }
+
         Ok(record)
     }
 
@@ -1377,9 +1220,9 @@ impl TeamRuntime {
     /// route before and after, in every routing mode: a hand-moved model is
     /// always a learning (decided 2026-11-04). It repoints the record's
     /// tier at the destination tier (`None` for a custom model) and clears
-    /// a pending nudge (the nudge was answered by a hand, not by Laya). A
-    /// same-tier switch logs with `from_tier == to_tier` and never counts
-    /// as an override; an effort-only change logs nothing.
+    /// a pending nudge (the nudge was answered by a hand, not by the routing
+    /// hint). A same-tier switch logs with `from_tier == to_tier` and never
+    /// counts as an override; an effort-only change logs nothing.
     pub async fn change_model(
         &self,
         worker_id: &str,

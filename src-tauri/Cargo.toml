@@ -1,6 +1,6 @@
 [package]
 name = "mnemo-app"
-version = "2.10.0"
+version = "2.11.0"
 autobins = false
 edition = "2021"
 description = "The Mnemo Tauri app shell"
@@ -38,16 +38,12 @@ base64 = "0.23"
 dunce = "1.0"
 open = "5.4"
 log = "0.4"
-# Managed Laya runtime (ipc/laya.rs): the uv download + readiness probe ride
-# reqwest (same version/feature set as the mnemo lib so the crate unifies),
-# and the uv release archives extract via zip (Windows asset) + tar/flate2
-# (unix assets).
+# Managed model runtimes and the shared models host ride reqwest (same
+# version/feature set as the mnemo lib so the crate unifies).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "stream"] }
-zip = "9"
-tar = "0.4"
-flate2 = "1"
-# uv release-asset digest verification (ipc/laya.rs verify_sha256) — same
-# version the mnemo lib pins for oauth PKCE, so the crate unifies.
+# Digests for the remote-worker link (team/remote.rs) and the learnings export
+# (laya_learnings.rs) — the same version the mnemo lib pins for oauth PKCE, so
+# the crate unifies.
 sha2 = "0.11"
 # The per-machine owner id that stamps project state folders (mnemo2).
 uuid = { version = "1", features = ["v4"] }

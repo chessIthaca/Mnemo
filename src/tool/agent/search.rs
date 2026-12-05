@@ -32,17 +32,6 @@
 //! never break an earlier escape). Best-effort: an unindexed symbol, an
 //! empty recall, or any store hiccup falls through to the normal search.
 //!
-//! OPTIONAL CLASSIFIER STEERING (backlog e2c47d5f): with the opt-in
-//! `[general.laya] steer_tool_choice` flag on and a confident answer, the
-//! Laya classifier picks the delegation route — SYMBOL, TEXT, or MEMORY —
-//! instead of the shape heuristics above: `TEXT` suppresses delegation and
-//! the symbol nudge (a plain search), `SYMBOL` runs only the symbol arm, and
-//! `MEMORY` only the memory arm. Every fallback (unwired gate, flag off, low
-//! confidence, no answer, an unknown label) leaves the heuristics
-//! byte-identical to the pre-classifier behavior, and an escaped repeat never
-//! asks. A SYMBOL steer whose pattern yields no extractable name cannot
-//! resolve a block and falls back to the advisory symbol nudge below.
-//!
 //! SYMBOL NUDGE (the advisory fallback): on the escape repeat — and for
 //! alternation hunts whose branches resolve only fuzzily — the prepended
 //! note still points at graph_search/graph_context; symbol lookups belong
@@ -163,14 +152,28 @@ pub(crate) fn is_coding_data_file(rel: &Path) -> bool {
         .is_some_and(|name| DATA_FILES.contains(&name))
 }
 
-/// The per-file size cap of `search`, `search_read` and the graph indexer:
-/// files over 1 MB are likely minified bundles or data files.
+/// The per-file size cap of the graph indexer and the FTS content index:
+/// files over 1 MB are likely minified bundles or data files, and parsing
+/// them is costly (plan f62b8b5b split this concern from the search walk,
+/// which now uses its own much larger [`SEARCH_WALK_MAX_FILE_BYTES`]
+/// ceiling; the index pass records the files it skips in `cg_oversize` so
+/// an index-served query can still scan them).
 pub(crate) const SEARCH_MAX_FILE_BYTES: u64 = 1_000_000;
 
-/// Whether a file should be searched: skip ignored dirs, the app's own data
-/// stores under `.coding/`, the path-scoped `.coding/logs` + `.coding/tmp`
-/// (backlog c439dda0), and files that are likely huge
-/// ([`SEARCH_MAX_FILE_BYTES`]).
+/// The search walk's per-file size ceiling (plan f62b8b5b): much larger
+/// than the graph indexer's [`SEARCH_MAX_FILE_BYTES`] — a large SOURCE
+/// file (the repo's 1.2 MB team/tests.rs) is legitimate search material,
+/// and silently missing it broke the "use search instead of grep" rule.
+/// Anything above this is almost certainly a bundle or data file and is
+/// skipped, but never silently: the answer names such files.
+pub(crate) const SEARCH_WALK_MAX_FILE_BYTES: u64 = 16_000_000;
+
+/// Whether a file should enter the graph index and the FTS content index:
+/// skip ignored dirs, the app's own data stores under `.coding/`, the
+/// path-scoped `.coding/logs` + `.coding/tmp` (backlog c439dda0), and
+/// files that are likely huge ([`SEARCH_MAX_FILE_BYTES`]) — the graph's
+/// cap; the SEARCH walk uses its own larger ceiling instead (plan
+/// f62b8b5b).
 ///
 /// Fails CLOSED: if `path` does not lie under `root` (strip_prefix fails), the
 /// file is NOT searched. This is defense-in-depth against a glob that escapes
@@ -192,9 +195,10 @@ pub(crate) fn should_search(path: &Path, root: &Path) -> bool {
 /// Every rule of [`should_search`] except the size cap: the path lies under
 /// `root` (fail closed), passes through no ignored directory, is not under
 /// `.coding/logs` or `.coding/tmp`, and is not one of the app's own data
-/// stores. Only the finish gate's containment scan
-/// (`CodeGraph::reindex_files_containing`, plan 8f1e3a8c) uses it directly —
-/// a regression test can live in a code file over 1 MB.
+/// stores. Direct users: the finish gate's containment scan
+/// (`CodeGraph::reindex_files_containing`, plan 8f1e3a8c) and the search
+/// walk's file branch (with its own size check against the walk ceiling,
+/// plan f62b8b5b).
 pub(crate) fn should_search_ignoring_size(path: &Path, root: &Path) -> bool {
     // Skip any path that passes through an ignored directory. If the path is
     // not under root at all, fail closed (return false) — never search a file
@@ -355,49 +359,72 @@ fn compile_globs(glob: Option<&str>) -> std::io::Result<Vec<glob::Pattern>> {
         .collect()
 }
 
+/// The pruned walk's outcome (plan f62b8b5b): the searchable files (at
+/// or under the walk's size ceiling), the count of pruned ignored
+/// directories, and the project-relative paths of files ABOVE the ceiling.
+/// `over_ceiling` is never a silent miss — both tools name those files in
+/// the answer, and a glob that matched only such files says so instead of
+/// "the glob matched no files".
+#[derive(Default)]
+pub(crate) struct WalkOutcome {
+    /// Files to search (glob-passing, under the walk's size ceiling).
+    pub files: Vec<PathBuf>,
+    /// Ignored directories cut wholesale.
+    pub pruned_dirs: u64,
+    /// Root-relative, `/`-separated paths of files over the walk's size
+    /// ceiling that matched the glob.
+    pub over_ceiling: Vec<String>,
+}
+
 /// Walk the project tree PRUNED: never descend into ignored directories
 /// (their children are never stat'd — the old glob-everything-then-skip
 /// walk enumerated ~107k files under node_modules/target/.git/dist only to
 /// reject each one), sort each directory's entries for deterministic
 /// glob-crate-equivalent order, and keep files that pass the (already
-/// validated) `glob` filter AND [`should_search`] (kept as
+/// validated) `glob` filter AND [`should_search_ignoring_size`] (kept as
 /// defense-in-depth for files inside non-ignored dirs — e.g. the app's
-/// own data stores under `.coding/` and files over 1 MB).
+/// own data stores under `.coding/`).
 ///
-/// Returns `(files, pruned_dirs)`; `pruned_dirs` counts ignored
-/// DIRECTORIES cut wholesale — a semantic change from the old walk's
-/// per-skipped-FILE count (enumerating those files to count them is
-/// exactly the waste this prunes). Only an unreadable ROOT is an `Err`
-/// (callers treat that as an empty walk, matching the old glob walk's
-/// silent-empty behavior); unreadable subdirectories are skipped
-/// silently, as before. Symlinked directories are not followed (bounded
-/// to the real tree); symlinked files are still searched, as the glob
-/// walk did.
+/// `ceiling` is the walk's per-file size limit ([plan f62b8b5b]: the walk
+/// no longer uses the graph indexer's 1 MB cap — a large source file must
+/// be searchable). Files over `ceiling` that match the glob are collected
+/// in [`WalkOutcome::over_ceiling`] so the answer can name them.
+///
+/// Returns the [`WalkOutcome`] — `pruned_dirs` counts ignored DIRECTORIES
+/// cut wholesale — a semantic change from the old walk's per-skipped-FILE
+/// count (enumerating those files to count them is exactly the waste this
+/// prunes). Only an unreadable ROOT is an `Err` (callers treat that as an
+/// empty walk, matching the old glob walk's silent-empty behavior);
+/// unreadable subdirectories are skipped silently, as before. Symlinked
+/// directories are not followed (bounded to the real tree); symlinked
+/// files are still searched, as the glob walk did.
 pub(crate) fn walk_searchable(
     root: &Path,
     glob: Option<&str>,
-) -> std::io::Result<(Vec<PathBuf>, u64)> {
+    ceiling: u64,
+) -> std::io::Result<WalkOutcome> {
     let patterns = compile_globs(glob)?;
     // The root itself must be readable — otherwise the walk is genuinely
     // empty (propagated as Err for callers that care).
     std::fs::read_dir(root)?;
-    let mut files = Vec::new();
-    let mut pruned_dirs = 0u64;
-    descend(root, root, &patterns, &mut files, &mut pruned_dirs);
-    Ok((files, pruned_dirs))
+    let mut out = WalkOutcome::default();
+    descend(root, root, &patterns, ceiling, &mut out);
+    Ok(out)
 }
 
 /// Depth-first visitor behind [`walk_searchable`]: sorted entries per
 /// directory, ignored directories cut (and counted), files filtered
 /// through the glob (project-relative, `/`-separated — the same shape
 /// `try_index` filters index hits by, so the walk and index engines
-/// scope identically) and [`should_search`].
+/// scope identically) and [`should_search_ignoring_size`], with the size
+/// check made against the walk's own `ceiling` (plan f62b8b5b: the 1 MB
+/// guard belongs to the graph indexer alone).
 fn descend(
     dir: &Path,
     root: &Path,
     patterns: &[glob::Pattern],
-    files: &mut Vec<PathBuf>,
-    pruned: &mut u64,
+    ceiling: u64,
+    out: &mut WalkOutcome,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return; // unreadable subdir — skip silently (old walk parity)
@@ -408,7 +435,7 @@ fn descend(
         let path = entry.path();
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             if is_ignored_component(&entry.file_name().to_string_lossy()) {
-                *pruned += 1;
+                out.pruned_dirs += 1;
                 continue; // never stat inside ignored dirs — the whole point
             }
             // Path-scoped ignores (backlog c439dda0): `.coding/logs` /
@@ -416,18 +443,23 @@ fn descend(
             // component name — a project's own `logs/` dir stays searched.
             if let Ok(rel) = path.strip_prefix(root) {
                 if is_under_ignored_dir_path(rel) {
-                    *pruned += 1;
+                    out.pruned_dirs += 1;
                     continue;
                 }
             }
-            descend(&path, root, patterns, files, pruned);
+            descend(&path, root, patterns, ceiling, out);
         } else if path.is_file() {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let rel = rel.to_string_lossy().replace('\\', "/");
             if patterns.iter().any(|p| p.matches_path(Path::new(&rel)))
-                && should_search(&path, root)
+                && should_search_ignoring_size(&path, root)
             {
-                files.push(path);
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if size > ceiling {
+                    out.over_ceiling.push(rel);
+                } else {
+                    out.files.push(path);
+                }
             }
         }
     }
@@ -515,16 +547,16 @@ pub struct SearchTool {
     /// interleaved delegating queries. Bounded (most recent
     /// DELEGATION_SET_CAP keys, oldest evicted).
     delegation_state: Arc<std::sync::Mutex<Vec<DelegatedKey>>>,
-    /// The optional Laya tool-choice gate (backlog e2c47d5f): when wired and
-    /// enabled, a confident classifier picks the delegation class
-    /// (symbol/text/memory) and overrides the regex heuristics; otherwise the
-    /// heuristics run exactly as before.
-    tool_choice: Option<crate::tool::agent::tool_choice::ToolChoiceHandle>,
     /// The persistent staleness log (backlog fc1d57fe), when wired: every
     /// stale-index repair appends one record per file, and the F10 note
     /// points at it. `None` (tests, memory-only builds) → the note still
     /// names the files, but nothing is persisted.
     staleness_log: Option<crate::index_staleness::StalenessLog>,
+    /// The search walk's per-file size ceiling (plan f62b8b5b): much
+    /// larger than the graph index's 1 MB cap — a large source file is
+    /// legitimate search material. Files above the ceiling are NAMED in
+    /// the answer, never silently skipped.
+    walk_ceiling: u64,
 }
 
 impl SearchTool {
@@ -545,25 +577,22 @@ impl SearchTool {
             staleness_log: None,
             memory: None,
             delegation_state: Arc::new(std::sync::Mutex::new(Vec::new())),
-            tool_choice: None,
+            walk_ceiling: SEARCH_WALK_MAX_FILE_BYTES,
         }
+    }
+
+    /// Test seam (plan f62b8b5b): override the walk's per-file size
+    /// ceiling so a skipped-file test needs no real 16 MB fixture.
+    #[cfg(test)]
+    pub(crate) fn with_walk_ceiling(mut self, bytes: u64) -> Self {
+        self.walk_ceiling = bytes;
+        self
     }
 
     /// Wire the memory store: uuid-shaped patterns then earn the known-
     /// memory-hit note (F9) when a derived row knows the id.
     pub fn with_memory(mut self, memory: Arc<dyn crate::memory::MemoryStoreTrait>) -> Self {
         self.memory = Some(memory);
-        self
-    }
-
-    /// Wire the shared Laya tool-choice gate (backlog e2c47d5f): when set and
-    /// enabled, a confident classifier answer selects the delegation class;
-    /// otherwise the regex heuristics stand.
-    pub fn with_tool_choice(
-        mut self,
-        handle: crate::tool::agent::tool_choice::ToolChoiceHandle,
-    ) -> Self {
-        self.tool_choice = Some(handle);
         self
     }
 }
@@ -587,6 +616,10 @@ pub(crate) struct IndexHits {
     /// evidence the staleness log classifies from (backlog fc1d57fe). The
     /// caller logs them and names the first few in the note.
     pub stale: Vec<StaleFile>,
+    /// Files above the search walk's size ceiling among the recorded
+    /// oversize set (plan f62b8b5b) — named in the answer as skipped
+    /// instead of a silent miss. Filled by [`merge_oversize_scan`].
+    pub over_ceiling: Vec<String>,
 }
 
 /// One stale file the F10 freshness sweep flagged: the index-side evidence
@@ -1232,6 +1265,7 @@ pub(crate) fn try_index(
                 files: page.files.len(),
                 reindexed,
                 stale: std::mem::take(&mut last_stale),
+                over_ceiling: Vec::new(),
             }));
         }
         if attempt == 0 && page.stale.len() <= STALE_REINDEX_CAP {
@@ -1330,7 +1364,134 @@ pub(crate) fn try_index_alternation(
         files: verified_files.len(),
         reindexed,
         stale: stale_records,
+        over_ceiling: Vec::new(),
     }))
+}
+
+/// When files over the index's 1 MB cap add hits to an index-served
+/// page, they may occupy at most half of the [`MAX_MATCHES`] page — the
+/// ranked FTS hits keep the other half (plan f62b8b5b).
+const OVERSIZE_HIT_CAP: usize = MAX_MATCHES / 2;
+
+/// Human label for a byte ceiling in skip notes (plan f62b8b5b): whole
+/// megabytes read as "X MB", anything else keeps byte precision (test
+/// ceilings are small).
+pub(crate) fn size_label(bytes: u64) -> String {
+    if bytes >= 1_000_000 && bytes.is_multiple_of(1_000_000) {
+        format!("{} MB", bytes / 1_000_000)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Render a capped, comma-separated listing of paths: the first few
+/// verbatim, then a "+K more" hedge so a pathological tree cannot flood
+/// the answer.
+pub(crate) fn capped_path_list(paths: &[String]) -> String {
+    const LIST_CAP: usize = 3;
+    let shown: Vec<&str> = paths.iter().take(LIST_CAP).map(|s| s.as_str()).collect();
+    let hidden = paths.len().saturating_sub(LIST_CAP);
+    if hidden > 0 {
+        format!("{} +{hidden} more", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// The skip note for files above the walk's size ceiling (plan
+/// f62b8b5b): "skipped N file(s) over X MB: a, b, …" — a size skip must
+/// never be a silent miss. `None` when nothing was skipped.
+pub(crate) fn oversize_skip_note(over_ceiling: &[String], ceiling: u64) -> Option<String> {
+    (!over_ceiling.is_empty()).then(|| {
+        format!(
+            "skipped {} file(s) over {}: {}",
+            over_ceiling.len(),
+            size_label(ceiling),
+            capped_path_list(over_ceiling)
+        )
+    })
+}
+
+/// Scan the files the FTS index skips for size — recorded by the index
+/// pass in `cg_oversize` (plan f62b8b5b) — so an index-served literal
+/// query cannot silently miss a source file over the 1 MB index cap. NO
+/// per-query tree walk: only the recorded paths are read, filtered by
+/// the glob and re-validated through `should_search_ignoring_size` (the
+/// record is a cache — the file may have been deleted or turned into a
+/// data file since the pass). A recorded file above the walk's own
+/// ceiling is not scanned; it is collected into `IndexHits::over_ceiling`
+/// so the answer names it as skipped.
+///
+/// Hits merge into `ix` deduped by (path, line) against the FTS page and
+/// each other, capped at [`OVERSIZE_HIT_CAP`] (the ranked FTS hits are
+/// truncated to the other half of the page so the result stays bounded);
+/// `total`/`files` grow by the scanned counts so the "and more" hedge
+/// stays truthful.
+pub(crate) fn merge_oversize_scan(
+    graph: &crate::codegraph::CodeGraph,
+    root: &Path,
+    pattern: &str,
+    re: &regex::Regex,
+    glob: Option<&str>,
+    walk_ceiling: u64,
+    ix: &mut IndexHits,
+) {
+    let recorded = match graph.oversize_paths() {
+        Ok(p) => p,
+        Err(_) => return, // best-effort — the FTS page still serves
+    };
+    if recorded.is_empty() {
+        return;
+    }
+    let patterns = match compile_globs(glob) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let mut seen: std::collections::HashSet<(String, usize)> =
+        ix.hits.iter().map(|h| (h.path.clone(), h.line)).collect();
+    let mut hits: Vec<crate::codegraph::store::ContentHit> = Vec::new();
+    let mut files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for rel in recorded {
+        if !patterns.iter().any(|p| p.matches_path(Path::new(&rel))) {
+            continue;
+        }
+        let abs = root.join(&rel);
+        if !should_search_ignoring_size(&abs, root) {
+            continue;
+        }
+        let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+        if size > walk_ceiling {
+            ix.over_ceiling.push(rel);
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&abs) else {
+            continue; // vanished or binary — the walk path is authoritative
+        };
+        for m in pattern::match_lines(&content, re, pattern) {
+            total += 1;
+            if seen.insert((rel.clone(), m.line)) {
+                files.insert(rel.clone());
+            }
+            if hits.len() < OVERSIZE_HIT_CAP {
+                hits.push(crate::codegraph::store::ContentHit {
+                    path: rel.clone(),
+                    line: m.line,
+                    text: m.text,
+                    // After every ranked FTS hit (bm25: lower = better).
+                    rank: f64::INFINITY,
+                });
+            }
+        }
+    }
+    if total > 0 {
+        ix.total += total;
+        ix.files += files.len();
+    }
+    if !hits.is_empty() {
+        ix.hits.truncate(MAX_MATCHES - OVERSIZE_HIT_CAP);
+        ix.hits.append(&mut hits);
+    }
 }
 
 /// Render a fresh index page as the `search` success body (shared by the
@@ -1743,46 +1904,11 @@ impl Tool for SearchTool {
         let key = DelegatedKey::new(&args.pattern, args.glob.as_deref(), args.literal);
         let escape = self.delegation_state.lock().unwrap().contains(&key);
 
-        // Laya tool-choice steering (backlog e2c47d5f, opt-in): when the
-        // classifier is wired, enabled, and confident, its class overrides the
-        // regex decision below — `Text` suppresses delegation and the symbol
-        // nudge (a plain search), `Symbol` runs only the symbol arm, `Memory`
-        // only the memory arm. Any fallback (unwired, disabled, low
-        // confidence, no answer) — and an escaped repeat, which never
-        // delegates — leaves `steered` `None`, so the heuristics run
-        // byte-identically to the pre-classifier behavior.
-        let steer_decision = if escape {
-            None
-        } else {
-            Some(
-                crate::tool::agent::tool_choice::steer_with_handle(
-                    self.tool_choice.as_ref(),
-                    &args.pattern,
-                    args.glob.as_deref(),
-                    args.literal,
-                )
-                .await,
-            )
-        };
-        let steered = steer_decision.as_ref().and_then(|d| d.choice());
-        // Training log (backlog e2c47d5f): one best-effort row per steered
-        // search — the query -> tool disposition a later fine-tune trains on.
-        // Live only while the gate is wired AND the opt-in flag is on, so a
-        // disabled gate provably writes nothing.
-        let log_live = crate::tool::agent::tool_choice::is_live(self.tool_choice.as_ref());
-        let log_path = self.tool_choice.as_ref().and_then(|h| h.log_path.clone());
-        let (allow_memory, allow_symbol, allow_nudge) = match steered {
-            Some(crate::tool::agent::tool_choice::ToolChoice::Symbol) => (false, true, true),
-            Some(crate::tool::agent::tool_choice::ToolChoice::Memory) => (true, false, false),
-            Some(crate::tool::agent::tool_choice::ToolChoice::Text) => (false, false, false),
-            None => (true, true, true),
-        };
-
         // Memory delegation (backlog b804012f): a query targeting the memory
         // store (knowledge/reviews glob or typed prefix) gets the recall
         // answer inline. Async store read — before the blocking scan, like
         // the F9 note above.
-        let memory_block = if escape || !allow_memory {
+        let memory_block = if escape {
             None
         } else {
             match &self.memory {
@@ -1804,6 +1930,7 @@ impl Tool for SearchTool {
         let graph = self.graph.clone();
         let staleness_log = self.staleness_log.clone();
         let delegation_state = self.delegation_state.clone();
+        let walk_ceiling = self.walk_ceiling;
         tokio::task::spawn_blocking(move || {
             // Compile via the shared helper: a broken regex degrades to
             // literal matching with a visible note (read tool — no mutation
@@ -1830,7 +1957,7 @@ impl Tool for SearchTool {
             // needed), and the key is recorded so an immediate repeat
             // drops the block and returns the plain search alone (the
             // escape hatch).
-            let symbol_block = if escape || !allow_symbol {
+            let symbol_block = if escape {
                 None
             } else {
                 graph.as_deref().and_then(|g| {
@@ -1840,17 +1967,6 @@ impl Tool for SearchTool {
                 })
             };
             let delegated = memory_block.or(symbol_block);
-            if log_live {
-                crate::tool::agent::tool_choice::log_decision(
-                    &args.pattern,
-                    args.glob.as_deref(),
-                    args.literal,
-                    steer_decision.as_ref(),
-                    delegated.is_some(),
-                    escape,
-                    log_path.as_deref(),
-                );
-            }
             let mut prepended: Option<String> = None;
             if let Some(block) = delegated {
                 // Record the key on the delegated arm — the block promises
@@ -1881,7 +1997,7 @@ impl Tool for SearchTool {
             // fire (symbol steering wins — one note, not two). Both yield
             // when a delegated block is prepended (it subsumes them). All
             // merged so everything rides ABOVE the results.
-            let nudge = if prepended.is_some() || !allow_nudge {
+            let nudge = if prepended.is_some() {
                 None
             } else {
                 symbol_nudge(&graph, &args.pattern)
@@ -1910,7 +2026,22 @@ impl Tool for SearchTool {
             if args.literal && !args.pattern.contains('\n') {
                 if let Some(g) = &graph {
                     match try_index(g, &root, &args.pattern, args.glob.as_deref()) {
-                        Some(FtsOutcome::Hits(ix)) => {
+                        Some(FtsOutcome::Hits(mut ix)) => {
+                            // Plan f62b8b5b: files over the index's 1 MB
+                            // cap never enter the FTS index — scan the
+                            // recorded oversize set so this path cannot
+                            // silently miss them (no per-query tree walk).
+                            if let Some(g) = graph.as_deref() {
+                                merge_oversize_scan(
+                                    g,
+                                    &root,
+                                    &args.pattern,
+                                    &re,
+                                    args.glob.as_deref(),
+                                    walk_ceiling,
+                                    &mut ix,
+                                );
+                            }
                             // try_index returns Hits only with total ≥ 1
                             // (an empty fetch walks — 2026-01-03), so the
                             // hits are never empty here; the C2 metachar
@@ -1937,6 +2068,10 @@ impl Tool for SearchTool {
                                 )
                             } else {
                                 note
+                            };
+                            let note = match oversize_skip_note(&ix.over_ceiling, walk_ceiling) {
+                                Some(s) => push_note(note, s),
+                                None => note,
                             };
                             return ToolResult::success(with_note(body, &note));
                         }
@@ -1991,7 +2126,22 @@ impl Tool for SearchTool {
                             args.glob.as_deref(),
                             &re,
                         ) {
-                            Some(FtsOutcome::Hits(ix)) => {
+                            Some(FtsOutcome::Hits(mut ix)) => {
+                                // Plan f62b8b5b: same oversize coverage
+                                // as the single-literal path, scanned
+                                // once against the FULL alternation
+                                // regex (exact per line, deduped).
+                                if let Some(g) = graph.as_deref() {
+                                    merge_oversize_scan(
+                                        g,
+                                        &root,
+                                        &args.pattern,
+                                        &re,
+                                        args.glob.as_deref(),
+                                        walk_ceiling,
+                                        &mut ix,
+                                    );
+                                }
                                 let body = index_success_body(&ix);
                                 // Disclose the inline re-index (F10), same
                                 // disclosure as the single-literal path.
@@ -2013,6 +2163,10 @@ impl Tool for SearchTool {
                                     )
                                 } else {
                                     note
+                                };
+                                let note = match oversize_skip_note(&ix.over_ceiling, walk_ceiling) {
+                                    Some(s) => push_note(note, s),
+                                    None => note,
                                 };
                                 return ToolResult::success(with_note(body, &note));
                             }
@@ -2057,8 +2211,16 @@ impl Tool for SearchTool {
             // order). An unreadable root degrades to an empty walk, exactly
             // like the old glob enumeration failure. Every yielded path is
             // under the sandbox root by construction.
-            let (paths, pruned_dirs) =
-                walk_searchable(&root, args.glob.as_deref()).unwrap_or((Vec::new(), 0));
+            let walked =
+                walk_searchable(&root, args.glob.as_deref(), walk_ceiling).unwrap_or_default();
+            let paths = walked.files;
+            let pruned_dirs = walked.pruned_dirs;
+            // Plan f62b8b5b: files above the walk's ceiling are named in
+            // the answer — a size skip must never be a silent miss.
+            let note = match oversize_skip_note(&walked.over_ceiling, walk_ceiling) {
+                Some(s) => push_note(note, s),
+                None => note,
+            };
 
             let mut results = Vec::new();
             let mut files_searched = 0u32;
@@ -2116,11 +2278,23 @@ impl Tool for SearchTool {
                 // F7: a glob that matched zero FILES is a different failure
                 // from a pattern that matched zero content — say so, so an
                 // unsupported/garbled shape is diagnosable in one call.
+                // Plan f62b8b5b: a glob that matched only files above the
+                // walk's size ceiling says THAT — they were skipped by
+                // size, not matched by nothing.
                 let glob_hint = if args.glob.is_some() && files_searched == 0 {
-                    "; the glob matched no files — if that's unexpected, \
-                     use extension-anchored shapes like **/*.rs"
+                    if !walked.over_ceiling.is_empty() {
+                        format!(
+                            "; the glob matched only file(s) over the {} search ceiling: {}",
+                            size_label(walk_ceiling),
+                            capped_path_list(&walked.over_ceiling)
+                        )
+                    } else {
+                        "; the glob matched no files — if that's unexpected, \
+                         use extension-anchored shapes like **/*.rs"
+                            .to_string()
+                    }
                 } else {
-                    ""
+                    String::new()
                 };
                 // F2: filename fallback — point at path matches when the
                 // content search came up empty.
@@ -2163,16 +2337,20 @@ mod tests {
     }
 
     #[test]
-    fn search_still_skips_files_over_one_megabyte() {
-        // Plan 8f1e3a8c: only the finish gate's containment scan drops the
-        // size cap; search keeps it, while the size-agnostic predicate
-        // keeps every other rule.
+    fn graph_indexer_still_skips_files_over_one_megabyte() {
+        // Plan 8f1e3a8c (unchanged by plan f62b8b5b): the GRAPH INDEXER
+        // keeps the 1 MB cap — `should_search` is its predicate — while
+        // the search walk now scans under its own, much larger ceiling
+        // and the size-agnostic predicate keeps every other rule.
         let dir = tempdir().unwrap();
         let big = dir.path().join("big.rs");
         std::fs::write(&big, "x".repeat(1_000_001)).unwrap();
         let small = dir.path().join("small.rs");
         std::fs::write(&small, "fn small() {}").unwrap();
-        assert!(!should_search(&big, dir.path()), "search skips files over 1 MB");
+        assert!(
+            !should_search(&big, dir.path()),
+            "the graph indexer skips files over 1 MB"
+        );
         assert!(should_search(&small, dir.path()));
         assert!(should_search_ignoring_size(&big, dir.path()));
         std::fs::create_dir_all(dir.path().join("target")).unwrap();
@@ -2189,50 +2367,141 @@ mod tests {
         );
     }
 
+    /// Write a `.rs` fixture of just over 1 MB (the graph index's size
+    /// cap) whose only interesting item is `fn {marker}() {}`; the rest
+    /// is comment padding.
+    fn write_oversize_rs(path: &std::path::Path, marker: &str) {
+        let mut body = format!("fn {marker}() {{}}\n");
+        let line = "// padding line to push this file over the 1 MB index cap\n";
+        while body.len() <= 1_000_000 {
+            body.push_str(line);
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_finds_token_in_file_over_size_cap() {
+        // Plan f62b8b5b regression: the search walk used the graph
+        // indexer's 1 MB cap, so a large source file was silently
+        // dropped — a pattern it contained answered "no matches" and a
+        // glob naming it answered "the glob matched no files". The walk
+        // now scans files up to its own much larger ceiling.
+        let dir = tempdir().unwrap();
+        write_oversize_rs(&dir.path().join("big.rs"), "oversized_unique_token");
+        let tool = make_tool(dir.path());
+        // Literal search, no glob.
+        let result = tool
+            .execute(json!({"pattern": "oversized_unique_token", "literal": true}))
+            .await;
+        assert!(result.success);
+        assert!(
+            result
+                .output
+                .contains("big.rs:1: fn oversized_unique_token()"),
+            "literal search must find the match in the >1 MB file: {}",
+            result.output
+        );
+        // Regex search, no glob.
+        let result = tool
+            .execute(json!({"pattern": "oversized_unique_token"}))
+            .await;
+        assert!(
+            result
+                .output
+                .contains("big.rs:1: fn oversized_unique_token()"),
+            "regex search must find the match in the >1 MB file: {}",
+            result.output
+        );
+        // A glob naming the file must not answer "the glob matched no files".
+        let result = tool.execute(
+            json!({"pattern": "oversized_unique_token", "glob": "big.rs", "literal": true}),
+        )
+        .await;
+        assert!(
+            result
+                .output
+                .contains("big.rs:1: fn oversized_unique_token()"),
+            "glob-named >1 MB file must be searched: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("the glob matched no files"),
+            "the glob DID match a file: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn search_names_files_skipped_over_walk_ceiling() {
+        // Plan f62b8b5b: a file above the walk's size ceiling is never a
+        // silent miss — it is NAMED in the answer, and a glob that matched
+        // only such files says so instead of "the glob matched no files".
+        // The ceiling is test-overridable, so no real 16 MB fixture.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("small.rs"), "fn small() {}").unwrap();
+        std::fs::write(dir.path().join("huge.rs"), "fn huge() {}\n".repeat(64)).unwrap();
+        let tool = make_tool(dir.path()).with_walk_ceiling(200);
+        // A pattern that matches nowhere: the answer still names the skipped file.
+        let result = tool
+            .execute(json!({"pattern": "nomatch_anywhere", "literal": true}))
+            .await;
+        assert!(
+            result
+                .output
+                .contains("skipped 1 file(s) over 200 bytes: huge.rs"),
+            "the over-ceiling file is named as skipped: {}",
+            result.output
+        );
+        // A glob naming only the skipped file says that, not "matched no files".
+        let result = tool
+            .execute(json!({"pattern": "nomatch_anywhere", "glob": "huge.rs", "literal": true}))
+            .await;
+        assert!(
+            result.output.contains(
+                "the glob matched only file(s) over the 200 bytes search ceiling: huge.rs"
+            ),
+            "the glob message names the size-skipped file: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("the glob matched no files"),
+            "the glob DID match a (too large) file: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn index_served_search_scans_files_over_index_cap() {
+        // Plan f62b8b5b: the FTS index keeps the graph indexer's 1 MB cap,
+        // but an index-served literal query must not silently miss a
+        // source file over it — the index pass records the oversize
+        // paths (cg_oversize) and the query scans exactly those files,
+        // never the whole tree.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("small.rs"), "fn indexed_token_hit() {}\n").unwrap();
+        write_oversize_rs(&dir.path().join("big.rs"), "indexed_token_hit");
+        let tool = make_indexed_tool(dir.path());
+        let result = tool
+            .execute(json!({"pattern": "indexed_token_hit", "literal": true}))
+            .await;
+        assert!(result.success);
+        assert!(
+            result.output.contains("engine: index"),
+            "the query is served by the index: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("big.rs:1: fn indexed_token_hit()"),
+            "the over-index-cap file is scanned on the index path: {}",
+            result.output
+        );
+    }
+
     /// A tool backed by a freshly indexed in-memory graph (index path).
     fn make_indexed_tool(dir: &std::path::Path) -> SearchTool {
         let graph = crate::codegraph::CodeGraph::open_in_memory(dir.to_path_buf()).unwrap();
         graph.index(None).unwrap();
         SearchTool::new(Sandbox::new(dir).unwrap(), Some(std::sync::Arc::new(graph)))
-    }
-
-    /// A classifier with a canned answer, for the tool-choice steering tests
-    /// (backlog e2c47d5f).
-    struct StubClassifier {
-        answer: Option<crate::memory::classifier::Answer>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::memory::classifier::Classifier for StubClassifier {
-        async fn classify(
-            &self,
-            _state: &str,
-            _question: &crate::memory::classifier::Question,
-        ) -> Option<crate::memory::classifier::Answer> {
-            self.answer.clone()
-        }
-    }
-
-    /// A tool-choice handle steering every query to `label` at `confidence`
-    /// (or a disabled one when `enabled` is false).
-    fn steering_handle(
-        label: &str,
-        confidence: f64,
-        enabled: bool,
-    ) -> crate::tool::agent::tool_choice::ToolChoiceHandle {
-        let stub: std::sync::Arc<dyn crate::memory::classifier::Classifier> =
-            std::sync::Arc::new(StubClassifier {
-                answer: Some(crate::memory::classifier::Answer::Choice {
-                    label: label.to_string(),
-                    confidence,
-                    probabilities: std::collections::BTreeMap::new(),
-                }),
-            });
-        crate::tool::agent::tool_choice::ToolChoiceHandle {
-            classifier: std::sync::Arc::new(std::sync::RwLock::new(Some(stub))),
-            enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
-            log_path: Some(std::env::temp_dir().join("mnemo_tool_choice_test_search.jsonl")),
-        }
     }
 
     #[test]
@@ -2860,7 +3129,9 @@ mod tests {
         )
         .unwrap();
 
-        let (files, _) = walk_searchable(dir.path(), None).unwrap();
+        let files = walk_searchable(dir.path(), None, SEARCH_WALK_MAX_FILE_BYTES)
+            .unwrap()
+            .files;
         // Normalize separators: PathBuf strings are backslash-joined on
         // Windows, and the asserts below compare forward-slash fragments
         // (same normalization as the walk.rs tests).
@@ -3546,7 +3817,13 @@ mod tests {
         std::fs::write(dir.path().join("frontend/src/a.ts"), "x\n").unwrap();
         std::fs::write(dir.path().join("frontend/src/sub/b.tsx"), "x\n").unwrap();
         std::fs::write(dir.path().join("other/c.rs"), "x\n").unwrap();
-        let (files, _) = walk_searchable(dir.path(), Some("frontend/src/**")).unwrap();
+        let files = walk_searchable(
+            dir.path(),
+            Some("frontend/src/**"),
+            SEARCH_WALK_MAX_FILE_BYTES,
+        )
+        .unwrap()
+        .files;
         let mut rels: Vec<String> = files
             .iter()
             .map(|p| {
@@ -3576,7 +3853,13 @@ mod tests {
         std::fs::write(dir.path().join("frontend/src/sub/b.tsx"), "x\n").unwrap();
         std::fs::write(dir.path().join("frontend/src/c.css"), "x\n").unwrap();
         std::fs::write(dir.path().join("other/d.rs"), "x\n").unwrap();
-        let (files, _) = walk_searchable(dir.path(), Some("**/*.{ts,tsx}")).unwrap();
+        let files = walk_searchable(
+            dir.path(),
+            Some("**/*.{ts,tsx}"),
+            SEARCH_WALK_MAX_FILE_BYTES,
+        )
+        .unwrap()
+        .files;
         let mut rels: Vec<String> = files
             .iter()
             .map(|p| {
@@ -3593,7 +3876,13 @@ mod tests {
             "brace alternation spans both extensions"
         );
         // Dir-scoped braces pick exactly the listed extensions.
-        let (files, _) = walk_searchable(dir.path(), Some("frontend/src/*.{ts,css}")).unwrap();
+        let files = walk_searchable(
+            dir.path(),
+            Some("frontend/src/*.{ts,css}"),
+            SEARCH_WALK_MAX_FILE_BYTES,
+        )
+        .unwrap()
+        .files;
         assert_eq!(files.len(), 2, "ts + css, not the nested tsx");
     }
 
@@ -3612,7 +3901,13 @@ mod tests {
         std::fs::write(dir.path().join("frontend/src/hooks/b.tsx"), "x\n").unwrap();
         std::fs::write(dir.path().join("frontend/src/deep/c.ts"), "x\n").unwrap();
         std::fs::write(dir.path().join("other/d.txt"), "x\n").unwrap();
-        let (files, _) = walk_searchable(dir.path(), Some("frontend/src/**/*.{ts,tsx}")).unwrap();
+        let files = walk_searchable(
+            dir.path(),
+            Some("frontend/src/**/*.{ts,tsx}"),
+            SEARCH_WALK_MAX_FILE_BYTES,
+        )
+        .unwrap()
+        .files;
         let mut rels: Vec<String> = files
             .iter()
             .map(|p| {
@@ -3940,86 +4235,6 @@ mod tests {
         assert!(
             !r.output.contains("AUTO-DELEGATED"),
             "B's re-issue also escapes: {}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_text_suppresses_symbol_delegation() {
-        // Backlog e2c47d5f: a confident TEXT class means the query is a plain
-        // text search — the symbol delegation the heuristics would emit is
-        // suppressed (the classifier changes only the DECISION).
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("TEXT", 0.9, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(r.success);
-        assert!(
-            !r.output.contains("AUTO-DELEGATED"),
-            "TEXT class suppresses delegation: {}",
-            r.output
-        );
-        assert!(r.output.contains("a.rs:1"), "plain results: {}", r.output);
-    }
-
-    #[tokio::test]
-    async fn tool_choice_memory_suppresses_symbol_delegation() {
-        // A confident MEMORY class routes only the memory arm, so a
-        // symbol-shaped query no longer delegates to the graph.
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("MEMORY", 0.9, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(r.success);
-        assert!(
-            !r.output.contains("AUTO-DELEGATED"),
-            "MEMORY class suppresses the symbol arm: {}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_symbol_keeps_symbol_delegation() {
-        // A confident SYMBOL class agrees with the heuristics here — the
-        // delegation still fires (the classifier does not break it).
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("SYMBOL", 0.9, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(r.output.contains("AUTO-DELEGATED"), "{}", r.output);
-    }
-
-    #[tokio::test]
-    async fn tool_choice_below_threshold_falls_back_to_the_heuristics() {
-        // Confidence-gated: 0.5 must NOT steer, so the behavior is exactly the
-        // pre-classifier one (here: the heuristics delegate).
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("TEXT", 0.5, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(
-            r.output.contains("AUTO-DELEGATED"),
-            "below threshold keeps the heuristics: {}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_disabled_handle_falls_back_to_the_heuristics() {
-        // Laya off / the flag false = zero behavior change: the classifier is
-        // never consulted and the heuristics stand.
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("TEXT", 0.99, false));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(
-            r.output.contains("AUTO-DELEGATED"),
-            "disabled keeps the heuristics: {}",
             r.output
         );
     }

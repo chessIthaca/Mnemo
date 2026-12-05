@@ -42,7 +42,8 @@ Dispatch by `tier`, not by model name. Five tiers, cheapest first:
 Rules:
 
 - Choose the cheapest tier that fits the step. The tier's first available model runs the worker.
-- A step with a complete spec goes on `routine` or `trivial`, even when it spans several files: the spec already made the design decisions, and the cheap tier follows them at a fraction of the cost. Move up only when the spec leaves real decisions to the worker, or when Laya names a higher tier at about 0.75 confidence or more. A Laya answer below that is not a reason to move up.
+- A step with a complete spec goes on `routine` or `trivial`, even when it spans several files: the spec already made the design decisions, and the cheap tier follows them at a fraction of the cost. Move up only when the spec leaves real decisions to the worker. A `Routing hint:` line in the dispatch result is advice from similar finished steps, not an order.
+- `auto` runs the tier similar finished steps ended on when the routing hint clears, else the fallback tier. Prefer naming the tier yourself.
 - An empty tier runs on the nearest tier below it that has a model, and the dispatch result says so ("medium has no model; ran on routine"). Fix rounds and audits fold the same way.
 - `team_tiers` gives the live setup: each tier's models in order with their health (available, unavailable until a time after a usage limit, or not configured), its effort, whether it runs as a Claude Code agent, and the tier and model a dispatch would run on now. Read it before choosing a tier or pinning a model, and again whenever a result says the tiers changed. The `tier` parameter of `team_dispatch` carries the same ladder with prices, but Claude Code may still show you an older copy of it.
 - Pass `model` only when the tier's first model does not fit. It must be a model some tier names; anything else is refused with the allowed list. A model pinned on a tier that runs as a Claude Code agent bypasses the agent and starts a Mnemo worker. The result warns, so pin one there only on purpose.
@@ -96,7 +97,7 @@ Never start `claude` on the host yourself, and never pass credentials. If the ho
 
 ## Briefs
 
-The worker automatically receives the plan (title, goal, context, decisions, interfaces, acceptance scenarios, step list) and the full text of its step. The design belongs in the step text, written as a spec as the `mnemo-plan` skill describes, because the brief is not saved in the plan: a later worker on the same step never sees it. If you notice while writing a brief that the step lacks signatures, rules or test names, add them to the plan first, with `plan_update` `add_steps` or `decision`. Your `brief` then carries only what is specific to this dispatch:
+The worker automatically receives the plan (title, goal, context, decisions, interfaces, acceptance scenarios, step list) and the full text of its step. The design belongs in the step text, written as a spec as the `mnemo-plan` skill describes, because the brief is not saved in the plan: a later worker on the same step never sees it. If you notice while writing a brief that the step lacks signatures, rules or test names, add them to the plan first, with `plan_update` `add_steps` or `decision`. A `plan_update` that adds steps touching a capability's governed files needs a `spec_deltas` entry (or `spec_impact` none with a reason); write its `why` (at least 40 characters: the problem the rule solves and the alternatives rejected), its `decisions` and a one-line `change` note, as the `mnemo-plan` skill shows. Your `brief` then carries only what is specific to this dispatch:
 
 - the goal of this task in one or two sentences;
 - the files it owns, and the files it must not touch because another step owns them;
@@ -141,7 +142,7 @@ A worker's turn ends with a "finished its turn" notice. Then:
 5. Every open finding (`title`, `detail`, `file`, `line`, `severity` high or low) blocks the merge, whatever its severity. Close them:
    - Tiny exact fix: `review_fix`. One `old_string` that occurs exactly once in the finding's file, at most 100 lines in total, not in test files or `.coding`. It commits on the worker branch, marks the finding fixed, and clears checks and review, so re-check and re-review.
    - Larger fix: `team_route_fix` hands the finding to the same worker and clears checks and review. The fix prompt carries every open finding in full (id, severity, title, detail, file, line), so one round fixes them together. It asks the worker to verify with the narrowest tests that cover the fix, not the full checks: Mnemo runs those once at the reviewed tip. A new "finished its turn" notice arrives when it is done. Do a delta review: read the fix diff, `team_review` again, and let the full checks run then.
-     - It takes an optional `tier`: a ladder id runs the round on that tier's model in the same session (transcript, worktree and branch kept) — a cheaper tier is enough for a small exact fix; `auto` lets the routing question classify the findings' text. With `auto`, a `high`-severity finding, or one in a file the plan lists as an interface, never steps down; name the tier yourself if it must.
+     - It takes an optional `tier`: a ladder id runs the round on that tier's model in the same session (transcript, worktree and branch kept) — a cheaper tier is enough for a small exact fix; `auto` keeps the worker's current tier (it no longer classifies the findings).
      - If the review after that round leaves the finding open, the worker is moved back to its previous tier at once, and the escalation notice below fires.
    - Fixed or not a problem: `team_resolve_finding` with `status` fixed plus `evidence`, or wontfix plus a written `justification`. It does not move the tip, so the review stays valid.
 6. `team_merge` merges the worker with `--no-ff` into the lead branch. It never targets `main` and never pushes. It needs:
@@ -150,6 +151,7 @@ A worker's turn ends with a "finished its turn" notice. Then:
    - at least one check, and every check passed on that tip;
    - for a bug fix whose diff adds the plan's `regression_test`, the check `regression test fails without the fix` at that tip. Mnemo2 proves it after the worker's turn; `team_prove_regression` reruns it on demand (for example after recording `regression_test` late), no proof may be running for the worker, and the only waiver is a proof finding resolved `wontfix` with a written reason — a finding closed `fixed` never waives;
    - the worker idle with a clean worktree;
+    - the spec gates: a worker diff that edits `.coding/openspec/specs/**/*.md` is refused unless the plan step carries a line `Spec edit: <capability> — <note>`; a plan with no spec impact whose diff adds public types or fields, a save-format version line or keys to a configured data file is refused until the call carries `spec_impact_reason` (at least 20 characters), which is recorded as a plan decision. Files owned by no capability are named as a warning in the result. Prefer `plan_update` `spec_edits` over a declared edit: the edit gets the change note, the archive and the History line;
    - a clean, non-main lead checkout.
 
    After a clean merge Mnemo2 closes the worker's session, releases its checkout (a legacy folder is removed; a reusable pool folder stays detached with its caches) and deletes its branch (`git branch -d`, so a branch that is not fully merged is kept). Never delete worker branches or checkouts yourself. The merge commit keeps the worker's tip as its second parent, so no work is lost. If cleanup could not finish, `team_status` shows an `error` that starts with "merged, but". Mnemo2 retries on its own: every later merge and every Mnemo2 start retries the checkout release or removal (a folder a shell was sitting in is the usual legacy cause) and then the branch delete, and the note clears when it works. A note that stays means the checkout is dirty, blocked by another record, or something still holds a legacy folder; the error names the cause when it can.
@@ -159,6 +161,14 @@ A worker's turn ends with a "finished its turn" notice. Then:
 8. `team_revert_merge` backs a merge out of the lead branch, only while that merge has not reached `main`. The step reopens if no other merged task remains. The worker's branch is already deleted by then; the merge commit still holds its work.
 
 After the last step merges, the plan closes when the team review passes, and a review report is written under `.coding/reviews/`. Tell the user the outcome and the report path.
+
+### Specs at close and after
+
+A close with spec deltas or edits now also writes the merged specs and commits exactly those files plus the archive folder as `spec: close plan <id8> <title>`. The close notice prints each spec change in plain words and the commit's short sha; a `Plan … cannot close yet` notice means something else is open (a drift finding or a failed commit) and names the remedy.
+
+- Drift findings: the close runs a drift pass over each touched spec's merged text before it writes. Each finding quotes the stale text; `plan_show` lists them with their ids. Fix the prose with `plan_update` `spec_edits` (the preferred route) or with a delta, then `plan_spec_finding` `{plan_id, finding_id, status: "fixed"}` — refused while the quoted text is still in the merged spec — or `status: "waived"` with a `reason` of at least 10 characters when the text is correct as written.
+- A plan that skipped its spec: `plan_backfill_spec` `{plan_id, spec_deltas, spec_edits?}` works on a CLOSED plan, writes History lines `backfilled <date>; merged in <shas>`, an archive folder ending `-backfill` and a `spec: backfill plan <id8> <title>` commit. Its report lists closed plans whose touched files belong to a capability whose spec never mentions the plan. A backfill never reopens the plan.
+- Hygiene: `team_status` carries one `spec_hygiene` line — `unowned N · uncommitted spec files N · open drift findings N · plans needing backfill N` — whenever a count is non-zero, and `plan_list` ends with a warning when `.coding/openspec` has uncommitted files. `spec_hygiene` prints the full report, including multi-owned files, capabilities whose spec owns no file and dead `governed_files` entries. When the line appears, act on it before planning more work; the `mnemo-plan` skill covers `source_roots`, `ungoverned`, `strict_ownership` and directory globs.
 
 ### Escalation notices
 
@@ -182,7 +192,7 @@ Dispatch with `review_risk` "high" for shared contracts, persistence, concurrenc
 
 1. When the worker is idle at its final tip, call `team_audit_dispatch` with a new `reviewer_id` (8 to 64 letters and digits) and an intent `brief`. The audit worker is read-only. It gets the plan, your brief and the diff, never the implementer's summary.
    - It takes an optional `tier`, default `high`. An empty tier folds down like a dispatch, and `escalate` is allowed when the work keeps failing. The audit's tier and model show in `team_status` and mission control from the moment it is dispatched.
-   - Until it reports, `team_resume` with its `worker_id` and a `tier` or `model` switches it. Once it has reported it is locked; dispatch a new audit instead. Audits are never routed by Laya, and their switches are not training data.
+   - Until it reports, `team_resume` with its `worker_id` and a `tier` or `model` switches it. Once it has reported it is locked; dispatch a new audit instead. Audits are never routed by the routing hint, and their switches are not training data.
 2. Its notice says "finished its read-only audit". Read its reports, then `team_review` the implementation worker with `evidence.independent_reviewer_id` and a written `evidence.audit_adjudication` that answers each audit finding.
 3. Any fix commit moves the tip and makes the audit stale. Dispatch a fresh audit with a new `reviewer_id`. Never merge the audit worker itself.
 
@@ -197,19 +207,18 @@ Mnemo2 sends lead notices that start with "[TeamManager notice — not the human
 - "is blocked waiting for an approval" or "an answer": the user decides in mission control. Tell them which worker waits, and open it with `open_mission_control`.
 - "failed: ...": it includes the last tool errors, so read them before choosing. A tool problem is not fixed by a stronger model. See Failures below.
 - "has cost about $N so far": one worker passed the cost alert ($2.00 by default, then at each doubling; `cost_notice_usd` in `[routing]` of mnemo2.toml, 0 turns it off). The worker keeps running: check it is not stuck, and steer or stop it if the spend is not justified.
-- "Laya nudge: ..." or "Auto escalation switched worker ...": escalation advice, see Escalation notices above.
+- "Routing nudge: ..." or "Auto escalation switched worker ...": escalation advice, see Escalation notices above.
 - "Mnemo ran the checks for <id>": the result of `team_run_checks`, one line per command. Merge when all passed; otherwise route the failures with `team_route_fix`.
 - "<id> moved to tier <tier>, which runs as a Claude Code agent": Mnemo handed a worker's step to your agent. Launch your `Agent` with the block at the end of the notice (with `isolation: "worktree"`).
 - "has written nothing for N minutes": an agent worker's agent fell silent; check it, continue it with `SendMessage`, or mark the run failed with `team_agent_done`. When an agent ends, Mnemo finishes its worker and the ordinary "finished its turn" notice carries the agent's last message.
 - "<id> was handed back from Claude Code": you were away longer than the hand-back grace while that agent worker waited for its launch or its agent had stalled. It is an interrupted Mnemo worker now; the notice names its checkout, whether it holds uncommitted changes, and the calls that bring it back.
-- "Laya reads <id>'s step as <tier>, which runs as a Claude Code agent": the model you pinned bypassed that tier's agent. Nothing changes unless you dispatch the step again by tier.
 - "finished its read-only audit": adjudicate it, see High-risk work.
 - "Plan this backlog item <id>": the user handed you a backlog idea. Write the plan with `plan_create` and pass that item's `backlog_id`; the item is marked done with the new plan's id.
-- "Plan X step N is done", "Plan X is closed", "cannot close yet", "could not be ticked": board events. Read them, then `plan_show`. A "cannot close yet" can name a spec change that no longer applies to the current spec: fix it with `plan_update`, then tick the last step again.
+- "Plan X step N is done", "Plan X is closed", "cannot close yet", "could not be ticked": board events. Read them, then `plan_show`. A "cannot close yet" can name a spec change that no longer applies to the current spec: fix it with `plan_update`, then tick the last step again. Keep its `why` (at least 40 characters) when you re-send a modified requirement, and put the correction in its `change` note.
 
 They reach you three ways:
 
-1. Appended to the result of every Mnemo tool call, under "Since your last call:".
+1. Appended to the result of a team or plan tool call, under "Since your last call:". The read tools (memory_search, search, search_read, graph_*) never carry them.
 2. By the PostToolUse hook after any other tool call, as extra context. Each notice is delivered once.
 3. While you are idle, by the background waiter.
 

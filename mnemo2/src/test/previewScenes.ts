@@ -19,7 +19,7 @@ import { seedGraphPreview, type GraphEdge, type GraphImpactSymbol, type GraphNod
 import type { WorkerDeletionPreview } from "../lib/teamState";
 import type { WorkerHost as PairedHost, WorkerHostsTransport } from "../lib/workerHosts";
 import { seedPreviewSettings } from "./previewSettings";
-import { seedPreviewLaya } from "./previewLaya";
+import { seedPreviewRouting } from "./previewRouting";
 import { seedPreviewSafety } from "./previewSafety";
 import { seedPreviewMcp } from "./previewMcp";
 import { seedPreviewAppearance } from "./previewAppearance";
@@ -2520,13 +2520,13 @@ export const previewScenes: PreviewScene[] = [
     name: "settings-tiers",
     title: "Settings: Tiers",
     description:
-      "The settings dialog's Tiers page: the top control (does Laya help pick the tier?) with its readiness line and Laya check, the five-rung ladder editor with fold hints and Laya labels, and three collapsed sections: what the lead sees, how Laya is doing, other things Laya can do.",
+      "The settings dialog's Tiers page: the routing hint block (how many finished steps the hint has learned from, Show or Hide hints, and the fallback tier), the five-rung ladder editor with fold hints, and what the lead sees.",
     // Same mount pattern as settings-models; the rail click opens the
     // Tiers page directly so the scene shows the page it names.
     build: missionControl,
     mount: (target) => {
       const restoreSettings = seedPreviewSettings();
-      const restoreLaya = seedPreviewLaya();
+      const restoreRouting = seedPreviewRouting();
       const dialog = svelteMount(SettingsDialog, { target, props: { open: true, onclose: () => {} } });
       const tiers = [...target.querySelectorAll<HTMLButtonElement>("nav button")].find(
         (button) => button.textContent === "Tiers",
@@ -2534,7 +2534,7 @@ export const previewScenes: PreviewScene[] = [
       tiers?.click();
       return () => {
         unmount(dialog);
-        restoreLaya();
+        restoreRouting();
         restoreSettings();
       };
     },
@@ -2544,7 +2544,7 @@ export const previewScenes: PreviewScene[] = [
     title: "Settings: Safety",
     description:
       "The settings dialog's Safety page: the four approval modes with the no-prompt mode marked risky and the current one flagged, plus the open project's auto-approve rules with add, remove and Save.",
-    // Same mount pattern as settings-laya; the rail click opens the Safety
+    // Same mount pattern as settings-tiers; the rail click opens the Safety
     // page directly so the scene shows the page it names.
     build: missionControl,
     mount: (target) => {

@@ -129,7 +129,11 @@ impl MockProvider {
 /// them for one test's sake.
 struct RecordingProvider {
     inner: MockProvider,
-    requests: std::sync::Mutex<Vec<Vec<Message>>>,
+    requests: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+    /// The model id this provider reports (`None` = the inner mock's "mock").
+    /// The provider policy — and so the request layout a model gets — keys on
+    /// the model id.
+    model: Option<String>,
 }
 
 impl RecordingProvider {
@@ -137,8 +141,22 @@ impl RecordingProvider {
     fn new(inner: MockProvider) -> Self {
         Self {
             inner,
-            requests: std::sync::Mutex::new(Vec::new()),
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            model: None,
         }
+    }
+
+    /// Report `model` as this provider's model id — the policy key
+    /// (`ProviderPolicy::for_kind_and_model`), and so the request layout.
+    fn with_model(mut self, model: &str) -> Self {
+        self.model = Some(model.to_string());
+        self
+    }
+
+    /// A handle to the recorded requests — take it before the provider moves
+    /// into the agent loop.
+    fn requests_handle(&self) -> Arc<std::sync::Mutex<Vec<Vec<Message>>>> {
+        Arc::clone(&self.requests)
     }
 
     /// The volatile tail of every request served, in order.
@@ -167,7 +185,7 @@ impl LlmClient for RecordingProvider {
         self.inner.kind()
     }
     fn model(&self) -> &str {
-        self.inner.model()
+        self.model.as_deref().unwrap_or_else(|| self.inner.model())
     }
     async fn complete(
         &self,
@@ -4503,6 +4521,529 @@ async fn deepseek_vendor_tail_rides_as_user_messages_no_trailing_system_block() 
             .iter()
             .any(|m| m.content.as_text() == crate::agent::prompt::CONTEXT_FOOTER),
         "no footer must remain in the persistent vec"
+    );
+}
+
+// ---- Prompt-cache layout per model (plan b3027e90) --------------------------
+
+/// One scripted provider response: a single tool call with JSON arguments.
+fn tool_call_response(id: &str, name: &str, arguments: &str) -> Vec<LlmEvent> {
+    vec![
+        LlmEvent::ToolCallStart {
+            index: 0,
+            id: id.into(),
+            name: name.into(),
+        },
+        LlmEvent::ToolCallArgumentDelta {
+            index: 0,
+            fragment: arguments.into(),
+        },
+        LlmEvent::Finish {
+            reason: FinishReason::ToolCalls,
+        },
+    ]
+}
+
+/// A request as the provider sees it: one serialized string per message
+/// (`Message` carries no `PartialEq`; the wire form is what a prompt cache
+/// keys on).
+fn serialized_request(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|m| serde_json::to_string(m).expect("a message must serialize"))
+        .collect()
+}
+
+/// Assert `earlier` is an exact prefix of `later` — the reuse rule of a
+/// prefix-extension prompt cache (ergo on Ollama).
+fn assert_request_is_prefix(earlier: &[Message], later: &[Message]) {
+    let a = serialized_request(earlier);
+    let b = serialized_request(later);
+    assert!(
+        a.len() <= b.len(),
+        "the earlier request ({} messages) must not be longer than the later one ({} messages)",
+        a.len(),
+        b.len()
+    );
+    assert_eq!(
+        a.as_slice(),
+        &b[..a.len()],
+        "each request must start with the whole previous request"
+    );
+}
+
+/// The volatile-tail text of a request built by the test harness: the third
+/// message (after the stable head and the user message) with no workflow policy
+/// attached, i.e. the capabilities block.
+fn request_tail_text(request: &[Message]) -> String {
+    request
+        .get(2)
+        .map(|m| m.content.as_text())
+        .expect("the third message of the first request is the volatile tail")
+}
+
+#[tokio::test]
+async fn prefix_extension_requests_extend_the_previous_request() {
+    // ergo on Ollama reuses a cached request only when the new request starts
+    // with ALL of it (scripts/probe-ollama-cache.mjs --pair replays two real
+    // consecutive requests: as sent, the next turn cached 0 of 19,672 tokens;
+    // with the first an exact prefix of the second, 15,440 of 19,604). Three
+    // requests in one turn with an unchanged tail must therefore be a prefix
+    // chain — and the footer, which only serves the last-message rule, absent.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox.clone()),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 3, "one request per loop iteration");
+    for pair in requests.windows(2) {
+        assert_request_is_prefix(&pair[0], &pair[1]);
+    }
+    for (index, request) in requests.iter().enumerate() {
+        assert!(
+            !request
+                .iter()
+                .any(|m| m.content.as_text() == crate::agent::prompt::CONTEXT_FOOTER),
+            "request {index} must not carry the context footer"
+        );
+    }
+    // The tail rides once, at position 2, so an unchanged tail adds nothing:
+    // request 1 is head + user + tail, request 2 adds the tool turn after it.
+    assert_eq!(requests[0].len(), 3, "head + user message + the volatile tail");
+    assert!(
+        request_tail_text(&requests[0]).contains("# CAPABILITIES"),
+        "the volatile tail must still reach the request"
+    );
+    assert_eq!(
+        requests[1].len(),
+        5,
+        "an unchanged tail adds no message — only the assistant + tool turn"
+    );
+}
+
+#[tokio::test]
+async fn prefix_extension_appends_a_changed_tail_and_keeps_the_old_one() {
+    // A changed tail (here: a complete_step progress bump between requests 2
+    // and 3) must be APPENDED, never put in place of the tail already sent —
+    // otherwise the earlier request stops being a prefix of the later one and
+    // ergo re-bills the whole conversation (0 of 19,672 tokens cached).
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    {
+        let mut wf = workflow.lock().await;
+        wf.create_plan("P", "G", "C", vec!["step 1".into(), "step 2".into()])
+            .unwrap();
+    }
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "complete_step", r#"{"step_index":1}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow.clone(), sandbox),
+        crate::project::Constitution::default(),
+    );
+    // The workflow agent's composition: the tail carries the workflow state, so
+    // a check-off changes it.
+    agent.set_policy(Arc::new(crate::app::workflow_policy::WorkflowPolicy::new(
+        workflow.clone(),
+    )));
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 3, "one request per loop iteration");
+    // The progress bump lands between requests 2 and 3, so 2 still carries the
+    // tail it saw first and 3 appends the new one after the same prefix.
+    assert_request_is_prefix(&requests[1], &requests[2]);
+    let first_tail = requests[0][2].content.as_text();
+    assert!(
+        first_tail.contains("# WORKFLOW STATE"),
+        "the workflow state rides the volatile tail"
+    );
+    let new_tail = requests[2]
+        .last()
+        .map(|m| m.content.as_text())
+        .expect("a request is never empty");
+    assert_ne!(
+        new_tail, first_tail,
+        "the check-off must change the volatile tail"
+    );
+    assert!(
+        new_tail.contains("# WORKFLOW STATE"),
+        "the new tail is the freshly built volatile tail"
+    );
+    // The old tail stays at its position — it is what makes request 2 a prefix.
+    assert_eq!(
+        requests[2][2].content.as_text(),
+        first_tail,
+        "the tail already sent must keep its position"
+    );
+    assert_eq!(
+        requests[2]
+            .iter()
+            .filter(|m| m.content.as_text() == new_tail)
+            .count(),
+        1,
+        "the changed tail is appended once, at the end"
+    );
+}
+
+#[tokio::test]
+async fn prefix_extension_keeps_every_pin_across_later_requests() {
+    // Review finding pin-validation-coords: a pin's position is a REQUEST index
+    // (history + the pins before it), so the pin created by a tail change sits
+    // after a history message one slot earlier than its request index says. The
+    // first version validated it against the history at position - 1 and reset
+    // every pin on the NEXT request, so request 4 stopped being an extension of
+    // request 3 and every later request re-billed the whole conversation. Four
+    // requests, tail changing between 2 and 3 and unchanged after, pins intact.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    {
+        let mut wf = workflow.lock().await;
+        wf.create_plan("P", "G", "C", vec!["step 1".into(), "step 2".into()])
+            .unwrap();
+    }
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "complete_step", r#"{"step_index":1}"#),
+        tool_call_response("call_3", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow.clone(), sandbox),
+        crate::project::Constitution::default(),
+    );
+    agent.set_policy(Arc::new(crate::app::workflow_policy::WorkflowPolicy::new(
+        workflow.clone(),
+    )));
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 4, "one request per loop iteration");
+    for pair in requests.windows(2) {
+        assert_request_is_prefix(&pair[0], &pair[1]);
+    }
+    // Two pins are live (the first tail, plus the one the progress bump added),
+    // and both keep their positions in the later requests.
+    let first_tail = requests[0][2].content.as_text();
+    let second_tail = requests[2]
+        .last()
+        .map(|m| m.content.as_text())
+        .expect("the changed tail is appended at the end of request 3");
+    assert_ne!(first_tail, second_tail, "the progress bump changed the tail");
+    assert_eq!(
+        requests[3][2].content.as_text(),
+        first_tail,
+        "request 4 must keep the first tail at its position"
+    );
+    assert_eq!(
+        requests[3][7].content.as_text(),
+        second_tail,
+        "request 4 must keep the second tail at its position"
+    );
+    assert_eq!(
+        agent
+            .session
+            .tail_pins
+            .lock()
+            .expect("tail pin lock poisoned")
+            .count(),
+        2,
+        "no pin may be dropped while the history still matches"
+    );
+}
+
+#[tokio::test]
+async fn prefix_extension_resets_pins_when_history_shrinks() {
+    // Pins are valid only where the history still matches: after a compaction
+    // rewrote the conversation (or shrank it below them) the next request is the
+    // new history plus exactly ONE tail at the END. A retained pin would insert
+    // the tail mid-history, where the messages after it no longer line up.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        vec![
+            LlmEvent::TextDelta { text: "ok".into() },
+            LlmEvent::Finish {
+                reason: FinishReason::Stop,
+            },
+        ],
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+    let tail = {
+        let requests = recorded.lock().expect("request capture lock poisoned");
+        requests[0][2].content.as_text()
+    };
+
+    // A compaction that replaced the conversation with a summary: the message
+    // the tail was pinned after is gone (its hash no longer matches), and the
+    // history is longer than the pin position.
+    messages.truncate(1);
+    messages.push(Message::user_text("summarized history A"));
+    messages.push(Message::assistant_text("summarized history B"));
+    messages.push(Message::user_text("summarized history C"));
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    {
+        let requests = recorded.lock().expect("request capture lock poisoned");
+        assert_eq!(requests.len(), 2);
+        let rewritten = &requests[1];
+        assert_eq!(
+            rewritten.len(),
+            5,
+            "head + three history messages + exactly one tail"
+        );
+        assert_eq!(
+            rewritten.last().map(|m| m.content.as_text()),
+            Some(tail.clone()),
+            "the tail must be re-appended at the END, not re-inserted mid-history"
+        );
+        assert_eq!(
+            rewritten
+                .iter()
+                .filter(|m| m.content.as_text() == tail)
+                .count(),
+            1,
+            "exactly one tail rides the request"
+        );
+    }
+
+    // A shrink below the pin position: dropped as well (an out-of-range pin
+    // would make the request panic instead of resetting).
+    messages.truncate(1);
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].len(),
+        2,
+        "head + exactly one tail after the history shrank"
+    );
+    assert_eq!(requests[2].last().map(|m| m.content.as_text()), Some(tail));
+}
+
+#[tokio::test]
+async fn prefix_extension_leaves_the_conversation_unchanged() {
+    // Pinned tails are request scaffolding, never history: the persisted
+    // conversation must come out of every request byte-identical to the way it
+    // went in, so an export, a resume or a transcript never carries a tail.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    let before = serialized_request(&messages);
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    let tail = request_tail_text(&requests[0]);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.as_text() == crate::agent::prompt::CONTEXT_FOOTER),
+        "no footer may remain in the persistent conversation"
+    );
+    assert!(
+        !messages.iter().any(|m| m.content.as_text() == tail),
+        "no volatile tail may remain in the persistent conversation"
+    );
+    // Nothing to strip: the persisted history already is the conversation.
+    assert_eq!(
+        crate::agent::prompt::strip_request_scaffolding(messages.clone()).len(),
+        messages.len(),
+        "strip_request_scaffolding must be a no-op on the persisted history"
+    );
+    // Each request minus its tails is a prefix of the final conversation — the
+    // scaffolding sat between history messages and left nothing behind.
+    let final_conversation = serialized_request(&messages);
+    for (index, request) in requests.iter().enumerate() {
+        let without_scaffolding: Vec<Message> = request
+            .iter()
+            .filter(|m| m.content.as_text() != tail)
+            .cloned()
+            .collect();
+        let history = serialized_request(&without_scaffolding);
+        assert_eq!(
+            &final_conversation[..history.len()],
+            history.as_slice(),
+            "request {index} minus its tails must be the conversation's prefix"
+        );
+    }
+    // The first user message survived the turn untouched at its position.
+    assert_eq!(&final_conversation[1..2], before.as_slice());
+}
+
+#[tokio::test]
+async fn last_message_anchor_layout_is_unchanged() {
+    // DeepSeek's cache reuses the prefix only when the request's LAST message
+    // is byte-identical to the previous request's last one, and the constant
+    // footer is what guarantees that — so a deepseek model keeps exactly
+    // today's trailing pair, roles included, with no pins and no extra
+    // message anywhere.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::single(vec![
+        LlmEvent::TextDelta { text: "ok".into() },
+        LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        },
+    ]))
+    .with_model("deepseek-v4-flash");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request.len(),
+        4,
+        "head + user + volatile tail + footer — nothing else"
+    );
+    assert_eq!(
+        request[3].content.as_text(),
+        crate::agent::prompt::CONTEXT_FOOTER,
+        "the byte-stable footer must stay the final message"
+    );
+    assert_eq!(request[3].role, Role::User, "deepseek gets the user-role tail");
+    assert_eq!(
+        request[2].role,
+        Role::User,
+        "the volatile tail rides as a user message"
+    );
+    assert!(
+        request[2].content.as_text().contains("# CAPABILITIES"),
+        "the volatile tail must still reach the request"
     );
 }
 

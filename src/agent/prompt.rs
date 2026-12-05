@@ -439,6 +439,13 @@ pub(crate) fn append_plan_nudge(
 /// Constraints (enforced by test): it MUST be a fixed literal — no
 /// interpolation, timestamps, or volatile content — and must NOT contain
 /// `WORKFLOW STATE` or `RECALLED MEMORIES`. Keep it short (30-60 chars).
+///
+/// Only a last-message-anchor model
+/// ([`crate::provider::policy::CacheReuse::LastMessageAnchor`]) receives it.
+/// A prefix-extension model (ergo on Ollama — it reuses a cached request only
+/// when the new one starts with ALL of it) gets an append-only tail and no
+/// footer at all: there, a constant final message would be a new message every
+/// request, which costs that cache the whole conversation.
 pub const CONTEXT_FOOTER: &str = "<context footer — cache-stable sentinel, ignore>";
 
 /// The conversation without request scaffolding: every [`CONTEXT_FOOTER`]
@@ -726,17 +733,21 @@ pub fn kernel_prompt_blocks() -> KernelPromptBlocks {
 /// block and the caps-driven CAPABILITIES block.
 ///
 /// This changes per step/turn (PROGRESS bumps, CURRENT STEP text, recall
-/// results). Production (`turn.rs`) appends it AFTER the conversation history,
+/// results). Production (`turn.rs`) sends it AFTER the conversation history,
 /// where the provider's prefix cache is immune — so its volatility never
-/// invalidates the cached stable head — and then appends [`CONTEXT_FOOTER`] as
-/// the FINAL message, so the request's last message stays byte-stable across
-/// tail changes (the provider reuses the prefix only when the last message is
-/// byte-identical). Both ride as USER messages on Local/Ollama and
-/// DeepSeek-vendor (`ProviderPolicy::tail_as_user_messages` — those reject or
-/// echo trailing system blocks) and as system messages elsewhere. Because the
-/// tail is the only reprocessed part per change, it is kept compact: CURRENT
-/// STEP shows the step header (or a 120-char truncation) and memory entries cap
-/// content at 160 chars.
+/// invalidates the cached stable head. HOW it is sent follows the model's
+/// [`crate::provider::policy::CacheReuse`] rule: a last-message-anchor model
+/// gets the tail and then [`CONTEXT_FOOTER`] as the final message, so the
+/// request's last message stays byte-stable across tail changes (the provider
+/// reuses the prefix only when the last message is byte-identical); a
+/// prefix-extension model (ergo on Ollama) gets it pinned where it was first
+/// sent and appended at the end when it changes, with no footer, so each
+/// request starts with the whole previous one. Either way the role follows
+/// `ProviderPolicy::tail_as_user_messages`: USER on Local/Ollama and
+/// DeepSeek-vendor (those reject or echo trailing system blocks) and system
+/// elsewhere. Because the tail is the only reprocessed part per change, it is
+/// kept compact: CURRENT STEP shows the step header (or a 120-char truncation)
+/// and memory entries cap content at 160 chars.
 pub fn build_volatile_tail(
     caps: &Capabilities,
     app_tail: &str,

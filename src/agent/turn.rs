@@ -202,6 +202,153 @@ pub(crate) struct TurnState {
     spend_turn_id: Option<String>,
 }
 
+/// A stable-in-process hash of one message's serialized form.
+///
+/// The reset key of the pinned-tail layout ([`CacheReuse::PrefixExtension`]): a
+/// pin records the hash of the history message it was placed after, and is
+/// dropped when that message is no longer the same one — a rewrite,
+/// compaction, `/clear`, resume or model switch. Pins live in memory only, so
+/// the hasher (and its stability across releases) never leaves the process.
+fn message_hash(message: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(message)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// One volatile-tail message pinned in the request under
+/// [`CacheReuse::PrefixExtension`].
+///
+/// ergo on Ollama reuses a cached request only when the new request starts with
+/// the ENTIRE previous one, so a tail already sent keeps its position in every
+/// later request of the conversation; a changed tail is appended at the end
+/// instead of replacing it (see [`CacheReuse`]). A pin is request scaffolding:
+/// it lives in memory on the session and is never written to the conversation.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedTail {
+    /// The index the message occupied in the request (history + earlier pins).
+    position: usize,
+    /// [`message_hash`] of the message just before `position` when it was
+    /// pinned — `0` when the tail landed at index 0 (no predecessor).
+    before: u64,
+    /// The message exactly as it was sent.
+    message: Message,
+}
+
+/// The per-session state of the pinned volatile tails
+/// ([`CacheReuse::PrefixExtension`]).
+///
+/// Kept on [`super::loop_impl::SessionState`] beside the recall-delta cache so
+/// it survives loop iterations and turns of the same conversation, and is never
+/// persisted. Cleared whenever the history no longer matches where the pins
+/// were placed (decision D4: a pin beyond the history length, or a different
+/// message right before it) and on any provider change.
+#[derive(Debug, Default)]
+pub(crate) struct TailPins {
+    /// The `kind:model` identity the pins were placed for; a model switch
+    /// drops them.
+    key: String,
+    /// The pinned tails, ascending by [`PinnedTail::position`].
+    pins: Vec<PinnedTail>,
+}
+
+impl TailPins {
+    /// How many volatile tails are currently pinned.
+    ///
+    /// Test-only: production never needs the number, it only inserts and drops
+    /// the pins; the layout tests assert that no pin disappears while the
+    /// history still matches.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.pins.len()
+    }
+}
+
+/// Whether the pinned tails still fit `history` — decision D4's reset rule.
+///
+/// [`PinnedTail::position`] is an index in the REQUEST (the history plus the
+/// pins before it), while `history` carries no pins, so the coordinates differ
+/// per pin:
+///
+/// - pin `i` (0-based) lands before history index `position - i`;
+/// - its predecessor — the message at request index `position - 1`, whose
+///   [`message_hash`] is the pin's `before` — is history message
+///   `position - 1 - i`, or, when two tails arrived with no history message
+///   between them, the previous pin's own message (request index
+///   `pins[i-1].position`).
+///
+/// A pin is invalid when it no longer lands inside the history, when the order
+/// broke, or when its predecessor is gone or is no longer the message it was
+/// pinned after; one invalid pin drops them all (the layout restarts with one
+/// tail at the end).
+fn pins_fit_history(pins: &[PinnedTail], history: &[Message]) -> bool {
+    for (index, pin) in pins.iter().enumerate() {
+        let Some(landed) = pin.position.checked_sub(index) else {
+            return false;
+        };
+        if landed > history.len() || index > 0 && pins[index - 1].position >= pin.position {
+            return false;
+        }
+        let Some(predecessor) = pin.position.checked_sub(1) else {
+            continue;
+        };
+        let successor_of_the_same_message = if index > 0 && predecessor == pins[index - 1].position
+        {
+            message_hash(&pins[index - 1].message) == pin.before
+        } else {
+            predecessor
+                .checked_sub(index)
+                .and_then(|history_index| history.get(history_index))
+                .map(message_hash)
+                == Some(pin.before)
+        };
+        if !successor_of_the_same_message {
+            return false;
+        }
+    }
+    true
+}
+
+
+/// The request-only messages one `install_system_messages` call added, with the
+/// index each occupied.
+///
+/// The caller removes them by index after the request (not by blind pops): a
+/// prefix-extension request interleaves its pinned tails with the conversation,
+/// and the conversation must come out of a request byte-identical to the way it
+/// went in (decision D3).
+#[derive(Debug, Default)]
+pub(crate) struct RequestScaffolding {
+    /// `(index, message)` pairs, ascending by index.
+    entries: Vec<(usize, Message)>,
+}
+
+impl RequestScaffolding {
+    /// Remove every scaffolding message from `messages`, restoring the
+    /// conversation exactly as it was before the request. Descending order, so
+    /// each removal cannot shift a later index.
+    pub(crate) fn remove(&self, messages: &mut Vec<Message>) {
+        for (index, _) in self.entries.iter().rev() {
+            if *index < messages.len() {
+                messages.remove(*index);
+            }
+        }
+    }
+
+    /// The message list without this request's scaffolding — the conversation a
+    /// snapshot (export, resume, transcript) must see.
+    pub(crate) fn history(&self, messages: &[Message]) -> Vec<Message> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.entries.iter().any(|(at, _)| at == index))
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+}
+
 /// The per-turn plumbing threaded from `run_turn` through the turn helpers
 /// (`maybe_compact`, `request_stream`, `consume_stream`,
 /// `record_interrupted_output`, `execute_tool_batch`, `handle_bad_json`):
@@ -679,26 +826,30 @@ impl AgentLoop {
 
             // Build + install the system prompt (stable head + volatile
             // tail + session primer + hidden tool groups) — see
-            // install_system_messages. It pushes the tail + CONTEXT_FOOTER as
-            // the last two messages (user- or system-role per vendor), popped
-            // right after the request below.
+            // install_system_messages. It pushes the tail in this model's
+            // prompt-cache layout (last-message-anchor: tail + CONTEXT_FOOTER as
+            // the last two messages, user- or system-role per vendor;
+            // prefix-extension: no footer, tails pinned in place), removed
+            // again right after the request below.
             // Token-optimizer lever 7 (backlog e4a50d22): tick the request
             // clock and build this request's steering note (if any) BEFORE the
             // tail is installed. `None` when both nudge flags are off, so the
             // flag-off tail is byte-identical to today's.
             let nudge =
                 self.nudge_for_request(token_count, context_manager.max_tokens(), messages.len());
-            self.install_system_messages(
-                messages,
-                &provider,
-                memory_context.as_deref(),
-                &tool_filter,
-                nudge.as_deref(),
-            )
-            .await;
+            let scaffolding = self
+                .install_system_messages(
+                    messages,
+                    &provider,
+                    memory_context.as_deref(),
+                    &tool_filter,
+                    nudge.as_deref(),
+                )
+                .await;
             // The provider request (connection establishment + first byte)
             // is interruptible — see request_stream. The future borrows
-            // `messages` immutably, so the pops below run after it returns.
+            // `messages` immutably, so the scaffolding removal below runs after
+            // it returns.
             let mut buffered_steers: Vec<crate::runtime::SteerPayload> = Vec::new();
             let stream_result = self
                 .request_stream(
@@ -714,10 +865,14 @@ impl AgentLoop {
                     &tool_schemas,
                     &mut buffered_steers,
                     prep_started,
+                    &scaffolding,
                 )
                 .await;
-            messages.pop(); // CONTEXT_FOOTER (the stable last message)
-            messages.pop(); // volatile tail
+            // Restore the conversation exactly as it was before the request —
+            // by index, so a prefix-extension request's interleaved tails come
+            // out cleanly. Runs before the `?` below, so it also covers an
+            // errored request.
+            scaffolding.remove(messages);
             // If a hard signal arrived during the provider request, end the
             // turn now — no stream started, so there's no partial output to
             // keep. Emit Finished + carry the stop reason. InterruptWithSteers
@@ -3215,10 +3370,17 @@ impl AgentLoop {
     /// Build and install the system prompt for this iteration: the stable head
     /// (preamble + constitution + session primer + hidden tool-group index) into
     /// messages[0], and the volatile tail (workflow state + recalled memories)
-    /// plus the byte-stable CONTEXT_FOOTER as the last two messages, popped
-    /// right after the request returns. Their ROLE follows
-    /// [`Self::tail_is_user_role`]: user for DeepSeek-vendor/Local, system
-    /// otherwise — the same two messages either way.
+    /// in the layout the model's prompt cache reuses
+    /// ([`CacheReuse`]) — removed again right after the request returns by
+    /// [`RequestScaffolding::remove`]. Returns the scaffolding it installed.
+    ///
+    /// The two layouts:
+    /// - [`CacheReuse::LastMessageAnchor`] (DeepSeek and every other measured
+    ///   provider): the tail and the byte-stable [`prompt::CONTEXT_FOOTER`] as
+    ///   the last two messages.
+    /// - [`CacheReuse::PrefixExtension`] (ergo on Ollama): no footer, and every
+    ///   tail already sent stays pinned at its position so each request is an
+    ///   exact prefix of the next (see [`Self::install_pinned_tail`]).
     ///
     /// Neither placement touches messages[0], which is what a provider's prompt
     /// cache keys on: folding the tail into the head (the previous strategy for
@@ -3234,7 +3396,7 @@ impl AgentLoop {
         memory_context: Option<&str>,
         tool_filter: &crate::tool::ToolFilter,
         nudge: Option<&str>,
-    ) {
+    ) -> RequestScaffolding {
         // Build the system prompt head + volatile tail. (The workflow
         // tool filter was already read at the top of the iteration —
         // the token accounting consumes it first.)
@@ -3405,13 +3567,122 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // so the cached conversation prefix is never touched. A `None` nudge
         // leaves the tail byte-identical to its pre-lever form.
         crate::agent::optimizer::append_nudge(&mut volatile_tail, nudge);
-        if tail_as_user {
-            messages.push(Message::user_text(volatile_tail));
-            messages.push(Message::user_text(prompt::CONTEXT_FOOTER));
+        let tail = if tail_as_user {
+            Message::user_text(volatile_tail)
         } else {
-            messages.push(Message::system(volatile_tail));
-            messages.push(Message::system(prompt::CONTEXT_FOOTER));
+            Message::system(volatile_tail)
+        };
+        // The two prompt-cache reuse rules disagree on where the tail may go
+        // (policy::CacheReuse): a last-message-anchor model needs the constant
+        // footer as the final message, a prefix-extension model needs every
+        // request to start with all of the previous one.
+        let cache_reuse =
+            crate::provider::policy::ProviderPolicy::for_kind_and_model(
+                provider.kind(),
+                provider.model(),
+            )
+            .cache_reuse;
+        if cache_reuse == crate::provider::policy::CacheReuse::PrefixExtension {
+            return self.install_pinned_tail(messages, provider, tail);
         }
+        let footer = if tail_as_user {
+            Message::user_text(prompt::CONTEXT_FOOTER)
+        } else {
+            Message::system(prompt::CONTEXT_FOOTER)
+        };
+        let tail_at = messages.len();
+        let footer_at = tail_at + 1;
+        messages.push(tail.clone());
+        messages.push(footer.clone());
+        RequestScaffolding {
+            entries: vec![(tail_at, tail), (footer_at, footer)],
+        }
+    }
+
+    /// Install the volatile tail under [`CacheReuse::PrefixExtension`] (ergo on
+    /// Ollama): the append-only layout, where each request begins with the
+    /// whole previous request of the same conversation.
+    ///
+    /// ergo reuses a cached request only when the new one starts with ALL of it
+    /// — a tail that moves or changes costs the entire cache (measured in
+    /// FactoryGame: 1 hit in 256 requests while deepseek/glm on the same
+    /// endpoint hit 87-94%; probes in `scripts/probe-ollama-cache.mjs`, see
+    /// [`CacheReuse`]). So:
+    ///
+    /// - every tail already sent is re-inserted at the position it was first
+    ///   sent at (ascending, so each index is still the one it landed on), and
+    /// - the freshly built tail is appended only when its text differs from the
+    ///   newest pinned tail — an unchanged tail leaves the request exactly the
+    ///   previous request plus the messages that arrived since, and a changed
+    ///   one adds a single message at the end.
+    ///
+    /// No [`prompt::CONTEXT_FOOTER`] is sent: it only serves the last-message
+    /// rule. The pins are request scaffolding (in-memory session state, never
+    /// persisted, never part of the conversation) and are dropped when the
+    /// history no longer matches where they were placed — a pin beyond the
+    /// history length, or a different message right before it (compaction,
+    /// `/clear`, resume, a rewrite of an earlier message) — and on any provider
+    /// change.
+    fn install_pinned_tail(
+        &self,
+        messages: &mut Vec<Message>,
+        provider: &Arc<dyn LlmClient>,
+        tail: Message,
+    ) -> RequestScaffolding {
+        let key = format!("{}:{}", provider.kind().as_str(), provider.model());
+        let pins = {
+            let mut state = self
+                .session
+                .tail_pins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.key != key {
+                *state = TailPins {
+                    key,
+                    pins: Vec::new(),
+                };
+            }
+            std::mem::take(&mut state.pins)
+        };
+        // Decision D4, validated in REQUEST coordinates: each pin must still sit
+        // after the message it was pinned after (a history message counted from
+        // the end of the pins before it, or the previous pin's message).
+        let mut pins = if pins_fit_history(&pins, messages) {
+            pins
+        } else {
+            Vec::new()
+        };
+
+
+        let mut scaffolding = RequestScaffolding::default();
+        for pin in &pins {
+            messages.insert(pin.position, pin.message.clone());
+            scaffolding.entries.push((pin.position, pin.message.clone()));
+        }
+
+        let unchanged = pins.last().is_some_and(|pin| {
+            pin.message.role == tail.role
+                && pin.message.content.as_text() == tail.content.as_text()
+        });
+        if !unchanged {
+            let position = messages.len();
+            let before = messages.last().map(message_hash).unwrap_or(0);
+            messages.push(tail.clone());
+            scaffolding.entries.push((position, tail.clone()));
+            pins.push(PinnedTail {
+                position,
+                before,
+                message: tail,
+            });
+        }
+
+        let mut state = self
+            .session
+            .tail_pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pins = pins;
+        scaffolding
     }
 
     /// Build + fire-and-forget-record one request_stats row (R21). The
@@ -3878,6 +4149,7 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         tool_schemas: &[crate::provider::ToolSchema],
         buffered_steers: &mut Vec<crate::runtime::SteerPayload>,
         prep_started: std::time::Instant,
+        scaffolding: &RequestScaffolding,
     ) -> Result<
         (futures::stream::BoxStream<'a, LlmEvent>, u32),
         crate::error::Error,
@@ -3900,7 +4172,7 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // next break point — the stream hasn't started yet).
         //
         // The future borrows `messages` immutably, so it's scoped in a
-        // block — dropped before the `messages.pop()` calls below.
+        // block — dropped before the caller removes the scaffolding below.
         // Park the local prep window (loop top → here, including any
         // auto-compaction above) on the provider; the request's trace
         // record gets stamped with it as `prep_ms`. Deliberately excludes
@@ -3948,7 +4220,7 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
         // success or failure — the L3 serialized-prefix cache does not cover
         // this path. The lazy alternative (a closure consumed only by the
         // Error arm) is impossible: the closure would hold a shared borrow of
-        // `messages` across the caller's scaffolding pops, which need a
+        // `messages` across the caller's scaffolding removal, which needs a
         // unique borrow.
         let estimated_prompt_tokens =
             crate::provider::estimate_prompt_tokens(messages, tool_schemas) as u32;
@@ -3971,7 +4243,14 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
             // The volatile tail + CONTEXT_FOOTER are pushed for THIS request
             // only and popped after it; an export must not carry them, or a
             // host that saves/resumes the export makes them permanent history.
-            let history_at_request = prompt::strip_request_scaffolding(messages.to_vec());
+            // The volatile tail (+ CONTEXT_FOOTER where that layout applies)
+            // is installed for THIS request only and removed after it; an
+            // export must not carry it, or a host that saves/resumes the export
+            // makes it permanent history. A prefix-extension request spreads
+            // its pinned tails through the history, so drop everything this
+            // request's scaffolding added — by index — before stripping the
+            // footer the other layout carries.
+            let history_at_request = prompt::strip_request_scaffolding(scaffolding.history(messages));
             tokio::pin!(complete_fut);
             loop {
                 tokio::select! {
@@ -5408,5 +5687,76 @@ mod turn_helper_tests {
         assert_eq!(denial.finish_reason, FinishReason::Stop);
         assert!(denial.text.is_empty(), "a budget stop produces no text");
         assert_eq!(denial.tool_calls_made, 0);
+    }
+
+    /// A tail message pinned after `history[predecessor]` — the pin record a
+    /// successful `install_pinned_tail` leaves behind.
+    fn pin_at(position: usize, predecessor: &Message, tail: &str) -> PinnedTail {
+        PinnedTail {
+            position,
+            before: message_hash(predecessor),
+            message: Message::user_text(tail),
+        }
+    }
+
+    #[test]
+    fn two_pins_validate_in_request_coordinates() {
+        // Review finding pin-validation-coords: a pin's position is a REQUEST
+        // index (history + the pins before it), so pin 1 at request index 5 is
+        // pinned after history[3], not history[4]. Checking it against
+        // history[position - 1] reset every pin on the request after the first
+        // tail change — a full cache miss on every later request.
+        let head = Message::system("HEAD");
+        let mut history = vec![
+            head,
+            Message::user_text("hi"),
+            Message::assistant_text("ok"),
+            Message::user_text("again"),
+        ];
+        let pins = vec![
+            pin_at(2, &history[1], "TAIL-1"),
+            pin_at(5, &history[3], "TAIL-2"),
+        ];
+        assert!(
+            pins_fit_history(&pins, &history),
+            "two pins stay valid while the history keeps their predecessors"
+        );
+        // The same history plus the replies that carried them keeps holding.
+        history.push(Message::assistant_text("done"));
+        history.push(Message::user_text("next"));
+        assert!(pins_fit_history(&pins, &history));
+
+        // Rewriting the message pin 1 was pinned after drops both.
+        history[3] = Message::user_text("a different message");
+        assert!(!pins_fit_history(&pins, &history));
+    }
+
+    #[test]
+    fn a_pin_after_another_pin_compares_that_pin() {
+        // Two tail changes with no history message between them: pin 1 sits
+        // directly after pin 0, so its `before` hashes the PIN message — there
+        // is no history message to compare against.
+        let history = vec![Message::system("HEAD"), Message::user_text("hi")];
+        let first = pin_at(2, &history[1], "TAIL-1");
+        let second = PinnedTail {
+            position: 3,
+            before: message_hash(&first.message),
+            message: Message::user_text("TAIL-2"),
+        };
+        assert!(pins_fit_history(&[first.clone(), second.clone()], &history));
+
+        // A different first tail means the second is no longer where it was.
+        let other = pin_at(2, &history[1], "TAIL-OTHER");
+        assert!(!pins_fit_history(&[other, second], &history));
+    }
+
+    #[test]
+    fn a_pin_beyond_the_history_is_invalid() {
+        let history = vec![Message::system("HEAD"), Message::user_text("hi")];
+        let pins = vec![pin_at(4, &history[1], "TAIL")];
+        assert!(
+            !pins_fit_history(&pins, &history),
+            "a pin past the end of the history cannot be re-inserted"
+        );
     }
 }

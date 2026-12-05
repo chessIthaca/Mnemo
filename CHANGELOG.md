@@ -44,8 +44,6 @@ ergo support: ergo on Ollama now reuses its prompt cache, plus OpenSpec specs th
 - Worker-host reconciling retries and backs off, and it never releases a live remote worker's checkout.
 - Settings: the default lead model can be set from the UI. Specs opens with the saved config, and Safety shows "Saved".
 
-### Removed: after every merge Mnemo2 sweeps the merged change with `cargo mutants` in a low-priority background job that yields to check runs, survives restarts and files what the changed modules' nearby tests do not catch as one "likely untested" backlog item per merge — off unless `.coding/checks.toml` `[mutation]` has a `sweep` command.
-
 ### Removed
 
 - The Laya classifier and everything it drove: the downloaded `laya-serve` sidecar, the managed-runtime install and the hosted Jev mode, the classifier settings and its check, memory auto-typing, tool-choice steering, failure triage with its kNN overlay, kernel per-turn routing and the dispatch drift nudge. On start Mnemo deletes the old download, its training logs and `~/.mnemo/run/laya`, keeping `laya/training/dispatch_routing.jsonl` and `laya/training/learnings_imports.json`. Old `[general.laya]` and `[general.routing]` config tables are ignored on load and dropped on the next save.

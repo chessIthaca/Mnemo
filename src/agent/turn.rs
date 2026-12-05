@@ -254,6 +254,64 @@ pub(crate) struct TailPins {
     pins: Vec<PinnedTail>,
 }
 
+impl TailPins {
+    /// How many volatile tails are currently pinned.
+    ///
+    /// Test-only: production never needs the number, it only inserts and drops
+    /// the pins; the layout tests assert that no pin disappears while the
+    /// history still matches.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.pins.len()
+    }
+}
+
+/// Whether the pinned tails still fit `history` — decision D4's reset rule.
+///
+/// [`PinnedTail::position`] is an index in the REQUEST (the history plus the
+/// pins before it), while `history` carries no pins, so the coordinates differ
+/// per pin:
+///
+/// - pin `i` (0-based) lands before history index `position - i`;
+/// - its predecessor — the message at request index `position - 1`, whose
+///   [`message_hash`] is the pin's `before` — is history message
+///   `position - 1 - i`, or, when two tails arrived with no history message
+///   between them, the previous pin's own message (request index
+///   `pins[i-1].position`).
+///
+/// A pin is invalid when it no longer lands inside the history, when the order
+/// broke, or when its predecessor is gone or is no longer the message it was
+/// pinned after; one invalid pin drops them all (the layout restarts with one
+/// tail at the end).
+fn pins_fit_history(pins: &[PinnedTail], history: &[Message]) -> bool {
+    for (index, pin) in pins.iter().enumerate() {
+        let Some(landed) = pin.position.checked_sub(index) else {
+            return false;
+        };
+        if landed > history.len() || index > 0 && pins[index - 1].position >= pin.position {
+            return false;
+        }
+        let Some(predecessor) = pin.position.checked_sub(1) else {
+            continue;
+        };
+        let successor_of_the_same_message = if index > 0 && predecessor == pins[index - 1].position
+        {
+            message_hash(&pins[index - 1].message) == pin.before
+        } else {
+            predecessor
+                .checked_sub(index)
+                .and_then(|history_index| history.get(history_index))
+                .map(message_hash)
+                == Some(pin.before)
+        };
+        if !successor_of_the_same_message {
+            return false;
+        }
+    }
+    true
+}
+
+
 /// The request-only messages one `install_system_messages` call added, with the
 /// index each occupied.
 ///
@@ -3586,12 +3644,15 @@ AVAILABLE TOOL GROUPS — not in your tool list yet. Call                      l
             }
             std::mem::take(&mut state.pins)
         };
-        let history_unchanged = pins.iter().all(|pin| {
-            pin.position <= messages.len()
-                && (pin.position == 0
-                    || pin.before == message_hash(&messages[pin.position - 1]))
-        }) && pins.windows(2).all(|pair| pair[0].position < pair[1].position);
-        let mut pins = if history_unchanged { pins } else { Vec::new() };
+        // Decision D4, validated in REQUEST coordinates: each pin must still sit
+        // after the message it was pinned after (a history message counted from
+        // the end of the pins before it, or the previous pin's message).
+        let mut pins = if pins_fit_history(&pins, messages) {
+            pins
+        } else {
+            Vec::new()
+        };
+
 
         let mut scaffolding = RequestScaffolding::default();
         for pin in &pins {
@@ -5626,5 +5687,76 @@ mod turn_helper_tests {
         assert_eq!(denial.finish_reason, FinishReason::Stop);
         assert!(denial.text.is_empty(), "a budget stop produces no text");
         assert_eq!(denial.tool_calls_made, 0);
+    }
+
+    /// A tail message pinned after `history[predecessor]` — the pin record a
+    /// successful `install_pinned_tail` leaves behind.
+    fn pin_at(position: usize, predecessor: &Message, tail: &str) -> PinnedTail {
+        PinnedTail {
+            position,
+            before: message_hash(predecessor),
+            message: Message::user_text(tail),
+        }
+    }
+
+    #[test]
+    fn two_pins_validate_in_request_coordinates() {
+        // Review finding pin-validation-coords: a pin's position is a REQUEST
+        // index (history + the pins before it), so pin 1 at request index 5 is
+        // pinned after history[3], not history[4]. Checking it against
+        // history[position - 1] reset every pin on the request after the first
+        // tail change — a full cache miss on every later request.
+        let head = Message::system("HEAD");
+        let mut history = vec![
+            head,
+            Message::user_text("hi"),
+            Message::assistant_text("ok"),
+            Message::user_text("again"),
+        ];
+        let pins = vec![
+            pin_at(2, &history[1], "TAIL-1"),
+            pin_at(5, &history[3], "TAIL-2"),
+        ];
+        assert!(
+            pins_fit_history(&pins, &history),
+            "two pins stay valid while the history keeps their predecessors"
+        );
+        // The same history plus the replies that carried them keeps holding.
+        history.push(Message::assistant_text("done"));
+        history.push(Message::user_text("next"));
+        assert!(pins_fit_history(&pins, &history));
+
+        // Rewriting the message pin 1 was pinned after drops both.
+        history[3] = Message::user_text("a different message");
+        assert!(!pins_fit_history(&pins, &history));
+    }
+
+    #[test]
+    fn a_pin_after_another_pin_compares_that_pin() {
+        // Two tail changes with no history message between them: pin 1 sits
+        // directly after pin 0, so its `before` hashes the PIN message — there
+        // is no history message to compare against.
+        let history = vec![Message::system("HEAD"), Message::user_text("hi")];
+        let first = pin_at(2, &history[1], "TAIL-1");
+        let second = PinnedTail {
+            position: 3,
+            before: message_hash(&first.message),
+            message: Message::user_text("TAIL-2"),
+        };
+        assert!(pins_fit_history(&[first.clone(), second.clone()], &history));
+
+        // A different first tail means the second is no longer where it was.
+        let other = pin_at(2, &history[1], "TAIL-OTHER");
+        assert!(!pins_fit_history(&[other, second], &history));
+    }
+
+    #[test]
+    fn a_pin_beyond_the_history_is_invalid() {
+        let history = vec![Message::system("HEAD"), Message::user_text("hi")];
+        let pins = vec![pin_at(4, &history[1], "TAIL")];
+        assert!(
+            !pins_fit_history(&pins, &history),
+            "a pin past the end of the history cannot be re-inserted"
+        );
     }
 }

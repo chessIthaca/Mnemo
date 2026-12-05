@@ -4732,6 +4732,89 @@ async fn prefix_extension_appends_a_changed_tail_and_keeps_the_old_one() {
 }
 
 #[tokio::test]
+async fn prefix_extension_keeps_every_pin_across_later_requests() {
+    // Review finding pin-validation-coords: a pin's position is a REQUEST index
+    // (history + the pins before it), so the pin created by a tail change sits
+    // after a history message one slot earlier than its request index says. The
+    // first version validated it against the history at position - 1 and reset
+    // every pin on the NEXT request, so request 4 stopped being an extension of
+    // request 3 and every later request re-billed the whole conversation. Four
+    // requests, tail changing between 2 and 3 and unchanged after, pins intact.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    {
+        let mut wf = workflow.lock().await;
+        wf.create_plan("P", "G", "C", vec!["step 1".into(), "step 2".into()])
+            .unwrap();
+    }
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "complete_step", r#"{"step_index":1}"#),
+        tool_call_response("call_3", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow.clone(), sandbox),
+        crate::project::Constitution::default(),
+    );
+    agent.set_policy(Arc::new(crate::app::workflow_policy::WorkflowPolicy::new(
+        workflow.clone(),
+    )));
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 4, "one request per loop iteration");
+    for pair in requests.windows(2) {
+        assert_request_is_prefix(&pair[0], &pair[1]);
+    }
+    // Two pins are live (the first tail, plus the one the progress bump added),
+    // and both keep their positions in the later requests.
+    let first_tail = requests[0][2].content.as_text();
+    let second_tail = requests[2]
+        .last()
+        .map(|m| m.content.as_text())
+        .expect("the changed tail is appended at the end of request 3");
+    assert_ne!(first_tail, second_tail, "the progress bump changed the tail");
+    assert_eq!(
+        requests[3][2].content.as_text(),
+        first_tail,
+        "request 4 must keep the first tail at its position"
+    );
+    assert_eq!(
+        requests[3][7].content.as_text(),
+        second_tail,
+        "request 4 must keep the second tail at its position"
+    );
+    assert_eq!(
+        agent
+            .session
+            .tail_pins
+            .lock()
+            .expect("tail pin lock poisoned")
+            .count(),
+        2,
+        "no pin may be dropped while the history still matches"
+    );
+}
+
+#[tokio::test]
 async fn prefix_extension_resets_pins_when_history_shrinks() {
     // Pins are valid only where the history still matches: after a compaction
     // rewrote the conversation (or shrank it below them) the next request is the

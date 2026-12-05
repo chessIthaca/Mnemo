@@ -7350,6 +7350,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "A version bump and dependency updates; no behaviour changes."
+    },
+    {
+      "id": "2ca9e3ae",
+      "status": "open",
+      "created_at_ms": 1796482772809,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Dependency upgrades, CI pins and one test; no specified behaviour changes."
     }
   ]
 }

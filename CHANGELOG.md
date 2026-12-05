@@ -32,7 +32,7 @@ ergo support: ergo on Ollama now reuses its prompt cache, plus OpenSpec specs th
 - The lead picks every worker's tier. `tier: "auto"` uses a hint learned from past finished steps (a kNN vote over the finished routing log), or else the fallback tier. A cleared hint never overrides an explicit tier and shows as one `Routing hint:` line. Settings → Tiers shows the Routing hint block. Every dispatch, outcome and reroute is logged in every routing mode, so the hint keeps learning even when hints are hidden.
 - A documentation-only worker change skips the full checks, but a Markdown file that a check's `[paths]` claims still runs that check.
 - All git access goes through one internal layer, so tests run against a fake git and real-git tests form their own gated tier.
-- Dependencies: cookie 0.18.3 (security fix), plus minor and patch updates for anyhow, clap, fastembed, zip, svelte, vite, vitest, dompurify and @lucide/svelte.
+- Dependencies: cookie 0.18.3 (security fix), notify 9 and async-tungstenite 0.35, minor and patch updates for anyhow, clap, fastembed, zip, svelte, vite, vitest, dompurify and @lucide/svelte, and CodeQL actions 4.39.5.
 
 ### Fixed
 

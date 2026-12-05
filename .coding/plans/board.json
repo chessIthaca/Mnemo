@@ -7225,6 +7225,17 @@
       "drift_hash": "f03b42dce4d2fcb5504708cbc546247cf17c9aa91d1d24f9b09326b8a09a1641",
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "b334db25",
+      "status": "closed",
+      "created_at_ms": 1796474208659,
+      "closed_at_ms": 1796474597779,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b334db25-20261205-124317.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds one test pinning existing recovery behaviour; no specified behaviour changes."
     }
   ]
 }

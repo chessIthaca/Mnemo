@@ -7239,10 +7239,10 @@
     },
     {
       "id": "b3027e90",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796474809495,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796477930959,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b3027e90-20261205-133850.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -7300,8 +7300,45 @@
           "renamed": []
         }
       ],
+      "spec_edits": [
+        {
+          "capability": "llm-providers",
+          "section": "Purpose",
+          "text": "What turns a model call into the event stream the engine consumes, and the provider-specific policy around it: the delta accumulator that rebuilds one message from streamed fragments, the repetition guard, the per-vendor reasoning policy, the per-model prompt-cache rule that decides how the request tail is laid out, the strict-schema normalization, the two vendor adapters' mapping of their wire formats, and the bounded, redacted trace of every request and response. What the Trace tab shows of those records is the llm-trace capability's subject; this capability owns the recorder.",
+          "change": "The Purpose now names the per-model prompt-cache layout of the request tail."
+        },
+        {
+          "capability": "llm-providers",
+          "section": "Purpose",
+          "text": "How a model call becomes the event stream the engine consumes, plus the provider-specific policy around it: the per-model prompt-cache rule that decides how the request tail is laid out (footer-anchored or append-only), the delta accumulator that rebuilds one message from streamed fragments, the repetition guard, the per-vendor reasoning policy, the strict-schema normalization, the two vendor adapters' mapping of their wire formats, and the bounded, redacted trace of every request and response. What the Trace tab shows of those records is the llm-trace capability's subject; this capability owns the recorder.",
+          "change": "The Purpose now names the per-model prompt-cache layout of the request tail."
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "llm-providers",
+          "excerpt": "What turns a model call into the event stream the engine consumes, and the provider-specific policy around it: the delta accumulator that rebuilds one message from streamed fragments, the repetition g",
+          "explanation": "The purpose's enumeration of provider-specific policy omits the newly added per-model prompt-cache layout, so it no longer fully describes what this capability owns.",
+          "status": "fixed",
+          "reason": "The Purpose was rewritten to name the per-model prompt-cache layout."
+        }
+      ],
+      "drift_hash": "c134b9f44290029f9fcd8ccbb25e0416a1629bba4022c3681257282b5f719ab0",
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "86a60b45",
+      "status": "open",
+      "created_at_ms": 1796477488469,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds tests only; no behaviour changes."
     }
   ]
 }

@@ -7339,6 +7339,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Adds tests only; no behaviour changes."
+    },
+    {
+      "id": "501e5996",
+      "status": "open",
+      "created_at_ms": 1796478619428,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump and dependency updates; no behaviour changes."
     }
   ]
 }

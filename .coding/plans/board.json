@@ -7236,6 +7236,72 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Adds one test pinning existing recovery behaviour; no specified behaviour changes."
+    },
+    {
+      "id": "b3027e90",
+      "status": "open",
+      "created_at_ms": 1796474809495,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "llm-providers",
+          "added": [
+            {
+              "requirement": "A model's prompt-cache rule decides how the request tail is laid out",
+              "text": "Each provider policy SHALL declare its prompt-cache reuse rule. For a last-message-anchor model the request SHALL end with the volatile tail and then the constant context footer, both removed after the request. For a prefix-extension model each request SHALL begin with the whole previous request of the same conversation: a volatile tail already sent SHALL stay at its position, a new tail SHALL be appended only when its text changed, no context footer SHALL be sent, and the pins SHALL be dropped when the history no longer matches where they were placed. In both layouts the stored conversation SHALL never contain the tail or the footer.",
+              "why": "Provider caches follow different reuse rules. DeepSeek reuses a prefix only when the last message is byte-identical to the previous request's, which the trailing footer guarantees. ergo on Ollama reuses a cached request only when the next request starts with all of it, so the moving tail made every turn a full miss (1 hit in 256 requests, 17.1M tokens re-billed). A single global layout can't satisfy both, so the rule is data on the per-model policy.",
+              "decisions": [
+                "The rule is a field on ProviderPolicy, chosen per model id, not a config option; ergo is the only prefix-extension model so far.",
+                "Sending the tail as a user message or folding it into the last message was measured and does not help ergo (0 cached): position, not role, is what matters.",
+                "Pinned tails are request scaffolding kept in memory, so exports and resumed conversations are unchanged."
+              ],
+              "change": "per-model cache layout; append-only requests for prefix-extension caches",
+              "scenarios": [
+                {
+                  "name": "An unchanged tail keeps requests append-only",
+                  "when": [
+                    "an ergo conversation makes three requests with the same volatile tail"
+                  ],
+                  "then": [
+                    "each request is an exact prefix of the next"
+                  ],
+                  "and": [
+                    "no request contains the context footer"
+                  ]
+                },
+                {
+                  "name": "A changed tail is appended",
+                  "when": [
+                    "the volatile tail text changes between two ergo requests"
+                  ],
+                  "then": [
+                    "the earlier request is still an exact prefix of the later one",
+                    "the later request ends with the new tail"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "DeepSeek keeps its layout",
+                  "when": [
+                    "a deepseek conversation makes a request"
+                  ],
+                  "then": [
+                    "the request ends with the volatile tail and then the context footer, as before"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

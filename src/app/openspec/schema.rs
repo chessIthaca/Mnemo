@@ -44,19 +44,58 @@ pub struct OpenSpecConfig {
     #[serde(default, deserialize_with = "deserialize_rules")]
     pub rules: BTreeMap<String, Vec<String>>,
     /// Capability name → the repo-relative source files whose changes
-    /// affect that capability's specified behavior (exact paths,
-    /// `/`-separated). `plan_create` refuses a plan whose steps touch a
-    /// governed file without a spec delta for that capability or an
+    /// affect that capability's specified behavior (`/`-separated). An
+    /// entry may be a glob: `*` matches within one path segment, `**` any
+    /// number of segments, `?` one character; an entry without a glob
+    /// character is an exact path. `plan_create` refuses a plan whose steps
+    /// touch a governed file without a spec delta for that capability or an
     /// explicit no-spec-impact declaration. An empty or absent list means
     /// no gating for that capability.
     #[serde(default)]
     pub governed_files: BTreeMap<String, Vec<String>>,
+    /// Directories whose source files the ownership lint covers, as globs
+    /// for directories (e.g. `crates/*/src`). A file under one of them that
+    /// no capability's `governed_files` names is *unowned*. Empty means
+    /// the unowned check is off (the other lint checks still run).
+    #[serde(default)]
+    pub source_roots: Vec<String>,
+    /// Paths and globs deliberately owned by no capability — generated
+    /// code, entry points, glue. They are exempt from the unowned check.
+    #[serde(default)]
+    pub ungoverned: Vec<String>,
+    /// Refuse a plan step that names an unowned file instead of warning
+    /// about it. Off by default, because an ownership map is built up over
+    /// time and a new project would otherwise be blocked on day one.
+    #[serde(default)]
+    pub strict_ownership: bool,
+    /// Behaviour signals checked at merge time for a plan that declared no
+    /// spec impact: public types and fields, save-format bumps, and new
+    /// keys in the configured data files.
+    #[serde(default)]
+    pub behaviour_signals: BehaviourSignalConfig,
     /// Unrecognised config keys, retained for forwards compatibility.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
     /// Non-fatal problems found while loading.
     #[serde(skip)]
     pub warnings: Vec<String>,
+}
+
+/// The behaviour signals checked at merge time for a plan that declared no
+/// spec impact.
+///
+/// A plan with `spec_impact: none` may still add public types, bump a
+/// save-format version or introduce data-file keys. The merge gate scans the
+/// worker's diff for those and asks the lead for a reason before it merges.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BehaviourSignalConfig {
+    /// Globs of data files whose newly added keys are a behaviour signal.
+    #[serde(default)]
+    pub data_files: Vec<String>,
+    /// Regexes naming a save/format/schema version line. Empty means the
+    /// built-in default `(?i)(save|format|schema)_version\s*[:=]` is used.
+    #[serde(default)]
+    pub version_patterns: Vec<String>,
 }
 
 impl OpenSpecConfig {
@@ -634,6 +673,41 @@ mod tests {
             Schema::resolve(dir.path(), None).unwrap().schema.reference(),
             "spec-driven@1"
         );
+    }
+
+    #[test]
+    fn loads_ownership_and_behaviour_signal_keys_without_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "source_roots:\n  - crates/*/src\nungoverned:\n  - crates/fg_sim/src/main.rs\n\
+             strict_ownership: true\nbehaviour_signals:\n  data_files:\n    - crates/fg_sim/data/*.json\n  \
+             version_patterns:\n    - '(?i)save_version\\s*[:=]'\n\
+             governed_files:\n  monsters:\n    - 'crates/fg_sim/src/world/creatures/**'\n",
+        )
+        .unwrap();
+        let config = OpenSpecConfig::load(dir.path()).unwrap();
+        assert_eq!(config.source_roots, vec!["crates/*/src"]);
+        assert_eq!(config.ungoverned, vec!["crates/fg_sim/src/main.rs"]);
+        assert!(config.strict_ownership);
+        assert_eq!(
+            config.behaviour_signals.data_files,
+            vec!["crates/fg_sim/data/*.json"]
+        );
+        assert_eq!(
+            config.behaviour_signals.version_patterns,
+            vec![r"(?i)save_version\s*[:=]"]
+        );
+        assert_eq!(
+            config.governed_files["monsters"],
+            vec!["crates/fg_sim/src/world/creatures/**"]
+        );
+        assert!(
+            config.warnings.is_empty(),
+            "the ownership keys are known fields, not unknown ones: {:?}",
+            config.warnings
+        );
+        assert!(config.extra.is_empty(), "{:?}", config.extra);
     }
 
     #[test]

@@ -1,259 +1,71 @@
 <script lang="ts">
   import { ArrowDown, ArrowUp, X } from "@lucide/svelte";
   import { untrack } from "svelte";
-  import type { IndexPass } from "../lib/indexingEngine";
   import type { EndpointDetailDto, SettingsTransport, TiersDto } from "../lib/settingsEngine";
-  import { allSpecs, cloneTiers, errorText, LAYA_LABELS, moveItem, priceOfSpec } from "../lib/settingsState";
+  import { allSpecs, cloneTiers, errorText, moveItem, priceOfSpec } from "../lib/settingsState";
   import {
-    checkSummaryText,
-    LAYA_FLAG_META,
-    LAYA_STATUS_META,
-    lowCoverage,
-    modeAvailable,
-    modeUnlockText,
-    shareText,
-    type LayaEvent,
-    type LayaFlagKey,
-    type LayaStatus,
-    type LayaTransport,
+    fallbackText,
+    HINT_CHOICES,
+    hintChoiceOf,
+    hintShown,
+    learnedText,
+    modeForHintChoice,
+    type HintChoice,
     type RoutingStatusWire,
-    type TierChoice,
+    type RoutingTransport,
     type TiersTopControl,
-  } from "../lib/layaSettings";
+  } from "../lib/routingSettings";
   import { trackUnsaved } from "../lib/unsavedEdits";
 
   /**
-   * The Settings > Tiers page (plan 8106337a, design §7): one choice — does
-   * Laya help pick the tier — with the self-running Laya check and its
-   * progress under it, the five-rung ladder editor, and three collapsed
-   * sections: what the lead sees, how Laya is doing, and the other things
-   * Laya can do. Every routing knob the old page exposed is applied by the
-   * check itself; the only thing left to save by hand is the ladder.
+   * The Settings > Tiers page: the routing hint block at the top (a Show/Hide
+   * control over the saved `[routing]` mode, the learned-step count and the
+   * fallback tier), the five-rung ladder editor, and the collapsed "What the
+   * lead sees" preview of the dispatch text. Only the ladder is saved by
+   * hand — the hint saves on its own click.
    */
   let {
     transport,
-    layaTransport,
+    routingTransport,
     endpoints,
     tiers,
     ontiers,
-    evalPass = null,
   }: {
     transport: SettingsTransport | null;
-    layaTransport: LayaTransport | null;
+    routingTransport: RoutingTransport | null;
     endpoints: EndpointDetailDto[];
     tiers: TiersDto;
     ontiers: (next: TiersDto) => void;
-    /** The Laya check's pass from the store's indexing snapshot. */
-    evalPass: IndexPass | null;
   } = $props();
 
-  // ── §7.1 The top control ────────────────────────────────────────────────
+  // ── The routing hint ────────────────────────────────────────────────────
 
-  /** The control's own wire: the saved choice plus Laya's readiness. */
+  /** The saved mode plus the learned-step counts. */
   let topControl = $state<TiersTopControl | null>(null);
-  /** The full Laya snapshot — the runtime state and the flags. */
-  let snapshot = $state<LayaStatus | null>(null);
-  /** The Mnemo2 `[routing]` table, its log summary and the last check's record. */
+  /** The `[routing]` table (for the fallback tier). */
   let routingStatus = $state<RoutingStatusWire | null>(null);
   let loadError = $state("");
-  /** The last setup-pipeline event, while one runs. */
-  let progress = $state<LayaEvent | null>(null);
-  let setupBusy = $state(false);
-  let setupError = $state("");
-  let savingChoice = $state(false);
+  let hintSaving = $state(false);
+  let hintError = $state("");
+  /** The saved mode: `off` until the first read lands. */
+  const mode = $derived(topControl?.choice ?? "off");
 
-  /** The four answers, ordered by how much they hand to Laya. */
-  const CHOICES: readonly {
-    choice: TierChoice;
-    title: string;
-    blurb: string;
-    needsLaya: boolean;
-  }[] = [
-    {
-      choice: "off",
-      title: "No: the lead picks",
-      blurb: "Every dispatch runs on the tier the lead names; nothing is classified.",
-      needsLaya: false,
-    },
-    {
-      choice: "shadow",
-      title: "Watch only",
-      blurb: "Laya answers every dispatch and logs its pick; the lead's tier stands.",
-      needsLaya: true,
-    },
-    {
-      choice: "suggest",
-      title: "Suggest",
-      blurb: "A confident answer becomes the tier the lead sees; the lead can still override.",
-      needsLaya: true,
-    },
-    {
-      choice: "auto",
-      title: "Auto",
-      blurb: "A confident answer dispatches the worker on that tier; the lead is told afterwards.",
-      needsLaya: true,
-    },
-  ];
-
-  /** The saved choice — `off` until the first read lands. */
-  const choice = $derived(topControl?.choice ?? "off");
-
-  /** Whether Laya helps with the tier at all (the radio labels and the
-   * check and how-Laya-is-doing sections follow it). */
-  const layaHelps = $derived(choice !== "off");
-
-  /** Laya's coarse readiness — an in-flight setup reads as installing. */
-  const shownStatus = $derived(
-    (setupBusy || progress !== null) &&
-      (topControl === null ||
-        topControl.laya_status === "disabled" ||
-        topControl.laya_status === "not_installed" ||
-        topControl.laya_status === "failed")
-      ? "installing"
-      : (topControl?.laya_status ?? "disabled"),
-  );
-
-  /**
-   * A warning when the saved choice cannot run: Laya is not up (install,
-   * turn on or retry applies it once it is).
-   */
-  const choiceWarning = $derived.by(() => {
-    if (topControl === null) return null;
-    if (choice !== "off") {
-      if (topControl.laya_status === "installing" || topControl.laya_status === "starting") {
-        return `Laya is still coming up — ${CHOICES.find((entry) => entry.choice === choice)?.title.toLowerCase()} applies once it is ready.`;
-      }
-      if (topControl.laya_status !== "ready") {
-        return "This choice needs Laya running: install or turn it on above. The lead's tier stands until then.";
-      }
-    }
-    return null;
-  });
-
-  /** The three Laya answers are disabled only when Laya is not installed. */
-  function choiceDisabled(target: TierChoice): boolean {
-    if (savingChoice) return true;
-    const meta = CHOICES.find((entry) => entry.choice === target);
-    return (
-      meta?.needsLaya === true &&
-      topControl !== null &&
-      topControl.laya_status === "not_installed"
-    );
-  }
-
-  /** Whether a choice is past the labelled decisions it unlocks at — below
-   * that the card shows a hint instead of refusing the pick. */
-  function choiceUnlocked(target: TierChoice): boolean {
-    if (target === "off" || target === "shadow") return true;
-    if (routingStatus === null) return false;
-    return modeAvailable(target, routingStatus.summary);
-  }
-
-  /** Save a choice through the one combined command (design §7.1). */
-  async function saveChoice(target: TierChoice): Promise<void> {
-    if (layaTransport === null) return;
-    savingChoice = true;
-    setupError = "";
+  /** Save a card pick; a pick that keeps the saved mode writes nothing. */
+  async function pickHint(choice: HintChoice): Promise<void> {
+    const active = routingTransport;
+    if (active === null || hintSaving) return;
+    const target = modeForHintChoice(choice, mode);
+    if (target === null) return;
+    hintSaving = true;
+    hintError = "";
     try {
-      topControl = await layaTransport.saveTopControl(target);
-      // The mode is the `[routing]` table's headline — re-read it so the
-      // summary and the check's record follow, and refresh the status
-      // behind it.
-      await refreshRouting();
-      await refreshAll();
+      topControl = await active.saveTopControl(target);
     } catch (error) {
-      setupError = errorText(error);
+      hintError = errorText(error);
     } finally {
-      savingChoice = false;
+      hintSaving = false;
     }
   }
-
-  /** Pick a radio card: one click, one save. */
-  async function pickChoice(target: TierChoice): Promise<void> {
-    if (choiceDisabled(target) || target === choice) return;
-    await saveChoice(target);
-  }
-
-  /** Enable + install/start the managed runtime, then re-read everything. */
-  async function startSetup(): Promise<void> {
-    if (layaTransport === null || setupBusy) return;
-    setupBusy = true;
-    setupError = "";
-    progress = null;
-    try {
-      await layaTransport.setup();
-    } catch (error) {
-      setupError = errorText(error);
-    } finally {
-      setupBusy = false;
-      void refreshAll();
-    }
-  }
-
-  /** Flip the master toggle off, then re-read everything. */
-  async function stopLaya(): Promise<void> {
-    if (layaTransport === null) return;
-    setupError = "";
-    try {
-      await layaTransport.disable();
-    } catch (error) {
-      setupError = errorText(error);
-    } finally {
-      void refreshAll();
-    }
-  }
-
-  /** Re-read the two status wires (after events, setups and saves). */
-  async function refreshAll(): Promise<void> {
-    const active = layaTransport;
-    if (active === null) return;
-    try {
-      const [status, control] = await Promise.all([active.status(), active.topControl()]);
-      snapshot = status;
-      topControl = control;
-    } catch (error) {
-      loadError = errorText(error);
-    }
-  }
-
-  /** Re-read the `[routing]` table + its summary (after a check or a save). */
-  async function refreshRouting(): Promise<void> {
-    const active = layaTransport;
-    if (active === null) return;
-    try {
-      routingStatus = await active.routingStatus();
-    } catch (error) {
-      loadError = errorText(error);
-    }
-  }
-
-  // ── The Laya check ─────────────────────────────────────────────────────
-
-  /** Whether the check pass is running right now. */
-  const checkRunning = $derived(evalPass?.state === "running");
-
-  /** What went wrong starting a check from the Check again button. */
-  let checkError = $state("");
-
-  /** Run the check on demand; the pass itself streams through the store. */
-  async function checkAgain(): Promise<void> {
-    if (layaTransport === null) return;
-    checkError = "";
-    try {
-      await layaTransport.checkLaya();
-    } catch (error) {
-      checkError = errorText(error);
-    }
-  }
-
-  /** Re-read the routing table whenever a check finishes, so the page shows
-   * the record and the gates the check just applied. */
-  let lastPassState: string | null = null;
-  $effect(() => {
-    const state = evalPass?.state ?? null;
-    if (state === "done" && lastPassState !== "done") void refreshRouting();
-    lastPassState = state;
-  });
 
   // ── §7.2 The ladder ────────────────────────────────────────────────────
 
@@ -387,8 +199,7 @@
    * The `tier` text `team_dispatch` shows the lead — generated from the
    * draft exactly as the backend generates it from the stored ladder:
    * id (name) - definition: models with prices, effort, escalation note,
-   * Claude Code agent suffix; suggest and auto add the `auto` line (Laya is
-   * never offered escalate).
+   * Claude Code agent suffix; suggest and auto add the `auto` line.
    */
   const dispatchPreview = $derived.by(() => {
     const lines: string[] = [];
@@ -408,83 +219,38 @@
         : "";
       lines.push(`${rung.id} (${rung.name}) - ${rung.definition}: ${list}${effort}${escalation}${claudeAgent}`);
     }
-    if (choice === "suggest" || choice === "auto") {
-      lines.push("auto - let Laya choose from the step spec (never escalate)");
+    if (mode === "suggest" || mode === "auto") {
+      lines.push("auto - pick from similar finished steps, else the fallback tier (never escalate)");
     }
     return lines.join("\n");
   });
 
-  /** A count map as "shadow 12 · suggest 3" (empty is "none"). */
-  function summaryText(counts: Record<string, number>): string {
-    const parts = Object.entries(counts)
-      .filter(([, count]) => count > 0)
-      .map(([key, count]) => `${key} ${count}`);
-    return parts.length === 0 ? "none" : parts.join(" · ");
-  }
+  // ── Loading and leaving with unsaved edits ─────────────────────────────
 
-  /** The per-mode decision counts from the loaded summary. */
-  function decisionsText(counts: Record<string, number>): string {
-    return summaryText(counts);
-  }
+  /** The transport the page loads with. */
+  const activeTransport = $derived(routingTransport);
 
-  // ── The other Laya flags — one switch, one save ────────────────────────
-
-  /** The flag with a save in flight; every switch disables while one runs. */
-  let flagSaving = $state<LayaFlagKey | null>(null);
-  let flagError = $state("");
-
-  /** Flip one opt-in flag: save it, then re-read; revert the box on failure. */
-  async function toggleFlag(key: LayaFlagKey, input: HTMLInputElement): Promise<void> {
-    if (layaTransport === null) return;
-    const next = input.checked;
-    flagSaving = key;
-    flagError = "";
-    try {
-      await layaTransport.saveFlag(key, next);
-      await refreshAll();
-    } catch (error) {
-      input.checked = !next;
-      flagError = errorText(error);
-    } finally {
-      flagSaving = null;
-    }
-  }
-
-  // ── Loading, events and leaving with unsaved edits ─────────────────────
-
-  /** The transport the page loads with — a derived, so prop updates the
-   * load does not care about (the check's progress ticks) never re-run it. */
-  const activeTransport = $derived(layaTransport);
-
-  /** Load everything once per transport (the dialog keeps it open). */
+  /** Load the hint's two wires once per transport (the dialog keeps it open). */
   $effect(() => {
     const active = activeTransport;
     if (active === null) return;
     let cancelled = false;
     loadError = "";
-    Promise.all([active.status(), active.topControl(), active.routingStatus()])
-      .then(([status, control, routing]) => {
+    Promise.all([active.topControl(), active.routingStatus()])
+      .then(([control, routing]) => {
         if (cancelled) return;
-        snapshot = status;
         topControl = control;
         routingStatus = routing;
       })
       .catch((error) => {
         if (!cancelled) loadError = errorText(error);
       });
-    const unsubscribe = active.onLayaEvent((event) => {
-      progress = event;
-      if (event.type === "failed" && event.error != null) setupError = event.error;
-      if (event.type === "done" || event.type === "failed") void refreshAll();
-    });
     return () => {
       cancelled = true;
-      void unsubscribe.then((stop) => stop());
     };
   });
 
-  /** Only the ladder's own edits hold the page: everything else saves on
-   * its own click or is applied by the check. */
+  /** Only the ladder's own edits hold the page: the hint saves on its own click. */
   trackUnsaved(() => ladderChanged);
 </script>
 
@@ -499,120 +265,38 @@
   <div class="tiers-scroll">
     {#if loadError}
       <p class="load-error" role="alert">{loadError}</p>
-    {:else if layaTransport === null}
-      <p class="load-note">Laya settings are available in the desktop app.</p>
+    {:else if routingTransport === null}
+      <p class="load-note">Routing settings are available in the desktop app.</p>
     {/if}
 
-    <!-- (a) The top control: does Laya help pick the tier? -->
-    <section class="group" aria-label="Does Laya help pick the tier?">
+    <!-- (a) The routing hint -->
+    <section class="group" aria-label="Routing hint">
       <header>
-        <h3>Does Laya help pick the tier?</h3>
-        <p class="micro">
-          Sets how Mnemo2 picks a worker's tier.
-        </p>
+        <h3>Routing hint</h3>
+        <p class="micro">The lead picks each worker's tier. Mnemo compares a new step with finished ones and can say which tier similar steps needed.</p>
       </header>
-      <div class="choice-grid" role="radiogroup" aria-label="Who picks the tier">
-        {#each CHOICES as entry (entry.choice)}
-          <label class="choice-card" class:selected={choice === entry.choice}>
-            <input
-              type="radio"
-              name="tiers-choice"
-              value={entry.choice}
-              checked={choice === entry.choice}
-              disabled={choiceDisabled(entry.choice)}
-              onchange={() => void pickChoice(entry.choice)}
-            />
-            <span class="choice-title">{entry.title}</span>
-            <span class="micro">{entry.blurb}</span>
-            {#if entry.choice !== "off" && !choiceUnlocked(entry.choice) && routingStatus !== null}
-              <span class="micro">Best after {modeUnlockText(entry.choice, routingStatus.summary)}.</span>
-            {/if}
-          </label>
-        {/each}
-      </div>
-      {#if layaTransport !== null && topControl !== null}
-        <div class="readiness">
-          {#if shownStatus === "not_installed"}
-            <span class="status-state">Laya is not installed</span>
-            <button class="button button-primary" disabled={setupBusy} onclick={startSetup}>
-              {setupBusy ? "Installing…" : "Install Laya"}
-            </button>
-          {:else if shownStatus === "disabled"}
-            <span class="status-state">Laya is off</span>
-            <button class="button button-primary" disabled={setupBusy} onclick={startSetup}>
-              {setupBusy ? "Turning on…" : "Turn on"}
-            </button>
-          {:else if shownStatus === "failed"}
-            <span class="status-state">Laya failed to start</span>
-            <button class="button button-quiet" disabled={setupBusy} onclick={startSetup}>Retry</button>
-            {#if setupError}<span class="micro failure-note">{setupError}</span>{/if}
-          {:else if shownStatus === "installing" || shownStatus === "starting"}
-            <span class="status-state">{LAYA_STATUS_META[shownStatus]}</span>
-          {:else}
-            <span class="status-state ok">{topControl.checkpoint ?? "Laya"} ready</span>
-            <span class="micro">
-              Learned from {topControl.knn_rows} finished workers{topControl.knn_rows < topControl.knn_min_rows ? `; it starts using them at ${topControl.knn_min_rows}` : ""}.
-            </span>
-            <button class="button button-quiet" disabled={setupBusy} onclick={stopLaya}>Turn off</button>
-          {/if}
+      {#if topControl !== null}
+        <p class="micro hint-line">{learnedText(topControl)}</p>
+        <div class="choice-grid" role="radiogroup" aria-label="Show the routing hint">
+          {#each HINT_CHOICES as entry (entry.choice)}
+            <label class="choice-card" class:selected={hintChoiceOf(mode) === entry.choice}>
+              <input
+                type="radio"
+                name="routing-hint"
+                value={entry.choice}
+                checked={hintChoiceOf(mode) === entry.choice}
+                disabled={hintSaving}
+                onchange={() => void pickHint(entry.choice)}
+              />
+              <span class="choice-title">{entry.title}</span>
+              <span class="micro">{entry.blurb}</span>
+            </label>
+          {/each}
         </div>
-        {#if progress}
-          {#if progress.fraction != null}
-            <div
-              class="progress"
-              role="progressbar"
-              aria-label="Install progress"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(progress.fraction * 100)}
-            >
-              <div style="width: {Math.min(100, Math.round(progress.fraction * 100))}%"></div>
-            </div>
-          {/if}
-          <p class="micro progress-label">{progress.label}</p>
+        {#if hintShown(mode) && routingStatus !== null}
+          <p class="micro hint-line">{fallbackText(routingStatus.settings)}</p>
         {/if}
-        {#if layaHelps && layaTransport !== null && topControl !== null}
-          <div class="check" aria-label="Laya check" role="group">
-            {#if checkRunning && evalPass !== null}
-              <span class="micro">Checking Laya{evalPass.total > 0 ? ` · ${evalPass.done} of ${evalPass.total} test tasks` : ""}…</span>
-              {#if evalPass.total > 0}
-                <div
-                  class="progress"
-                  role="progressbar"
-                  aria-label="Laya check progress"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round((evalPass.done / evalPass.total) * 100)}
-                >
-                  <div style="width: {Math.min(100, Math.round((evalPass.done / evalPass.total) * 100))}%"></div>
-                </div>
-              {:else}
-                <div
-                  class="progress"
-                  role="progressbar"
-                  aria-label="Laya check progress"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div style="width: 30%"></div>
-                </div>
-              {/if}
-            {:else if evalPass !== null && evalPass.state === "failed"}
-              <p class="section-error" role="alert">The Laya check failed: {evalPass.detail ?? "unknown error"}</p>
-            {:else}
-              <span class="micro">{checkSummaryText(routingStatus?.eval ?? null)}</span>
-              {#if lowCoverage(routingStatus?.eval ?? null)}
-                <span class="micro">Laya leaves most choices to the lead until it has learned from more finished workers.</span>
-              {/if}
-            {/if}
-            <button class="button button-quiet" disabled={checkRunning || shownStatus !== "ready"} onclick={() => void checkAgain()}>
-              Check again
-            </button>
-            {#if checkError}<p class="section-error" role="alert">{checkError}</p>{/if}
-          </div>
-        {/if}
-        {#if setupError && shownStatus !== "failed"}<p class="section-error" role="alert">{setupError}</p>{/if}
-        {#if choiceWarning}<p class="section-error" role="alert">{choiceWarning}</p>{/if}
+        {#if hintError}<p class="section-error" role="alert">{hintError}</p>{/if}
       {/if}
     </section>
 
@@ -631,12 +315,9 @@
               <span class="micro">Tier</span>
               <input id={`tier-name-${tier.id}`} bind:value={tier.name} spellcheck="false" />
             </label>
-            {#if layaHelps && LAYA_LABELS[tier.id]}
-              <span class="laya-label" title={`Laya answers this tier as “${LAYA_LABELS[tier.id]}”`}>Laya: {LAYA_LABELS[tier.id]}</span>
-            {/if}
           </header>
           <label class="tier-definition" for={`tier-definition-${tier.id}`}>
-            <span class="micro">Definition — what the lead and Laya read this tier as</span>
+            <span class="micro">Definition — what the lead reads this tier as</span>
             <textarea
               id={`tier-definition-${tier.id}`}
               bind:value={tier.definition}
@@ -774,54 +455,6 @@
       </p>
       <pre class="preview">{dispatchPreview}</pre>
     </details>
-
-    <!-- (d) How Laya is doing — collapsed, and only while Laya helps -->
-    {#if layaHelps && routingStatus !== null}
-      <details class="quiet-details">
-        <summary>How Laya is doing</summary>
-        <dl class="summary-list">
-          <div><dt>Decisions</dt><dd>{decisionsText(routingStatus.summary.decisions_by_mode)}</dd></div>
-          <div><dt>Agreement</dt><dd>{shareText(routingStatus.summary.agreement_rate)}</dd></div>
-          <div><dt>Laya accuracy</dt><dd>{shareText(routingStatus.summary.laya_accuracy)}</dd></div>
-          <div><dt>Lead accuracy</dt><dd>{shareText(routingStatus.summary.lead_accuracy)}</dd></div>
-          <div><dt>Labelled</dt><dd>{routingStatus.summary.labelled}</dd></div>
-          <div><dt>Overrides</dt><dd>{summaryText(routingStatus.summary.overrides_by_source)}</dd></div>
-          <div><dt>Nudges</dt><dd>{routingStatus.summary.nudges} ({routingStatus.summary.nudges_acted_on} acted on)</dd></div>
-          <div>
-            <dt>Gates</dt>
-            <dd>
-              {routingStatus.settings.min_confidence_4.toFixed(2)} / {routingStatus.settings.min_confidence_3.toFixed(2)} / {routingStatus.settings.min_confidence_2.toFixed(2)}
-            </dd>
-          </div>
-        </dl>
-        <p class="micro">Set by the Laya check.</p>
-      </details>
-    {/if}
-
-    <!-- (e) The other things Laya can do — collapsed, one switch one save -->
-    {#if snapshot !== null}
-      <details class="quiet-details">
-        <summary>Other things Laya can do</summary>
-        <p class="micro">Most of these work best once Laya has been fine-tuned on your logs. Each switch saves right away and applies to new turns.</p>
-        <div class="lever-list">
-          {#each LAYA_FLAG_META as flag (flag.key)}
-            <label class="lever-row">
-              <input
-                type="checkbox"
-                checked={snapshot.flags[flag.key]}
-                disabled={flagSaving !== null}
-                onchange={(event) => void toggleFlag(flag.key, event.currentTarget)}
-              />
-              <span class="lever-text">
-                <strong>{flag.label}</strong>
-                <span class="micro">{flag.explanation}</span>
-              </span>
-            </label>
-          {/each}
-        </div>
-        {#if flagError}<p class="section-error" role="alert">{flagError}</p>{/if}
-      </details>
-    {/if}
   </div>
 </div>
 
@@ -836,30 +469,20 @@
   .group h3 { margin: 0; font-size: var(--text-body); font-weight: 650; }
   .micro { color: var(--muted); font-size: var(--text-meta); line-height: 1.45; }
 
-  /* The top control */
+  /* The routing hint */
   .choice-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
   .choice-card { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); cursor: pointer; align-content: start; }
   .choice-card.selected { border-color: var(--accent); box-shadow: var(--shadow-chip); }
   .choice-card input { justify-self: start; margin: 0; accent-color: var(--accent); }
   .choice-card:has(input:disabled) { opacity: 0.55; cursor: not-allowed; }
   .choice-title { font-weight: 650; font-size: var(--text-body); }
-  .readiness { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .status-state { font-weight: 650; font-size: var(--text-body); }
-  .status-state.ok { color: var(--accent); }
-  .failure-note { overflow-wrap: anywhere; }
-  .progress { height: 6px; border-radius: 4px; background: var(--surface); overflow: hidden; }
-  .progress > div { height: 100%; background: var(--accent); transition: width 0.3s; }
-
-  /* The Laya check */
-  .check { display: grid; gap: 6px; }
-  .check .button { justify-self: start; }
+  .hint-line { margin: 0; }
 
   /* The ladder */
   .tier-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
   .tier-head { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
   .tier-name { display: grid; gap: 2px; flex: 1; max-width: 320px; }
   .tier-name input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); color: var(--ink); font-size: var(--text-body); }
-  .laya-label { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); font-size: var(--text-meta); font-weight: 650; white-space: nowrap; }
   .tier-definition { display: grid; gap: 2px; }
   .tier-definition textarea { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); color: var(--ink); font-size: var(--text-body); resize: vertical; }
   .model-list { display: grid; gap: 4px; }
@@ -887,14 +510,6 @@
   .quiet-details { border: 1px dashed var(--line); border-radius: 14px; background: var(--canvas); padding: 10px 18px; }
   .quiet-details > summary { cursor: pointer; color: var(--muted); font-weight: 650; font-size: var(--text-body); }
   .quiet-details > :not(summary) { margin-top: 10px; }
-  .lever-list { display: grid; gap: 8px; }
-  .lever-row { display: flex; gap: 10px; align-items: start; }
-  .lever-row input { margin-top: 3px; accent-color: var(--accent); }
-  .lever-text { display: grid; gap: 2px; }
-  .summary-list { display: grid; gap: 4px; margin: 4px 0 0; }
-  .summary-list > div { display: flex; gap: 8px; justify-content: space-between; }
-  .summary-list dt { color: var(--muted); font-size: var(--text-meta); }
-  .summary-list dd { margin: 0; font-size: var(--text-meta); overflow-wrap: anywhere; }
   .section-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .section-buttons { display: flex; gap: 8px; }
   .section-error { margin: 0; color: var(--danger); font-size: var(--text-meta); overflow-wrap: anywhere; }

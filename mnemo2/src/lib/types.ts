@@ -393,19 +393,20 @@ export interface InboxEntry {
 
 /**
  * The one dispatch-time routing decision persisted with a worker (plan
- * 2ba2168a, design §4.7): what Laya picked, at what confidence, whether it
- * cleared the gate, who chose the tier that ran, and the one nudge sent.
+ * 2ba2168a, design §4.7): what the routing hint voted for, at what share,
+ * whether it cleared the gate, who chose the tier that ran, and the one
+ * nudge sent.
  */
 export interface WorkerRouting {
-  /** The tier Laya selected, when it returned a known label. */
-  laya_tier: string | null;
-  /** Laya's confidence, when it answered. */
+  /** The tier the routing hint (kNN over past outcomes) voted for, when it voted. */
+  hint_tier: string | null;
+  /** The hint's share (0-1). */
   confidence: number | null;
-  /** Whether the answer cleared the configured gate. */
+  /** Whether the hint cleared the share gate. */
   cleared: boolean;
   /** The tier the lead passed or the mode fell back to, when one was used. */
   lead_tier: string | null;
-  /** Who selected the running tier: `lead`, `laya`, `lead_override`, or `fallback` (Auto fell back because Laya could not decide). */
+  /** Who selected the running tier: `lead`, `knn`, `lead_override` or `fallback`; old records may say `laya`. */
   routed_by: string;
   /** The tier the worker actually started on at dispatch. */
   ran_tier: string | null;

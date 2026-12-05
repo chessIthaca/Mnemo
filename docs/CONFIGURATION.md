@@ -6,7 +6,7 @@ How to configure Mnemo2: the global files in `~/.mnemo/` (or `$MNEMO_HOME`), end
 
 | File | What it holds |
 | --- | --- |
-| `config.toml` | shared settings: safety mode, `[memory]`, `[context]`, `[general.optimizer]`, `[general.machine]`, `[general.laya]`, `[shell_filter]`, `[claude_lead]` |
+| `config.toml` | shared settings: safety mode, `[memory]`, `[context]`, `[general.optimizer]`, `[general.machine]`, `[shell_filter]`, `[claude_lead]` |
 | `endpoints.toml` | endpoints, their models and pricing, and the five tiers |
 | `keys.toml` | API keys and OAuth tokens, user-only permissions |
 | `mcp.toml` | MCP servers |
@@ -15,15 +15,15 @@ How to configure Mnemo2: the global files in `~/.mnemo/` (or `$MNEMO_HOME`), end
 | `state-owner-id` | this machine's id, which stamps each project's `.coding/mnemo2/` |
 | `bin/mnemo2-mcp` | the Claude Code plugin's helper; Mnemo2 installs it at every start (a source build installs it too) |
 | `claude-plugin/` | the Claude Code plugin as a local marketplace (`.claude-plugin/marketplace.json` plus `plugin/` with the helper in `plugin/bin/`), rewritten at every start; Settings → Claude Code connects it |
-| `run/` | one `mnemo2-<pid>.json` per running Mnemo2 (port, token, open project), read by the helper and by every instance's Mission Control; the shared-service lease dirs `laya/` and `models/` (a `service.json` plus one `lease-<pid>.json` per attached instance); `heavy/` and `endpoint-<hash>/` hold the machine-wide file-lock slots and the shared 429 cooldown |
+| `run/` | one `mnemo2-<pid>.json` per running Mnemo2 (port, token, open project), read by the helper and by every instance's Mission Control; the shared-service lease dir `models/` (a `service.json` plus one `lease-<pid>.json` per attached instance); `heavy/` and `endpoint-<hash>/` hold the machine-wide file-lock slots and the shared 429 cooldown |
 | `models/` | the embedding models every instance shares, downloaded once (`mnemo-models` and the in-process fallback load them from here) |
 | `knowledge/` | the machine knowledge tier: `how/` and `decision/` records every project indexes read-only and shows as `[machine]`, written with `memory_write` `scope: "machine"` |
 | `index-staleness.jsonl` | the index-repair log (last section) |
-| `laya/training/` | Laya training logs |
+| `laya/training/` | the routing hint's log (`dispatch_routing.jsonl`) and the learnings import record |
 
 The system prompts (preamble, workflow lifecycle, app rules, tool strategy, memory records, per-state workflow guidance) and the tools-array descriptions are compiled constants — not configurable per install. Installs predating the rename are migrated from `~/.myharness` automatically on first launch.
 
-**Live settings.** A running Mnemo2 watches the four live files — `config.toml`, `endpoints.toml`, `keys.toml` and `mcp.toml` — and applies a hand edit (or another instance's save) through the same live-apply a Settings save uses, in every open window and without a restart; the window shows `Settings changed in another window or by hand; reloaded.` A file with a syntax error keeps the old config live and the toast names the file and the parser's error. An instance's own save is recognised by content fingerprint, so it never reloads twice. `projects.toml` is not live config — a hand edit there is read the next time a window loads its project list. A hand-edited `[general.laya] enabled` is the one deferred key: it applies at the next start (or a save on Settings → Tiers), because the flag starts and stops the classifier sidecar.
+**Live settings.** A running Mnemo2 watches the four live files — `config.toml`, `endpoints.toml`, `keys.toml` and `mcp.toml` — and applies a hand edit (or another instance's save) through the same live-apply a Settings save uses, in every open window and without a restart; the window shows `Settings changed in another window or by hand; reloaded.` A file with a syntax error keeps the old config live and the toast names the file and the parser's error. An instance's own save is recognised by content fingerprint, so it never reloads twice. `projects.toml` is not live config — a hand edit there is read the next time a window loads its project list.
 
 ## config.toml
 
@@ -49,13 +49,11 @@ Slots are OS file locks (`std::fs::File::try_lock`) on `~/.mnemo/run/heavy/slot-
 
 The **shared Rust build cache** needs no setting (plan d3336a8a): when `sccache` is on `PATH` (install it with `cargo install sccache`), every agent command, harness verification and Mnemo2 proof run gets `RUSTC_WRAPPER` pointing at that binary, so the machine compiles a dependency graph once instead of once per instance. Mnemo starts the cache server itself, detached — `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on Windows, its own process group on Unix — and never inside a command's kill-on-close tree, so ending one build cannot take the server away from the others still compiling through it. A `RUSTC_WRAPPER` you set yourself always wins, and with no `sccache` on `PATH` nothing is set - neither case is a failure. The wrapper is only handed out once a server answers (the start succeeded, or `--show-stats` exits 0); otherwise it stays unset. A confirmation older than a minute keeps the wrapper while the server is re-checked in the background — `cargo` folds the wrapper into its fingerprints, so dropping it for one command would rebuild the whole target dir — and only a check that actually fails turns it off: one warning line, and it stays off for the rest of the process until opening Settings re-probes the cache. `sccache`'s own idle timeout (`SCCACHE_IDLE_TIMEOUT`, 600 s by default) ends the server once nothing has used it, so no watchdog runs. The Machine page shows which of the two is true (`Shared Rust build cache: sccache (<path>)` or the install hint); `sccache` is resolved at the first command and again on every Settings read, so an install done while the app runs applies without a restart.
 
-### Laya
+### Routing hint
 
-The **Laya classifier** is opt-in — `[general.laya]` in `config.toml`, edited in Settings → Tiers (the Laya settings at the bottom of the page). Laya is managed-only: Mnemo downloads a self-contained runtime (uv + virtualenv + `laya[serve]` + the English checkpoint, ~0.8–1 GB) and starts, monitors, and stops the local `laya-serve` sidecar on `127.0.0.1` itself — there is no endpoint and no checkpoint to choose. One machine runs ONE `laya-serve` for every Mnemo instance (`~/.mnemo/run/laya/`): the first instance spawns it detached with a small watchdog (`mnemo2-mcp laya-watchdog`), the others attach to it after a health check and hold a lease, and it exits about a minute after the last instance releases its lease. An instance that cannot attach — no service, a service that has died or serves a different (fine-tuned) model — runs its own private sidecar exactly as before, so the shared server is an optimisation, never a single point of failure; a shared server that dies while running is replaced automatically. Disabled by default — the section is omitted from `config.toml` while untouched, and an absent or disabled section builds no classifier client, makes no call, and adds no startup cost; enabled without the runtime installed logs a hint and stays disabled (the Settings → Tiers download completes it, then `laya_setup` starts the server and swaps the client in). Settings → Tiers edits `enabled` plus the consumer opt-ins — `auto_type_memories` (memory prefix correction), `steer_tool_choice` (a confident classifier picks the search/search_read delegation class), `failure_triage` (classify failures to steer retries), `failure_triage_knn` (the kNN overlay that learns from the failure-triage training log via the local memory embedder — needs no `laya-serve`), all default `false` and omitted while default — and shows the live status (`disabled` / `installing` / `downloading` / `starting` / `ready` / `failed`). No auth is sent yet: the service's optional `LAYA_API_KEY` bearer is not part of this surface.
+The lead picks each worker's tier. A dispatch with `tier = "auto"` runs on the tier similar finished steps ended on — a kNN vote over the finished steps logged in `laya/training/dispatch_routing.jsonl` — when at least `knn_min_rows` (30) labelled steps exist and the top tier's share is at least `knn_min_share` (0.80); otherwise it runs on `fallback_tier`, or on `high` for a `review_risk` "high" dispatch or a bug_fixing plan. An explicit tier always runs as given, and when a cleared hint disagrees with it the dispatch result adds one line: `Routing hint: past similar steps finished at high (share 0.86); you chose routine.` Settings → Tiers shows the learned-step count and a Show/Hide choice; the settings themselves are the `[routing]` table in `mnemo2.toml` below.
 
-### Per-turn routing (kernel only)
-
-`[general.laya] routing` and `[general.routing]` drive the kernel's per-turn routing for applications that embed the engine. Mnemo2 does not use them: its lead and worker sessions skip per-turn routing and the per-step reflex lane, and Mnemo2 routes each worker once, at dispatch (see `mnemo2.toml` below).
+The classifier Mnemo used to ship is gone. On start Mnemo deletes its download (`~/.mnemo/laya/{bin,venv,hf,markers}`, plus `finetune-*`, `server-*.log` and `uv-download-*` leftovers), the retired training logs and `~/.mnemo/run/laya`, and keeps `laya/training/dispatch_routing.jsonl` and `laya/training/learnings_imports.json`. Old `[general.laya]` and `[general.routing]` tables are ignored on load and dropped on the next save.
 
 ### [claude_lead]
 
@@ -63,7 +61,7 @@ The **Laya classifier** is opt-in — `[general.laya]` in `config.toml`, edited 
 
 ### Retired keys
 
-Keys the retired Mnemo1 app wrote are ignored on load: `[general] auto_compact_on_plan_complete`, `[general.laya] auto_finetune`, the `[ui]` chat display toggles, `[ui.steering_notes]` and `[ui].show_delegation_notes`.
+Keys the retired Mnemo1 app wrote are ignored on load: `[general] auto_compact_on_plan_complete`, the `[ui]` chat display toggles, `[ui.steering_notes]` and `[ui].show_delegation_notes`. The retired `[general.laya]` and `[general.routing]` tables are ignored as a whole and dropped on the next save (see Routing hint above).
 
 ## endpoints.toml
 
@@ -99,21 +97,26 @@ Mnemo2's own settings, kept apart from the shared `config.toml`.
 
 ```toml
 [routing]
-mode = "off"              # off | shadow | suggest | auto (Settings → Tiers)
-cost_notice_usd = 2.0     # tell the lead when one worker passes this cost, then at each doubling; 0 = off
-fallback_tier = "routine" # the tier auto mode uses when Laya is not confident enough
-nudges = true             # send escalation nudges to the lead
+mode = "off"                 # off | shadow | suggest | auto (Settings → Tiers)
+knn_min_share = 0.80         # the hint shows only when its top tier holds at least this share of the votes
+knn_min_rows = 30            # the hint shows only after this many finished steps carry a tier
+fallback_tier = "routine"    # the tier auto uses when no routing hint clears
+min_words = 20               # fewest words a dispatch needs for the hint to answer
+nudges = true                # send escalation nudges to the lead
+cost_notice_usd = 2.0        # tell the lead when one worker passes this cost, then at each doubling; 0 = off
+agent_hand_back_minutes = 30 # minutes the Claude Code lead may be away before its agent workers are handed back; 0 = at once
 
 [window]
-close = "auto"            # auto | tray | quit (Settings → Appearance)
+close = "auto"               # auto | tray | quit (Settings → Appearance)
 ```
 
-The `mode` values:
+The `mode` values (`off` is the default):
 
-- `off` ("No: the lead picks") — the lead's tier stands and nothing is classified.
-- `shadow` ("Watch only") — Laya classifies each dispatch and the answer is logged to `dispatch_routing.jsonl`, but the lead's tier stands.
-- `suggest` — the lead's tier stands, and Laya's answer and escalation nudges reach the lead as advice.
-- `auto` — a dispatch without a tier runs on Laya's tier when the answer clears the confidence gate, otherwise on `fallback_tier`, and a worker that keeps failing is moved up the ladder automatically.
+- `off` ("Hide hints") — no `Routing hint:` line and no escalation notices. Every dispatch is still logged.
+- `shadow` and `suggest` ("Show hints") — the `Routing hint:` line shows, and escalation notices reach the lead as advice: the lead makes the move.
+- `auto` ("Show hints") — the hint line shows, `tier` may be omitted on `team_dispatch` and a dispatch without one uses the hint (else `fallback_tier`), and Mnemo moves a failing worker up the ladder by itself; it also resumes a worker after a provider usage limit.
+
+Every mode logs every dispatch: the route row with its text, the outcome row and any reroute rows go to `dispatch_routing.jsonl`, so the hint keeps learning with hints hidden. Settings → Tiers offers **Show hints** and **Hide hints**: Hide writes `off`, Show writes `suggest` from `off`, and a mode that already shows hints is kept exactly as it is.
 
 `[window] close`: `auto` hides to the tray when Claude Code started Mnemo2 and quits otherwise; `tray` always hides; `quit` always quits.
 
@@ -128,6 +131,42 @@ MCP config is two-scope: the installation-wide `~/.mnemo/mcp.toml` is union-merg
 Per-project state lives in `<project>/.coding/` — knowledge files, plans, review reports, the backlog (`.coding/backlog.jsonl`, git-union-merged across worktrees), the memory + knowledge-graph databases (both git-ignored, rebuildable caches), and the skills (`.coding/skills/`, seeded at init from the app's embedded baseline — write-if-missing, so project-specific edits are preserved and deleted files self-heal on the next init). Creating a project also MERGES the app-owned `.gitignore`/`.gitattributes` entries — the cache/scratch ignores, `.worktrees/`, and the backlog's `merge=union` attribute — into whatever the project already has: only lines not already covered are appended, existing user lines are never reordered or overwritten, and a re-run is a byte-identical no-op.
 
 Mnemo2 keeps its own per-project state in `.coding/mnemo2/`: `lead.json` (the lead's model, effort and transcript), `team.json` (the worker ledger and the live-worker cap), `preferences.json` and `transcripts/`. The folder carries its own `.gitignore` (`*`) and is trusted only when its `owner` stamp matches this machine's `state-owner-id`.
+
+## OpenSpec specs
+
+The current-state specs shown in the Specs tab live in `<project>/.coding/openspec/specs/<capability>/spec.md`, and the plan board reads an optional `<project>/.coding/openspec/config.yaml` (loader `src/app/openspec/schema.rs`). A missing file is the empty configuration; unknown keys load with a warning. Every key is optional:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `source_roots` | `[]` | Directories whose source files must have an owning capability, as directory globs such as `crates/*/src`. Empty switches the unowned-file lint off. |
+| `ungoverned` | `[]` | Paths and globs deliberately owned by no capability — generated code, entry points, glue. Exempt from the unowned check. |
+| `strict_ownership` | `false` | Refuse a plan step that names an unowned file, instead of only warning about it. |
+| `governed_files` | `{}` | Capability name → repo-relative files whose change needs a spec delta for that capability. An entry may be a glob: `*` matches within one path segment, `**` any number of segments, `?` one character; an entry without a glob character is an exact path. |
+| `behaviour_signals.data_files` | `[]` | Globs of data files whose newly added keys are a behaviour signal at merge. |
+| `behaviour_signals.version_patterns` | built-in save-version pattern | Regexes naming a save/format/schema version line; the default matches `save_version`, `format_version` or `schema_version` followed by `:` or `=`, case-insensitively. An added matching line is a behaviour signal at merge. |
+
+Example — a simulation project where the monsters capability owns a whole directory tree and a few files are deliberately unowned:
+
+```yaml
+schema: spec-driven
+governed_files:
+  monsters:
+    - crates/fg_sim/src/world/creatures/**
+  factories:
+    - crates/fg_sim/src/world/factories/**
+source_roots:
+  - crates/*/src
+ungoverned:
+  - crates/fg_sim/src/main.rs
+strict_ownership: false
+behaviour_signals:
+  data_files:
+    - crates/fg_sim/data/*.json
+  version_patterns:
+    - '(?i)save_version\s*[:=]'
+```
+
+The ownership report names four kinds of gap: **unowned** (a source file under a `source_roots` directory that matches no `governed_files` entry and no `ungoverned` entry), **multi-owned** (a file two capabilities claim — reported, never refused), **capabilities without files** (a spec that owns no file at all) and **dead entries** (a `governed_files` entry that matches nothing). `plan_create` and `plan_update` warn about every unowned file a step names, and refuse the step when `strict_ownership` is true. Specs themselves are not configured here: every capability's `spec.md` ends with a `## History` section written by plan closes, and a plan's `spec_edits` carry prose changes to sections such as Purpose (see [FEATURES.md](./FEATURES.md)).
 
 ## Index-staleness log
 

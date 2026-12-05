@@ -1630,10 +1630,6 @@ pub(super) async fn pump_worker(
                         changed |= worker.compacting;
                         worker.compacting = false;
                     }
-                    // Mnemo2 routes at dispatch; the kernel's per-turn routing
-                    // notice cannot alter worker status, busy, or compaction
-                    // state.
-                    SerializableAgentEvent::RoutingNotice { .. } => {}
                     SerializableAgentEvent::Error { error, retrying } => {
                         if !retrying {
                             turn_active = false;
@@ -1671,15 +1667,11 @@ pub(super) async fn pump_worker(
                             worker.status = WorkerStatus::Failed;
                             worker.error = Some(error.clone());
                             if first_failure {
-                                let mode = routing
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .mode;
                                 // A failure is resumable, not terminal: the
                                 // outcome row only — nudge_ignored waits for
                                 // stop, merge, or cleanup.
-                                pending_outcome = outcome_row(worker, "failed")
-                                    .filter(|_| logs_label(worker, mode));
+                                pending_outcome =
+                                    outcome_row(worker, "failed").filter(|_| logs_label(worker));
                                 // Marked before the event is forwarded, so
                                 // the lead's failure notice already reads the
                                 // model as out.
@@ -1858,7 +1850,8 @@ pub(super) async fn pump_worker(
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if settings.nudges {
+            // Off mode stays free of nudge notices, as before.
+            if settings.nudges && settings.mode != RoutingMode::Off {
                 try_strike_nudge(
                     &worker_id,
                     StrikeNudges {
@@ -1867,8 +1860,8 @@ pub(super) async fn pump_worker(
                         tiers: &tiers,
                         signals: &signals,
                         routing_log_path: &routing_log_path,
-                        settings: &settings,
                     },
+
                     repeated,
                 )
                 .await;

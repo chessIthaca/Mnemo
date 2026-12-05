@@ -1,6 +1,6 @@
 [package]
 name = "mnemo2-app"
-version = "2.10.0"
+version = "2.11.0"
 edition = "2021"
 description = "The Mnemo2 desktop app (lead + team)"
 license = "MIT"
@@ -72,10 +72,16 @@ path = "src/bin/mnemo2-node.rs"
 [[example]]
 name = "mnemo2_route_eval"
 path = "examples/mnemo2_route_eval.rs"
+# Its flag parsing carries unit tests; run them with the workspace tests.
+test = true
 
 [[example]]
 name = "mnemo2_memory_eval"
 path = "examples/mnemo2_memory_eval.rs"
+
+[[example]]
+name = "mnemo2_route_labels"
+path = "examples/mnemo2_route_labels.rs"
 
 # The process-level end-to-end suites, timed 2026-11-27 on a quiet machine with
 # a warm build by `cargo test -p mnemo2-app [--features slow-e2e] --test <name>`:

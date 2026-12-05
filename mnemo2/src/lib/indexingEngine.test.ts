@@ -14,10 +14,14 @@ describe("runningPasses", () => {
     const kinds = runningPasses(snapshot({
       code: running(120, 450),
       memory: running(3, 4),
-      laya: running(34, 207),
       embeddings: running(3200, 12444),
     })).map(({ kind }) => kind);
-    expect(kinds).toEqual(["code", "memory", "laya", "embeddings"]);
+    expect(kinds).toEqual(["code", "memory", "embeddings"]);
+  });
+
+  it("ignores a laya pass an older host still sends", () => {
+    const legacy = { ...snapshot({}), laya: running(34, 207) } as IndexingSnapshot;
+    expect(runningPasses(legacy)).toEqual([]);
   });
 
   it("shows a running memory re-embed on its own", () => {

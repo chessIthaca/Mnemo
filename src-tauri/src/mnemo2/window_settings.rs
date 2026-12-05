@@ -5,7 +5,7 @@
 //! The `[window] close` behaviour: what closing Mnemo2's main window does
 //! (plan c5b76b54).
 //!
-//! The setting lives in Mnemo2's own `mnemo2.toml` — the file the Laya page's
+//! The setting lives in Mnemo2's own `mnemo2.toml` — the file the Tiers page's
 //! `[routing]` table already occupies — as `close = "auto" | "tray" | "quit"`,
 //! default `auto`, and never in the shared `config.toml`:
 //!
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(load_close_behavior(dir.path()), CloseBehavior::Auto);
     }
 
-    /// A save lands in `[window]` and leaves the `[routing]` table the Laya
+    /// A save lands in `[window]` and leaves the `[routing]` table the Tiers
     /// page wrote exactly as it was; every word round-trips through the
     /// load path.
     #[test]

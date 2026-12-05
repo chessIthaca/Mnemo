@@ -1,6 +1,7 @@
 +++
 title = "Mnemo1 routes a session's first prompt once, then only nudges; a manual model choice always wins"
 created = "2026-11-03"
+status = "superseded"
 +++
 
 With [general.laya] routing on, Mnemo1 classifies a main-agent session's first prompt (at least 3 words) once, using the shared question (src/agent/route_question.rs; targets cheap, routine and capable in [general.routing]).

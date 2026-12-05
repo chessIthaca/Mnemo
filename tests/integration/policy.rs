@@ -114,6 +114,10 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
         "junction creation, held-checkout fallback test",
     ),
     (
+        "src-tauri/src/mnemo2/team/tests/deletion_tests.rs",
+        "junction creation, held-checkout fallback test",
+    ),
+    (
         "src-tauri/src/mnemo2/trace_view.rs",
         "reveal-in-file-manager command (explorer vs open)",
     ),
@@ -158,12 +162,12 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
         "free space via GetDiskFreeSpaceExW vs statvfs — each platform's own API",
     ),
     (
-        "src/host/laya.rs",
-        "Job Objects, CREATE_NO_WINDOW, process-tree kill",
-    ),
-    (
         "src/host/shared_service.rs",
         "CREATE_NO_WINDOW and taskkill for a server that outlives its spawner",
+    ),
+    (
+        "src/host/util.rs",
+        "hidden console for detached children",
     ),
     (
         "src/process_tree.rs",
@@ -212,7 +216,6 @@ const ALLOW_COUNTS: &[(&str, usize)] = &[
     ("src-tauri/src/mnemo2/team/dispatch.rs", 3),
     ("src-tauri/src/mnemo2/team/pump.rs", 1),
     ("src-tauri/src/mnemo2/team/spawn.rs", 1),
-    ("src/agent/failure_triage.rs", 2),
     // A prose mention inside the rendered reviewer prompt (a multi-line
     // string literal, so the line-scoped string check cannot see it); kept in
     // the baseline because removing it never fails, it only asks to lower the

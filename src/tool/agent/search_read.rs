@@ -16,13 +16,6 @@
 //! identical re-issue (backlog c439dda0); re-issuing the SAME query drops
 //! the block and runs the plain search+read alone (the escape hatch). See
 //! search.rs for the full contract.
-//!
-//! OPTIONAL CLASSIFIER STEERING (backlog e2c47d5f): identical contract to
-//! `search` — with the opt-in `[general.laya] steer_tool_choice` flag on and
-//! a confident answer, the Laya classifier picks the route (SYMBOL / TEXT /
-//! MEMORY) instead of the shape heuristics; every fallback (unwired gate,
-//! flag off, low confidence, no answer) leaves the heuristics byte-identical
-//! to the pre-classifier behavior.
 
 use std::path::PathBuf;
 
@@ -76,13 +69,15 @@ pub struct SearchReadTool {
     /// documented escape must survive interleaved delegating queries.
     /// Bounded (most recent DELEGATION_SET_CAP keys, oldest evicted).
     delegation_state: std::sync::Arc<std::sync::Mutex<Vec<search::DelegatedKey>>>,
-    /// The optional Laya tool-choice gate (backlog e2c47d5f) — same semantics
-    /// as [`SearchTool`](search::SearchTool)'s.
-    tool_choice: Option<crate::tool::agent::tool_choice::ToolChoiceHandle>,
     /// The persistent staleness log (backlog fc1d57fe), when wired — same
     /// as [`SearchTool`](search::SearchTool)'s: one record per stale file,
     /// and the F10 note points at it.
     staleness_log: Option<crate::index_staleness::StalenessLog>,
+    /// The search walk's per-file size ceiling (plan f62b8b5b): much
+    /// larger than the graph index's 1 MB cap — a large source file is
+    /// legitimate search material. Files above the ceiling are NAMED in
+    /// the answer, never silently skipped.
+    walk_ceiling: u64,
 }
 
 impl SearchReadTool {
@@ -106,8 +101,16 @@ impl SearchReadTool {
             staleness_log: None,
             memory: None,
             delegation_state: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            tool_choice: None,
+            walk_ceiling: search::SEARCH_WALK_MAX_FILE_BYTES,
         }
+    }
+
+    /// Test seam (plan f62b8b5b): override the walk's per-file size
+    /// ceiling so a skipped-file test needs no real 16 MB fixture.
+    #[cfg(test)]
+    pub(crate) fn with_walk_ceiling(mut self, bytes: u64) -> Self {
+        self.walk_ceiling = bytes;
+        self
     }
 
     /// Wire the memory store: uuid-shaped patterns then earn the known-
@@ -117,16 +120,6 @@ impl SearchReadTool {
         memory: std::sync::Arc<dyn crate::memory::MemoryStoreTrait>,
     ) -> Self {
         self.memory = Some(memory);
-        self
-    }
-
-    /// Wire the shared Laya tool-choice gate (backlog e2c47d5f) — same
-    /// semantics as [`SearchTool`](search::SearchTool)'s.
-    pub fn with_tool_choice(
-        mut self,
-        handle: crate::tool::agent::tool_choice::ToolChoiceHandle,
-    ) -> Self {
-        self.tool_choice = Some(handle);
         self
     }
 }
@@ -195,6 +188,7 @@ impl Tool for SearchReadTool {
         let graph = self.graph.clone();
         let staleness_log = self.staleness_log.clone();
         let delegation_state = self.delegation_state.clone();
+        let walk_ceiling = self.walk_ceiling;
         // F9: known-backlog-item note — fired only when the pattern is
         // uuid-shaped AND a derived row knows it (best-effort, one SELECT).
         let memory_note = match &self.memory {
@@ -208,40 +202,11 @@ impl Tool for SearchReadTool {
         // escape, and there is no delegate/escape ping-pong.
         let key = search::DelegatedKey::new(&args.pattern, args.glob.as_deref(), args.literal);
         let escape = self.delegation_state.lock().unwrap().contains(&key);
-        // Laya tool-choice steering (backlog e2c47d5f, opt-in) — identical
-        // contract to `search`: a confident class overrides the regex
-        // decision (Text suppresses delegation + the symbol nudge, Symbol runs
-        // only the symbol arm, Memory only the memory arm); every fallback —
-        // and an escaped repeat — leaves `steered` `None` for byte-identical
-        // heuristic behavior.
-        let steer_decision = if escape {
-            None
-        } else {
-            Some(
-                crate::tool::agent::tool_choice::steer_with_handle(
-                    self.tool_choice.as_ref(),
-                    &args.pattern,
-                    args.glob.as_deref(),
-                    args.literal,
-                )
-                .await,
-            )
-        };
-        let steered = steer_decision.as_ref().and_then(|d| d.choice());
-        // Training log (backlog e2c47d5f) — the twin of `search`'s row.
-        let log_live = crate::tool::agent::tool_choice::is_live(self.tool_choice.as_ref());
-        let log_path = self.tool_choice.as_ref().and_then(|h| h.log_path.clone());
-        let (allow_memory, allow_symbol, allow_nudge) = match steered {
-            Some(crate::tool::agent::tool_choice::ToolChoice::Symbol) => (false, true, true),
-            Some(crate::tool::agent::tool_choice::ToolChoice::Memory) => (true, false, false),
-            Some(crate::tool::agent::tool_choice::ToolChoice::Text) => (false, false, false),
-            None => (true, true, true),
-        };
         // Memory delegation (backlog b804012f): a query targeting the memory
         // store (knowledge/reviews glob or typed prefix) gets the recall
         // answer inline. Async store read — before the blocking scan, like
         // the F9 note above.
-        let memory_block = if escape || !allow_memory {
+        let memory_block = if escape {
             None
         } else {
             match &self.memory {
@@ -274,7 +239,7 @@ impl Tool for SearchReadTool {
             // normal search+read results in the SAME response (backlog
             // c439dda0 — never skipped, no identical re-issue), and the
             // key is recorded so the repeat drops the block (escape hatch).
-            let symbol_block = if escape || !allow_symbol {
+            let symbol_block = if escape {
                 None
             } else {
                 graph.as_deref().and_then(|g| {
@@ -284,17 +249,6 @@ impl Tool for SearchReadTool {
                 })
             };
             let delegated = memory_block.or(symbol_block);
-            if log_live {
-                crate::tool::agent::tool_choice::log_decision(
-                    &args.pattern,
-                    args.glob.as_deref(),
-                    args.literal,
-                    steer_decision.as_ref(),
-                    delegated.is_some(),
-                    escape,
-                    log_path.as_deref(),
-                );
-            }
             let mut prepended: Option<String> = None;
             if let Some(block) = delegated {
                 // Record the key on the delegated arm — the block promises
@@ -326,7 +280,7 @@ impl Tool for SearchReadTool {
             // when a delegated block is prepended (it subsumes them); all
             // merged with any literal-fallback note, prepended above the
             // results.
-            let nudge = if prepended.is_some() || !allow_nudge {
+            let nudge = if prepended.is_some() {
                 None
             } else {
                 search::symbol_nudge(&graph, &args.pattern)
@@ -352,7 +306,22 @@ impl Tool for SearchReadTool {
             if args.literal && !args.pattern.contains('\n') {
                 if let Some(g) = &graph {
                     match search::try_index(g, &root, &args.pattern, args.glob.as_deref()) {
-                        Some(search::FtsOutcome::Hits(ix)) => {
+                        Some(search::FtsOutcome::Hits(mut ix)) => {
+                            // Plan f62b8b5b: files over the index's 1 MB cap
+                            // never enter the FTS index — scan the recorded
+                            // oversize set so this path cannot silently miss
+                            // them (no per-query tree walk).
+                            if let Some(g) = graph.as_deref() {
+                                search::merge_oversize_scan(
+                                    g,
+                                    &root,
+                                    &args.pattern,
+                                    &re,
+                                    args.glob.as_deref(),
+                                    walk_ceiling,
+                                    &mut ix,
+                                );
+                            }
                             // Disclose the inline re-index (F10): a read
                             // tool mutated the index DB — the note rides
                             // ABOVE the results (truncation-safe).
@@ -379,6 +348,11 @@ impl Tool for SearchReadTool {
                             } else {
                                 note
                             };
+                            let note =
+                                match search::oversize_skip_note(&ix.over_ceiling, walk_ceiling) {
+                                    Some(s) => search::push_note(note, s),
+                                    None => note,
+                                };
                             return build_index_output(ix, max_files, &sandbox, &note);
                         }
                         Some(search::FtsOutcome::Stale { stale, repaired }) => {
@@ -424,7 +398,21 @@ impl Tool for SearchReadTool {
                             args.glob.as_deref(),
                             &re,
                         ) {
-                            Some(search::FtsOutcome::Hits(ix)) => {
+                            Some(search::FtsOutcome::Hits(mut ix)) => {
+                                // Plan f62b8b5b: same oversize coverage as
+                                // the single-literal path, scanned once
+                                // against the FULL alternation regex.
+                                if let Some(g) = graph.as_deref() {
+                                    search::merge_oversize_scan(
+                                        g,
+                                        &root,
+                                        &args.pattern,
+                                        &re,
+                                        args.glob.as_deref(),
+                                        walk_ceiling,
+                                        &mut ix,
+                                    );
+                                }
                                 let note = if ix.reindexed > 0 {
                                     let sample = search::log_stale(
                                         staleness_log.as_ref(),
@@ -448,6 +436,12 @@ impl Tool for SearchReadTool {
                                 } else {
                                     note
                                 };
+                                let note =
+                                    match search::oversize_skip_note(&ix.over_ceiling, walk_ceiling)
+                                    {
+                                        Some(s) => search::push_note(note, s),
+                                        None => note,
+                                    };
                                 return build_index_output(ix, max_files, &sandbox, &note);
                             }
                             Some(search::FtsOutcome::Stale { stale, repaired }) => {
@@ -484,13 +478,24 @@ impl Tool for SearchReadTool {
             // Pruned tree walk (shared helper, same as search.rs): ignored
             // directories are cut wholesale and never enumerated; every
             // yielded path is a file under the sandbox root by construction.
-            let (paths, pruned_dirs) = search::walk_searchable(&root, args.glob.as_deref())
-                .unwrap_or((Vec::new(), 0));
+            // Plan f62b8b5b: files above the walk's own size ceiling are
+            // named in the answer — a size skip must never be a silent miss.
+            let walked =
+                search::walk_searchable(&root, args.glob.as_deref(), walk_ceiling).unwrap_or_default();
+            let paths = walked.files;
+            let pruned_dirs = walked.pruned_dirs;
+            let note = match search::oversize_skip_note(&walked.over_ceiling, walk_ceiling) {
+                Some(s) => search::push_note(note, s),
+                None => note,
+            };
 
             // Collect matched files in discovery order, dedup by path, stop
             // once we have `max_files` distinct matched files (but keep
             // counting total matches + files searched for the summary).
-            let mut matched_files: Vec<PathBuf> = Vec::new();
+            // Each kept file carries its first match's line, so a matched
+            // file over the index's 1 MB cap can be read in a capped
+            // window around the match (plan f62b8b5b).
+            let mut matched_files: Vec<(PathBuf, usize)> = Vec::new();
             let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
             let mut files_searched = 0u32;
             let mut files_matched = 0u32;
@@ -511,7 +516,8 @@ impl Tool for SearchReadTool {
                     files_matched += 1;
                     // Only collect up to max_files distinct files for reading.
                     if matched_files.len() < max_files && seen.insert(entry.clone()) {
-                        matched_files.push(entry.clone());
+                        let first_line = matches.iter().map(|m| m.line).min().unwrap_or(1);
+                        matched_files.push((entry.clone(), first_line));
                     }
                 }
             }
@@ -527,11 +533,23 @@ impl Tool for SearchReadTool {
                 };
                 // F7: distinguish "glob matched no files" from "pattern
                 // matched no content" (same hint as search's walk path).
+                // Plan f62b8b5b: a glob that matched only files above the
+                // walk's size ceiling says THAT — they were skipped by
+                // size, not matched by nothing.
                 let glob_hint = if args.glob.is_some() && files_searched == 0 {
-                    "; the glob matched no files — if that's unexpected, \
-                     use extension-anchored shapes like **/*.rs"
+                    if !walked.over_ceiling.is_empty() {
+                        format!(
+                            "; the glob matched only file(s) over the {} search ceiling: {}",
+                            search::size_label(walk_ceiling),
+                            search::capped_path_list(&walked.over_ceiling)
+                        )
+                    } else {
+                        "; the glob matched no files — if that's unexpected, \
+                         use extension-anchored shapes like **/*.rs"
+                            .to_string()
+                    }
                 } else {
-                    ""
+                    String::new()
                 };
                 // F2: filename fallback (shared helper with search).
                 let name_hint =
@@ -545,16 +563,25 @@ impl Tool for SearchReadTool {
             // Read each matched file via the shared read_one formatter
             // (per-file line/byte caps + truncation notes). Convert each
             // absolute path to a project-relative path so read_one's sandbox
-            // validation + header use the relative form.
+            // validation + header use the relative form. Plan f62b8b5b: a
+            // matched file over the index's 1 MB cap is read in a capped
+            // window around its first match, never dumped from line 1
+            // (read_one's 500-line/100 KB caps still apply).
             let mut sections: Vec<String> = Vec::with_capacity(matched_files.len());
-            for abs in &matched_files {
+            for (abs, first_line) in &matched_files {
                 let rel = abs
                     .strip_prefix(&root)
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_else(|_| abs.to_string_lossy().replace('\\', "/"));
+                let over_cap = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0)
+                    > search::SEARCH_MAX_FILE_BYTES;
                 let spec = ReadSpec {
                     path: rel,
-                    start_line: None,
+                    start_line: if over_cap {
+                        Some(first_line.saturating_sub(20).max(1))
+                    } else {
+                        None
+                    },
                     max_lines: None,
                 };
                 sections.push(read_one(&sandbox, &spec));
@@ -600,11 +627,26 @@ fn build_index_output(
             break;
         }
         if seen.insert(h.path.clone()) {
+            // Plan f62b8b5b: a matched file over the index's 1 MB cap is
+            // read in a capped window around its first hit, never dumped
+            // from line 1 (read_one's 500-line/100 KB caps still apply).
+            let over_cap = sandbox
+                .root()
+                .join(&h.path)
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0)
+                > search::SEARCH_MAX_FILE_BYTES;
+            let start_line = if over_cap {
+                Some(h.line.saturating_sub(20).max(1))
+            } else {
+                None
+            };
             sections.push(read_one(
                 sandbox,
                 &ReadSpec {
                     path: h.path.clone(),
-                    start_line: None,
+                    start_line,
                     max_lines: None,
                 },
             ));
@@ -640,45 +682,6 @@ mod tests {
         let graph = crate::codegraph::CodeGraph::open_in_memory(dir.to_path_buf()).unwrap();
         graph.index(None).unwrap();
         SearchReadTool::new(Sandbox::new(dir).unwrap(), Some(std::sync::Arc::new(graph)))
-    }
-
-    /// A classifier with a canned answer, for the tool-choice steering tests
-    /// (backlog e2c47d5f).
-    struct StubClassifier {
-        answer: Option<crate::memory::classifier::Answer>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::memory::classifier::Classifier for StubClassifier {
-        async fn classify(
-            &self,
-            _state: &str,
-            _question: &crate::memory::classifier::Question,
-        ) -> Option<crate::memory::classifier::Answer> {
-            self.answer.clone()
-        }
-    }
-
-    /// A tool-choice handle steering every query to `label` at `confidence`
-    /// (or a disabled one when `enabled` is false).
-    fn steering_handle(
-        label: &str,
-        confidence: f64,
-        enabled: bool,
-    ) -> crate::tool::agent::tool_choice::ToolChoiceHandle {
-        let stub: std::sync::Arc<dyn crate::memory::classifier::Classifier> =
-            std::sync::Arc::new(StubClassifier {
-                answer: Some(crate::memory::classifier::Answer::Choice {
-                    label: label.to_string(),
-                    confidence,
-                    probabilities: std::collections::BTreeMap::new(),
-                }),
-            });
-        crate::tool::agent::tool_choice::ToolChoiceHandle {
-            classifier: std::sync::Arc::new(std::sync::RwLock::new(Some(stub))),
-            enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
-            log_path: Some(std::env::temp_dir().join("mnemo_tool_choice_test_search_read.jsonl")),
-        }
     }
 
     #[test]
@@ -773,6 +776,114 @@ mod tests {
         assert!(
             !result.output.contains("=== bad.rs"),
             "the unreadable file was not served: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn search_read_finds_and_windows_a_match_in_a_file_over_size_cap() {
+        // Plan f62b8b5b: a >1 MB matched file is FOUND by the walk and read
+        // in a capped window around the match — never dumped whole (the
+        // pre-fix behavior was worse: the file was silently skipped).
+        let dir = tempdir().unwrap();
+        let mut content = String::new();
+        let mut line = 0;
+        while content.len() <= 1_000_000 {
+            line += 1;
+            content.push_str(&format!("// filler {line} padding line\n"));
+        }
+        content.push_str("fn windowed_token_here() {}\n");
+        let token_line = line + 1;
+        std::fs::write(dir.path().join("big.rs"), content).unwrap();
+        let tool = make_tool(dir.path());
+        let result = tool
+            .execute(json!({"pattern": "windowed_token_here"}))
+            .await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("=== big.rs"),
+            "the >1 MB matched file is found and read: {}",
+            result.output
+        );
+        assert!(
+            result
+                .output
+                .contains(&format!("{token_line}: fn windowed_token_here()")),
+            "the match line is inside the capped window: {}",
+            result.output
+        );
+        // The window starts ~20 lines before the match, not at line 1 —
+        // the first padding lines (whose text appears nowhere else) are
+        // outside it.
+        assert!(
+            !result.output.contains("// filler 2 padding line"),
+            "the read must not start at line 1: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn index_served_search_read_scans_files_over_index_cap() {
+        // Plan f62b8b5b: the index-served path scans the recorded
+        // oversize files too, and reads the big one in a capped window
+        // around the match (read_one's 500-line/100 KB caps still apply).
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("small.rs"), "fn indexed_token_hit() {}\n").unwrap();
+        let mut big = String::from("// UNIQUE_FIRST_LINE_MARKER\n");
+        while big.len() <= 1_000_000 {
+            big.push_str("// padding line to push this file over the 1 MB index cap\n");
+        }
+        big.push_str("fn indexed_token_hit() {}\n");
+        std::fs::write(dir.path().join("big.rs"), big).unwrap();
+        let tool = make_indexed_tool(dir.path());
+        let result = tool
+            .execute(json!({"pattern": "indexed_token_hit", "literal": true}))
+            .await;
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("engine: index"),
+            "the query is served by the index: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("=== big.rs"),
+            "the over-index-cap file is scanned and read: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("fn indexed_token_hit()"),
+            "the window contains the match: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("UNIQUE_FIRST_LINE_MARKER"),
+            "the read is a window around the match, not a dump from line 1: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn search_read_names_files_skipped_over_walk_ceiling() {
+        // Plan f62b8b5b: a file above the walk's size ceiling is NAMED in
+        // the answer — a glob that matched only such files says so (same
+        // contract as `search`; test-overridable ceiling, no real fixture).
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("small.rs"), "fn small() {}").unwrap();
+        std::fs::write(dir.path().join("huge.rs"), "fn huge() {}\n".repeat(64)).unwrap();
+        let tool = make_tool(dir.path()).with_walk_ceiling(200);
+        let result = tool
+            .execute(json!({"pattern": "nomatch_anywhere", "glob": "huge.rs", "literal": true}))
+            .await;
+        assert!(
+            result.output.contains(
+                "the glob matched only file(s) over the 200 bytes search ceiling: huge.rs"
+            ),
+            "the glob message names the size-skipped file: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("the glob matched no files"),
+            "the glob DID match a (too large) file: {}",
             result.output
         );
     }
@@ -1201,88 +1312,6 @@ mod tests {
         assert!(
             !r.output.contains("retry with literal:false"),
             "{}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_text_suppresses_symbol_delegation() {
-        // Backlog e2c47d5f: a confident TEXT class means a plain text search —
-        // the symbol delegation the heuristics would emit is suppressed.
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("TEXT", 0.9, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(r.success, "{}", r.output);
-        assert!(
-            !r.output.contains("AUTO-DELEGATED"),
-            "TEXT class suppresses delegation: {}",
-            r.output
-        );
-        assert!(r.output.contains("=== a.rs"), "plain read: {}", r.output);
-    }
-
-    #[tokio::test]
-    async fn tool_choice_memory_suppresses_symbol_delegation() {
-        // A confident MEMORY class routes only the memory arm, so a
-        // symbol-shaped query no longer delegates to the graph.
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("MEMORY", 0.9, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(r.success, "{}", r.output);
-        assert!(
-            !r.output.contains("AUTO-DELEGATED"),
-            "MEMORY class suppresses the symbol arm: {}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_symbol_keeps_symbol_delegation() {
-        // A confident SYMBOL class agrees with the heuristics here — the
-        // delegation still fires (the classifier does not break it).
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("SYMBOL", 0.9, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(
-            r.output.contains("AUTO-DELEGATED to the code graph"),
-            "{}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_below_threshold_falls_back_to_the_heuristics() {
-        // Confidence-gated: 0.5 must NOT steer, so the behavior is exactly the
-        // pre-classifier one (here: the heuristics delegate).
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("TEXT", 0.5, true));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(
-            r.output.contains("AUTO-DELEGATED to the code graph"),
-            "below threshold keeps the heuristics: {}",
-            r.output
-        );
-    }
-
-    #[tokio::test]
-    async fn tool_choice_disabled_handle_falls_back_to_the_heuristics() {
-        // Laya off / the flag false = zero behavior change.
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn hello() {}\nfn world() {}").unwrap();
-        let tool =
-            make_indexed_tool(dir.path()).with_tool_choice(steering_handle("TEXT", 0.99, false));
-        let r = tool.execute(json!({"pattern": "hello"})).await;
-        assert!(
-            r.output.contains("AUTO-DELEGATED to the code graph"),
-            "disabled keeps the heuristics: {}",
             r.output
         );
     }

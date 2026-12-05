@@ -31,7 +31,7 @@ use super::record::{
     WorkerStatus,
 };
 use super::remote::{checks_hash, HostDirectory, Qualification};
-use super::routing::{tier_ids, ROUTING_ATTEMPT_TIMEOUT, ROUTING_STARTUP_GRACE};
+use super::routing::tier_ids;
 use super::dispatch::{
     BoxFuture, DispatchRequest, DispatchSource, PlanRef, dispatch_result, stale_base_line,
 };
@@ -59,22 +59,18 @@ impl TeamRuntime {
         };
         let mut model = json!({"type": "string", "description": model_description});
         let tier_description = match (&guidance, routing_mode) {
-            (Some(text), RoutingMode::Off) => format!(
-                "Required: choose the cheapest tier that fits the step (a step with a complete spec fits routine or trivial, even across files); the worker runs on that tier's first available model; an empty tier folds down.\n{text}"
-            ),
             (Some(text), RoutingMode::Auto) => format!(
-                "Optional: choose the cheapest tier that fits the step (a step with a complete spec fits routine or trivial, even across files), or auto to let Laya choose; the worker runs on that tier's first available model; an empty tier folds down.\n{text}"
+                "Optional: choose the cheapest tier that fits the step (a step with a complete spec fits routine or trivial, even across files), or auto to use the tier similar finished steps needed (else the fallback tier); the worker runs on that tier's first available model; an empty tier folds down.\n{text}"
             ),
             (Some(text), _) => format!(
-                "Required: choose the cheapest tier that fits the step (a step with a complete spec fits routine or trivial, even across files), or auto where offered; the worker runs on that tier's first available model; an empty tier folds down.\n{text}"
+                "Required: choose the cheapest tier that fits the step (a step with a complete spec fits routine or trivial, even across files), or auto to use the tier similar finished steps needed (else the fallback tier); the worker runs on that tier's first available model; an empty tier folds down.\n{text}"
             ),
             (None, _) => "The model tier. No tiers are configured (Settings > Tiers), so omit it and the default model is used.".to_string(),
         };
+
         let ladder = self.tier_ladder();
         let mut tier_names = tier_ids(&ladder);
-        if matches!(routing_mode, RoutingMode::Suggest | RoutingMode::Auto) {
-            tier_names.push("auto");
-        }
+        tier_names.push("auto");
         let tier = json!({
             "type": "string",
             "enum": tier_names,
@@ -83,7 +79,7 @@ impl TeamRuntime {
         let audit_tier = json!({
             "type": "string",
             "enum": tier_ids(&self.tier_ladder()),
-            "description": "The audit's ladder tier; defaults to high. Empty tiers fold down. Audits are never routed by Laya or kNN; an unreported audit may be switched with team_resume, a reported audit is locked.",
+            "description": "The audit's ladder tier; defaults to high. Empty tiers fold down. Audits are never routed by the routing hint; an unreported audit may be switched with team_resume, a reported audit is locked.",
         });
         let specs: Vec<&str> = lead_models
             .iter()
@@ -243,7 +239,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_route_fix".to_string(),
-                description: "Route a larger finding back to its tracked worker for repair and delta review. Pass `tier` to run this fix round on a ladder tier, or `auto` to classify the finding; auto never steps down for high-severity findings or shared contracts. The prompt includes every open finding.".to_string(),
+                description: "Route a larger finding back to its tracked worker for repair and delta review. Pass `tier` to run this fix round on a ladder tier; `auto` (or no tier) keeps the worker's current tier. The prompt includes every open finding.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"finding_id":{"type":"string"},"tier":{"type":"string","enum":["auto","trivial","routine","medium","high","escalate"]}},"required":["worker_id","finding_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -258,7 +254,7 @@ impl TeamRuntime {
             HostToolSpec {
                 name: "team_merge".to_string(),
                 description: "Merge one reviewed worker only after exact-tip checks and findings close; never targets main and never pushes. After a clean merge Mnemo2 closes the worker's session, releases its checkout (legacy folders are removed; pool folders stay detached for reuse) and deletes its branch (a safe delete: a branch that is not fully merged is kept), so never delete worker branches yourself; the merge commit keeps the worker's tip as its second parent.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"}},"required":["worker_id"]}),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"spec_impact_reason":{"type":"string","description":"Required only when the worker's plan declared no spec impact and its diff adds public types or fields, bumps a save-format version or adds keys to a configured data file: why that behaviour is not specified. Recorded as a plan decision (at least 20 characters)."}},"required":["worker_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(120_000),
             },
@@ -698,9 +694,7 @@ impl TeamRuntime {
                 .unwrap_or_else(|e| e.into_inner())
                 .mode;
             let explicit_model = model.is_some();
-            let fold_request = if model.is_none() { tier.clone() } else { None };
-            // Read before the dispatch: a deferred classification may already
-            // be waiting on its timer once the worker exists.
+            // Read before the dispatch.
             let mut warnings = self.lead_checkout_warnings().await;
             if sender == MessageSender::ExternalLead {
                 if let Some(line) = self.tier_changes().changed_line() {
@@ -746,15 +740,8 @@ impl TeamRuntime {
             let unlinked = result
                 .as_mut()
                 .ok()
-                .and_then(|(worker, _, _)| self.withhold_unlinked_session(worker));
-            let mut answer = dispatch_result(
-                result,
-                "team_dispatch",
-                mode,
-                fold_request,
-                explicit_model,
-                warnings,
-            );
+                .and_then(|(worker, _)| self.withhold_unlinked_session(worker));
+            let mut answer = dispatch_result(result, "team_dispatch", mode, explicit_model, warnings);
             if let Some(text) = unlinked {
                 answer.output = format!("{}\n{text}", answer.output);
             }
@@ -770,7 +757,6 @@ impl TeamRuntime {
             let requested_tier = args.get("tier").and_then(Value::as_str).unwrap_or("high");
             let model = args.get("model").and_then(Value::as_str).map(str::to_string);
             let explicit_model = model.is_some();
-            let fold_request = model.is_none().then(|| requested_tier.to_string());
             let reasoning_effort = args
                 .get("reasoning_effort")
                 .and_then(Value::as_str)
@@ -791,17 +777,8 @@ impl TeamRuntime {
                 brief,
                 sender,
             }))
-            .await
-                // Audits are never classified: no deferred label can land.
-                .map(|(worker, reused)| (worker, reused, false));
-            return dispatch_result(
-                result,
-                "team_audit_dispatch",
-                RoutingMode::Off,
-                fold_request,
-                explicit_model,
-                Vec::new(),
-            );
+            .await;
+            return dispatch_result(result, "team_audit_dispatch", RoutingMode::Off, explicit_model, Vec::new());
         }
         if name == "team_prove_regression" || name == "team_mutation_check" {
             let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
@@ -958,6 +935,7 @@ impl TeamRuntime {
                 result,
                 self.lead_status(),
                 self.check_runs.activity.compact(),
+                self.spec_hygiene_line().await,
             );
         }
         if name == "session_search" {
@@ -1091,7 +1069,10 @@ impl TeamRuntime {
             }
             // The lead's own turn is parked on this call, so its busy flag
             // does not mean it is editing the branch.
-            "team_merge" => Box::pin(self.merge_as(worker_id, true)).await,
+            "team_merge" => {
+                let reason = args.get("spec_impact_reason").and_then(Value::as_str);
+                Box::pin(self.merge_with_reason(worker_id, true, reason)).await
+            }
             "team_revert_merge" => self.revert_merge_as(worker_id, true).await,
             _ => Err(format!("unknown team host tool '{name}'")),
         };
@@ -1515,22 +1496,15 @@ fn valid_host_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// team_dispatch's tool timeout: provisioning the worktree and starting the
+/// session, with the old routing budget kept as headroom.
+pub(super) fn team_dispatch_timeout_ms() -> u64 {
+    48_000
+}
+
 /// One worker as `team_status` reports it: the compact entry the lead reads
 /// by default, or the whole record on `detail`. Transcripts are dropped from
 /// the text of both forms by [`without_transcripts`].
-/// Time team_dispatch needs besides routing: provisioning the worktree and
-/// starting the worker session.
-const DISPATCH_WORK_MARGIN: Duration = Duration::from_secs(15);
-
-/// team_dispatch's tool timeout: routing may retry an offline Laya for the
-/// whole startup grace plus one last attempt, and the rest of the dispatch
-/// still needs its margin, so a dispatch right after a rebuild never hits
-/// the tool timeout first.
-pub(super) fn team_dispatch_timeout_ms() -> u64 {
-    let total = ROUTING_STARTUP_GRACE + ROUTING_ATTEMPT_TIMEOUT + DISPATCH_WORK_MARGIN;
-    u64::try_from(total.as_millis()).unwrap_or(u64::MAX)
-}
-
 pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
     if detail {
         return serde_json::to_value(worker).unwrap_or(Value::Null);
@@ -1636,11 +1610,13 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
 }
 
 /// The `team_status` answer: the worker entries under `result` (an array, as
-/// existing readers expect) with the lead's own state next to it.
+/// existing readers expect) with the lead's own state next to it, plus the
+/// OpenSpec hygiene line when the project has any (decision D10).
 fn team_status_result(
     result: Result<Vec<Value>, String>,
     lead: TeamLeadStatus,
     check_activity: Value,
+    spec_hygiene: Option<String>,
 ) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
@@ -1649,13 +1625,16 @@ fn team_status_result(
     let data = Value::Array(entries);
     let mut reported = data.clone();
     without_transcripts(&mut reported);
-    let output = serde_json::to_string(&json!({
+    let mut payload = json!({
         "action": "team_status",
         "result": reported,
         "lead": lead,
         "check_activity": check_activity,
-    }))
-    .unwrap_or_else(|_| "team_status".to_string());
+    });
+    if let (Some(line), Some(object)) = (spec_hygiene, payload.as_object_mut()) {
+        object.insert("spec_hygiene".to_string(), Value::String(line));
+    }
+    let output = serde_json::to_string(&payload).unwrap_or_else(|_| "team_status".to_string());
     ToolResult::success(output).with_data(data)
 }
 
@@ -1677,6 +1656,11 @@ fn worker_answer(worker: &WorkerRecord, action: &str) -> ToolResult {
     without_transcripts(&mut reported);
     let output = serde_json::to_string(&json!({"action": action, "result": reported}))
         .unwrap_or_else(|_| action.to_string());
+    let output = if worker.spec_warnings.is_empty() {
+        output
+    } else {
+        format!("{output}\n{}", worker.spec_warnings.join("\n"))
+    };
     let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(output).with_data(data)
 }

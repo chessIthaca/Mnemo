@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::agent::context::ContextManager;
-use crate::agent::{reflex::ReflexHandle, step_verify::StepVerifyHandle, AgentLoop, AgentLoopConfig};
+use crate::agent::{step_verify::StepVerifyHandle, AgentLoop, AgentLoopConfig};
 use crate::config::{
     BudgetConfig, MachineConfig, OptimizerConfig, SafetyMode, ShellFilterConfig, VerifyConfig,
 };
@@ -69,15 +69,12 @@ use crate::tool::agent::{
     search_read::SearchReadTool,
     shell::ShellTool,
     spawn_agent::SpawnAgentTool,
-    tool_choice::ToolChoiceHandle,
     web_fetch::WebFetchTool,
     write_review_report::WriteReviewReportTool,
 };
-use super::failure_triage::FailureTriageHandle;
-use super::model_routing::RoutingGate;
 use crate::tool::memory::retrieval::MemorySearchTool;
 use crate::tool::memory::{
-    AutoTypingHandle, MemoryAmendTool, MemoryConsolidateTool, MemoryDeleteTool,
+    MemoryAmendTool, MemoryConsolidateTool, MemoryDeleteTool,
     MemorySupersedeTool, MemoryUpdateTool, MemoryWriteTool,
 };
 use crate::tool::ToolRegistry;
@@ -338,34 +335,6 @@ pub struct AgentLoopFactory {
     /// LLM at call time (currently `memory_consolidate`) see Settings swaps on
     /// their next call without rebuilding the registry. Mirrors `vision`.
     provider_slot: Arc<SwappableProvider>,
-    /// The shared Laya auto-typing gate for `memory_write` (backlog
-    /// a147b63c) — `None` until the IPC layer wires it via
-    /// `with_auto_typing` (the app runtime's shared classifier slot + the
-    /// `auto_type_memories` flag mirror).
-    typing: Option<AutoTypingHandle>,
-    /// The shared Laya tool-choice gate for `search` / `search_read` (backlog
-    /// e2c47d5f) — `None` until the IPC layer wires it via `with_tool_choice`
-    /// (the SAME shared classifier slot + the `steer_tool_choice` flag
-    /// mirror). When not wired, both tools keep their regex heuristics.
-    tool_choice: Option<ToolChoiceHandle>,
-    /// The shared Laya failure-triage gate (backlog 1a4049c1) — `None` until
-    /// the IPC layer wires it via `with_failure_triage` (the SAME shared
-    /// classifier slot + the `failure_triage` flag mirror). Attached to every
-    /// loop built after the call, so the tool-dispatch and provider retry
-    /// layers read it at failure time.
-    failure_triage: Option<FailureTriageHandle>,
-    /// The shared Laya pre-prompt routing gate (backlog 091e694d) -- `None`
-    /// until the IPC layer wires it via `with_routing_gate` (the SAME shared
-    /// classifier slot; the opt-in flag + threshold ride the live config the
-    /// resolver reads per turn). Attached to every loop built after the call,
-    /// so each turn's pre-prompt classification reads it.
-    routing: Option<RoutingGate>,
-    /// The shared compound-reflex handle (backlog a8495cc1) -- the escalation
-    /// lane ladder's classifier (backlog ad56c7bd). `None` until the IPC layer
-    /// wires it via `with_reflex` (the SAME shared classifier slot + the
-    /// `[general.laya] reflex` flag mirror, both read at every plan-step
-    /// boundary). Attached to every loop built after the call.
-    reflex: Option<ReflexHandle>,
     /// An optional spawner that lets an agent start background agents (the
     /// `spawn_agent` tool). `None` until the IPC layer wires it in via
     /// `set_spawner` — the tool is then omitted from the registry. Behind an
@@ -683,24 +652,6 @@ impl AgentLoopFactory {
             staleness_log: crate::index_staleness::StalenessLog::global(),
             background_tasks: crate::runtime::agent::BackgroundTasks::default(),
             mcp: None,
-            // No auto-typing gate at construction — the IPC layer wires it
-            // via `with_auto_typing` once the app runtime's classifier slot
-            // exists (backlog a147b63c). Until then `memory_write` never
-            // asks a classifier.
-            typing: None,
-            // No failure-triage gate at construction either — wired via
-            // `with_failure_triage` (backlog 1a4049c1). Until then every
-            // failure-handling site keeps its pre-classifier behavior.
-            failure_triage: None,
-            routing: None,
-            // No compound-reflex handle at construction either — wired via
-            // `with_reflex` (backlog a8495cc1). Until then the escalation lane
-            // ladder (backlog ad56c7bd) never classifies.
-            reflex: None,
-            // No tool-choice gate at construction — wired via
-            // `with_tool_choice` (backlog e2c47d5f). Until then the search
-            // tools keep their regex auto-delegation heuristics byte-identically.
-            tool_choice: None,
             // No tool-surface selection at construction (2c.2/G2): every
             // kernel group registers — today's exact registration order.
             // The Engine (3a) supplies per-agent selections at spawn.
@@ -718,46 +669,6 @@ impl AgentLoopFactory {
         self
     }
 
-    /// Wire the shared Laya auto-typing gate (backlog a147b63c): the
-    /// `memory_write` tool reads the shared classifier slot + the
-    /// `[general.laya] auto_type_memories` flag at call time. When not
-    /// wired, `memory_write` keeps its pre-auto-typing behavior.
-    pub fn with_auto_typing(mut self, handle: AutoTypingHandle) -> Self {
-        self.typing = Some(handle);
-        self
-    }
-
-    /// Flip the auto-typing enable flag on the shared gate — the Settings
-    /// save path (rewire) calls this so the toggle reaches already-built
-    /// tools with no registry rebuild.
-    pub fn set_auto_typing_enabled(&self, on: bool) {
-        if let Some(handle) = &self.typing {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Wire the shared Laya tool-choice gate (backlog e2c47d5f): the `search`
-    /// and `search_read` tools read the shared classifier slot + the
-    /// `[general.laya] steer_tool_choice` flag at call time. When not wired,
-    /// both tools keep their regex auto-delegation heuristics.
-    pub fn with_tool_choice(mut self, handle: ToolChoiceHandle) -> Self {
-        self.tool_choice = Some(handle);
-        self
-    }
-
-    /// Flip the tool-choice enable flag on the shared gate — the Settings save
-    /// path (rewire) calls this so the toggle reaches already-built tools with
-    /// no registry rebuild.
-    pub fn set_tool_choice_enabled(&self, on: bool) {
-        if let Some(handle) = &self.tool_choice {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     /// Set the per-agent tool-surface selection (2c.2/G2, §5.9.2): the
     /// kernel groups the factory registers for agents built after this
     /// call. `None` (the default) = every group, today's exact order. The
@@ -765,75 +676,6 @@ impl AgentLoopFactory {
     pub fn with_tool_selection(mut self, selection: ToolSelection) -> Self {
         self.tool_selection = Some(selection);
         self
-    }
-
-    /// Wire the shared Laya failure-triage gate (backlog 1a4049c1): every
-    /// agent loop built after this call carries the handle, whose shared
-    /// classifier slot + `[general.laya] failure_triage` flag mirror are read
-    /// at FAILURE time — so a Settings save needs no rebuild. When not wired,
-    /// every failure-handling site keeps its pre-classifier behavior.
-    pub fn with_failure_triage(mut self, handle: FailureTriageHandle) -> Self {
-        self.failure_triage = Some(handle);
-        self
-    }
-
-    /// Wire the shared Laya pre-prompt routing gate (backlog 091e694d): every
-    /// agent loop built after this call carries the handle, whose shared
-    /// classifier slot is read at turn start. The `[general.laya] routing`
-    /// opt-in and the `[general.routing]` threshold / `enforce` ride the LIVE
-    /// config the model resolver reads per turn, so a Settings save needs no
-    /// rebuild (and there is no flag mirror to keep in sync). When not wired,
-    /// no turn ever classifies.
-    pub fn with_routing_gate(mut self, gate: RoutingGate) -> Self {
-        self.routing = Some(gate);
-        self
-    }
-
-    /// Wire the shared compound-reflex handle (backlog a8495cc1) -- the
-    /// escalation lane ladder's classifier (backlog ad56c7bd). Every loop built
-    /// after this call carries the handle, whose shared classifier slot + the
-    /// `[general.laya] reflex` flag mirror are read at every plan-step
-    /// boundary, so a Settings save needs no rebuild. When not wired, the
-    /// ladder never classifies and model selection is byte-identical.
-    pub fn with_reflex(mut self, handle: ReflexHandle) -> Self {
-        self.reflex = Some(handle);
-        self
-    }
-
-    /// Flip the failure-triage enable flag on the shared gate — the Settings
-    /// save path (rewire) calls this so the toggle reaches already-built
-    /// loops with no rebuild.
-    pub fn set_failure_triage_enabled(&self, on: bool) {
-        if let Some(handle) = &self.failure_triage {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Flip the kNN overlay's enable flag on the shared gate — the Settings
-    /// save path (rewire) calls this after `[general.laya]
-    /// failure_triage_knn` changes, so the toggle reaches already-built
-    /// loops with no rebuild. No-op when no gate is wired (the overlay is
-    /// then absent and the pre-classifier behavior stands).
-    pub fn set_failure_triage_knn_enabled(&self, on: bool) {
-        if let Some(handle) = &self.failure_triage {
-            handle
-                .knn_enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Flip the compound-reflex enable flag on the shared handle -- the
-    /// Settings save path (rewire) calls this so the `[general.laya] reflex`
-    /// toggle reaches already-built loops with no rebuild. No-op when no
-    /// handle is wired.
-    pub fn set_reflex_enabled(&self, on: bool) {
-        if let Some(handle) = &self.reflex {
-            handle
-                .enabled
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// The shared MCP manager, when wired (the IPC layer's Settings/Test
@@ -1434,44 +1276,10 @@ impl AgentLoopFactory {
         // agent inherit the same root (spawn_agent_shared reads it).
         agent = agent.with_root_spec(root.cloned());
 
-        // Attach the failure-triage gate (backlog 1a4049c1): the loop's
-        // tool-dispatch site and both provider retry layers read the shared
-        // classifier slot + the `[general.laya] failure_triage` flag at
-        // failure time, so a Settings save lands on the next failure with no
-        // registry or loop rebuild.
-        if let Some(handle) = &self.failure_triage {
-            agent = agent.with_failure_triage(handle.clone());
-        }
-
-        // Attach the pre-prompt routing gate (backlog 091e694d): each turn's
-        // pre-prompt classification reads the shared classifier slot; the
-        // `[general.laya] routing` flag and the `[general.routing]` threshold /
-        // enforce ride the live config the resolver reads per turn, so a
-        // Settings save lands on the next turn with no rebuild.
-        if let Some(gate) = &self.routing {
-            agent = agent.with_routing_gate(gate.clone());
-        }
-
-        // Attach the compound-reflex handle (backlog a8495cc1) -- the
-        // escalation lane ladder's classifier (backlog ad56c7bd): each
-        // plan-step boundary reads the shared classifier slot + the
-        // `[general.laya] reflex` flag mirror, so a Settings save lands on the
-        // next step with no rebuild.
-        if let Some(handle) = &self.reflex {
-            agent = agent.with_reflex(handle.clone());
-        // Harness-run deterministic verify (the cost-saving chain's
-        // verification item): the loop re-runs `[general.verify]`'s command on
-        // a decided `action=verify` reflex call and rides the compact evidence
-        // note on the next request's volatile tail. Same live config the
-        // `complete_step` tool reads (`step_verify_handle`).
-        agent = agent.with_step_verify(self.step_verify_handle(root));
-        }
-
         // The budget layer (backlog a25a5323): every loop reads the shared
         // live `[general.budget]` config at its plan-step gates — a Settings
-        // save lands on the next gate with no rebuild. Unconditional: the cap
-        // gate works with the reflex handle absent (caps are deterministic,
-        // not classifier-driven).
+        // save lands on the next gate with no rebuild. Unconditional: the caps
+        // are deterministic, not classifier-driven.
         agent = agent.with_budget_config(Arc::clone(&self.budget));
 
         // Stamp the shared default's DISPLAY effort (backlog 51dab4da): the
@@ -1777,14 +1585,6 @@ impl AgentLoopFactory {
             search_tool = search_tool.with_memory(store.clone());
             search_read_tool = search_read_tool.with_memory(store.clone());
         }
-        // Laya tool-choice steering (backlog e2c47d5f, opt-in): the shared
-        // classifier slot + the `steer_tool_choice` flag mirror, read per call
-        // so a Settings save lands on the next search without a rebuild.
-        // Unwired → the regex heuristics run byte-identically.
-        if let Some(handle) = &self.tool_choice {
-            search_tool = search_tool.with_tool_choice(handle.clone());
-            search_read_tool = search_read_tool.with_tool_choice(handle.clone());
-        }
         if want(ToolGroup::Read, "search") {
             registry.register(Box::new(search_tool));
         }
@@ -2012,9 +1812,8 @@ impl AgentLoopFactory {
             // a `[machine]` record's edit to the shared corpus and accepts
             // `memory_write scope=machine`. `None` until the host wires it.
             let machine = self.machine_knowledge.clone();
-            let typing = self.typing.clone();
             let mk_write = |store: Arc<dyn MemoryStoreTrait>| {
-                let tool = match &knowledge {
+                match &knowledge {
                     Some(k) => MemoryWriteTool::with_knowledge(
                         store.clone(),
                         k.clone(),
@@ -2025,12 +1824,6 @@ impl AgentLoopFactory {
                     .with_agent_root(root.map(|r| r.project_root.clone()))
                     .with_machine_knowledge(machine.clone()),
                     None => MemoryWriteTool::new(store.clone()),
-                };
-                // The Laya auto-typing gate rides every memory_write —
-                // call-time reads keep Settings swaps/toggles live.
-                match &typing {
-                    Some(handle) => tool.with_auto_typing(handle.clone()),
-                    None => tool,
                 }
             };
             registry.register(Box::new(mk_write(store.clone())));
@@ -3722,43 +3515,6 @@ mod tests {
             registry2.get("list_models").is_some(),
             "list_models should be registered once a model resolver is wired in"
         );
-    }
-
-    #[test]
-    fn auto_typing_gate_flips_live_through_the_factory() {
-        // The gate's flag is the SAME Arc the rewire path flips via
-        // `set_auto_typing_enabled`, so a Settings toggle reaches
-        // already-built tools with no registry rebuild (backlog a147b63c).
-        let dir = tempdir().unwrap();
-        let handle = AutoTypingHandle {
-            classifier: Arc::new(std::sync::RwLock::new(None)),
-            enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-        let flag = Arc::clone(&handle.enabled);
-        let factory = make_factory(dir.path()).with_auto_typing(handle);
-        factory.set_auto_typing_enabled(true);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
-        factory.set_auto_typing_enabled(false);
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
-    }
-
-    #[test]
-    fn tool_choice_gate_flips_live_through_the_factory() {
-        // The gate's flag is the SAME Arc the rewire path flips via
-        // `set_tool_choice_enabled`, so a Settings toggle reaches
-        // already-built tools with no registry rebuild (backlog e2c47d5f).
-        let dir = tempdir().unwrap();
-        let handle = ToolChoiceHandle {
-            classifier: Arc::new(std::sync::RwLock::new(None)),
-            enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            log_path: None,
-        };
-        let flag = Arc::clone(&handle.enabled);
-        let factory = make_factory(dir.path()).with_tool_choice(handle);
-        factory.set_tool_choice_enabled(true);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
-        factory.set_tool_choice_enabled(false);
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

@@ -38,7 +38,7 @@ The loop, enforced end to end: **plan → dispatch → checks → review → mer
 | | |
 |---|---|
 | **Lead and team** | The lead plans on a plan board and dispatches each step to a worker in its own `wt/agent-*` branch and checkout; several workers run at once (Team tab, worker slots). |
-| **Tiers** | Five model tiers (trivial, routine, medium, high, escalate) set in Settings → Tiers. Optional Laya routing can watch, suggest or pick each worker's tier. |
+| **Tiers** | Five model tiers (trivial, routine, medium, high, escalate) set in Settings → Tiers. The lead picks each worker's tier; `auto` uses a hint learned from past finished steps. |
 | **Review gate** | No merge without the lead's review evidence, checks recorded on the exact commit and every finding closed; high-risk work also needs an independent read-only audit. Merges are local `--no-ff`; nothing pushes to `main`. |
 | **Four-tier memory** | Working → episodic → semantic → procedural, persisted in SQLite with recall ranked by relevance, recency and staleness (records not re-accessed within the decay half-life sink by up to −0.25); sessions auto-consolidate into durable knowledge at turn boundaries, not only via the manual tool. |
 | **Knowledge graph** | Tree-sitter parses 12 languages (Rust, TS/TSX, JS, Python, Go, Java, C/C++, C#, Ruby, PHP, HTML) into a per-project SQLite graph: callers, callees, imports, blast radius, shortest paths. |
@@ -78,7 +78,7 @@ internals.
 ## How a task flows
 
 1. **Plan.** The lead searches project memory, then writes a plan on the board: goal, context, acceptance scenarios and a detailed spec for each step.
-2. **Dispatch.** Each step goes to a worker on the cheapest tier that fits (Laya can choose in Auto mode). The worker receives the plan and its step, works in its own branch and checkout, runs the checks and commits.
+2. **Dispatch.** Each step goes to a worker on the cheapest tier that fits: the lead picks the tier, or passes `auto` to use the hint learned from past finished steps. The worker receives the plan and its step, works in its own branch and checkout, runs the checks and commits.
 3. **Review.** The lead reads the diff before the worker's summary, runs the checks on the worker's exact commit and records a review with evidence: intent, execution, integration, test quality and residual risk. Every finding is fixed or closed with a written reason; high-risk work also needs an independent read-only audit.
 4. **Merge.** The reviewed worker merges `--no-ff` into the lead branch, and Mnemo2 removes its branch and checkout. The plan closes with a review report in `.coding/reviews/`.
 5. **Land.** The lead opens a pull request into `main`; CI must pass before it merges.
@@ -141,8 +141,7 @@ Mnemo2 keeps itself up to date: about 30 seconds after it starts, and every 6 ho
 1. **Settings → Endpoints**: add an OpenAI-compatible, Anthropic-compatible or local endpoint (Ollama, LM Studio) and its models. API keys are stored with user-only permissions.
 2. **Settings → Tiers**: put a model on each tier you want to use. An empty tier falls back to the nearest cheaper tier that has a model.
 3. **Settings → Models → Embeddings**: choose the model that embeds your memory for semantic search, click **Install** to download it, then **Save embeddings**. The same section names the separate code-search model and the shared model host. The choices, smallest first: MiniLM L6 v2 (fast, 90 MB), BGE Small EN v1.5 (balanced, 130 MB), BGE Base EN v1.5 (higher quality, 410 MB) and Nomic Embed Text v1.5 (best quality, 280 MB). **Keyword only** skips the download and matches on keywords instead. The choice takes effect the next time you open a project.
-4. *Optional:* **Settings → Tiers → Does Laya help pick the tier?**: click **Install Laya** to download the local Laya classifier (roughly 0.8–1 GB with its checkpoint; Mnemo starts and stops it on 127.0.0.1 itself), then choose **Watch only**, **Suggest** or **Auto**. Without Laya the lead picks every worker's tier.
-5. Open a project folder from the start screen, choose the lead's model in the composer, and describe what you want.
+4. Open a project folder from the start screen, choose the lead's model in the composer, and describe what you want.
 
 ### Build from source
 

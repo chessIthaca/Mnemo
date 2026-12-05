@@ -23,7 +23,6 @@ use mnemo::headless::{
 };
 use mnemo::EmbedderGetter;
 use mnemo::RouteKnn;
-use mnemo::memory::classifier::ClassifierSlot;
 use mnemo::project::git_seam::Git;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
@@ -392,8 +391,6 @@ pub struct TeamRuntimeOptions {
     pub state_dir: PathBuf,
     /// The lead's config directory, which holds Mnemo2's `mnemo2.toml`.
     pub config_dir: PathBuf,
-    /// The engine's live Laya classifier slot, shared with every session.
-    pub classifier: Option<ClassifierSlot>,
     /// Test-only routing-log override; production uses the global training log.
     pub routing_log_path: Option<PathBuf>,
     /// Explicit cap override; `None` restores the saved cap or the default.
@@ -495,12 +492,11 @@ pub struct TeamRuntime {
     /// with every worker pump, which marks the model a usage-limited worker
     /// ran on and, in routing mode auto, resumes that worker. In memory only.
     usage_limits: routing::UsageLimits,
-    classifier: Option<ClassifierSlot>,
     /// The online-learning overlay over `dispatch_routing.jsonl`, present when
-    /// the engine exposes its shared embedder. Consulted before Laya.
+    /// the engine exposes its shared embedder. It answers the dispatch routing
+    /// hint.
     route_knn: Option<Arc<RouteKnn>>,
-    /// One classifier call at a time, shared with the drift checks.
-    routing_permit: Arc<tokio::sync::Semaphore>,
+    /// The routing log this team appends its rows to.
     routing_log_path: PathBuf,
     /// The model catalog and its tier assignment, shared with the worker
     /// pumps so a nudge suggests a tier from the catalog in force when the
@@ -519,6 +515,10 @@ pub struct TeamRuntime {
     /// transcripts the window already holds.
     transcript_revs: Arc<std::sync::Mutex<TranscriptRevisionCache>>,
     board: std::sync::Mutex<Option<Arc<PlanBoard>>>,
+    /// The last spec-hygiene summary line with the time it was computed:
+    /// `team_status` is called constantly and the line walks the source tree
+    /// and runs `git status`, so it is reused for a minute (decision D10).
+    spec_hygiene: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
     /// The workers whose proofs are running. Every entry point that would move
     /// a proved checkout refuses while the worker's id is in here.
     proving: proving::Proving,
@@ -814,7 +814,7 @@ impl TeamRuntime {
         );
         // The kNN overlay shares the app's live embedder (never a second
         // backend). With no own memory store there is nothing to embed with,
-        // so the overlay is absent and Laya decides every dispatch.
+        // so the overlay is absent and dispatches get no routing hint.
         let route_knn = options.engine.embedder_handle().map(|initial| {
             // A back-reference only: the team's own handle owns the engine.
             let engine = Arc::downgrade(&options.engine);
@@ -864,9 +864,7 @@ impl TeamRuntime {
             config_dir: config_dir.clone(),
             routing: Arc::new(std::sync::RwLock::new(load_routing_settings(&config_dir))),
             usage_limits: routing::UsageLimits::default(),
-            classifier: options.classifier,
             route_knn,
-            routing_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             routing_log_path,
             models: Arc::new(std::sync::RwLock::new(options.models)),
             tiers: Arc::new(std::sync::RwLock::new(mnemo::headless::TiersDto::default())),
@@ -875,6 +873,7 @@ impl TeamRuntime {
             save_lock: Arc::new(Mutex::new(())),
             transcript_revs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             board: std::sync::Mutex::new(None),
+        spec_hygiene: std::sync::Mutex::new(None),
             proving: proving::Proving::default(),
             check_runs,
             agent_watch,
@@ -1773,17 +1772,6 @@ impl TeamRuntime {
         }
     }
 
-    /// Install a stub classifier for runtime integration tests.
-    #[cfg(test)]
-    pub(crate) fn set_classifier_for_test(&mut self, classifier: ClassifierSlot) {
-        self.classifier = Some(classifier);
-    }
-
-    /// Inspect the classifier handle installed at open in integration tests.
-    #[cfg(test)]
-    pub(crate) fn classifier_slot_for_test(&self) -> Option<ClassifierSlot> {
-        self.classifier.clone()
-    }
 
     /// Inspect the routing settings loaded at open in integration tests.
     #[cfg(test)]
@@ -1900,6 +1888,40 @@ impl TeamRuntime {
 
     fn board(&self) -> Option<Arc<PlanBoard>> {
         self.board.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The one-line OpenSpec hygiene summary for `team_status`, recomputed at
+    /// most once a minute (decision D10).
+    ///
+    /// `None` when there is no board yet or nothing to report: a clean project
+    /// carries no line at all. A failing report never fails `team_status`; it
+    /// simply reports no debt.
+    pub(crate) async fn spec_hygiene_line(&self) -> Option<String> {
+        {
+            let cached = self
+                .spec_hygiene
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((at, line)) = cached.as_ref() {
+                if at.elapsed() < std::time::Duration::from_secs(60) {
+                    return line.clone();
+                }
+            }
+        }
+        let line = match self.board() {
+            Some(board) => board
+                .hygiene()
+                .await
+                .ok()
+                .and_then(|report| report.summary_line()),
+            None => None,
+        };
+        let mut cached = self
+            .spec_hygiene
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *cached = Some((std::time::Instant::now(), line.clone()));
+        line
     }
 
     /// The markdown of the board plan `plan_id`: what the high-risk gate

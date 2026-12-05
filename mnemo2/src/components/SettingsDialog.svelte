@@ -2,12 +2,12 @@
   import { untrack } from "svelte";
   import { createAboutTransport } from "../lib/about";
   import { createClaudeCodeTransport } from "../lib/claudeCode";
-  import { createLayaTransport } from "../lib/layaSettings";
   import { createMcpTransport } from "../lib/mcpSettings";
   import { createModelSettingsTransport } from "../lib/modelSettings";
+  import { createRoutingTransport } from "../lib/routingSettings";
   import { createSafetyTransport } from "../lib/safetySettings";
   import { createAppearanceTransport } from "../lib/sounds";
-  import { app, currentProject } from "../lib/store";
+  import { currentProject } from "../lib/store";
   import { createSettingsTransport, emptyTiers, type EndpointDetailDto, type TiersDto } from "../lib/settingsEngine";
   import { errorText } from "../lib/settingsState";
   import { createSpecsTransport } from "../lib/specsSettings";
@@ -74,16 +74,14 @@
     onclose,
     /** The page to show on open; the top bar's gear asks for "project". */
     initialPage = "endpoints",
-  }: { open: boolean; onclose: () => void; initialPage?: Page | "laya" } = $props();
+  }: { open: boolean; onclose: () => void; initialPage?: Page } = $props();
 
   const hasProject = $derived($currentProject !== null);
   /** The Project page wears the project’s name; "Project" stands in without one. */
   const projectLabel = $derived($currentProject?.name ?? "Project");
 
-  /** The page an open request lands on — a Project request needs a project,
-   * and the retired Decisions page redirects to Tiers (its Laya section). */
-  function startPage(requested: Page | "laya"): Page {
-    if (requested === "laya") return "tiers";
+  /** The page an open request lands on — a Project request needs a project. */
+  function startPage(requested: Page): Page {
     return requested === "project" && !hasProject ? "endpoints" : requested;
   }
 
@@ -148,7 +146,7 @@
   let tiersStale = $state("");
   const transport = $derived(open ? createSettingsTransport() : null);
   const modelTransport = $derived(open ? createModelSettingsTransport() : null);
-  const layaTransport = $derived(open ? createLayaTransport() : null);
+  const routingTransport = $derived(open ? createRoutingTransport() : null);
   const safetyTransport = $derived(open ? createSafetyTransport() : null);
   const mcpTransport = $derived(open ? createMcpTransport() : null);
   const claudeTransport = $derived(open ? createClaudeCodeTransport() : null);
@@ -294,7 +292,7 @@
             <p class="settings-empty">Machine settings are available in the desktop app.</p>
           {/if}
         {:else}
-          <TiersPage {transport} {layaTransport} {endpoints} {tiers} ontiers={(next) => (tiers = next)} evalPass={$app.indexing?.laya ?? null} />
+          <TiersPage {transport} {routingTransport} {endpoints} {tiers} ontiers={(next) => (tiers = next)} />
         {/if}
       </section>
     </div>

@@ -12,51 +12,15 @@ use std::path::{Path, PathBuf};
 
 use mnemo::agent::policy::PermissionPolicy;
 use mnemo::config::mcp::{McpServerDef, McpServerWire};
-use mnemo::config::settings_dto::{SettingsSaveDto, VisionModelDto};
+use mnemo::config::settings_dto::VisionModelDto;
 use mnemo::config::ProjectRegistry;
 use mnemo::headless::{
-    EndpointDto, Engine, EngineOptions, InitProjectOptions, KeySource, MemoryBackend, RecvError,
-    SafetyRuleDto, SafetyRulesDto, Scope, Secret, Setup, SetupEvent, SetupStep,
+    EndpointDto, Engine, EngineOptions, InitProjectOptions, KeySource, MemoryBackend,
+    SafetyRuleDto, SafetyRulesDto, Scope, Secret, Setup, SetupStep,
 };
 use mnemo::safety_rules::{RuleKind, SafetyRules};
-use mnemo::memory::classifier::ClassifierStatus;
 use mnemo::memory::embedder::EmbedderStatus;
 use mnemo::workspace::Workspace;
-
-/// Receive events until `pick` returns a value — ONE overall 120 s deadline,
-/// not a per-receive budget: a loaded machine delays the pump, it never loses
-/// an event. A closed bus or an expired deadline panics naming `what`, so a
-/// missed event fails loudly instead of silently continuing.
-async fn recv_until<T, U>(
-    rx: &mut mnemo::headless::EventReceiver<T>,
-    what: &str,
-    mut pick: impl FnMut(&T) -> Option<U>,
-) -> U
-where
-    T: Clone,
-{
-    let received = tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    if let Some(found) = pick(&event) {
-                        return found;
-                    }
-                }
-                // A lagged subscriber skipped events by design; keep receiving.
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => {
-                    panic!("the event bus closed while waiting for {what}")
-                }
-            }
-        }
-    })
-    .await;
-    match received {
-        Ok(found) => found,
-        Err(_) => panic!("timed out after 120 s waiting for {what}"),
-    }
-}
 
 /// The engine options every fixture here uses (the sibling suites'
 /// `opts` twin — this suite is self-contained, main.rs's contract).
@@ -112,7 +76,6 @@ fn open_creates_dir_and_reports_unready() {
     );
     assert!(status.endpoints.is_empty());
     assert_eq!(status.default_model, None);
-    assert_eq!(status.classifier, ClassifierStatus::Disabled);
     assert!(status.project.is_none());
     assert!(
         status.embedder.configured.is_some(),
@@ -505,83 +468,6 @@ sound_complete = false
     assert!(!reloaded.general.ui.sound_complete);
 }
 
-// -- D5: the classifier surface (§5.8 :554) --
-
-/// `classifier_setup(false)` persists the disable, stops nothing (no
-/// sidecar runs in a fixture), parks the shared status on `Disabled`,
-/// and the receiver yields the single terminal `Done` then closes.
-#[tokio::test]
-async fn classifier_setup_disable_persists_and_reports_done() {
-    let cfg = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(cfg.path()).unwrap();
-    // Enabled in the config — the disable leg flips it back off.
-    std::fs::write(
-        cfg.path().join("config.toml"),
-        "[general.laya]\nenabled = true\n",
-    )
-    .unwrap();
-    let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-    let mut rx = setup.classifier_setup(false).await.expect("the disable leg");
-    // The single terminal event, then the channel closes (the sender
-    // rode the call).
-    let event = recv_until(&mut rx, "the classifier setup's Done event", |event| {
-        matches!(event, SetupEvent::Done { .. }).then(|| event.clone())
-    })
-    .await;
-    assert!(matches!(
-        event,
-        SetupEvent::Done {
-            step: SetupStep::LayaRuntime,
-            ..
-        }
-    ));
-    assert!(matches!(rx.recv().await, Err(RecvError::Closed)));
-    // The disable PERSISTED. The serializer elides the all-default
-    // `[general.laya]` section (the app's opt-in convention: absent ==
-    // disabled), so the round-trip goes through the settings surface,
-    // not the file text.
-    let settings = setup.settings().expect("settings");
-    assert!(!settings.general.laya.enabled);
-    // The status leg reports the live (Disabled) state.
-    let status = setup.status(None).expect("status");
-    assert_eq!(status.classifier, ClassifierStatus::Disabled);
-}
-
-/// The enable guard (§5.8 :554): a claimed setup guard rejects a second
-/// enable with `setup_in_flight` — the config flip still persisted (the
-/// idempotent write happens before the guard check). The enable pipeline
-/// itself is network-bound — never exercised in tests; the guard is what
-/// keeps a second run out.
-#[tokio::test]
-async fn classifier_setup_rejects_a_second_enable_with_setup_in_flight() {
-    let cfg = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(cfg.path()).unwrap();
-    std::fs::write(cfg.path().join("config.toml"), "").unwrap();
-    let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-    // Claim the guard the way a live pipeline would.
-    assert!(setup.laya_manager().begin_setup());
-    let err = setup
-        .classifier_setup(true)
-        .await
-        .expect_err("the guard rejects");
-    assert_eq!(err.code(), "setup_in_flight");
-    assert!(err.message().contains("already running"));
-    // The flip persisted BEFORE the guard rejected (idempotent) —
-    // through the settings surface (the file may elide or carry the
-    // section; both read back enabled).
-    let settings = setup.settings().expect("settings");
-    assert!(settings.general.laya.enabled);
-}
-
-/// Install isolation (G4): the Setup's manager roots at
-/// `<config_dir>/laya`, never the process-global dir.
-#[test]
-fn laya_manager_roots_at_the_config_dir() {
-    let cfg = tempfile::tempdir().unwrap();
-    let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-    assert_eq!(setup.laya_manager().base_dir(), cfg.path().join("laya"));
-}
-
 // -- D6: the embedding/vision surface (§5.8 :542-549) --
 
 /// The catalog's installed flags track THIS Setup's config-dir cache
@@ -871,26 +757,4 @@ async fn mcp_save_splits_by_source_exactly_as_the_app_did() {
         !root2.path().join(".coding").join("mcp.toml").exists(),
         "a purely-global save never materializes the project file"
     );
-}
-// -- D9: review round 1 fixes --
-
-/// Review round 1, finding 3 (job 4 D9): the classifier flag is
-/// REJECTED at the patch boundary with a stable code — the shared
-/// validator would silently half-apply it (persist + config swap, no
-/// runtime leg).
-#[tokio::test]
-async fn patch_settings_rejects_the_classifier_flag_with_a_stable_code() {
-    let cfg = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(cfg.path()).unwrap();
-    let setup = Setup::open(Some(cfg.path().to_path_buf())).expect("open");
-    let patch = SettingsSaveDto {
-        laya_enabled: Some(true),
-        ..Default::default()
-    };
-    let err = setup.patch_settings(patch).await.expect_err("rejected");
-    assert_eq!(err.code(), "unsupported_patch");
-    assert!(err.message().contains("classifier_setup"));
-    // Nothing applied — the disk still reads disabled.
-    let settings = setup.settings().expect("settings");
-    assert!(!settings.general.laya.enabled);
 }

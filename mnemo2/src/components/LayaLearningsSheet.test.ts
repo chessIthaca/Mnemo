@@ -46,7 +46,7 @@ function fakeTransport(initial: LearningsOffer[]) {
 
 /** Wait for the sheet to be open with the given sentence on it. */
 async function shownQuestion(): Promise<string> {
-  const dialog = await screen.findByRole("dialog", { name: "Update Laya's learnings?" });
+  const dialog = await screen.findByRole("dialog", { name: "Update what the routing hint has learned?" });
   return dialog.textContent ?? "";
 }
 
@@ -150,7 +150,7 @@ describe("LayaLearningsSheet", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("that update is no longer pending");
     // Nothing is left to decide, so the sheet offers only a dismissal.
-    const dialog = screen.getByRole("dialog", { name: "Update Laya's learnings?" });
+    const dialog = screen.getByRole("dialog", { name: "Update what the routing hint has learned?" });
     const footer = dialog.querySelector(".dialog-actions") as HTMLElement;
     expect(within(footer).queryByRole("button", { name: "Update" })).toBeNull();
 

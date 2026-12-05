@@ -517,6 +517,7 @@ impl TeamRuntime {
             base_commit: Some(base_tip.clone()),
             routing: None,
             reroutes: Vec::new(),
+            spec_warnings: Vec::new(),
             audit_violation: None,
         };
         self.records.lock().await.push(record.clone());
@@ -866,7 +867,7 @@ impl TeamRuntime {
             // A failure is not terminal — the worker can still be resumed
             // on a stronger tier and take its nudge — so only the outcome
             // row, never nudge_ignored.
-            if logs_label(&record, self.routing_mode()) {
+            if logs_label(&record) {
                 if let Some(row) = outcome_row(&record, "failed") {
                     self.append_dispatch_routing_row(&row);
                 }

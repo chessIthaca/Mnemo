@@ -67,6 +67,17 @@ fn requirement_record(
         requirement.name,
         requirement.text.trim()
     );
+    if !requirement.why.trim().is_empty() {
+        let why = requirement
+            .why
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        gist.push_str(&format!("\nWhy: {why}"));
+    }
+    if !requirement.history.is_empty() {
+        gist.push_str(&format!("\nHistory: {} revisions", requirement.history.len()));
+    }
     for scenario in &requirement.scenarios {
         gist.push_str(&format!("\nScenario: {}", scenario.name));
         for (label, values) in [
@@ -85,5 +96,11 @@ fn requirement_record(
         key: format!("openspec:{capability}/{}", requirement.name),
         title: truncate_title(&format!("SPEC: {capability}/{}", requirement.name)),
         content: budgeted_digest(&gist, &pointer, budget),
+        data: Some(serde_json::json!({
+            "kind": "openspec",
+            "capability": capability,
+            "requirement": requirement.name,
+            "path": format!(".coding/openspec/specs/{capability}/spec.md"),
+        })),
     }
 }

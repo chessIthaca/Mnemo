@@ -2,29 +2,24 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE in the repository root.
 
-//! Mnemo2's dispatch-time Laya routing decision (plan 2ba2168a, design
-//! `.coding/design/mnemo2-laya-routing.md` §4.2–§4.8).
+//! Mnemo2's dispatch-time routing hint (plan 2ba2168a): a kNN vote over past
+//! outcomes, and the routing log it learns from.
 //!
-//! At `team_dispatch` — before a worker is provisioned — Mnemo2 asks Laya one
-//! question about the worker's step spec and the lead's brief: `trivial`,
-//! `routine`, `involved` or `hard`, which map onto the ladder's `trivial`,
-//! `routine`, `medium` and `high` tiers. The question, its descriptions and
-//! the default gates all come from the kernel's shared [`route_question`]
-//! module, so the kernel's own first-prompt gate asks the byte-identical
-//! question.
+//! At `team_dispatch` — before a worker is provisioned — the hint votes over
+//! the labelled dispatch log: `trivial`, `routine`, `involved` or `hard`, which
+//! map onto the ladder's `trivial`, `routine`, `medium` and `high` tiers. The
+//! question and its descriptions come from the kernel's shared
+//! [`route_question`] module.
 //! Empty tiers remain offered and fold down to a model when the dispatch runs.
 //!
 //! This module owns the Mnemo2-specific pieces:
 //!
 //! - **Text** ([`routing_text`]): the step's text (a `- [ ] N. ` checkbox
 //!   prefix stripped) plus the lead's brief, capped at [`TEXT_MAX_CHARS`]. A
-//!   step under [`MIN_WORDS`] words carries no routing signal and is not
-//!   classified.
-//! - **Question and gate** ([`routing_question`], [`threshold_for`]): the
-//!   kernel question over the offered labels, gated per label count from
-//!   [`RoutingSettings`].
-//! - **Decision** ([`classify_dispatch`]): one [`DispatchRoutingDecision`],
-//!   with the answer carried verbatim even when it clears nothing.
+//!   step under [`MIN_WORDS`] words carries no routing signal and gets no hint.
+//! - **Decision** ([`classify_dispatch`]): one [`DispatchRoutingDecision`] from
+//!   the kNN overlay over the log, carried verbatim even when it clears
+//!   nothing.
 //! - **Log rows** ([`DispatchRoutingRow`]): the append-only
 //!   `dispatch_routing.jsonl` corpus — one row per event — plus the
 //!   [`outcome_label`] a merged worker contributes to it.
@@ -42,23 +37,20 @@ use mnemo::route_question;
 use mnemo::training_log_dir;
 use mnemo::RouteKnn;
 use mnemo::config::endpoints::TierLadder;
-use mnemo::memory::classifier::{Answer, Classifier, Question};
 
 /// Fewest words (step text plus brief) a dispatch must have to be classified.
 /// A shorter spec is not a better routing signal than the lead's own tier.
 pub const MIN_WORDS: usize = 20;
 
-/// The most time one dispatch gives the kNN overlay before falling back to
-/// Laya. The overlay's index build runs in the background and is never awaited;
-/// this sub-budget bounds only the query embedding/vote, leaving Laya at least
-/// 2.5 s of the outer 3 s classification timeout.
+/// The most time one dispatch gives the kNN query embedding and vote; the
+/// index build runs in the background and is never awaited.
 const KNN_OVERLAY_BUDGET: Duration = Duration::from_millis(500);
 
-/// Maximum chars of the classified text handed to Laya and stored in the log.
+/// Maximum chars of the classified text handed to the kNN and stored in the log.
 pub const TEXT_MAX_CHARS: usize = 2000;
 
 /// The fixed ladder ids in cheapest-first order. `escalate` is included for
-/// reroute comparisons, but is never offered to Laya or the kNN overlay.
+/// reroute comparisons, but is never offered to the kNN overlay.
 const TIER_LADDER: [&str; 5] = ["trivial", "routine", "medium", "high", "escalate"];
 
 /// Which non-escalate tiers resolve to an available model, directly or by
@@ -74,8 +66,8 @@ pub struct EnabledTiers {
     pub medium: bool,
     /// The `high` tier resolves to an available model.
     pub high: bool,
-    /// The escalation-only rung has a model. Never offered to Laya or kNN;
-    /// this is used only by the deterministic nudge ladder.
+    /// The escalation-only rung has a model. Never offered to the hint; this
+    /// is used only by the deterministic nudge ladder.
     pub escalate: bool,
 }
 
@@ -91,29 +83,19 @@ impl EnabledTiers {
     }
 }
 
-/// The ladder tier a Laya label routes to. Unknown labels never clear the
-/// confidence gate.
+/// The ladder tier a hint label routes to. Unknown labels never clear the share
+/// gate.
 pub fn label_tier(label: &str) -> Option<&'static str> {
     route_question::tier_for_label(label)
 }
 
-/// The Laya label for a ladder tier, used when a kNN tier vote is recorded in
-/// the Laya-shaped decision fields.
+/// The hint label for a ladder tier, used to fold a kNN tier vote into the
+/// label-shaped decision fields.
 fn label_for_tier(tier: &str) -> Option<&'static str> {
     route_question::label_for_tier(tier)
 }
 
-/// The question a dispatch asks Laya: the kernel's shared choice question over
-/// the offered labels, with un-offered labels folded.
-///
-/// `None` when fewer than two labels are offered — there is nothing to choose
-/// between, so a dispatch skips classification (`skip: "one_tier"` in the
-/// log).
-pub fn routing_question(enabled: EnabledTiers) -> Option<Question> {
-    route_question::route_question(enabled.offered())
-}
-
-/// The text a dispatch is classified on: the step's own text (a leading
+/// The text a dispatch's hint reads: the step's own text (a leading
 /// `- [ ] N. ` or `- [x] N. ` checkbox prefix stripped), a blank line, then
 /// the lead's brief — capped at [`TEXT_MAX_CHARS`] chars (char-safe).
 ///
@@ -156,7 +138,7 @@ fn word_count(text: &str) -> usize {
 }
 
 /// Cap the classified text at [`TEXT_MAX_CHARS`] chars without splitting a
-/// multi-byte character (the same rule as `model_routing::cap_task_text`).
+/// multi-byte character (the cap the old per-turn router used).
 fn cap_text(text: &str) -> String {
     if text.chars().count() > TEXT_MAX_CHARS {
         text.chars().take(TEXT_MAX_CHARS).collect()
@@ -165,43 +147,27 @@ fn cap_text(text: &str) -> String {
     }
 }
 
-/// The confidence gate for a question offering `labels` labels: the
-/// four-label gate for the full ladder, the three-label gate for three,
-/// the stricter two-label gate otherwise (`route_question::route_question`
-/// never asks with fewer than two).
-pub fn threshold_for(labels: usize, cfg: &RoutingSettings) -> f64 {
-    if labels >= 4 {
-        cfg.min_confidence_4
-    } else if labels >= 3 {
-        cfg.min_confidence_3
-    } else {
-        cfg.min_confidence_2
-    }
-}
-
-/// One dispatch classification: what Laya answered and whether it clears the
-/// gate.
+/// One dispatch classification: what the routing hint voted and whether it
+/// clears the share gate.
 ///
 /// The answer is carried verbatim even when it selects no tier — a
-/// below-threshold or unknown-label pick is exactly the calibration signal the
-/// dispatch log exists to collect.
+/// below-gate vote is exactly the calibration signal the dispatch log exists to
+/// collect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DispatchRoutingDecision {
     /// The answered label (verbatim; an unknown label is kept as-is).
     pub label: String,
     /// The tier the label routes to: `Some` only for a known label.
     pub tier: Option<&'static str>,
-    /// The confidence the gate reads (0.0–1.0): the top option's probability
-    /// when the backend reported a distribution, else the pick's confidence
-    /// (`route_question::answer_confidence`).
+    /// The vote share the gate reads (0.0–1.0).
     pub confidence: f64,
-    /// The per-option distribution, when the backend reported one.
+    /// The per-tier vote distribution.
     pub probabilities: BTreeMap<String, f64>,
-    /// True when the answer is a known label at or above the gate: only then
-    /// does a dispatch run the worker on Laya's tier.
+    /// True when the vote's share is at or above `knn_min_share`: only then
+    /// does a dispatch run the worker on the hint's tier.
     pub cleared: bool,
-    /// Where the decision came from: `"knn"` when the log overlay answered,
-    /// `"laya"` when the backend did.
+    /// Where the decision came from: always `"knn"` now (older rows may say
+    /// `"laya"`).
     pub source: &'static str,
     /// The kNN vote's folded label, when the overlay answered.
     pub knn_label: Option<String>,
@@ -211,107 +177,62 @@ pub struct DispatchRoutingDecision {
     pub knn_k: Option<usize>,
 }
 
-/// Classify one dispatch's text ([`routing_text`]'s output, already capped).
+/// The routing hint for one dispatch's text ([`routing_text`]'s output): the
+/// kNN vote over past outcomes.
 ///
-/// `None` = no usable answer: fewer than two offered labels (nothing to ask),
-/// the classifier returned `None` (disabled backend, timeout, malformed
-/// response), or a non-choice answer — the caller keeps the lead's tier and
-/// logs `skip: "offline"` / `skip: "one_tier"`. `Some(decision)` with
-/// `cleared: false` is an answer that did not clear the gate (below the
-/// threshold or an unknown label): the caller keeps the lead's tier, but the
-/// decision IS logged.
+/// `None` = no hint: fewer than two offered labels (nothing to ask), the
+/// overlay is cold (fewer than `knn_min_rows` real labels), the embedder gives
+/// no signal, or the vote misses the [`KNN_OVERLAY_BUDGET`]. `Some(decision)`
+/// with `cleared: false` is a vote under `knn_min_share`: the caller keeps the
+/// lead's tier, but the vote IS logged as a near-miss.
 pub async fn classify_dispatch(
-    classifier: &dyn Classifier,
-    knn: Option<&RouteKnn>,
+    knn: &RouteKnn,
     text: &str,
-    enabled: EnabledTiers,
+    offered: route_question::OfferedLabels,
     cfg: &RoutingSettings,
 ) -> Option<DispatchRoutingDecision> {
-    let question = routing_question(enabled)?;
-    // The labelled dispatch log answers first once it has learned enough. An
-    // overlay vote that clears `knn_min_share` is the decision; a cold index,
-    // an under-gate vote or an embedder failure leaves Laya to answer.
-    if let Some(knn) = knn {
-        // The background build is kicked off inside `classify`; this budget
-        // bounds only the query embed and vote, so a slow overlay can never
-        // eat Laya's answer.
-        let vote = tokio::time::timeout(
-            KNN_OVERLAY_BUDGET,
-            knn.classify(text, enabled.offered(), cfg.knn_min_rows),
-        )
+    if offered.count() < 2 {
+        return None;
+    }
+    let vote = tokio::time::timeout(KNN_OVERLAY_BUDGET, knn.classify(text, offered, cfg.knn_min_rows))
         .await
         .ok()
-        .flatten();
-        if let Some(vote) = vote.filter(|vote| vote.share >= cfg.knn_min_share) {
-            if let Some(label) = label_for_tier(&vote.tier) {
-                let probabilities = vote
-                    .probabilities
-                    .iter()
-                    .filter_map(|(tier, share)| {
-                        label_for_tier(tier).map(|label| (label.to_string(), *share))
-                    })
-                    .collect();
-                return Some(DispatchRoutingDecision {
-                    label: label.to_string(),
-                    tier: label_tier(label),
-                    confidence: vote.share,
-                    probabilities,
-                    cleared: true,
-                    source: "knn",
-                    knn_label: Some(label.to_string()),
-                    knn_share: Some(vote.share),
-                    knn_k: Some(vote.k),
-                });
-            }
-        }
-    }
-    let answer = classifier.classify(text, &question).await?;
-    let Answer::Choice { label, probabilities, .. } = &answer else {
-        return None;
-    };
-    // The gate is calibrated on the top option's probability
-    // (`route_question::answer_confidence`), not the pick's lower,
-    // margin-like `confidence`.
-    let confidence = route_question::answer_confidence(&answer);
-    let tier = label_tier(label);
-    let cleared = tier.is_some() && confidence >= threshold_for(enabled.offered().count(), cfg);
+        .flatten()?;
+    let label = label_for_tier(&vote.tier)?;
+    let probabilities = vote
+        .probabilities
+        .iter()
+        .filter_map(|(tier, share)| label_for_tier(tier).map(|label| (label.to_string(), *share)))
+        .collect();
     Some(DispatchRoutingDecision {
-        label: label.clone(),
-        tier,
-        confidence,
-        probabilities: probabilities.clone(),
-        cleared,
-        source: "laya",
-        knn_label: None,
-        knn_share: None,
-        knn_k: None,
+        label: label.to_string(),
+        tier: label_tier(label),
+        confidence: vote.share,
+        probabilities,
+        cleared: vote.share >= cfg.knn_min_share,
+        source: "knn",
+        knn_label: Some(label.to_string()),
+        knn_share: Some(vote.share),
+        knn_k: Some(vote.k),
     })
 }
 
-/// Mnemo2's `[routing]` settings block (design §4.9): the mode, the three
-/// per-label-count gates, the auto-mode fallback tier, the nudge switch and
-/// the minimum word count.
+/// Mnemo2's `[routing]` settings block: the mode, the kNN hint's share gate and
+/// cold-start floor, the `auto` fallback tier, the nudge switch, the minimum
+/// word count, the cost notice and the agent hand-back minutes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutingSettings {
-    /// What dispatch does with Laya's answer (default [`RoutingMode::Off`]).
+    /// Whether the routing hint line is shown (default [`RoutingMode::Off`]).
     pub mode: RoutingMode,
-    /// The gate for the four-label question the full ladder asks. Provisional
-    /// until the eval replaces it (design §4.4).
-    pub min_confidence_4: f64,
-    /// The gate for a three-label question. Provisional until the eval
-    /// replaces it (design §4.4).
-    pub min_confidence_3: f64,
-    /// The gate for a two-label question. Provisional until the eval replaces
-    /// it (design §4.4).
-    pub min_confidence_2: f64,
-    /// The kNN overlay answers only when its winning tier holds at least this
-    /// share of the K nearest votes (default 0.80).
+    /// The hint answers only when its winning tier holds at least this share of
+    /// the K nearest votes (default 0.80).
     pub knn_min_share: f64,
-    /// The kNN overlay answers only after the labelled log has at least this
-    /// many indexed workers (default 30).
+    /// The hint answers only after the labelled log has at least this many
+    /// indexed workers (default 30).
     pub knn_min_rows: usize,
-    /// The tier `auto` mode runs on when Laya does not clear the gate.
+    /// The tier `auto` runs on when the hint does not clear (default
+    /// `routine`; high-stakes work falls back to `high`).
     pub fallback_tier: String,
     /// Whether the strike / drift / review nudges are sent to the lead.
     pub nudges: bool,
@@ -330,9 +251,6 @@ impl Default for RoutingSettings {
     fn default() -> Self {
         Self {
             mode: RoutingMode::Off,
-            min_confidence_4: route_question::DEFAULT_MIN_CONFIDENCE_4,
-            min_confidence_3: route_question::DEFAULT_MIN_CONFIDENCE_3,
-            min_confidence_2: route_question::DEFAULT_MIN_CONFIDENCE_2,
             knn_min_share: 0.80,
             knn_min_rows: 30,
             fallback_tier: "routine".to_string(),
@@ -502,20 +420,25 @@ fn save_converted_routing_table(config_dir: &Path, routing: &toml::Value) -> Res
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// What dispatch does with Laya's answer.
+/// What dispatch does with the routing hint: `off` hides the hint line, every
+/// other mode shows it. Dispatch, the tier choice and the logging are the same
+/// in every mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutingMode {
-    /// Laya is never asked; the lead's tier is required and runs, as before.
+    /// The hint line is never shown; the lead's tier (or `auto`) still runs and
+    /// every dispatch is still logged.
     #[default]
     Off,
-    /// Laya is asked and its pick only logged: the lead's tier always runs.
+    /// The hint line is shown when a cleared vote disagrees with the lead's
+    /// tier; the lead's tier always runs.
     Shadow,
-    /// `tier: "auto"` runs Laya's cleared tier, else the dispatch is refused;
-    /// an explicit tier always wins.
+    /// `tier: "auto"` runs the hint's cleared tier, else `fallback_tier`; an
+    /// explicit tier always wins and the hint is shown when it disagrees.
     Suggest,
-    /// An omitted or `auto` tier runs Laya's cleared tier, else
-    /// `fallback_tier`; an explicit tier always wins.
+    /// An omitted or `auto` tier runs the hint's cleared tier, else
+    /// `fallback_tier`; an explicit tier always wins and the hint is shown when
+    /// it disagrees.
     Auto,
 }
 
@@ -529,7 +452,7 @@ pub enum RoutingMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DispatchRoutingRow {
-    /// One dispatch's routing decision: what Laya answered, what the lead
+    /// One dispatch's routing record: what the hint voted, what the lead
     /// passed, what ran, and why the dispatch may have been skipped.
     Route {
         /// Unix milliseconds when the dispatch was classified.
@@ -542,19 +465,16 @@ pub enum DispatchRoutingRow {
         step: usize,
         /// The routing mode the dispatch ran under.
         mode: RoutingMode,
-        /// The answered label (empty on a skip row).
+        /// The hint's label (empty on a skip row).
         label: String,
         /// The tier the label routes to, when the label is known.
         tier: Option<String>,
-        /// The gated confidence — the top option's probability when the
-        /// backend reported a distribution, else the pick's confidence
-        /// (0.0 when nothing was asked).
+        /// The vote share the gate reads (0.0 when nothing was asked).
         confidence: f64,
-        /// The per-option distribution, when the backend reported one.
+        /// The per-tier vote distribution.
         #[serde(default)]
         probabilities: BTreeMap<String, f64>,
-        /// The gate the answer was compared against: Laya's confidence gate,
-        /// or `knn_min_share` when the overlay answered.
+        /// The gate the answer was compared against: `knn_min_share`.
         threshold: f64,
         /// Whether the answer cleared the gate.
         cleared: bool,
@@ -562,7 +482,7 @@ pub enum DispatchRoutingRow {
         /// it.
         lead_tier: Option<String>,
         /// The tier the worker actually started on (`None` when no worker
-        /// started, e.g. a refused `suggest` dispatch).
+        /// started, or when the tier folds into another one).
         ran_tier: Option<String>,
         /// The model the run tier resolved to.
         ran_model: Option<String>,
@@ -571,26 +491,25 @@ pub enum DispatchRoutingRow {
         text_sha256: String,
         /// The classified text, capped at [`TEXT_MAX_CHARS`].
         text: String,
-        /// Why classification was skipped: `None` (classified), or one of
-        /// `too_short` / `one_tier` / `offline` / `audit`.
+        /// Why the hint was skipped: `too_short` or `one_tier`; older rows may
+        /// say `offline` or `fix_downshift_*`.
         skip: Option<String>,
-        /// Where the decision came from: `"knn"` when the labelled log
-        /// overlay answered, `"laya"` when the backend did. Absent on skipped
-        /// rows and on rows written before the overlay existed.
+        /// Where the decision came from: `"knn"` when the hint voted; older
+        /// rows may say `"laya"`. Absent on skipped rows.
         #[serde(default)]
         source: Option<String>,
-        /// The kNN vote's folded label, when the overlay answered.
+        /// The kNN vote's folded label, when the hint voted.
         #[serde(default)]
         knn_label: Option<String>,
-        /// The kNN vote's share, when the overlay answered.
+        /// The kNN vote's share, when the hint voted.
         #[serde(default)]
         knn_share: Option<f64>,
         /// How many neighbours voted in the kNN answer.
         #[serde(default)]
         knn_k: Option<usize>,
     },
-    /// A lead passed an explicit tier or model that disagrees with a decision
-    /// Laya cleared on a different tier.
+    /// A lead passed an explicit tier or model that disagrees with a cleared
+    /// routing hint on a different tier.
     LeadOverride {
         /// Unix milliseconds when the override was logged.
         ts: u64,
@@ -600,13 +519,13 @@ pub enum DispatchRoutingRow {
         plan_id: String,
         /// The 1-based step number in the plan.
         step: usize,
-        /// The tier Laya cleared on (`None` when it cleared nothing).
+        /// The tier the cleared hint named (`None` when it cleared nothing).
         laya_tier: Option<String>,
         /// The tier the lead's model actually ran on.
         lead_tier: String,
         /// The requested tier, when it differed from the ran tier.
         requested_tier: Option<String>,
-        /// The confidence of the overridden answer.
+        /// The share of the overridden hint vote.
         confidence: f64,
     },
     /// `team_resume` (or a lead `change_model`) moved a worker to another
@@ -634,7 +553,7 @@ pub enum DispatchRoutingRow {
         review_rounds: u32,
         /// Fix rounds the worker had at the time.
         fix_rounds: u32,
-        /// Whether a Laya nudge preceded the reroute.
+        /// Whether a routing nudge preceded the reroute.
         nudged: bool,
     },
     /// A mission-control `change_model` moved a worker to another tier.
@@ -661,10 +580,11 @@ pub enum DispatchRoutingRow {
         review_rounds: u32,
         /// Fix rounds the worker had at the time.
         fix_rounds: u32,
-        /// Whether a Laya nudge preceded the reroute.
+        /// Whether a routing nudge preceded the reroute.
         nudged: bool,
     },
-    /// Laya suggested a tier change to the lead (never applied automatically).
+    /// The routing hint suggested a tier change to the lead (never applied
+    /// automatically).
     Nudge {
         /// Unix milliseconds when the nudge was sent.
         ts: u64,
@@ -750,6 +670,32 @@ pub enum DispatchRoutingRow {
         /// The commit that reverted the merge on the lead branch.
         revert_commit: String,
     },
+    /// A judged or synthetic tier label imported for the kNN overlay (plan
+    /// d4d7605c): training data for a step text that carries no real outcome.
+    /// Not a real label — the overlay weighs it at half a vote and the eval
+    /// never scores it. This row deliberately has NO `worker_id`, `plan_id`
+    /// or `step`.
+    LabelImport {
+        /// Unix milliseconds when the label was imported.
+        ts: u64,
+        /// Hex SHA-256 of `text` (recomputed from it at import time, never
+        /// trusted from input) — joins the label to the text it labels, the
+        /// same id a `route` row's `text_sha256` carries.
+        case_id: String,
+        /// The labelled step text.
+        text: String,
+        /// The ladder tier the label assigns: `trivial`..`high`, never
+        /// `escalate` or `custom`.
+        tier: String,
+        /// Where the label came from: `judged` (a strong model read the
+        /// exported text) or `synthetic` (a made-up spec for a thin tier).
+        origin: String,
+        /// Who produced the label: a model or agent name.
+        judge: Option<String>,
+        /// What the label was judged from: `route:<worker_id>`,
+        /// `plan:<plan_id>#<step>` or `synthetic`.
+        source_ref: String,
+    },
 }
 
 impl DispatchRoutingRow {
@@ -764,6 +710,8 @@ impl DispatchRoutingRow {
             | Self::NudgeIgnored { worker_id, .. }
             | Self::Outcome { worker_id, .. }
             | Self::Reverted { worker_id, .. } => *worker_id = id.to_string(),
+            // An imported label names no worker, so nothing is rewritten.
+            Self::LabelImport { .. } => {}
         }
     }
 }
@@ -773,6 +721,16 @@ impl DispatchRoutingRow {
 /// per-turn `routing.jsonl`.
 pub fn dispatch_routing_log_path() -> PathBuf {
     training_log_dir().join("dispatch_routing.jsonl")
+}
+
+/// The lowercase hex SHA-256 of a routing text — the id a `route` row's
+/// `text_sha256` field carries, recomputed for every `label_import` row's
+/// `case_id` so an imported label joins the text it labels by content (plan
+/// d4d7605c). The single hashing scheme for routing text: this delegates to
+/// the kernel's [`mnemo::text_sha256`], which the overlay indexes by, so
+/// callers never roll their own.
+pub fn text_sha256(text: &str) -> String {
+    mnemo::text_sha256(text)
 }
 
 /// The tier's rank on the fixed five-tier ladder, or `None` for an unknown id.
@@ -848,55 +806,12 @@ pub fn outcome_label(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use async_trait::async_trait;
 
     use super::*;
 
-    /// A classifier with a canned answer that records what it was asked --
-    /// `None` models every no-answer path (disabled backend, timeout,
-    /// malformed response).
-    struct StubClassifier {
-        answer: Option<Answer>,
-        calls: Arc<AtomicUsize>,
-        seen: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl StubClassifier {
-        fn new(answer: Option<Answer>) -> Self {
-            Self {
-                answer,
-                calls: Arc::new(AtomicUsize::new(0)),
-                seen: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::Relaxed)
-        }
-
-        fn seen(&self) -> Vec<String> {
-            self.seen.lock().expect("seen lock").clone()
-        }
-    }
-
-    #[async_trait]
-    impl Classifier for StubClassifier {
-        async fn classify(&self, state: &str, _question: &Question) -> Option<Answer> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            self.seen.lock().expect("seen lock").push(state.to_string());
-            self.answer.clone()
-        }
-    }
-
-    fn choice(label: &str, confidence: f64) -> Option<Answer> {
-        Some(Answer::Choice {
-            label: label.to_string(),
-            confidence,
-            probabilities: BTreeMap::new(),
-        })
-    }
 
     fn enabled(trivial: bool, routine: bool, medium: bool, high: bool) -> EnabledTiers {
         EnabledTiers {
@@ -930,8 +845,7 @@ mod tests {
         std::fs::write(&path, "[ui]\ncompact = true\n").expect("existing settings");
         let settings = RoutingSettings {
             mode: RoutingMode::Auto,
-            min_confidence_4: 0.42,
-            min_confidence_3: 0.51,
+            knn_min_share: 0.9,
             fallback_tier: "trivial".into(),
             ..RoutingSettings::default()
         };
@@ -942,21 +856,6 @@ mod tests {
         )
         .expect("valid TOML");
         assert_eq!(saved["ui"]["compact"], toml::Value::Boolean(true));
-    }
-
-    #[test]
-    fn gates_follow_the_label_count() {
-        let cfg = RoutingSettings {
-            min_confidence_4: 0.40,
-            min_confidence_3: 0.45,
-            min_confidence_2: 0.60,
-            ..RoutingSettings::default()
-        };
-        // The full ladder asks the four-label question; three and two labels
-        // use their own gates.
-        assert_eq!(threshold_for(4, &cfg), cfg.min_confidence_4);
-        assert_eq!(threshold_for(3, &cfg), cfg.min_confidence_3);
-        assert_eq!(threshold_for(2, &cfg), cfg.min_confidence_2);
     }
 
     #[test]
@@ -1141,42 +1040,27 @@ high = "high"
         }
     }
 
-    #[test]
-    fn routing_question_uses_the_kernel_question() {
-        for bits in 0..16 {
-            let tiers = enabled(
-                bits & 1 != 0,
-                bits & 2 != 0,
-                bits & 4 != 0,
-                bits & 8 != 0,
-            );
-            let ours = routing_question(tiers);
-            let kernel = route_question::route_question(tiers.offered());
-            assert_eq!(ours, kernel, "bits: {bits}");
-            // Byte for byte, not just semantically equal: dispatch and the
-            // kernel's own gate must send the backend identical bytes.
-            assert_eq!(
-                serde_json::to_string(&ours).expect("ours"),
-                serde_json::to_string(&kernel).expect("kernel"),
-                "bits: {bits}"
-            );
-        }
-    }
-
     #[tokio::test]
-    async fn one_enabled_tier_asks_nothing() {
+    async fn one_enabled_tier_has_no_hint() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let knn = overlay(dir.path(), Arc::new(TokenEmbedder::new()));
         for tiers in [
             enabled(true, false, false, false),
             enabled(false, true, false, false),
             enabled(false, false, true, false),
             enabled(false, false, false, true),
         ] {
-            assert!(routing_question(tiers).is_none(), "{tiers:?}");
-            let stub = StubClassifier::new(choice(route_question::LABEL_ROUTINE, 0.99));
-            let decision =
-                classify_dispatch(&stub, None, "some text", tiers, &RoutingSettings::default()).await;
-            assert!(decision.is_none(), "{tiers:?}");
-            assert_eq!(stub.calls(), 0, "{tiers:?}");
+            assert!(
+                classify_dispatch(
+                    &knn,
+                    "alpha beta gamma",
+                    tiers.offered(),
+                    &RoutingSettings::default()
+                )
+                .await
+                .is_none(),
+                "{tiers:?}"
+            );
         }
     }
 
@@ -1220,148 +1104,12 @@ high = "high"
         assert!(routing_text(&fifteen, &brief).is_some());
     }
 
-    #[tokio::test]
-    async fn confidence_at_the_threshold_clears() {
-        let cfg = RoutingSettings::default();
-        let tiers = all_enabled();
-        assert_eq!(
-            threshold_for(4, &cfg),
-            route_question::DEFAULT_MIN_CONFIDENCE_4
-        );
-        assert_eq!(
-            threshold_for(3, &cfg),
-            route_question::DEFAULT_MIN_CONFIDENCE_3
-        );
-        assert_eq!(
-            threshold_for(2, &cfg),
-            route_question::DEFAULT_MIN_CONFIDENCE_2
-        );
-
-        let at = StubClassifier::new(choice(
-            route_question::LABEL_ROUTINE,
-            route_question::DEFAULT_MIN_CONFIDENCE_4,
-        ));
-        let decision = classify_dispatch(&at, None, "text", tiers, &cfg)
-            .await
-            .expect("decision");
-        assert_eq!(decision.tier, Some("routine"));
-        assert!(decision.cleared);
-
-        let below = StubClassifier::new(choice(
-            route_question::LABEL_ROUTINE,
-            route_question::DEFAULT_MIN_CONFIDENCE_4 - 0.001,
-        ));
-        let decision = classify_dispatch(&below, None, "text", tiers, &cfg)
-            .await
-            .expect("decision");
-        assert_eq!(decision.tier, Some("routine"));
-        assert!(!decision.cleared);
-
-        // The two-label gate is stricter: the same 0.60 answer clears there
-        // only at the threshold itself.
-        let two_labels = enabled(true, true, false, false);
-        let at = StubClassifier::new(choice(
-            route_question::LABEL_ROUTINE,
-            route_question::DEFAULT_MIN_CONFIDENCE_2,
-        ));
-        let decision = classify_dispatch(&at, None, "text", two_labels, &cfg)
-            .await
-            .expect("decision");
-        assert!(decision.cleared);
-
-        let below = StubClassifier::new(choice(
-            route_question::LABEL_ROUTINE,
-            route_question::DEFAULT_MIN_CONFIDENCE_2 - 0.001,
-        ));
-        let decision = classify_dispatch(&below, None, "text", two_labels, &cfg)
-            .await
-            .expect("decision");
-        assert!(!decision.cleared);
-    }
-
-    #[tokio::test]
-    async fn the_gate_reads_the_top_probability_not_the_margin() {
-        // A live-shaped answer: the pick's margin-like `confidence` (0.30)
-        // sits below the four-label gate (0.40), the top option's probability
-        // (0.9113) above it — the gate and the logged confidence read the
-        // latter (`route_question::answer_confidence`).
-        let answer = Answer::Choice {
-            label: route_question::LABEL_HARD.to_string(),
-            confidence: 0.30,
-            probabilities: BTreeMap::from([
-                (route_question::LABEL_TRIVIAL.to_string(), 0.0328),
-                (route_question::LABEL_ROUTINE.to_string(), 0.0559),
-                (route_question::LABEL_HARD.to_string(), 0.9113),
-            ]),
-        };
-        let stub = StubClassifier::new(Some(answer));
-        let decision =
-            classify_dispatch(&stub, None, "text", all_enabled(), &RoutingSettings::default())
-                .await
-                .expect("decision");
-        assert_eq!(decision.label, route_question::LABEL_HARD);
-        assert_eq!(decision.tier, Some("high"));
-        assert!((decision.confidence - 0.9113).abs() < 1e-9);
-        assert!(decision.cleared);
-    }
-
-    #[tokio::test]
-    async fn unknown_label_never_clears() {
-        assert_eq!(label_tier("medium"), None);
-        let odd = StubClassifier::new(choice("medium", 0.99));
-        let decision = classify_dispatch(&odd, None, "text", all_enabled(), &RoutingSettings::default())
-            .await
-            .expect("decision");
-        assert_eq!(decision.label, "medium");
-        assert_eq!(decision.tier, None);
-        assert!(!decision.cleared);
-    }
-
-    #[tokio::test]
-    async fn involved_maps_to_medium_and_escalate_is_never_a_pick() {
+    #[test]
+    fn involved_maps_to_medium_and_escalate_is_never_a_label() {
         assert_eq!(label_tier(route_question::LABEL_INVOLVED), Some("medium"));
         assert_eq!(label_tier("escalate"), None);
-        let stub = StubClassifier::new(choice(route_question::LABEL_INVOLVED, 0.99));
-        let decision =
-            classify_dispatch(&stub, None, "text", all_enabled(), &RoutingSettings::default())
-                .await
-                .expect("involved decision");
-        assert_eq!(decision.tier, Some("medium"));
-        assert!(decision.cleared);
-
     }
 
-    #[tokio::test]
-    async fn no_answer_is_none() {
-        let none = StubClassifier::new(None);
-        assert!(
-            classify_dispatch(&none, None, "text", all_enabled(), &RoutingSettings::default())
-                .await
-                .is_none()
-        );
-
-        let scored = StubClassifier::new(Some(Answer::Score {
-            value: 1.0,
-            confidence: 0.99,
-        }));
-        assert!(
-            classify_dispatch(&scored, None, "text", all_enabled(), &RoutingSettings::default())
-                .await
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn classify_dispatch_hands_the_capped_text_to_the_classifier() {
-        let stub = StubClassifier::new(choice(route_question::LABEL_HARD, 0.9));
-        let step = format!("- [ ] 2. {}", "word ".repeat(1000));
-        let text = routing_text(&step, "a brief").expect("long enough");
-        assert_eq!(text.chars().count(), TEXT_MAX_CHARS);
-        classify_dispatch(&stub, None, &text, all_enabled(), &RoutingSettings::default())
-            .await
-            .expect("decision");
-        assert_eq!(stub.seen(), vec![text]);
-    }
 
     fn route_row() -> DispatchRoutingRow {
         let mut probabilities = BTreeMap::new();
@@ -1377,7 +1125,7 @@ high = "high"
             tier: Some("routine".into()),
             confidence: 0.62,
             probabilities,
-            threshold: route_question::DEFAULT_MIN_CONFIDENCE_3,
+            threshold: 0.475,
             cleared: true,
             lead_tier: Some("auto".into()),
             ran_tier: Some("routine".into()),
@@ -1487,7 +1235,7 @@ high = "high"
         let path = dir.path().join("dispatch_routing.jsonl");
         let rows = rows();
         for row in &rows {
-            mnemo::agent::model_routing::append_row(&path, row);
+            mnemo::model_routing::append_row(&path, row);
         }
 
         let text = std::fs::read_to_string(&path).expect("log");
@@ -1509,6 +1257,40 @@ high = "high"
             let parsed: DispatchRoutingRow = serde_json::from_str(line).expect("row");
             assert_eq!(&parsed, expected, "event: {tag}");
         }
+    }
+
+    /// An imported label row keeps the plan's shape (d4d7605c, decision 1)
+    /// on disk, with no `worker_id`, `plan_id` or `step`.
+    #[test]
+    fn label_import_row_round_trips() {
+        let text = "Fix the swap race in set_explicit_provider";
+        let row = DispatchRoutingRow::LabelImport {
+            ts: 1_700_000_000_008,
+            case_id: text_sha256(text),
+            text: text.into(),
+            tier: "high".into(),
+            origin: "judged".into(),
+            judge: Some("opus".into()),
+            source_ref: "route:agent-01".into(),
+        };
+        let line = serde_json::to_string(&row).expect("serialize the row");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).expect("row json"),
+            serde_json::json!({
+                "event": "label_import",
+                "ts": 1_700_000_000_008u64,
+                "case_id": text_sha256(text),
+                "text": text,
+                "tier": "high",
+                "origin": "judged",
+                "judge": "opus",
+                "source_ref": "route:agent-01",
+            })
+        );
+        assert_eq!(
+            serde_json::from_str::<DispatchRoutingRow>(&line).expect("parse the row"),
+            row
+        );
     }
 
     #[test]
@@ -1590,7 +1372,7 @@ high = "high"
     }
 
     /// Every reader of the log treats a `reverted` row as a non-label: one
-    /// reverted row leaves the eval cases, the Laya page summary and the kNN
+    /// reverted row leaves the eval cases, the Tiers page summary and the kNN
     /// index byte-for-byte the same (plan dac2028d).
     #[tokio::test]
     async fn training_readers_ignore_reverted_rows() {
@@ -1620,11 +1402,11 @@ high = "high"
             revert_commit: "c0ffee01".into(),
         };
 
-        // The offline eval and the Laya page summary.
+        // The offline eval and the Tiers page summary.
         let labelled = vec![route.clone(), outcome.clone()];
         let cases = crate::mnemo2::route_eval::outcome_cases(&labelled);
         assert_eq!(cases.len(), 1, "the fixture yields one labelled case");
-        let summary = crate::mnemo2::laya_settings::summarize_rows(&labelled);
+        let summary = crate::mnemo2::routing_settings::summarize_rows(&labelled);
         let mut with_revert = labelled.clone();
         with_revert.push(reverted.clone());
         assert_eq!(
@@ -1633,7 +1415,7 @@ high = "high"
             "the eval mines no case from a revert"
         );
         assert_eq!(
-            crate::mnemo2::laya_settings::summarize_rows(&with_revert),
+            crate::mnemo2::routing_settings::summarize_rows(&with_revert),
             summary,
             "the page summary counts no revert"
         );
@@ -1644,11 +1426,11 @@ high = "high"
         for name in ["plain", "with-revert"] {
             let path = dir.path().join(name).join("dispatch_routing.jsonl");
             std::fs::create_dir_all(path.parent().expect("parent")).expect("log dir");
-            mnemo::agent::model_routing::append_row(&path, &route);
-            mnemo::agent::model_routing::append_row(&path, &outcome);
+            mnemo::model_routing::append_row(&path, &route);
+            mnemo::model_routing::append_row(&path, &outcome);
             paths.push(path);
         }
-        mnemo::agent::model_routing::append_row(&paths[1], &reverted);
+        mnemo::model_routing::append_row(&paths[1], &reverted);
         let plain = overlay(paths[0].parent().expect("dir"), Arc::new(TokenEmbedder::new()));
         let reverted_knn = overlay(paths[1].parent().expect("dir"), Arc::new(TokenEmbedder::new()));
         assert_eq!(plain.indexed_rows().await, 1, "the fixture indexes one worker");
@@ -1768,7 +1550,7 @@ high = "high"
 
     use std::path::Path;
 
-    use mnemo::agent::failure_triage_knn::EmbedderGetter;
+    use mnemo::EmbedderGetter;
     use mnemo::agent::route_knn::RouteKnn;
     use mnemo::memory::embedder::Embedder;
 
@@ -1846,26 +1628,21 @@ high = "high"
     }
 
     #[tokio::test]
-    async fn knn_cold_start_defers_to_laya() {
+    async fn knn_cold_start_gives_no_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let knn = overlay(dir.path(), Arc::new(TokenEmbedder::new()));
-        let stub = StubClassifier::new(choice(route_question::LABEL_HARD, 0.9));
         let decision = classify_dispatch(
-            &stub,
-            Some(&knn),
+            &knn,
             "alpha beta gamma",
-            all_enabled(),
+            all_enabled().offered(),
             &RoutingSettings::default(),
         )
-        .await
-        .expect("decision");
-        assert_eq!(decision.source, "laya");
-        assert_eq!(decision.knn_label, None);
-        assert_eq!(stub.calls(), 1);
+        .await;
+        assert!(decision.is_none());
     }
 
     #[tokio::test]
-    async fn knn_consistent_rows_answer_before_laya() {
+    async fn knn_consistent_rows_give_a_cleared_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dispatch_routing.jsonl");
         for index in 0..30 {
@@ -1875,12 +1652,10 @@ high = "high"
         let knn = overlay(dir.path(), Arc::new(TokenEmbedder::new()));
         // Warm the overlay: dispatch itself never waits for a build.
         knn.indexed_rows().await;
-        let stub = StubClassifier::new(choice(route_question::LABEL_HARD, 0.9));
         let decision = classify_dispatch(
-            &stub,
-            Some(&knn),
+            &knn,
             "alpha beta gamma",
-            all_enabled(),
+            all_enabled().offered(),
             &RoutingSettings::default(),
         )
         .await
@@ -1889,41 +1664,45 @@ high = "high"
         assert_eq!(decision.label, route_question::LABEL_ROUTINE);
         assert_eq!(decision.tier, Some("routine"));
         assert!(decision.cleared);
-        assert_eq!(decision.knn_label.as_deref(), Some(route_question::LABEL_ROUTINE));
+        assert_eq!(
+            decision.knn_label.as_deref(),
+            Some(route_question::LABEL_ROUTINE)
+        );
         assert_eq!(decision.knn_k, Some(5));
         assert!((decision.knn_share.expect("share") - 1.0).abs() < 1e-9);
-        // Laya was never asked.
-        assert_eq!(stub.calls(), 0);
     }
 
     #[tokio::test]
-    async fn knn_tie_under_the_share_gate_falls_back_to_laya() {
+    async fn knn_tie_under_the_share_gate_is_an_uncleared_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dispatch_routing.jsonl");
-        for (index, tier) in [("a", "trivial"), ("b", "trivial"), ("c", "routine"), ("d", "routine")]
-            .into_iter()
+        for (index, tier) in [
+            ("a", "trivial"),
+            ("b", "trivial"),
+            ("c", "routine"),
+            ("d", "routine"),
+        ]
+        .into_iter()
         {
             let worker = format!("worker-{index}");
             append_labelled(&path, &worker, "alpha beta gamma", tier);
         }
         let knn = overlay(dir.path(), Arc::new(TokenEmbedder::new()));
         knn.indexed_rows().await;
-        let stub = StubClassifier::new(choice(route_question::LABEL_HARD, 0.9));
         let cfg = RoutingSettings {
             knn_min_rows: 4,
             ..RoutingSettings::default()
         };
-        let decision = classify_dispatch(&stub, Some(&knn), "alpha beta gamma", all_enabled(), &cfg)
+        let decision = classify_dispatch(&knn, "alpha beta gamma", all_enabled().offered(), &cfg)
             .await
             .expect("decision");
-        assert_eq!(decision.source, "laya");
-        assert_eq!(decision.label, route_question::LABEL_HARD);
-        assert_eq!(decision.knn_label, None);
-        assert_eq!(stub.calls(), 1);
+        assert_eq!(decision.source, "knn");
+        assert!(!decision.cleared);
+        assert!(decision.confidence < 0.80);
     }
 
     #[tokio::test]
-    async fn knn_embedder_failure_falls_back_to_laya() {
+    async fn knn_embedder_failure_gives_no_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dispatch_routing.jsonl");
         for index in 0..30 {
@@ -1934,22 +1713,18 @@ high = "high"
         embedder.failing.store(true, Ordering::Relaxed);
         let knn = overlay(dir.path(), embedder);
         assert_eq!(knn.indexed_rows().await, 0);
-        let stub = StubClassifier::new(choice(route_question::LABEL_HARD, 0.9));
         let decision = classify_dispatch(
-            &stub,
-            Some(&knn),
+            &knn,
             "alpha beta gamma",
-            all_enabled(),
+            all_enabled().offered(),
             &RoutingSettings::default(),
         )
-        .await
-        .expect("decision");
-        assert_eq!(decision.source, "laya");
-        assert_eq!(stub.calls(), 1);
+        .await;
+        assert!(decision.is_none());
     }
 
     #[tokio::test]
-    async fn a_slow_overlay_build_never_starves_laya_and_finishes_in_the_background() {
+    async fn a_slow_overlay_build_never_blocks_dispatch_and_finishes_in_the_background() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dispatch_routing.jsonl");
         for index in 0..30 {
@@ -1958,34 +1733,30 @@ high = "high"
         }
         // Each row takes 110 ms to embed; a cold build is ~3.3 s, past the 3 s
         // dispatch timeout that used to drop the refresh future. The background
-        // build must not hold up Laya, and must still publish for a later call.
+        // build must not hold up the dispatch, and must still publish for a
+        // later call.
         let knn = overlay(dir.path(), Arc::new(TokenEmbedder::with_delay(110)));
-        let stub = StubClassifier::new(choice(route_question::LABEL_HARD, 0.9));
         let first = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             classify_dispatch(
-                &stub,
-                Some(&knn),
+                &knn,
                 "alpha beta gamma",
-                all_enabled(),
+                all_enabled().offered(),
                 &RoutingSettings::default(),
             ),
         )
         .await
-        .expect("classification returned inside the dispatch budget")
-        .expect("decision");
-        // The cold overlay did not hold up Laya; it kept building off-path.
-        assert_eq!(first.source, "laya");
-        assert_eq!(stub.calls(), 1);
+        .expect("the hint returned inside the dispatch budget");
+        // The cold overlay gave no hint; it kept building off-path.
+        assert!(first.is_none());
         // Let the spawned build take the refresh lock so the wait below
         // observes the background build rather than a synchronous catch-up.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(knn.indexed_rows().await, 30);
         let second = classify_dispatch(
-            &stub,
-            Some(&knn),
+            &knn,
             "alpha beta gamma",
-            all_enabled(),
+            all_enabled().offered(),
             &RoutingSettings::default(),
         )
         .await
@@ -2015,6 +1786,24 @@ high = "high"
             }
             other => panic!("not a route row: {other:?}"),
         }
+    }
+
+    #[test]
+    fn old_min_confidence_keys_load_and_drop_on_save() {
+        let config = tempfile::tempdir().expect("config dir");
+        let path = routing_settings_path(config.path());
+        std::fs::write(
+            &path,
+            "[routing]\nmode = \"shadow\"\nmin_confidence_4 = 0.42\nmin_confidence_3 = 0.5\nmin_confidence_2 = 0.6\nknn_min_share = 0.85\n",
+        )
+        .expect("old settings");
+        let settings = load_routing_settings(config.path());
+        assert_eq!(settings.mode, RoutingMode::Shadow, "the old keys do not reset the table");
+        assert!((settings.knn_min_share - 0.85).abs() < 1e-9);
+        save_routing_settings(config.path(), &settings).expect("save");
+        let saved = std::fs::read_to_string(&path).expect("read back");
+        assert!(!saved.contains("min_confidence"), "{saved}");
+        assert_eq!(load_routing_settings(config.path()), settings);
     }
 
     #[test]

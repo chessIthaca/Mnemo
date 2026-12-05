@@ -846,6 +846,15 @@ impl CodeGraph {
         self.store().stored_file_meta()
     }
 
+    /// The source files over the index size cap the last index pass
+    /// skipped (plan f62b8b5b): project-relative, `/`-separated, sorted.
+    /// The search tools' index-served path scans exactly these files, so
+    /// a literal query cannot silently miss a large source file without
+    /// paying a tree walk per query. Empty while no pass has run.
+    pub fn oversize_paths(&self) -> Result<Vec<String>> {
+        self.store().oversize_paths()
+    }
+
     /// Whether any indexed symbol is named exactly `name` (case-sensitive) —
     /// the search tools' symbol nudge: when a bare-identifier pattern names
     /// an indexed symbol, `search`/`search_read` prepend a one-line note
@@ -925,12 +934,52 @@ impl CodeGraph {
         // mtime this pass trusted (see [`RACY_MARGIN_MS`]).
         let pass_started_ms = now_millis();
         // Walk EVERY searchable file (any extension), not just parseable
-        // source: the FTS content index must cover exactly what the search
-        // tool's walk engine scans, or the index path would silently miss
-        // docs/config/other file types (review C1). Source files additionally
-        // get symbols/edges; the rest get content-only rows.
-        let files = walk_searchable(&self.root);
+        // source: the FTS content index must cover the searchable tree,
+        // or the index path would silently miss docs/config/other file
+        // types (review C1). Source files additionally get symbols/edges;
+        // the rest get content-only rows. Plan f62b8b5b: the walk is
+        // size-agnostic and partitioned here — files within the index
+        // size cap ([`SEARCH_MAX_FILE_BYTES`]) are indexed; oversize ones
+        // keep the graph's 1 MB guard (never parsed, never content-rows)
+        // but are recorded in cg_oversize so the search tools' index
+        // path can scan exactly those files. An oversize file never
+        // enters `files`, so it is absent from `present` and the prune
+        // sweep drops any rows it accumulated while it was small — the
+        // cap stays honest.
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut oversize: Vec<String> = Vec::new();
+        for path in walk_searchable_any_size(&self.root) {
+            let big = std::fs::metadata(&path)
+                .map(|m| m.len() > SEARCH_MAX_FILE_BYTES)
+                .unwrap_or(false);
+            if big {
+                if let Some(rel) = relpath(&self.root, &path) {
+                    oversize.push(rel);
+                }
+            } else {
+                files.push(path);
+            }
+        }
         let total = files.len();
+        // Rewrite the oversize record only when the set changed (sorted,
+        // like the stored set) — an unchanged tree pays no write
+        // transaction. Best-effort, like the rest of the pass.
+        oversize.sort();
+        {
+            let mut store = self.store();
+            let changed = store
+                .oversize_paths()
+                .map(|recorded| recorded != oversize)
+                .unwrap_or(true);
+            if changed {
+                if let Err(e) = store.replace_oversize(&oversize) {
+                    eprintln!(
+                        "codegraph: failed to record {} oversize path(s): {e}",
+                        oversize.len()
+                    );
+                }
+            }
+        }
 
         // One store round-trip for the whole tree's stored metadata
         // (backlog 5a85e36c): the mtime/hash fast paths check this map in

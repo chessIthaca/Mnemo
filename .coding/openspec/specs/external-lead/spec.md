@@ -8,6 +8,11 @@ How a Claude Code session becomes Mnemo2's lead for a project through the mnemo2
 ### Requirement: Tool calls attach the external lead
 The system SHALL attach the external lead to a project's team on the first MCP tools/call for that project, and SHALL NOT attach it for initialize, tools/list, ping or a notices read.
 
+**Why:** A Claude Code session is the project's lead, but it only becomes one when it actually calls Mnemo: attaching on startup would hand the team to a session that listed tools and left. The first `tools/call` therefore attaches it, while initialize, tools/list, ping and a notices read do not, because listing tools is not leading.
+
+**History:**
+- 2026-11-05 · added · plan fb3abbfb "A closing helper only releases the lead when no other leading helper is left" · The system SHALL attach the external lead to a project's team on the first MCP tools/call for that project, and SHALL… · [change](../../changes/archive/2026-11-05-fb3abbfb-a-closing-helper-only-releases-the-lead-w/)
+
 #### Scenario: Opening Claude Code
 - **WHEN** Claude Code starts in a registered project and lists the Mnemo tools
 - **THEN** the in-app lead keeps receiving worker notices
@@ -18,6 +23,11 @@ The system SHALL attach the external lead to a project's team on the first MCP t
 
 ### Requirement: A closing helper keeps the lead while another helper led
 The system SHALL remember every helper id that made a tools/call while the external lead is attached, and a helper's detach on close SHALL release the lead only when no other remembered helper remains. A detach that names no helper SHALL release the lead.
+
+**Why:** Claude Code runs several helper processes, each with its own MCP session, so the first helper to close used to detach the lead while the main session was still working. Remembering every helper that made a call and releasing only when the last one closes keeps the lead attached for as long as any session is leading, and the timeout stays as the fallback for a helper that crashes without closing at all.
+
+**History:**
+- 2026-11-05 · added · plan fb3abbfb "A closing helper only releases the lead when no other leading helper is left" · The system SHALL remember every helper id that made a tools/call while the external lead is attached, and a helper's… · [change](../../changes/archive/2026-11-05-fb3abbfb-a-closing-helper-only-releases-the-lead-w/)
 
 #### Scenario: Second helper closes
 - **WHEN** helpers a and b both made tool calls
@@ -37,6 +47,11 @@ The system SHALL remember every helper id that made a tools/call while the exter
 ### Requirement: Idle external leads are released
 The system SHALL release an external lead that made no Mnemo call for 10 minutes while no waiter runs, regardless of remembered helpers, and SHALL forget every remembered helper on any release.
 
+**Why:** A helper that crashes leaves no close message, so without a timer the project would stay in external-lead mode forever and the in-app lead would never see its notices again. The idle release, skipped while a waiter is running, is the backstop that returns the project to the in-app lead.
+
+**History:**
+- 2026-11-05 · added · plan fb3abbfb "A closing helper only releases the lead when no other leading helper is left" · The system SHALL release an external lead that made no Mnemo call for 10 minutes while no waiter runs, regardless of… · [change](../../changes/archive/2026-11-05-fb3abbfb-a-closing-helper-only-releases-the-lead-w/)
+
 #### Scenario: Crashed helper
 - **WHEN** the only leading helper crashed without detaching
 - **WHEN** 10 minutes pass with no call and no waiter
@@ -44,6 +59,13 @@ The system SHALL release an external lead that made no Mnemo call for 10 minutes
 
 ### Requirement: The lead finishes a Claude Code agent worker
 A worker handed to a Claude Code agent SHALL be finished by Mnemo when its registered agent hands back its report in the current run (a SubagentHandback call in its transcript), with that hand-back's message as its report, marking the worker completed and delivering the finished notice to the external lead. An agent whose transcript says it finished without a hand-back in the current run SHALL NOT be finished at once, because it may be waiting on its own background work; it SHALL be finished with its last message as the report only after it stays without a hand-back and without new transcript lines for the stall window. The lead MAY still call team_agent_done to report a failed run or to replace the report; after Mnemo finished the same run it SHALL NOT deliver a second notice. While such a worker is working, the agent gate SHALL allow the lead's Agent calls without asking.
+
+**Why:** An agent worker runs in the lead's own runtime, so Mnemo cannot see it finish, and a worker left at "working" holds its pool and its plan step open. Finishing therefore goes through team_agent_done, which records the report and the checks it ran; since plan a2b8ee89 Mnemo also finishes the worker itself when the agent's transcript shows the run ended or the agent has handed back its report, so a crash or a stopped agent cannot leave the worker stuck. The gate keeps the agent from running a step whose checks have not passed.
+
+**History:**
+- 2026-11-22 · added · plan e21c4820 "A tier can run as a Claude Code agent (Opus, Sonnet, Haiku, Fable)" · A worker handed to a Claude Code agent SHALL become finished only through team_agent_done, which records the report,… · [change](../../changes/archive/2026-11-22-e21c4820-a-tier-can-run-as-a-claude-code-agent-opu/)
+- 2026-11-23 · modified · plan a2b8ee89 "Mnemo owns the life of a worker it hands to a Claude Code agent" · A worker handed to a Claude Code agent SHALL be finished by Mnemo when its registered agent's transcript says it… · [change](../../changes/archive/2026-11-23-a2b8ee89-mnemo-owns-the-life-of-a-worker-it-hands/)
+- 2026-11-29 · modified · plan f8088ffd "Mnemo effectiveness: cheaper checks, flake handling, reliable agent hand-off,…" · A worker handed to a Claude Code agent SHALL be finished by Mnemo when its registered agent hands back its report in… · [change](../../changes/archive/2026-11-29-f8088ffd-mnemo-effectiveness-cheaper-checks-flake/)
 
 #### Scenario: Agent worker reaches review
 - **WHEN** the lead's agent committed in the worker's worktree
@@ -72,6 +94,12 @@ A worker handed to a Claude Code agent SHALL be finished by Mnemo when its regis
 ### Requirement: Agent workers are observable
 Every Claude Code agent worker SHALL show its agent phase (awaiting_launch, running, stalled or finished) in team_status and Mission Control from the moment it is handed to an agent. The lead SHALL be able to register a running Claude Code agent for a worker with team_agent_started. Mnemo SHALL then report the agent's transcript, last activity, tool calls, tokens and finish state in team_status, flag it stalled after ten silent minutes and notify the lead once per stall. The agent MAY post progress notes with team_progress, which land in the worker's log and as notices.
 
+**Why:** In FactoryGame an agent worker sat at "working" with no activity, cost or progress, and the lead could not tell a stalled agent from a busy one; the Agent tool's task output could even stay empty while the real transcript lived under `~/.claude`. Registering the agent with its transcript and reporting a derived agent phase — awaiting launch, running, stalled, finished — in team_status and Mission Control makes an agent worker as visible as a Mnemo worker, without persisting a separate state.
+
+**History:**
+- 2026-11-22 · added · plan ca7f2177 "Claude Code agent workers are observable and work like Mnemo workers" · The lead SHALL be able to register a running Claude Code agent for a worker with team_agent_started. · [change](../../changes/archive/2026-11-22-ca7f2177-claude-code-agent-workers-are-observable/)
+- 2026-11-23 · modified · plan a2b8ee89 "Mnemo owns the life of a worker it hands to a Claude Code agent" · Every Claude Code agent worker SHALL show its agent phase (awaiting_launch, running, stalled or finished) in… · [change](../../changes/archive/2026-11-23-a2b8ee89-mnemo-owns-the-life-of-a-worker-it-hands/)
+
 #### Scenario: Agent not launched yet
 - **WHEN** a dispatch lands on a tier that runs as a Claude Code agent
 - **WHEN** the lead has not launched the agent
@@ -90,6 +118,11 @@ Every Claude Code agent worker SHALL show its agent phase (awaiting_launch, runn
 ### Requirement: TeamManager integrates branches into workers
 The lead tool team_integrate SHALL merge an existing local branch into a worker's branch in its checkout. A conflict SHALL abort the merge, leave the checkout unchanged and list the conflicting files.
 
+**Why:** A worker's branch is often forked from another worker's, and the lead had no way to pull a sibling's finished branch into a worker that needs it, so it merged by hand in a checkout Mnemo was also using. team_integrate merges inside the worker's own checkout under Mnemo's lock and halts on conflicts rather than resolving them, because a conflict is a decision only the lead can make.
+
+**History:**
+- 2026-11-22 · added · plan ca7f2177 "Claude Code agent workers are observable and work like Mnemo workers" · The lead tool team_integrate SHALL merge an existing local branch into a worker's branch in its checkout. · [change](../../changes/archive/2026-11-22-ca7f2177-claude-code-agent-workers-are-observable/)
+
 #### Scenario: Conflict
 - **WHEN** the named branch conflicts with the worker's branch
 - **THEN** the merge is aborted and the conflicting files are listed
@@ -97,6 +130,11 @@ The lead tool team_integrate SHALL merge an existing local branch into a worker'
 
 ### Requirement: The lead sees stale bases and uncommitted lead files
 team_status SHALL report, for an unmerged implementation worker, how many lead-branch commits its branch lacks, and team_check and team_merge SHALL repeat that report without refusing. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.
+
+**Why:** A worker started from an old base, or from a lead branch whose edits are still uncommitted, reviews, checks and merges the wrong tree — the FactoryGame stale-base failure of 2026-11-22. Reporting how many lead commits a worker's branch lacks and which lead files are uncommitted lets the lead see it before the merge instead of after.
+
+**History:**
+- 2026-11-22 · added · plan e5d93df3 "Workers start fresh and review rounds run faster" · team_status SHALL report, for an unmerged implementation worker, how many lead-branch commits its branch lacks, and… · [change](../../changes/archive/2026-11-22-e5d93df3-workers-start-fresh-and-review-rounds-run/)
 
 #### Scenario: Stale worker
 - **WHEN** a worker has commits
@@ -111,6 +149,13 @@ team_status SHALL report, for an unmerged implementation worker, how many lead-b
 
 ### Requirement: Mnemo runs the full checks for the lead
 The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks "lead" SHALL run only on the lead check; a command marked "on_request" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.
+
+**Why:** Review rounds showed the checks either not run at the end or run inconsistently, while each worker's full run cost about 22 minutes. Mnemo runs them instead: per-worker checks on request, the full set once at the reviewed tip, a flake retried once and told apart from a real failure, and merge trains that skip commands no member's change can touch. The check result then becomes evidence attached to a tip rather than a claim in a summary, and the merge waits for it.
+
+**History:**
+- 2026-11-22 · added · plan e5d93df3 "Workers start fresh and review rounds run faster" · The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead… · [change](../../changes/archive/2026-11-22-e5d93df3-workers-start-fresh-and-review-rounds-run/)
+- 2026-11-29 · modified · plan f8088ffd "Mnemo effectiveness: cheaper checks, flake handling, reliable agent hand-off,…" · The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead… · [change](../../changes/archive/2026-11-29-f8088ffd-mnemo-effectiveness-cheaper-checks-flake/)
+- 2026-11-29 · modified · plan 45986677 "Faster check runs: per-worker checks only, lead-only and on-request commands,…" · The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead… · [change](../../changes/archive/2026-11-29-45986677-faster-check-runs-per-worker-checks-only/)
 
 #### Scenario: Clean review triggers the checks
 - **WHEN** the lead records a review with no open findings
@@ -170,6 +215,11 @@ The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a wo
 ### Requirement: The lead can read the live tier setup
 The lead tool team_tiers SHALL return every tier's models in order with their health, effort, run as and current resolution. Mnemo SHALL tell the external lead when the tiers changed since it last read them, and its tool descriptions SHALL refresh through a tools/list_changed notification when the tool list changes, including after Mnemo2 restarts.
 
+**Why:** Claude Code fetches tool descriptions once per MCP session, so a tier changed in Settings afterwards was invisible: the lead kept dispatching on the old description, and in FactoryGame it once pinned a model to dodge a tier that had already changed. team_tiers reads the live ladder with models in order, health, effort and run-as, so the lead can check the setup at the moment it dispatches instead of trusting a description from session start.
+
+**History:**
+- 2026-11-22 · added · plan e52e0be1 "The lead sees and follows the live tier setup" · The lead tool team_tiers SHALL return every tier's models in order with their health, effort, run as and current… · [change](../../changes/archive/2026-11-22-e52e0be1-the-lead-sees-and-follows-the-live-tier-s/)
+
 #### Scenario: Tier change reaches the lead
 - **WHEN** Claude Code leads
 - **WHEN** the user sets High to run as a Claude Code agent and saves
@@ -182,6 +232,11 @@ The lead tool team_tiers SHALL return every tier's models in order with their he
 
 ### Requirement: Agent workers get their warm checkout through Claude Code's worktree isolation
 When Claude Code leads and launches an agent worker's Agent with isolation "worktree", Mnemo's WorktreeCreate hook SHALL hand Claude Code the worker's Mnemo pool checkout and SHALL register the agent with the worker. Outside Mnemo work the hook SHALL create the folder Claude Code would create itself.
+
+**Why:** Agent workers ran in a Mnemo pool checkout while Claude Code believed they worked in the lead's folder, so every shell command needed its own `cd` and Claude Code could not show the agent's branch as its own. Launching with Claude Code's own worktree isolation and pointing its WorktreeCreate hook at the pool gives the agent a folder it owns and Mnemo the warm checkout it already had — one directory seen from both sides.
+
+**History:**
+- 2026-11-23 · added · plan 4d920eec "Claude Code agents run in warm Mnemo pools through Claude's own worktree…" · When Claude Code leads and launches an agent worker's Agent with isolation "worktree", Mnemo's WorktreeCreate hook… · [change](../../changes/archive/2026-11-23-4d920eec-claude-code-agents-run-in-warm-mnemo-pool/)
 
 #### Scenario: Isolated agent worker
 - **WHEN** an agent worker waits for its agent
@@ -197,6 +252,11 @@ When Claude Code leads and launches an agent worker's Agent with isolation "work
 ### Requirement: Agent workers are handed back when their lead leaves
 When the external lead detaches, or Mnemo2 starts without one, every agent worker whose agent was never launched or has stalled SHALL be handed back: it stops being an agent worker, becomes interrupted with the reason, keeps its record, branch, checkout and commits, and can be resumed on a Mnemo model. An agent that is still running SHALL be left alone.
 
+**Why:** When the external lead detaches or Mnemo2 restarts, an agent worker whose agent was never launched, or whose run already ended, would otherwise stay in an agent state with no agent and no session. Handing it back to an ordinary resumable worker turns a record nobody can finish into one the in-app lead can resume; a worker whose agent is still running is left alone, because its run is real work.
+
+**History:**
+- 2026-11-23 · added · plan a2b8ee89 "Mnemo owns the life of a worker it hands to a Claude Code agent" · When the external lead detaches, or Mnemo2 starts without one, every agent worker whose agent was never launched or has… · [change](../../changes/archive/2026-11-23-a2b8ee89-mnemo-owns-the-life-of-a-worker-it-hands/)
+
 #### Scenario: Lead leaves before launching
 - **WHEN** an agent worker waits for its agent
 - **WHEN** the external lead detaches
@@ -211,6 +271,11 @@ When the external lead detaches, or Mnemo2 starts without one, every agent worke
 ### Requirement: A remote Claude-agent worker's session is started by the lead
 The dispatch answer for an agent-tier worker placed on a host SHALL carry a claude_session block naming the SSH connection, the node checkout and the prompt. Mnemo MUST NOT start the session or launch claude itself. Mnemo SHALL follow the session through the host node and finish the worker when the session ends its turn, and team_agent_done SHALL remain authoritative.
 
+**Why:** Phase 3 of remote workers kept Claude-agent tiers local because an agent needs a Claude Code session and only the lead can start one. Phase 4 lets the lead start that session on a paired Windows or Mac host through the desktop app's SSH sessions, in the node's warm pool, while Mnemo tracks, finishes, checks, reviews and merges it from the hub exactly like a local agent worker.
+
+**History:**
+- 2026-11-26 · added · plan 5e64ccd5 "Remote workers, phase 4: Claude Code agent workers on a paired host" · The dispatch answer for an agent-tier worker placed on a host SHALL carry a claude_session block naming the SSH… · [change](../../changes/archive/2026-11-26-5e64ccd5-remote-workers-phase-4-claude-code-agent/)
+
 #### Scenario: Remote agent dispatch
 - **WHEN** the lead dispatches an agent-tier worker that is placed on a linked host
 - **THEN** the answer carries a claude_session block with target "ssh", the SSH connection, the node checkout path and the prompt
@@ -222,6 +287,11 @@ The dispatch answer for an agent-tier worker placed on a host SHALL carry a clau
 
 ### Requirement: Agent workers are followed across turn ends
 Mnemo SHALL keep following a local Claude Code agent worker whose run it closed. When the agent's transcript gains a new assistant record after the run closed, Mnemo SHALL move a Completed worker back to work by itself, so its earlier finished notice is no longer delivered. team_agent_started SHALL accept a Completed, InReview or Conflict agent worker and move it back to work. A read_back agent worker that ended its question turn SHALL show the agent phase waiting_on_lead until the lead answers.
+
+**Why:** An agent that ends its turn and is resumed by SendMessage keeps the same agent id, and Mnemo used to read the turn end as the end of the run: the worker stayed finished, or a stale finished notice landed after the agent was working again. Re-registration and a resumed agent therefore move the worker back to working by itself, and a read-back agent that asked its questions shows "waiting on lead" instead of looking stalled.
+
+**History:**
+- 2026-12-01 · added · plan e9cc916d "Follow a Claude Code agent worker that the lead resumes after its turn ended" · Mnemo SHALL keep following a local Claude Code agent worker whose run it closed. · [change](../../changes/archive/2026-12-01-e9cc916d-follow-a-claude-code-agent-worker-that-th/)
 
 #### Scenario: Resumed by SendMessage
 - **WHEN** an agent worker's run was closed and the worker is Completed
@@ -236,3 +306,37 @@ Mnemo SHALL keep following a local Claude Code agent worker whose run it closed.
 #### Scenario: Read-back questions
 - **WHEN** a read_back agent worker ends its first turn before the lead has answered
 - **THEN** team_status shows agent phase waiting_on_lead
+
+### Requirement: Read tools never take the lead's notices
+Mnemo2 SHALL NOT drain or append the external lead's queued notices on memory_search, search, search_read or the graph tools, and a memory_search that names a worker_id SHALL NOT count as the lead's recall.
+
+**Why:** An agent worker's memory_search or search call is a read, not the lead's turn, and draining the lead's queued notices into it would put the lead's mail in the worker's context and mark it read. The read tools therefore neither drain nor append the external lead's notices, so the lead's queue is untouched by its own workers.
+
+**History:**
+- 2026-12-01 · added · plan 4a17b387 "Let Claude Code agent workers use Mnemo's memory and code-search tools" · Mnemo2 SHALL NOT drain or append the external lead's queued notices on memory_search, search, search_read or the graph… · [change](../../changes/archive/2026-12-01-4a17b387-let-claude-code-agent-workers-use-mnemo-s/)
+
+#### Scenario: Agent reads while a notice waits
+- **WHEN** a notice is queued for the external lead
+- **WHEN** an agent calls memory_search
+- **THEN** the answer carries no notice
+- **AND** the lead's next team tool call or waiter delivers it
+
+### Requirement: team_status shows spec hygiene
+team_status SHALL include a spec_hygiene line counting unowned files, uncommitted spec files, open drift findings and plans needing backfill whenever any count is non-zero, computed at most once a minute.
+
+**Why:** The lead reads team_status constantly but never looked at git status of .coding/openspec or at ownership gaps, which is how FactoryGame's uncommitted spec merge and unowned monster code went unnoticed. A one-line summary there makes the debt visible without slowing the call.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: Hygiene debt is shown
+- **WHEN** a spec file is uncommitted
+- **THEN** team_status carries spec_hygiene with 'uncommitted spec files 1'
+
+#### Scenario: A clean project shows nothing
+- **WHEN** all counts are zero
+- **THEN** team_status has no spec_hygiene field
+
+## History
+
+- 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)

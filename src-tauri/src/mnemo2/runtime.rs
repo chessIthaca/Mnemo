@@ -17,13 +17,12 @@ use std::sync::Arc;
 
 use mnemo::app::plan_board::PlanBoard;
 use mnemo::app::policy_factory::WorkflowPolicyFactory;
-use mnemo::config::{Config, SafetyMode};
+use mnemo::config::{Config, ModelRef, SafetyMode};
 use mnemo::headless::{
     AgentPlan, AgentSession, ConfigWatcher, Engine, EngineOptions, EventReceiver, MemoryBackend,
     PendingInteraction, ReloadNotice, SessionCommand, SessionEvent, SessionId, SpawnOptions,
     Transcript, CONFIG_DEBOUNCE,
 };
-use mnemo::laya::LayaManager;
 use mnemo::provider::LlmClient;
 use mnemo::tool::ToolResult;
 use mnemo::workspace::Workspace;
@@ -308,14 +307,6 @@ pub struct LeadRuntime {
     stores: std::sync::Mutex<Option<ProjectStores>>,
     /// The engine's startup code-index and memory passes.
     indexing: Arc<crate::mnemo2::indexing::IndexingTracker>,
-    /// The managed Laya runtime the engine attached at start (`None`
-    /// while `[general.laya]` is disabled or uninstalled, and after
-    /// [`LeadRuntime::shutdown`]). The running `laya-serve` child lives
-    /// inside this manager, so the runtime holds the Arc for the
-    /// engine's whole lifetime — dropping it would kill the child; the
-    /// explicit stop in [`LeadRuntime::shutdown`] is the primary path,
-    /// the manager's Drop is only the safety net.
-    laya: std::sync::Mutex<Option<Arc<LayaManager>>>,
     /// The trace backend for the current engine (plan c3ba2b58 step B):
     /// the ring raised to 128 records, the metadata journal at
     /// `.coding/logs/`, and its background writer. `None` before the first
@@ -481,7 +472,6 @@ impl LeadRuntime {
             board: std::sync::Mutex::new(None),
             stores: std::sync::Mutex::new(None),
             indexing: crate::mnemo2::indexing::IndexingTracker::new(),
-            laya: std::sync::Mutex::new(None),
             trace_support: std::sync::Mutex::new(None),
             code_embedder,
             git: options.git,
@@ -491,13 +481,11 @@ impl LeadRuntime {
         let setup = mnemo::headless::Setup::open(Some(runtime.config_dir.clone()))
             .map_err(|error| format!("open the lead settings: {error}"))?
             .for_engine(&engine);
-        let classifier = setup.classifier_slot();
         let team = TeamRuntime::open(TeamRuntimeOptions {
             engine: engine.clone(),
             workspace_root: runtime.workspace_root.clone(),
             state_dir: runtime.state_dir.clone(),
             config_dir: runtime.config_dir.clone(),
-            classifier,
             routing_log_path: cfg!(test)
                 .then(|| runtime.state_dir.join("dispatch_routing.jsonl")),
             slots: None,
@@ -670,25 +658,30 @@ impl LeadRuntime {
     }
 
     /// The plan-board tools (`plan_create`, `plan_update`, `plan_show`,
-    /// `plan_list`, `plan_step_done`, `plan_abandon`) over this lead's board,
-    /// for an external lead that has no engine session to carry them. Empty
-    /// until the engine has started.
+    /// `plan_list`, `plan_step_done`, `plan_spec_finding`,
+    /// `plan_backfill_spec`, `spec_hygiene`, `plan_abandon`) over this lead's
+    /// board, for an external lead that has no engine session to carry them.
+    /// Empty until the engine has started.
     pub(crate) fn board_tools(&self) -> Vec<Box<dyn mnemo::tool::Tool>> {
         use mnemo::app::tool::workflow::board::{
-            PlanAbandonTool, PlanCreateTool, PlanListTool, PlanShowTool, PlanStepDoneTool,
-            PlanUpdateTool,
+            PlanAbandonTool, PlanBackfillSpecTool, PlanCreateTool, PlanListTool, PlanShowTool,
+            PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool,
         };
 
         let Some(board) = self.board_handle() else {
             return Vec::new();
         };
-        let ledger = Arc::new(LeadTeamLedger::new(self.team.clone()));
+        let ledger: Arc<dyn mnemo::app::team_ledger::TeamLedger> =
+            Arc::new(LeadTeamLedger::new(self.team.clone()));
         vec![
             Box::new(PlanCreateTool::new(board.clone())),
             Box::new(PlanUpdateTool::new(board.clone())),
             Box::new(PlanShowTool::new(board.clone())),
             Box::new(PlanListTool::new(board.clone())),
-            Box::new(PlanStepDoneTool::new(board.clone(), ledger)),
+            Box::new(PlanStepDoneTool::new(board.clone(), ledger.clone())),
+            Box::new(PlanSpecFindingTool::new(board.clone())),
+            Box::new(PlanBackfillSpecTool::new(board.clone(), ledger)),
+            Box::new(SpecHygieneTool::new(board.clone())),
             Box::new(PlanAbandonTool::new(board)),
         ]
     }
@@ -703,13 +696,9 @@ impl LeadRuntime {
     /// same shared handles, same knowledge-file backing), so schemas and
     /// descriptions are the engine's own and memory writes land in
     /// `.coding/knowledge/**` through the knowledge store's own path rules.
-    /// Left out: the Laya auto-typing gate (these tool instances are built
-    /// without it; the engine's OWN agent tools, by contrast, auto-type
-    /// through the classifier slot `start_engine`'s attach fills when
-    /// `[general.laya]` is enabled and installed) and the engine's
-    /// agent-root note (the lead works in the main tree). Memory tools
-    /// are absent until the engine has started; graph tools also when
-    /// code indexing is off, as in the engine.
+    /// Left out: the engine's agent-root note (the lead works in the main
+    /// tree). Memory tools are absent until the engine has started; graph
+    /// tools also when code indexing is off, as in the engine.
     pub(crate) fn knowledge_tools(&self) -> Vec<Box<dyn mnemo::tool::Tool>> {
         use mnemo::tool::agent::codegraph::{
             GraphContextTool, GraphImpactTool, GraphPathTool, GraphSearchTool,
@@ -1215,13 +1204,6 @@ impl LeadRuntime {
         // drops: it polls the engine's shared trace log (plan c3ba2b58
         // step B).
         self.trace_support.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // Stop the managed Laya sidecar BEFORE the engine drops: every
-        // classifier consumer (routing, auto-typing, triage) reads the
-        // shared slot at call time, and the manager's Drop kill is only
-        // the safety net — this explicit stop is the primary path.
-        if let Some(laya) = self.laya.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            laya.stop();
-        }
         let live = self.live.lock().await.take();
         if let Some(live) = live {
             live.abort();
@@ -1310,7 +1292,32 @@ impl LeadRuntime {
             .parent()
             .map(|coding| coding.join("plans"))
             .unwrap_or_default();
-        let mut board = PlanBoard::new(plans_dir.clone(), reviews_dir);
+        // A close commits its spec merge itself: leaving that to the lead's
+        // memory left a whole spec merge uncommitted in practice.
+        let git = self
+            .team
+            .lock()
+            .await
+            .as_ref()
+            .map(|team| team.git().clone())
+            .unwrap_or_else(mnemo::project::git_seam::cli_git);
+        let mut board = PlanBoard::new(plans_dir.clone(), reviews_dir)
+            .with_committer(Arc::new(mnemo::app::openspec::GitSpecCommitter(git)));
+        // The cheap half of the close-time drift pass: the first tier model
+        // from `trivial` down that resolves to a client on this host. Without
+        // that the close runs the deterministic stale-status check alone.
+        match drift_client(&self.config_dir, &engine) {
+            Some((spec, client)) => {
+                eprintln!("mnemo2: spec drift checker uses {spec}");
+                board = board.with_drift_checker(Arc::new(
+                    mnemo::app::openspec::drift::LlmDriftChecker::new(client),
+                ));
+            }
+            None => eprintln!(
+                "mnemo2: no spec drift checker wired (no configured tier model resolves); the \
+                 close runs the deterministic check only"
+            ),
+        }
         if let Some(memory) = engine.memory_store_handle() {
             board = board.with_memory(memory);
         }
@@ -1346,9 +1353,6 @@ impl LeadRuntime {
             self.indexing.begin_code_pass(first_run);
         }
         self.indexing.watch(engine.clone());
-        // The classifier attach is last and never gates the start: the
-        // fill is I/O-free and every failure only logs.
-        self.attach_laya(&engine).await;
         // Plan c3ba2b58 step B: the trace backend per engine — the ring
         // raised to 128 records and the metadata journal's background
         // writer. A restarted engine replaces the slot (dropping the old
@@ -1359,112 +1363,12 @@ impl LeadRuntime {
         Ok(())
     }
 
-    /// Attach the managed Laya classifier to the just-started engine —
-    /// the headless twin of the desktop app's old startup attach:
-    /// when the live `[general.laya]` config enables Laya and the
-    /// English checkpoint is already installed, the engine-backed
-    /// `Setup` fills the brain's classifier slot and parks the sidecar
-    /// start (status `Starting` until the probe answers); the workers
-    /// share the engine's brain, so this one fill covers the lead and
-    /// every worker session. A disabled or uninstalled Laya changes
-    /// nothing — the slot stays empty, a byte-identical pre-Laya
-    /// startup — and no error here ever fails the engine start. The
-    /// manager Arc is held on the runtime: dropping it releases this
-    /// instance's lease on the machine-wide shared `laya-serve` (or ends a
-    /// private child), so it must outlive this call.
-    async fn attach_laya(&self, engine: &Arc<Engine>) {
-        let setup = match mnemo::headless::Setup::open(Some(self.config_dir.clone())) {
-            Ok(setup) => setup.for_engine(engine),
-            Err(err) => {
-                eprintln!(
-                    "mnemo2: the Laya classifier could not attach — the settings \
-                     setup failed to open: {err}"
-                );
-                return;
-            }
-        };
-        if setup.attach_laya().await.is_none() {
-            return;
-        }
-        *self.laya.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::clone(setup.laya_manager()));
-        eprintln!("mnemo2: the managed Laya classifier attached to the lead engine");
-        // TODO(plan e02de747): the design (§2) spawns the startup
-        // fine-tune gate right here — a `spawn_startup_finetune` on
-        // this manager plus the
-        // slot (`Setup::classifier_slot`), the status Arc and the live
-        // config (`Setup::live_config`). It is NOT spawned: the gate
-        // lived in the retired Mnemo1 app's IPC layer, deleted with it —
-        // nothing remains to call, so the gate has to be built in the
-        // lib first. Until it
-        // lands, Mnemo2 skips the startup fine-tune (the classifier
-        // serves whatever checkpoint is installed).
-    }
 
     /// The project's startup indexing status.
     pub fn indexing(&self) -> &Arc<crate::mnemo2::indexing::IndexingTracker> {
         &self.indexing
     }
 
-    /// The managed Laya runtime this lead attached at engine start, when
-    /// `[general.laya]` was enabled and the checkpoint already installed
-    /// (`None` otherwise, and after [`LeadRuntime::shutdown`]). Rewire-style
-    /// callers must reuse THIS Arc: a fresh `for_engine` `Setup` builds its
-    /// own manager, and only this instance owns the running sidecar child.
-    pub fn laya_manager(&self) -> Option<Arc<LayaManager>> {
-        self.laya
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Hand a settings-installed Laya manager (the manager a
-    /// `laya_settings::laya_setup` pipeline ran on) to this session, so
-    /// [`LeadRuntime::shutdown`] stops its sidecar exactly like the
-    /// attach-time one — a static hold is never dropped, and without
-    /// this hand-off a settings-installed `laya-serve` would outlive the
-    /// session and the app (review finding heldManagerOrphan). Any
-    /// manager the session already holds is stopped first: its child is
-    /// superseded by the live-slot swap that landed with the new
-    /// sidecar. Only `laya_settings`' pipeline-end settlement calls
-    /// this, and only when the manager it hands over actually serves.
-    pub fn set_laya_manager(&self, manager: Arc<LayaManager>) {
-        let previous = self
-            .laya
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(manager);
-        if let Some(previous) = previous {
-            previous.stop();
-        }
-    }
-
-    /// Run the automatic Laya check (plan 8106337a) on this lead's engine:
-    /// hand [`crate::mnemo2::laya_check::spawn_laya_check`] this runtime's
-    /// indexing tracker (the pass shows on the project's status line),
-    /// the open team (so the gates it applies take effect without a
-    /// restart) and the real record path. Unforced, the check itself
-    /// skips silently when routing is off, Laya is down or the record's
-    /// fingerprint still matches. Never called from `start_engine` or
-    /// `open` — the project-open path in `ipc` owns that trigger, after
-    /// its indexing forwarder exists.
-    pub async fn start_laya_check(&self, force: bool) -> Result<(), String> {
-        let engine = self.engine_handle().await?;
-        let team = self.team_handle().await.ok();
-        let setup = mnemo::headless::Setup::open(Some(self.config_dir.clone()))
-            .map_err(|error| error.to_string())?
-            .for_engine(&engine);
-        crate::mnemo2::laya_check::spawn_laya_check(
-            crate::mnemo2::laya_check::LayaCheck {
-                setup,
-                config_dir: self.config_dir.clone(),
-                team,
-                tracker: self.indexing.clone(),
-                record_path: crate::mnemo2::route_eval::route_eval_path(),
-            },
-            force,
-        )
-    }
 
     async fn spawn_live(
         &self,
@@ -2023,9 +1927,6 @@ async fn pump_events(
             // the lead stays busy and no error is recorded (bug 2026-11-02,
             // plan 1238e0de: this used to arrive as an `Error`).
             SerializableAgentEvent::ModelSwapSummarized { .. } => false,
-            // An informational per-turn routing notice; the lead pump ignores
-            // it.
-            SerializableAgentEvent::RoutingNotice { .. } => false,
             SerializableAgentEvent::ModelChanged { model: changed, .. } => {
                 // The engine's bus is engine-wide: only OUR session's
                 // model change may re-point the lead's observed model
@@ -2192,6 +2093,45 @@ fn tiers_of(config_dir: &Path) -> mnemo::headless::TiersDto {
     mnemo::headless::Setup::open(Some(config_dir.to_path_buf()))
         .and_then(|setup| setup.tiers())
         .unwrap_or_default()
+}
+
+/// The cheap-model client the close-time drift pass asks, with the tier spec
+/// it came from.
+///
+/// Walks the first three rungs in ladder order — `trivial`, then `routine`,
+/// then `medium` — like the team's own folding, and takes each tier's first
+/// model. `None` when no configured tier model resolves to a client on this
+/// host, which leaves the close on the deterministic check alone.
+fn drift_client(config_dir: &Path, engine: &Engine) -> Option<(String, Arc<dyn LlmClient>)> {
+    let tiers = tiers_of(config_dir);
+    for id in ["trivial", "routine", "medium"] {
+        let Some(tier) = tiers.tiers.iter().find(|tier| tier.id == id) else {
+            continue;
+        };
+        let Some(spec) = tier.models.first() else {
+            continue;
+        };
+        let Some(model) = model_ref_from_spec(spec) else {
+            continue;
+        };
+        if let Some(client) = engine.model_client(&model) {
+            return Some((spec.clone(), client));
+        }
+    }
+    None
+}
+
+/// Split an `endpoint/model` tier spec into a model reference.
+fn model_ref_from_spec(spec: &str) -> Option<ModelRef> {
+    let (endpoint, model) = spec.split_once('/')?;
+    if endpoint.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some(ModelRef {
+        endpoint: endpoint.to_string(),
+        model: model.to_string(),
+        reasoning_effort: None,
+    })
 }
 
 /// Configured model prices for team telemetry.

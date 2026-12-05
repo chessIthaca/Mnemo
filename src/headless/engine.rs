@@ -336,7 +336,7 @@ impl Engine {
     /// and ingestion use — so an online-learning overlay (the dispatch-route
     /// kNN) never spins up a second embedding backend. `None` when memory is
     /// disabled or the store was injected as a trait object: the caller then
-    /// degrades to the baseline classifier (Laya).
+    /// falls back to no routing hint.
     pub fn embedder_handle(&self) -> Option<Arc<dyn crate::memory::embedder::Embedder>> {
         self.brain
             .own_memory_store

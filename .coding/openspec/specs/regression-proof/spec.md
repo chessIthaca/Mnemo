@@ -1,0 +1,146 @@
+# Regression proof
+
+## Purpose
+What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, and the warning-free build that makes a green run mean what it says. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves and where that proof is kept.
+
+## Requirements
+
+### Requirement: A defect fix carries a test that fails without the fix
+A defect fix SHALL ship with a regression test that reproduces the defect. When a plan names that test, Mnemo SHALL run a red check against the worker's own tip: reverse the change's source hunks in the worker's warm checkout, keep the change's test hunks applied, run the named test, and require it to fail without the source hunks. A test that still passes SHALL NOT be recorded as proof, and a tip whose named test has not been shown red SHALL NOT report regression proof. The checkout SHALL be restored to the tip after the check.
+
+**Why:** A test that passes before the fix proves nothing about the fix: it may exercise the wrong behaviour, or the defect may still be there behind it. Reversing only the change's source hunks removes the fix while leaving the test in place, so the red run measures whether the test catches this defect — the one question the proof exists to answer. Running the check in the worker's own warm checkout keeps the build cache warm, and anchoring it to the tip means the evidence is about the exact code that will be merged.
+
+**Decisions:**
+- Only source hunks are reversed; a test file's own hunks stay applied, and `git reset --hard <tip>` restores the checkout when a reversal cannot be cleanly undone (src-tauri/src/mnemo2/team/proof.rs:5-20).
+- When the faithful red check would require mutating a large or costly artifact (for example regenerating `Cargo.lock`), the check MAY run against a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit, with the deviation and its evidence in the commit message (agent.md, codified 2026-09-30 with plan ad7e2311; precedent plan f0758c0d).
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · agent.md's bug-fix rule, the red check in src-tauri/src/mnemo2/team/proof.rs, and the cheaper-checks change of plan f8088ffd · [change](../../changes/archive/2026-11-29-f8088ffd-mnemo-effectiveness-cheaper-checks-flake/)
+
+#### Scenario: A test that does not catch the defect
+- **WHEN** a worker submits a defect fix whose named regression test still passes with the source hunks reversed
+- **THEN** the tip carries no regression proof
+- **AND** the completion and the review see that the test was not shown red
+
+#### Scenario: A test that proves the fix
+- **WHEN** the named test fails on the reversed source hunks and passes on the tip
+- **THEN** the red outcome is recorded against that tip
+
+#### Scenario: A costly artifact
+- **WHEN** the faithful red check would regenerate a large or costly artifact
+- **THEN** the check runs on a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit
+- **AND** the commit message states the deviation and carries the evidence
+
+### Requirement: Checks are recorded on the tip they ran on
+A check run SHALL be recorded against the exact commit it ran on, and a review or merge SHALL rely only on runs recorded for the tip under judgment. A run recorded before a later commit SHALL NOT count as a passing check for that newer tip, and after a fix commit the affected check scope SHALL be re-run on the new tip.
+
+**Why:** A check is evidence about one commit. A green run recorded two commits ago says nothing about the code being merged, and treating it as if it did is how a broken tip reaches the lead branch with a green history. Recording the tip turns "the tests passed" into a claim that can be checked, and re-running the scope after a fix keeps the claim true for the commit that actually lands.
+
+**Decisions:**
+- A `review_fix`, a worker fixer commit or a routed fixer invalidates the prior review and its checks; the affected scope is re-run before a merge may proceed (agent.md Mnemo2 team merge policy).
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · agent.md's Mnemo2 team merge policy and the tip-scoped check recording of the check-run service
+
+#### Scenario: A green run on an older tip
+- **WHEN** checks passed on a commit and a fix commit then lands on top of it
+- **THEN** the older run no longer counts for the new tip
+- **AND** the affected check scope is re-run before the branch can merge
+
+#### Scenario: The merged tip carries its own evidence
+- **WHEN** a worker branch is proposed for merge
+- **THEN** the recorded checks name the tip under review
+
+### Requirement: One rerun separates a flake from a failure
+When a test fails inside a check run, Mnemo SHALL rerun that one test exactly once. A rerun that passes SHALL be reported as flaky rather than as a pass: the run SHALL name the test and file a `Flaky test: <name>` backlog item, and the remaining commands SHALL still run. A test that fails on the rerun as well SHALL be reported as a failure, and no further rerun SHALL follow. A check run MUST NOT be retried repeatedly until it goes green.
+
+**Why:** One-off failures on a loaded machine are real and common, and a whole-suite retry hides genuine breaks while teaching everyone to distrust a green run. One rerun answers the only question worth asking — did the same test fail twice? — and a passing rerun is recorded as flaky so the test is fixed rather than forgotten. Naming it in the backlog is what keeps the flake from being re-diagnosed from scratch every time it strikes.
+
+**Decisions:**
+- A flaky pass is recorded as flaky with the test named, never as a plain pass, and the backlog item is filed in the same run (src-tauri/src/mnemo2/team/check_activity.rs).
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · HOW f3902673 and 4ffca4a9, BUG 46791b25, and the one-rerun path of the team check runner
+
+#### Scenario: A test that fails once
+- **WHEN** one test in a check run fails and passes on the single rerun
+- **THEN** the run reports the test as flaky and files a backlog item naming it
+- **AND** the remaining commands of the run still execute
+
+#### Scenario: A test that really broke
+- **WHEN** the same test fails on the rerun as well
+- **THEN** the run reports the failure
+- **AND** no further rerun follows
+
+### Requirement: The mutation run is off by default and a sweep never blocks a merge
+A mutation run SHALL happen only when it is asked for or explicitly enabled. `.coding/checks.toml` `[mutation] auto` SHALL run one after every high-risk turn when it is true; the repository sets it false, so the lead asks through `team_mutation_check`. When `.coding/checks.toml` defines a `[mutation] sweep` command, a successful merge SHALL queue exactly one background sweep, and the merge SHALL return without waiting for it. A mutation run or sweep MUST NOT block a merge, and a sweep SHALL report a surviving mutant as a "likely untested" backlog item, never as a review finding or a failed merge.
+
+**Why:** A mutation run is the strongest evidence that a suite would catch a real fault, and it costs minutes to hours on a large crate, so paying it on every turn would dominate a plan's wall time. Request-only keeps the expense where the lead judges it worth spending; the default in this repository is off. The post-merge sweep exists because a survivor found after the fact is still worth knowing — as work to schedule, not as a reason to hold a merge hostage.
+
+**Decisions:**
+- DECISION e4ce61a1 (2026-12-02) made the mutation run request-only for cost; the code today also has `[mutation] auto` (default off) and an opt-in post-merge sweep, so the record's "request-only" wording is narrower than the machinery (src-tauri/src/mnemo2/team/proving.rs:1434-1445, src-tauri/src/mnemo2/team/mutation_sweep.rs:5-30). The code wins.
+- A sweep only files a backlog item and never writes a review finding; a merge never waits for a mutation run or a sweep.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · DECISION e4ce61a1, the triggers in team/proving.rs, and team/mutation_sweep.rs; the code wins over the record's "request-only" wording
+
+#### Scenario: Default configuration
+- **WHEN** `.coding/checks.toml` has no `[mutation] auto` and no `[mutation] sweep`
+- **THEN** no mutation run happens on its own
+- **AND** the lead can still ask for one with `team_mutation_check`
+
+#### Scenario: The sweep after a merge
+- **WHEN** `.coding/checks.toml` defines `[mutation] sweep` and a merge succeeds
+- **THEN** one background sweep is queued
+- **AND** the merge returns without waiting for it
+- **AND** a surviving mutant becomes a "likely untested" backlog item, not a review finding
+
+#### Scenario: A sweep in flight
+- **WHEN** a sweep is running and another worker finishes its turn
+- **THEN** that worker's merge proceeds without waiting for the sweep
+
+### Requirement: The build is warning-free and #[allow] does not grow
+Each crate root SHALL set `#![deny(warnings)]`, so any compiler warning fails the build. A change MUST NOT add `#[allow(...)]` to silence a warning, and the repository test suite SHALL fail when a tracked file's `#[allow(...)]` count rises above the number recorded for it.
+
+**Why:** Denying warnings at the crate root turns every warning into a build failure, which is what makes a green test run proof that the build is warning-free. Without it warnings accumulate quietly, and the ones that matter — a dropped `Result`, an unused `mut` — are lost among the noise. The count ratchet exists because the ban is worth nothing if the first response to a warning is an attribute: raising a count means editing the test, so the exception appears in a diff where a reviewer can see it.
+
+**Decisions:**
+- The per-file allowance counts live in `ALLOW_COUNTS` in tests/integration/policy.rs, and the failure names the file and its new count.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · agent.md's code-style rules and tests/integration/policy.rs
+
+#### Scenario: A warning
+- **WHEN** a change introduces an unused import in a crate whose root denies warnings
+- **THEN** the build fails
+- **AND** no check run for that tip can pass
+
+#### Scenario: One more #[allow]
+- **WHEN** a tracked file gains one more `#[allow(...)]` than `ALLOW_COUNTS` records
+- **THEN** the policy test fails and names the file and the count
+
+### Requirement: A step-boundary verify hands the model evidence, not a gate
+With `[general.verify]` enabled and a non-empty test command, the harness SHALL run that command itself at each plan-step boundary — after a successful `complete_step` — and SHALL attach the run's outcome and output to the step's tool result as a note the model can read. A failing verify MUST NOT fail the step, stop the worker or block the plan, and with the setting off or the command empty the mechanism SHALL do nothing.
+
+**Why:** The cost-saving chain wanted a cheap, independent spot check at the moment a step claims to be done, so the model learns early that its step broke something. The value is in the feedback, not in a second gate: a build lock or a flaky test at a step boundary is not something the model can fix inside that step, so failing the step for it would replace "the step is done" with an infrastructure report. The output is evidence; a human or a check run is what makes it binding.
+
+**Decisions:**
+- The verify is harness-run, not model-run: the harness executes the configured command and reports it in the step result (src/agent/step_verify.rs:5-20).
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · src/agent/step_verify.rs and the cost-saving chain's verification item
+
+#### Scenario: Verify disabled
+- **WHEN** `[general.verify]` is not enabled or its command is empty
+- **THEN** completing a step runs no verify command
+- **AND** the step result carries no verify note
+
+#### Scenario: A failing verify
+- **WHEN** the verify command fails at a step boundary
+- **THEN** the step still completes
+- **AND** its result carries the failure and the command's output
+- **AND** the worker keeps running
+
+#### Scenario: A passing verify
+- **WHEN** the verify command passes at a step boundary
+- **THEN** the step's tool result carries the pass and the run's output

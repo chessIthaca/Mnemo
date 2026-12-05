@@ -2,6 +2,7 @@
 title = "shared laya-serve lease mechanism and its watchdog"
 created = "2026-11-19"
 evidence = "src/host/shared_service.rs and src/host/laya.rs (attach_shared/acquire_on/finish_start); tests second_instance_attaches_instead_of_spawning, stop_releases_only_this_lease, dead_lease_is_pruned, watchdog_stops_service_after_idle, model_mismatch_does_not_attach, unreachable_service_falls_back_to_spawning"
+status = "superseded"
 +++
 
 Mnemo shares one `laya-serve` per machine through a generic lease dir implemented in `src/host/shared_service.rs` (crate-root re-export `mnemo::shared_service`): `service.json` {pid, port, token, version, started_ms, created, models} written atomically and user-only (temp file + rename; Unix 0600 / Windows DACL via `mnemo::config::keys::restrict_*`), `lease-<instance pid>.json` per attached instance — each lease body carries a unique token (nanos+pid+sequence) and `LeaseGuard::drop` removes the file only on a token match, so an older guard never deletes a newer lease of the same pid. Dead pids are pruned via `mnemo::process_tree::pid_alive`; `spawn.lock` serialises spawns (60 s stale takeover, 30 s wait then the body runs with `locked == false`, and an unlocked caller must never publish a shared service — `acquire_on` then spawns a private child and leaves the descriptor untouched).

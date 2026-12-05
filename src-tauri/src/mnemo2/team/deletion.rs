@@ -18,7 +18,6 @@ use mnemo::app::worktrees::{
 };
 use serde::Serialize;
 
-use crate::mnemo2::dispatch_routing::RoutingMode;
 use crate::mnemo2::lock_holders;
 use crate::mnemo2::phase3;
 use crate::mnemo2::workbench::{keep_worker_screenshots, screenshot_archive_dir};
@@ -826,15 +825,11 @@ pub async fn cleanup_workspace(
             Some("inactive checkout cleaned; the branch is retained for review".to_string());
         // Abandoned is terminal (design §4.7): the worker's `outcome` row
         // and, when its one nudge was never acted on, the `nudge_ignored`
-        // row land beside the cleaned checkout — the outcome row for a
-        // worker routing ever applied to or one that was rerouted by hand
-        // (a hand reroute is a learning in every mode), the nudge row only
-        // for a worker routing ever applied to (cleanup has no settings
-        // handle, so the record decides).
-        let outcome = outcome_row(worker, "abandoned")
-            .filter(|_| logs_label(worker, RoutingMode::Off));
-        let nudge_ignored = nudge_ignored_row(worker)
-            .filter(|_| logs_routing(worker, RoutingMode::Off));
+        // row land beside the cleaned checkout — the record decides: a
+        // routed worker labels its outcome and its unacted nudge, and a
+        // worker a hand rerouted is labelled too.
+        let outcome = outcome_row(worker, "abandoned").filter(|_| logs_label(worker));
+        let nudge_ignored = nudge_ignored_row(worker).filter(|_| logs_routing(worker));
         let rows = [outcome, nudge_ignored]
             .into_iter()
             .flatten()

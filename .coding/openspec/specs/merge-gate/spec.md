@@ -1,0 +1,190 @@
+# Merge gate
+
+## Purpose
+What must be true before a worker's branch joins the lead's local working branch, and what the merge itself does: the gates read at the merge-time tip, including the spec gates (spec files change only through a plan's declared spec changes, and a plan that declared no spec impact needs a written spec_impact_reason when its diff shows specified behaviour), the merge of the exact reviewed commit with a merge commit, the branch and checkout cleanup a clean merge performs, the conflict halt, the records a merge writes and a revert keeps, and the merge train that checks several reviewed workers in one run. A merge halts on conflict and never touches `main`. `external-lead` owns the integrate path that brings a branch into a worker; `regression-proof` owns the proof that the regression test is red at the merged tip; `review-findings` owns how the review and its findings are written down; `check-runs` owns how a check run is scheduled and executed; `agent-workers` owns the worktree pool and its placement that a merge releases.
+
+## Requirements
+
+### Requirement: A merge happens only on the reviewed, checked tip
+`team_merge` SHALL refuse a worker unless, at the tip being merged: the worker is `in_review` and idle; the review is recorded at that tip and carries the structured evidence its lane requires; every finding is closed as fixed or `wontfix` with a written reason; at least one check is recorded and every recorded check passed at that tip; a bug fix's regression test is proven red at that tip (or the proof is waived by a resolved `wontfix` finding); and, for `review_risk: "high"`, a completed read-only audit is linked to the same tip with the lead's written adjudication. The lead's checkout SHALL be clean and the lead idle, an audit worker SHALL be refused in every state, and a remote worker whose node holds uncommitted changes SHALL be refused before the merge.
+
+**Why:** A worker's branch is where a plan step's evidence lives, so the gate is the one place that decides the evidence is about the commit that will actually land. Every condition here answers a failure that shipped before it existed: a review at an older tip, a passing checks count from an earlier commit, a finding silently left open, a bug fix whose test was never seen red, and a high-risk change merged on the lead's own opinion. The lead-clean and audit-worker rules are about what a merge is: a local, lead-owned operation on a branch the lead is not editing, performed on a worker that produced work — an audit worker only reads.
+
+**Decisions:**
+- The gate is evaluated inside the merge lock, so a tip that grows between validation and the Git call cannot be merged; a failed merge re-decides lightness for the exact tip (the same lane the review used).
+- A legacy review without structured evidence is refused and must be re-taken; the record format is not silently upgraded.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `validate_merge` in `src-tauri/src/mnemo2/team/merge.rs:248-314`, `validate_review_evidence`/`validate_findings` in `src-tauri/src/mnemo2/phase3.rs`, and `validate_audit_linkage` in `team/audit.rs`; plan 7f1db4c0 (the audit finishes before the merge lock)
+
+#### Scenario: An open finding
+- **WHEN** a worker's review has one finding still open
+- **THEN** the merge is refused
+- **AND** the refusal names the finding
+
+#### Scenario: A check from an earlier tip
+- **WHEN** a worker's only passing check was recorded at an older tip
+- **THEN** the merge is refused
+- **AND** the refusal says the check has not passed on the merge-time tip
+
+#### Scenario: High-risk work without an audit
+- **WHEN** a worker is `review_risk: "high"` and its review links no completed audit at the same tip
+- **THEN** the merge is refused
+
+#### Scenario: An audit worker
+- **WHEN** the lead asks to merge an audit worker
+- **THEN** the merge is refused before any other gate
+- **AND** the refusal says the audit is adjudicated on its implementation worker's review
+
+### Requirement: A merge lands the exact reviewed commit on the lead branch
+The merge SHALL merge the reviewed commit itself — never the branch name, which can advance — into the lead's current working branch with a merge commit (`--no-ff`), using the reviewed commit as the second parent. The merge SHALL NOT push, SHALL NOT merge into `main`, and SHALL NOT be started from a lead branch the lead is editing.
+
+**Why:** A branch name is a moving pointer: between the check of what is being merged and the Git call that merges it, a resumed agent or a stray commit can move it, and the lead would land a commit nobody reviewed. Merging the commit id makes the reviewed object and the merged object the same object. The merge commit keeps the branch's history joined to the lead branch instead of flattening it, which is what makes the second parent a durable pointer to the reviewed work after the branch is deleted. Never pushing and never touching `main` keeps landing a deliberate, separate act from merging a worker in.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `merge_tip` and `merge_no_ff` in `src-tauri/src/mnemo2/team/merge.rs:316-325`, and the `main` refusal at `merge.rs:400-404`; the Branch policy in `agent.md`
+
+#### Scenario: The branch moved after the review
+- **WHEN** a worker's branch advanced after its review and the lead merges
+- **THEN** the merge is refused as stale
+- **AND** the reviewed commit is not what lands
+
+#### Scenario: The lead sits on main
+- **WHEN** the lead's checkout is on `main`
+- **THEN** the merge is refused
+- **AND** nothing is committed anywhere
+
+### Requirement: A conflict halts the merge and leaves nothing behind
+A conflicting merge SHALL be aborted, the lead branch SHALL be left clean, and the worker SHALL move to `conflict` with the conflicting paths in its error and with its review and checks cleared, so it cannot merge again until it is re-reviewed at a new tip. A merge that fails before Git runs SHALL leave the record exactly as it was. Nothing SHALL be auto-rebased or force-resolved.
+
+**Why:** A conflict is a real disagreement between the two branches, and resolving it inside the merge path would land a resolution nobody reviewed. Aborting and clearing the review is the honest state: the lead branch is exactly as it was, and the worker has to come back through the same evidence the gate demands. The refusal to auto-rebase follows from the same rule — a stale base is a decision for the lead, not something the merge path papers over.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · the conflict path in `src-tauri/src/mnemo2/team/merge.rs:480-530` (`merge_abort`, `require_clean_lead`, status `conflict`) and BUG 58f4b0c6; agent.md's conflict-halt rule
+
+#### Scenario: Two branches disagree
+- **WHEN** the merge hits a conflict
+- **THEN** the merge is aborted and the lead branch is clean
+- **AND** the worker's status is `conflict` with the paths in its error
+
+#### Scenario: Merging a conflicted worker again
+- **WHEN** the lead merges a `conflict` worker without a new review
+- **THEN** the merge is refused
+
+### Requirement: A clean merge releases the branch and the checkout
+After a clean merge the worker SHALL read `merged` with a merge record built from the lead checkout (the merged commit and the target branch). When the checkout no longer holds the branch and no other worker shares it, the merge SHALL delete the merged branch, and a branch delete that fails SHALL be recorded on the worker rather than failing the merge. A checkout removal that Git would not let go SHALL be retried at every later merge and whenever Mnemo starts, and a removal that still fails SHALL leave the record as it was.
+
+**Why:** The merge commit keeps the tip as its second parent, so the branch adds nothing once it landed and leaving it behind is how a repository fills with dead branches. The delete is deferred to the point where the checkout has released it because Git refuses to delete a branch a worktree is on; a failure there is cleanup work, not a failed merge, so it is recorded and retried instead of being run back into the gate. The Windows case is why the retry exists at all: a shell with its working folder inside the checkout holds the folder past the merge, and the next merge or the next start is when it is free.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `delete_merged_branch`/`sweep_merged_branches`/`retry_checkout_cleanups_locked` in `src-tauri/src/mnemo2/team/merge.rs:600-700`, and `cleanup_agent_worktree` in the same file; PLAN 00709453 and DECISION 3f91efd8 (a merged worker's branch is deleted), BUGs 53241a4c and 972b3f34 (the retry at merge and at app start)
+
+#### Scenario: A clean merge
+- **WHEN** a worker merges cleanly
+- **THEN** its status is `merged` with the merge commit and target branch recorded
+- **AND** its branch is deleted
+
+#### Scenario: A shell holds the checkout
+- **WHEN** the checkout cannot be removed at merge time
+- **THEN** the merge still lands and the worker's error records the cleanup to retry
+- **AND** the next merge or app start retries the removal
+
+#### Scenario: A shared branch
+- **WHEN** another worker still records the same branch
+- **THEN** the branch is not deleted
+
+### Requirement: A merge writes its bookkeeping and a revert keeps it
+A merge SHALL write its records with the merge: the worker's merge record (commit, target branch, revert field), the step's landed evidence as the ledger reads it, and — for a routed worker — its dispatch-routing outcome row. A revert SHALL refuse a merge that was already reverted, refuse a lead branch that is not the merge's recorded target or is `main`, record the revert commit on the merge record, and keep the original merge record visible.
+
+**Why:** The merge record is what later surfaces use to answer "what landed and where", and the dispatch-routing row is the training signal a routing decision is judged by; both are written from the merge, so neither can be reconstructed later from a status. A revert that deleted the merge record would erase the fact that work had landed and been taken back, which is exactly the history a plan needs at closing time. Recording the revert on the same record keeps every question answerable from one object: what landed, where, and whether it is still there.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · the merge record bookkeeping in `src-tauri/src/mnemo2/team/merge.rs:531-653`, the revert path at `merge.rs:794-900`, and `merged()` in `src-tauri/src/mnemo2/ledger.rs:52-58`; BUG 26393595 (a revert must not hide the merge)
+
+#### Scenario: A merge lands
+- **WHEN** a worker merges cleanly
+- **THEN** its record carries the merge commit and target branch
+- **AND** the step counts as landed by the ledger's test
+
+#### Scenario: A merge is reverted
+- **WHEN** the lead reverts a merge
+- **THEN** the revert commit is recorded on the same merge record
+- **AND** the step no longer counts as landed
+
+#### Scenario: Reverting twice
+- **WHEN** the lead reverts a merge that was already reverted
+- **THEN** the revert is refused
+
+### Requirement: A merge train checks reviewed workers together
+When a machine's check run frees after a wait and other local reviewed workers still wait for their missing checks, Mnemo SHALL put the reused train checkout on the lead tip, merge each waiting worker's tip into it in queue order, run the worker-scope checks once there — skipping the commands no member's merged files can affect, with no flake rerun — and, on a pass, record every command as passed on each member's own tip; on a failure it SHALL record nothing and let every member run alone in queue order. A worker whose tip conflicts with the train SHALL leave it and run alone next, and a remote worker SHALL never join a train.
+
+**Why:** The machine runs one full check run at a time, so a queue of N reviewed workers used to cost N full runs even when their changes shared almost nothing. Merging the members into one throwaway checkout and running the battery once makes the queue cost one run for the ordinary case, and recording the result on each member's own tip keeps the merge gate's rule intact. A passing train satisfies only the checks gate; the review, findings and spec gates still apply to each member at its own merge.
+
+**Decisions:**
+- A train forms only at the moment a run's turn comes after a wait in line; a run that can start at once never waits for company.
+- The train checkout is `<workspace>/.worktrees/check-train`, never a `pool-<n>` name, so the pool bookkeeping never counts, reuses or trims it.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `src-tauri/src/mnemo2/team/merge_train.rs:1-101` (plan f8088ffd step 8) and the train tests in `team/tests/merge_train_tests.rs`
+- 2026-12-04 · modified · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · a passing train meets each member's checks gate only; the other merge gates, the spec gates included, still apply · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: Several workers wait for checks
+- **WHEN** a run's turn comes after a wait and two more local workers wait for their missing checks
+- **THEN** their tips are merged into the train checkout in queue order
+- **AND** the worker-scope checks run once there
+
+#### Scenario: The train passes
+- **WHEN** the train's run passes
+- **THEN** each command is recorded as passed on each member's own tip
+- **AND** no member's merge is refused for missing checks, while its other merge gates still apply
+
+#### Scenario: The train fails
+- **WHEN** the train's run fails
+- **THEN** nothing is recorded on any member
+- **AND** every member runs its checks alone, in queue order
+
+#### Scenario: A member conflicts with the train
+- **WHEN** a member's tip conflicts with the train checkout
+- **THEN** that member leaves the train and runs alone next
+- **AND** the other members stay in the train
+
+### Requirement: Spec files change only through a plan
+team_merge SHALL refuse a worker whose diff changes .coding/openspec/specs/**/*.md unless the worker's plan step declares each touched capability with a 'Spec edit: <capability> — <note>' line; a declared edit SHALL be recorded on the plan and named in the spec's History at close.
+
+**Why:** Hand edits to spec prose bypass the History and archive trail, which is how FactoryGame's Purpose text and tables changed silently. Declared edits keep the escape hatch for bulk prose work while every change still gets a note and a History line.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · undeclared spec file edits are refused at merge · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: An undeclared spec edit is refused
+- **WHEN** a worker's diff edits specs/monsters/spec.md and its step has no 'Spec edit: monsters' line
+- **THEN** team_merge refuses and points to plan_update spec_edits
+
+#### Scenario: A declared edit merges and is recorded
+- **WHEN** the step declares 'Spec edit: monsters — roster table updated'
+- **THEN** the merge proceeds and the plan's close History names the note
+
+### Requirement: A merge under no spec impact confirms behaviour signals
+When a worker's plan declared no spec impact and its diff adds public types or fields, changes a save-format version or adds keys to configured data files, team_merge SHALL refuse until the lead gives spec_impact_reason, SHALL record that reason as a plan decision with the signals, and SHALL then merge. Files owned by no capability SHALL be named as a warning in the merge result.
+
+**Why:** Plans declared spec_impact none and still added public types, save-format bumps and data-file keys in FactoryGame, so behaviour changed with no spec trail. Asking at merge, when the diff is known, turns a planning-time guess into a checked decision with a recorded reason.
+
+**Decisions:**
+- Test files are not signals.
+- A broken config or diff read never blocks a merge; the result says the check could not run.
+
+**History:**
+- 2026-12-04 · added · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · behaviour signals need a confirmed reason under no spec impact · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+
+#### Scenario: A new public type needs a reason
+- **WHEN** a no-spec-impact plan's worker adds a pub struct and team_merge has no spec_impact_reason
+- **THEN** the merge is refused and lists the signal
+
+#### Scenario: The reason is recorded
+- **WHEN** team_merge is retried with a spec_impact_reason
+- **THEN** the plan gains a decision with the reason and the signals
+- **AND** the merge proceeds
+
+## History
+
+- 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec files change only through a plan" — undeclared spec file edits are refused at merge; added "A merge under no spec impact confirms behaviour signals" — behaviour signals need a confirmed reason under no spec impact; modified "A merge train checks reviewed workers together" — a passing train meets each member's checks gate only; the other merge gates, the spec gates included, still apply; Purpose: the Purpose names the spec gates: declared spec edits and the spec-impact reason · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)

@@ -407,6 +407,7 @@ fn knowledge_source(
         key: knowledge_key(record, machine),
         title: truncate_title(&record.typed_title()),
         content: budgeted_digest(&gist, &pointer, budget),
+        data: None,
     }
 }
 

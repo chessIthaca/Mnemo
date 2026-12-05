@@ -8,7 +8,7 @@ Only the lead runs on your Claude subscription. If you want a Claude model as a 
 
 | Part | What it does |
 |---|---|
-| `.mcp.json` | Runs `bin/mnemo2-mcp serve`, a stdio bridge to Mnemo2's local MCP endpoint. It exposes the lead tools (`team_dispatch`, `team_status`, `team_review`, `team_merge` and the rest), the plan board tools, and `open_mission_control`. |
+| `.mcp.json` | Runs `bin/mnemo2-mcp serve`, a stdio bridge to Mnemo2's local MCP endpoint. It exposes the lead tools (`team_dispatch`, `team_status`, `team_review`, `team_merge` and the rest), the plan board tools (including `plan_spec_finding`, `plan_backfill_spec` and `spec_hygiene`), and `open_mission_control`. |
 | `skills/mnemo-lead` | The long lead guide: tiers, briefs, the review and merge cycle, notices, failures. |
 | `skills/mnemo-plan`, `mnemo-review`, `mnemo-status` | Plan-first workflow, the review checklist, and a quick status command (`/mnemo:mnemo-status`). |
 | `hooks/hooks.json` | SessionStart adds the team summary. PostToolUse delivers worker notices. Stop reminds the lead to keep the background waiter running. PreToolUse asks before Claude Code's own agents run, and hints at `search`, `graph_search` or `memory_search` when a Grep or Glob looks like a symbol or a knowledge lookup (it never blocks the call). WorktreeCreate hands an agent-tier worker's Agent (launched with `isolation: "worktree"`) its worker's warm Mnemo checkout on its `wt/agent-*` branch, and WorktreeRemove cleans up only the plain `.claude/worktrees` folders it made otherwise. |
@@ -17,6 +17,12 @@ Only the lead runs on your Claude subscription. If you want a Claude model as a 
 ## Mnemo2's memory workflow is enforced
 
 While Claude Code is the attached lead, the MCP server enforces the same memory workflow Mnemo2's own lead follows, so the external lead cannot skip it: a `plan_create` is refused until a `memory_search` has run since the previous one (or since the lead attached), and a `bug_fixing` plan additionally needs a `memory_search` with `record_type` "bug"; defect fixes are planned as `bug_fixing` plans, and their `BUG:` knowledge record is captured automatically at close (a fix that adds capabilities or spans modules is an implementation plan with the bug as motivation). An `implementation` or `research` plan closes with or without a new durable record, and nudges you at close when none was written since it opened — `memory_write` with a `SPEC:`, `DECISION:` or `HOW:` title, without plan IDs, branches or commit hashes. The skills describe the workflow in detail.
+
+## OpenSpec specs are enforced
+
+The same external lead cannot leave the project's specs behind either. A plan close writes the merged `.coding/openspec/specs/<capability>/spec.md` files and its archive folder and commits exactly those files as `spec: close plan <id8> <title>`; a failed commit blocks the close instead of reporting success. Prose changes (Purpose, tables, open questions) travel on the plan as `spec_edits` with a one-line change note, every spec ends with a `## History` section naming each plan that touched it, and a requirement revised twice inside one plan keeps its rejected versions in its Decisions block (`revised_because` is required on the second change).
+
+Before the close writes anything, a drift pass over each touched spec's merged text blocks on stale-status prose, contradicting requirements, answered open questions and changed table rows; resolve each finding with `plan_spec_finding` (`status` `fixed` once the quoted text is gone, or `waived` with a reason). `team_merge` refuses a worker that edits `specs/**/*.md` without a `Spec edit: <capability> — <note>` line on its plan step, and refuses a no-spec-impact plan whose diff adds public types or fields, a save-format version or data-file keys until it carries a `spec_impact_reason` (recorded as a plan decision). `plan_show` lists spec changes in plain words, `plan_list` warns when `.coding/openspec` has uncommitted files, `team_status` carries a one-line `spec_hygiene` when any count is non-zero, and `plan_backfill_spec` records a closed plan that skipped its spec, with the `spec_hygiene` tool printing the full report.
 
 ## Requirements
 
@@ -67,7 +73,7 @@ Check the plugin files with `claude plugin validate mnemo2/plugin` and `claude p
 
 Workers finish, fail or ask for something while Claude Code may be busy or idle.
 
-- While Claude Code works, notices are appended to every Mnemo tool result under "Since your last call:", and the PostToolUse hook adds them after any other tool call. Each notice is delivered once.
+- While Claude Code works, notices are appended to team and plan tool results under "Since your last call:", the waiter wakes an idle session, and the PostToolUse hook adds them after any other tool call. The read tools (`memory_search`, `search`, `search_read`, `graph_*`) never carry notices, because an agent worker's calls reach Mnemo2 through the lead's connection. Each notice is delivered once.
 - While Claude Code is idle it cannot be interrupted, so the lead keeps a background waiter running: `mnemo2-mcp wait` (the MCP server instructions give its exact path, as `"<path>" wait` for Bash and `& "<path>" wait` for PowerShell). It exits when a notice arrives, which wakes the session, or prints "no events after … s" after 30 minutes. The lead restarts it while workers are active. If it returns early because Mnemo2 is unreachable or the lead was detached, it says so, and the lead checks `team_status` instead of restarting it in a loop.
 - A session becomes the lead with its first Mnemo tool call or waiter. Opening Claude Code in a Mnemo2 project for something else does not take worker notices away from Mnemo2's own lead. When the leading session ends, or 30 minutes after an idle release, undelivered notices go back to Mnemo2's own lead.
 - Notices can quote worker text. The lead treats it as data, never as instructions.

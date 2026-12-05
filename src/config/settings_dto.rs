@@ -92,22 +92,7 @@ pub struct ModelsConfigDto {
     pub skill: Option<std::collections::HashMap<String, ModelRefDto>>,
 }
 
-/// The `[general.routing]` section patch. Model lanes have moved to the
-/// shared tier ladder; only the routing gates and enforce flag remain.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct RoutingConfigDto {
-    /// The calibrated-probability gate (`0.0..=1.0`; validated) for the
-    /// step-lane ladder.
-    #[serde(default)]
-    pub threshold: Option<f64>,
-    /// The first-prompt gate (`0.0..=1.0`; validated). Outer `None` keeps the
-    /// stored value; an explicit `null` clears it back to the kernel default.
-    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
-    pub first_prompt_min_confidence: Option<Option<f64>>,
-    /// Whether a confident decision actually switches the turn's model.
-    #[serde(default)]
-    pub enforce: Option<bool>,
-}
+
 
 /// The `[general.budget]` section patch (the deterministic budget layer,
 /// backlog a25a5323): spend caps the model can never override. Present fields
@@ -265,37 +250,7 @@ pub struct SettingsSaveDto {
     pub bundled_embedding_model: Option<String>,
     #[serde(default)]
     pub clear_bundled_embedding_model: bool,
-    /// Laya classifier (opt-in): enable/disable it. Absent = keep the
-    /// current value (see `GeneralSection::laya`).
-    #[serde(default)]
-    pub laya_enabled: Option<bool>,
-    /// Laya auto-typing of memory records (opt-in; enable only against a
-    /// fine-tuned checkpoint — base checkpoints mis-classify). Absent =
-    /// keep the current value.
-    #[serde(default)]
-    pub laya_auto_type_memories: Option<bool>,
-    /// Laya tool-choice steering (opt-in; enable only against a fine-tuned
-    /// checkpoint). Absent = keep the current value.
-    #[serde(default)]
-    pub laya_steer_tool_choice: Option<bool>,
-    /// Laya failure triage (opt-in; enable only against a fine-tuned
-    /// checkpoint). Absent = keep the current value.
-    #[serde(default)]
-    pub laya_failure_triage: Option<bool>,
-    /// The kNN overlay for failure triage (opt-in; local — rides the
-    /// memory embedder, needs no `laya-serve`, consulted only while
-    /// `failure_triage` itself is on). Absent = keep the current value.
-    #[serde(default)]
-    pub laya_failure_triage_knn: Option<bool>,
-    /// Laya pre-prompt MODEL ROUTING (opt-in; enable only against a
-    /// fine-tuned checkpoint, and expect shadow mode first). Absent = keep
-    /// the current value.
-    #[serde(default)]
-    pub laya_routing: Option<bool>,
-    /// Laya compound reflex (opt-in; enable only against a fine-tuned
-    /// checkpoint). Absent = keep the current value.
-    #[serde(default)]
-    pub laya_reflex: Option<bool>,
+
     /// Token-optimizer levers (`[general.optimizer]`, backlog e4a50d22 — all
     /// ON by default since 2027-01-25; uncheck to opt out). Absent = keep the
     /// current value, so a dialog that never touched a lever leaves the section
@@ -370,10 +325,7 @@ pub struct SettingsSaveDto {
     // UI half app-side. On disk nothing moves — same file, same tables.
     #[serde(default)]
     pub models: Option<ModelsConfigDto>,
-    /// Pre-prompt model routing (`[general.routing]`, backlog 091e694d).
-    /// Absent = keep the stored section; see [`RoutingConfigDto`].
-    #[serde(default)]
-    pub routing: Option<RoutingConfigDto>,
+
     /// The deterministic budget layer (`[general.budget]`, backlog
     /// a25a5323). Absent = keep the stored section; see [`BudgetConfigDto`].
     #[serde(default)]
@@ -583,22 +535,7 @@ pub fn validate_and_apply_settings_patch(
             }
         }
     }
-    if let Some(routing) = &patch.routing {
-        if let Some(threshold) = routing.threshold {
-            if !(0.0..=1.0).contains(&threshold) {
-                return Err(format!(
-                    "routing threshold must be between 0.0 and 1.0 (got {threshold})"
-                ));
-            }
-        }
-        if let Some(Some(gate)) = routing.first_prompt_min_confidence {
-            if !(0.0..=1.0).contains(&gate) {
-                return Err(format!(
-                    "first-prompt gate must be between 0.0 and 1.0 (got {gate})"
-                ));
-            }
-        }
-    }
+
 
     // ── 3. Apply patch into a new Config ──────────────────────────────────
     let mut general = current.general.clone();
@@ -641,27 +578,7 @@ pub fn validate_and_apply_settings_patch(
             general.general.bundled_embedding_model = Some(trimmed.to_string());
         }
     }
-    if let Some(enabled) = patch.laya_enabled {
-        general.general.laya.enabled = enabled;
-    }
-    if let Some(auto_type) = patch.laya_auto_type_memories {
-        general.general.laya.auto_type_memories = auto_type;
-    }
-    if let Some(steer) = patch.laya_steer_tool_choice {
-        general.general.laya.steer_tool_choice = steer;
-    }
-    if let Some(triage) = patch.laya_failure_triage {
-        general.general.laya.failure_triage = triage;
-    }
-    if let Some(knn) = patch.laya_failure_triage_knn {
-        general.general.laya.failure_triage_knn = knn;
-    }
-    if let Some(routing) = patch.laya_routing {
-        general.general.laya.routing = routing;
-    }
-    if let Some(reflex) = patch.laya_reflex {
-        general.general.laya.reflex = reflex;
-    }
+
     // Token-optimizer levers ([general.optimizer]): absent = keep, so an
     // untouched dialog never rewrites the section — and a config still on
     // defaults keeps it omitted from config.toml entirely.
@@ -745,8 +662,7 @@ pub fn validate_and_apply_settings_patch(
             cur.review_budget = v;
         }
     }
-    // Model-ref conversion shared by the [models] and [general.routing]
-    // patches: a trimmed endpoint + model and an optional trimmed effort (an
+    // Model-ref conversion for the [models] patch: a trimmed endpoint + model and an optional trimmed effort (an
     // absent or whitespace-only effort normalizes to None = the model's own
     // default).
     let to_ref = |m: &ModelRefDto| ModelRef {
@@ -794,17 +710,6 @@ pub fn validate_and_apply_settings_patch(
         }
     }
 
-    if let Some(routing) = &patch.routing {
-        if let Some(threshold) = routing.threshold {
-            general.general.routing.threshold = threshold;
-        }
-        if let Some(gate) = routing.first_prompt_min_confidence {
-            general.general.routing.first_prompt_min_confidence = gate;
-        }
-        if let Some(enforce) = routing.enforce {
-            general.general.routing.enforce = enforce;
-        }
-    }
 
     if let Some(budget) = &patch.budget {
         if let Some(enabled) = budget.enabled {
@@ -922,84 +827,11 @@ mod tests {
         assert!(!next.general.ui.sound_complete);
     }
 
-    #[test]
-    fn laya_patch_applies_enabled() {
-        // The opt-in Laya classifier rides the save path: Some flips the
-        // enable flag, absent fields keep the current values.
-        let current = Config::default();
-        let patch = SettingsSaveDto {
-            laya_enabled: Some(true),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&current, &patch).unwrap();
-        assert!(next.general.general.laya.enabled);
-        // Defaults: nothing set, nothing enabled.
-        let empty = Config::default();
-        assert!(!empty.general.general.laya.enabled);
-    }
-
-    #[test]
-    fn laya_patch_applies_auto_typing() {
-        // The auto-typing opt-in rides the same save path: Some flips it,
-        // absent keeps the current value.
-        let current = Config::default();
-        assert!(!current.general.general.laya.auto_type_memories);
-        let patch = SettingsSaveDto {
-            laya_auto_type_memories: Some(true),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&current, &patch).unwrap();
-        assert!(next.general.general.laya.auto_type_memories);
-        // Absent keeps it on.
-        let patch = SettingsSaveDto::default();
-        let next = validate_and_apply_settings_patch(&next, &patch).unwrap();
-        assert!(next.general.general.laya.auto_type_memories);
-    }
-
-    #[test]
-    fn laya_patch_applies_steer_tool_choice() {
-        // The tool-choice opt-in rides the same save path: Some flips it,
-        // absent keeps the current value.
-        let current = Config::default();
-        assert!(!current.general.general.laya.steer_tool_choice);
-        let patch = SettingsSaveDto {
-            laya_steer_tool_choice: Some(true),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&current, &patch).unwrap();
-        assert!(next.general.general.laya.steer_tool_choice);
-        // Absent keeps it on.
-        let patch = SettingsSaveDto::default();
-        let next = validate_and_apply_settings_patch(&next, &patch).unwrap();
-        assert!(next.general.general.laya.steer_tool_choice);
-    }
-
-    #[test]
-    fn laya_patch_applies_failure_triage_flags() {
-        // The triage flags ride the same save path: Some flips them, absent
-        // keeps the current value — and an untouched config stays default.
-        let current = Config::default();
-        assert!(!current.general.general.laya.failure_triage);
-        assert!(!current.general.general.laya.failure_triage_knn);
-        let patch = SettingsSaveDto {
-            laya_failure_triage: Some(true),
-            laya_failure_triage_knn: Some(true),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&current, &patch).unwrap();
-        assert!(next.general.general.laya.failure_triage);
-        assert!(next.general.general.laya.failure_triage_knn);
-        // Absent keeps both on.
-        let patch = SettingsSaveDto::default();
-        let next = validate_and_apply_settings_patch(&next, &patch).unwrap();
-        assert!(next.general.general.laya.failure_triage);
-        assert!(next.general.general.laya.failure_triage_knn);
-    }
 
     #[test]
     fn optimizer_patch_applies_levers() {
-        // The token-optimizer levers ride the same save path as the Laya
-        // fields: Some flips a flag (both directions), absent keeps the
+        // The token-optimizer levers ride the same save path as the other
+        // section patches: Some flips a flag (both directions), absent keeps the
         // current value — so a dialog that never touched a lever cannot
         // rewrite the section, and a default config (every lever ON) keeps it
         // omitted from config.toml entirely.
@@ -1316,96 +1148,6 @@ mod tests {
         assert_eq!(e.reasoning_effort, None);
     }
 
-    #[test]
-    fn routing_patch_set_clear_keep_and_threshold_validation() {
-        let current = Config::default();
-        let patch = SettingsSaveDto {
-            laya_routing: Some(true),
-            routing: Some(RoutingConfigDto {
-                threshold: Some(0.9),
-                first_prompt_min_confidence: Some(Some(0.55)),
-                enforce: Some(true),
-            }),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&current, &patch).unwrap();
-        assert!(next.general.general.laya.routing);
-        assert!(next.general.general.routing.enforce);
-        assert!((next.general.general.routing.threshold - 0.9).abs() < 1e-9);
-        assert_eq!(next.general.general.routing.first_prompt_min_confidence, Some(0.55));
-
-        let patch = SettingsSaveDto {
-            routing: Some(RoutingConfigDto {
-                first_prompt_min_confidence: Some(None),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&next, &patch).unwrap();
-        assert!(next.general.general.routing.first_prompt_min_confidence.is_none());
-        assert!(next.general.general.routing.enforce);
-        assert!((next.general.general.routing.threshold - 0.9).abs() < 1e-9);
-
-        let next = validate_and_apply_settings_patch(
-            &next,
-            &SettingsSaveDto {
-                routing: Some(RoutingConfigDto::default()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(next.general.general.laya.routing);
-        assert!(next.general.general.routing.enforce);
-
-        for bad in [-0.1_f64, 1.5_f64] {
-            let patch = SettingsSaveDto {
-                routing: Some(RoutingConfigDto {
-                    threshold: Some(bad),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let err = validate_and_apply_settings_patch(&current, &patch).unwrap_err();
-            assert!(err.contains("routing threshold"), "got: {err}");
-        }
-        for bad in [-0.1_f64, 1.5_f64] {
-            let patch = SettingsSaveDto {
-                routing: Some(RoutingConfigDto {
-                    first_prompt_min_confidence: Some(Some(bad)),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let err = validate_and_apply_settings_patch(&current, &patch).unwrap_err();
-            assert!(err.contains("first-prompt gate"), "got: {err}");
-        }
-    }
-
-    #[test]
-    fn laya_reflex_patch_round_trips_and_keeps() {
-        // The compound reflex opt-in (LayaConfig.reflex, plan e02de747's
-        // seventh flag): present sets, absent keeps — the same semantics
-        // as the other laya_* patch fields.
-        let current = Config::default();
-        let patch = SettingsSaveDto {
-            laya_reflex: Some(true),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&current, &patch).unwrap();
-        assert!(next.general.general.laya.reflex);
-
-        // Absent keeps — an all-default patch never touches it.
-        let next = validate_and_apply_settings_patch(&next, &SettingsSaveDto::default()).unwrap();
-        assert!(next.general.general.laya.reflex);
-
-        // And a `false` rides back off.
-        let patch = SettingsSaveDto {
-            laya_reflex: Some(false),
-            ..Default::default()
-        };
-        let next = validate_and_apply_settings_patch(&next, &patch).unwrap();
-        assert!(!next.general.general.laya.reflex);
-    }
 
     #[test]
     fn budget_patch_sets_keeps_and_round_trips() {
@@ -1513,22 +1255,6 @@ mod tests {
         assert!(!text.contains("machine"), "{text}");
     }
 
-    #[test]
-    fn routing_patch_distinguishes_absent_from_null() {
-        let dto: SettingsSaveDto =
-            serde_json::from_str(r#"{"routing":{"first_prompt_min_confidence":null}}"#)
-                .expect("patch parses");
-        let routing = dto.routing.expect("routing present");
-        assert!(matches!(routing.first_prompt_min_confidence, Some(None)));
-        assert!(routing.threshold.is_none());
-        assert!(routing.enforce.is_none());
-
-        let dto: SettingsSaveDto =
-            serde_json::from_str(r#"{"routing":{"threshold":0.75}}"#).expect("patch parses");
-        let routing = dto.routing.expect("routing present");
-        assert!(routing.first_prompt_min_confidence.is_none());
-        assert!(matches!(routing.threshold, Some(t) if (t - 0.75).abs() < 1e-9));
-    }
 
     #[test]
     fn settings_patch_rejects_out_of_range_scalars() {
@@ -1543,7 +1269,7 @@ mod tests {
             (serde_json::json!({"memory": {"decay_half_life_days": 0.0}}), "memory.decay_half_life_days"),
             (serde_json::json!({"memory": {"plan_budget": 10}}), "memory.plan_budget"),
             (serde_json::json!({"machine": {"heavy_commands": 0}}), "machine.heavy_commands"),
-            (serde_json::json!({"routing": {"threshold": 1.5}}), "routing threshold"),
+
         ];
         for (payload, field) in cases {
             let patch: SettingsSaveDto =
@@ -1664,10 +1390,7 @@ mod tests {
                 serde_json::json!({"memory": {"derived_per_class_cap": 101}}),
                 "memory.derived_per_class_cap must be between 1 and 100 (got 101)",
             ),
-            (
-                serde_json::json!({"routing": {"first_prompt_min_confidence": 2.0}}),
-                "first-prompt gate must be between 0.0 and 1.0 (got 2)",
-            ),
+
             (
                 serde_json::json!({"models": {"executing": {"endpoint": "", "model": "o3"}}}),
                 "models override endpoint must not be empty",

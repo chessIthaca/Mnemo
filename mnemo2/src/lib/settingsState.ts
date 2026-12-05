@@ -1,18 +1,5 @@
 import type { EndpointDetailDto, TiersDto } from "./settingsEngine";
 
-/**
- * Laya's neutral, byte-stable label per pickable tier (design §3.1): `medium`
- * answers as `involved`, `high` as `hard`. `escalate` never gets one — Laya
- * and the kNN are never offered it.
- */
-export const LAYA_LABELS: Record<string, string> = {
-  trivial: "trivial",
-  routine: "routine",
-  medium: "involved",
-  high: "hard",
-};
-
-
 export interface EndpointPreset {
   id: string;
   label: string;

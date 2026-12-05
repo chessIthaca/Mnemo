@@ -23,20 +23,12 @@
 //!   reference instead of re-sending the snippet — and an ALL-elided set
 //!   renders one sentinel line instead of N references (backlog c68a8c3b).
 //! - [`dispatch`] — tool-call dispatch, the approval gate, provider retry.
-//! - [`failure_triage`] — the Laya classifier's failure-classification
-//!   decision layer (classes, confidence gate, auto-retry policy, the
-//!   training log).
-//! - [`failure_triage_knn`] — the kNN overlay for failure triage (online
-//!   learning from the training log, independent of the laya-serve sidecar).
-//! - [`model_routing`] — the Laya classifier's pre-prompt model-routing
-//!   decision layer (task complexity -> cheap/capable target, confidence-
-//!   gated and shadow-first, plus the routing training log).
-//! - [`reflex`] — the Laya classifier's compound REFLEX decision layer (one
-//!   typed complexity/action/risk decision per systemone request,
-//!   confidence-gated, plus the shadow training log).
-//! - [`route_question`] — the shared Laya routing question (three neutral
-//!   labels, folding, per-count gates) plus the canonical tool-call signature
-//!   and the strike counter the nudge paths share.
+//! - [`route_question`] — the shared routing choice question over four
+//!   neutral labels (folding), plus the canonical tool-call signature and
+//!   the strike counter the nudge paths share.
+//! - [`training`] — the kNN training-log plumbing (`~/.mnemo/laya/training/`):
+//!   the log directory, the best-effort JSONL append, the turn id and the
+//!   live-embedder getter the kNN overlays share.
 //! - [`ask_user_args`] — the `ask_user` argument parse (kernel-owned, 2b.3:
 //!   dispatch parses without importing the app's tool module; the app's
 //!   `AskUserTool` reads it back, app→kernel).
@@ -53,18 +45,14 @@ pub mod budget;
 pub mod optimizer;
 pub mod context;
 pub mod factory;
-pub mod failure_triage;
-pub mod failure_triage_knn;
-pub mod model_routing;
 pub mod prompt;
 pub mod policy;
-pub mod reflex;
 pub mod review_scope;
 pub mod route_knn;
 pub mod route_question;
 pub mod steering_stats;
-pub mod step_lanes;
 pub mod step_verify;
+pub mod training;
 pub mod workflow_handle; // 2b.3: the kernel-neutral workflow handle
 
 mod dispatch;

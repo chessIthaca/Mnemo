@@ -1,6 +1,6 @@
 [package]
 name = "mnemo"
-version = "2.10.0"
+version = "2.11.0"
 edition = "2021"
 description = "Mnemo — a coding-first agentic harness in Rust with persistent memory"
 license = "MIT"
@@ -80,7 +80,7 @@ regex = "1"
 zeroize = "1"
 
 # OS file watching (codegraph auto-index — keeps the graph fresh on every edit)
-notify = "8"
+notify = "9"
 
 # Token counting
 tiktoken-rs = "0.12"
@@ -109,12 +109,6 @@ sha2 = "0.11"
 # Base64 encoding for image attachments (vision fallback + describe_image tool)
 base64 = "0.23"
 
-# Managed-Laya setup pipeline (job 4 D5, §5.1 :168 — the Tauri-free core in
-# src/host/laya.rs): the uv release asset extraction (zip on Windows,
-# tar/flate2 elsewhere). Small pure-Rust crates.
-zip = "9"
-tar = "0.4"
-flate2 = "1"
 
 # Image decode/crop/re-encode for the agentic zoom loop in the image_* tools
 # (grid → model votes → crop the full-resolution original → re-read). Already a
@@ -136,7 +130,7 @@ chromiumoxide = { version = "0.9", optional = true }
 # async-tungstenite; hmac is the sha2 sibling), so this adds only the two
 # direct-dependency edges. No TLS feature: the user wraps the transport in
 # Tailscale or an SSH tunnel.
-async-tungstenite = { version = "0.32", default-features = false, features = ["handshake", "futures-03-sink", "tokio-runtime"], optional = true }
+async-tungstenite = { version = "0.35", default-features = false, features = ["handshake", "futures-03-sink", "tokio-runtime"], optional = true }
 hmac = { version = "0.13", optional = true }
 
 # Temp dirs for the per-launch throwaway Chromium profile (auto-removed on drop)

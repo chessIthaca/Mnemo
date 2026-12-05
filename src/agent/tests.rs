@@ -129,7 +129,11 @@ impl MockProvider {
 /// them for one test's sake.
 struct RecordingProvider {
     inner: MockProvider,
-    requests: std::sync::Mutex<Vec<Vec<Message>>>,
+    requests: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+    /// The model id this provider reports (`None` = the inner mock's "mock").
+    /// The provider policy — and so the request layout a model gets — keys on
+    /// the model id.
+    model: Option<String>,
 }
 
 impl RecordingProvider {
@@ -137,8 +141,22 @@ impl RecordingProvider {
     fn new(inner: MockProvider) -> Self {
         Self {
             inner,
-            requests: std::sync::Mutex::new(Vec::new()),
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            model: None,
         }
+    }
+
+    /// Report `model` as this provider's model id — the policy key
+    /// (`ProviderPolicy::for_kind_and_model`), and so the request layout.
+    fn with_model(mut self, model: &str) -> Self {
+        self.model = Some(model.to_string());
+        self
+    }
+
+    /// A handle to the recorded requests — take it before the provider moves
+    /// into the agent loop.
+    fn requests_handle(&self) -> Arc<std::sync::Mutex<Vec<Vec<Message>>>> {
+        Arc::clone(&self.requests)
     }
 
     /// The volatile tail of every request served, in order.
@@ -167,7 +185,7 @@ impl LlmClient for RecordingProvider {
         self.inner.kind()
     }
     fn model(&self) -> &str {
-        self.inner.model()
+        self.model.as_deref().unwrap_or_else(|| self.inner.model())
     }
     async fn complete(
         &self,
@@ -4503,6 +4521,529 @@ async fn deepseek_vendor_tail_rides_as_user_messages_no_trailing_system_block() 
             .iter()
             .any(|m| m.content.as_text() == crate::agent::prompt::CONTEXT_FOOTER),
         "no footer must remain in the persistent vec"
+    );
+}
+
+// ---- Prompt-cache layout per model (plan b3027e90) --------------------------
+
+/// One scripted provider response: a single tool call with JSON arguments.
+fn tool_call_response(id: &str, name: &str, arguments: &str) -> Vec<LlmEvent> {
+    vec![
+        LlmEvent::ToolCallStart {
+            index: 0,
+            id: id.into(),
+            name: name.into(),
+        },
+        LlmEvent::ToolCallArgumentDelta {
+            index: 0,
+            fragment: arguments.into(),
+        },
+        LlmEvent::Finish {
+            reason: FinishReason::ToolCalls,
+        },
+    ]
+}
+
+/// A request as the provider sees it: one serialized string per message
+/// (`Message` carries no `PartialEq`; the wire form is what a prompt cache
+/// keys on).
+fn serialized_request(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|m| serde_json::to_string(m).expect("a message must serialize"))
+        .collect()
+}
+
+/// Assert `earlier` is an exact prefix of `later` — the reuse rule of a
+/// prefix-extension prompt cache (ergo on Ollama).
+fn assert_request_is_prefix(earlier: &[Message], later: &[Message]) {
+    let a = serialized_request(earlier);
+    let b = serialized_request(later);
+    assert!(
+        a.len() <= b.len(),
+        "the earlier request ({} messages) must not be longer than the later one ({} messages)",
+        a.len(),
+        b.len()
+    );
+    assert_eq!(
+        a.as_slice(),
+        &b[..a.len()],
+        "each request must start with the whole previous request"
+    );
+}
+
+/// The volatile-tail text of a request built by the test harness: the third
+/// message (after the stable head and the user message) with no workflow policy
+/// attached, i.e. the capabilities block.
+fn request_tail_text(request: &[Message]) -> String {
+    request
+        .get(2)
+        .map(|m| m.content.as_text())
+        .expect("the third message of the first request is the volatile tail")
+}
+
+#[tokio::test]
+async fn prefix_extension_requests_extend_the_previous_request() {
+    // ergo on Ollama reuses a cached request only when the new request starts
+    // with ALL of it (scripts/probe-ollama-cache.mjs --pair replays two real
+    // consecutive requests: as sent, the next turn cached 0 of 19,672 tokens;
+    // with the first an exact prefix of the second, 15,440 of 19,604). Three
+    // requests in one turn with an unchanged tail must therefore be a prefix
+    // chain — and the footer, which only serves the last-message rule, absent.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox.clone()),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 3, "one request per loop iteration");
+    for pair in requests.windows(2) {
+        assert_request_is_prefix(&pair[0], &pair[1]);
+    }
+    for (index, request) in requests.iter().enumerate() {
+        assert!(
+            !request
+                .iter()
+                .any(|m| m.content.as_text() == crate::agent::prompt::CONTEXT_FOOTER),
+            "request {index} must not carry the context footer"
+        );
+    }
+    // The tail rides once, at position 2, so an unchanged tail adds nothing:
+    // request 1 is head + user + tail, request 2 adds the tool turn after it.
+    assert_eq!(requests[0].len(), 3, "head + user message + the volatile tail");
+    assert!(
+        request_tail_text(&requests[0]).contains("# CAPABILITIES"),
+        "the volatile tail must still reach the request"
+    );
+    assert_eq!(
+        requests[1].len(),
+        5,
+        "an unchanged tail adds no message — only the assistant + tool turn"
+    );
+}
+
+#[tokio::test]
+async fn prefix_extension_appends_a_changed_tail_and_keeps_the_old_one() {
+    // A changed tail (here: a complete_step progress bump between requests 2
+    // and 3) must be APPENDED, never put in place of the tail already sent —
+    // otherwise the earlier request stops being a prefix of the later one and
+    // ergo re-bills the whole conversation (0 of 19,672 tokens cached).
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    {
+        let mut wf = workflow.lock().await;
+        wf.create_plan("P", "G", "C", vec!["step 1".into(), "step 2".into()])
+            .unwrap();
+    }
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "complete_step", r#"{"step_index":1}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow.clone(), sandbox),
+        crate::project::Constitution::default(),
+    );
+    // The workflow agent's composition: the tail carries the workflow state, so
+    // a check-off changes it.
+    agent.set_policy(Arc::new(crate::app::workflow_policy::WorkflowPolicy::new(
+        workflow.clone(),
+    )));
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 3, "one request per loop iteration");
+    // The progress bump lands between requests 2 and 3, so 2 still carries the
+    // tail it saw first and 3 appends the new one after the same prefix.
+    assert_request_is_prefix(&requests[1], &requests[2]);
+    let first_tail = requests[0][2].content.as_text();
+    assert!(
+        first_tail.contains("# WORKFLOW STATE"),
+        "the workflow state rides the volatile tail"
+    );
+    let new_tail = requests[2]
+        .last()
+        .map(|m| m.content.as_text())
+        .expect("a request is never empty");
+    assert_ne!(
+        new_tail, first_tail,
+        "the check-off must change the volatile tail"
+    );
+    assert!(
+        new_tail.contains("# WORKFLOW STATE"),
+        "the new tail is the freshly built volatile tail"
+    );
+    // The old tail stays at its position — it is what makes request 2 a prefix.
+    assert_eq!(
+        requests[2][2].content.as_text(),
+        first_tail,
+        "the tail already sent must keep its position"
+    );
+    assert_eq!(
+        requests[2]
+            .iter()
+            .filter(|m| m.content.as_text() == new_tail)
+            .count(),
+        1,
+        "the changed tail is appended once, at the end"
+    );
+}
+
+#[tokio::test]
+async fn prefix_extension_keeps_every_pin_across_later_requests() {
+    // Review finding pin-validation-coords: a pin's position is a REQUEST index
+    // (history + the pins before it), so the pin created by a tail change sits
+    // after a history message one slot earlier than its request index says. The
+    // first version validated it against the history at position - 1 and reset
+    // every pin on the NEXT request, so request 4 stopped being an extension of
+    // request 3 and every later request re-billed the whole conversation. Four
+    // requests, tail changing between 2 and 3 and unchanged after, pins intact.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    {
+        let mut wf = workflow.lock().await;
+        wf.create_plan("P", "G", "C", vec!["step 1".into(), "step 2".into()])
+            .unwrap();
+    }
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        tool_call_response("call_2", "complete_step", r#"{"step_index":1}"#),
+        tool_call_response("call_3", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow.clone(), sandbox),
+        crate::project::Constitution::default(),
+    );
+    agent.set_policy(Arc::new(crate::app::workflow_policy::WorkflowPolicy::new(
+        workflow.clone(),
+    )));
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 4, "one request per loop iteration");
+    for pair in requests.windows(2) {
+        assert_request_is_prefix(&pair[0], &pair[1]);
+    }
+    // Two pins are live (the first tail, plus the one the progress bump added),
+    // and both keep their positions in the later requests.
+    let first_tail = requests[0][2].content.as_text();
+    let second_tail = requests[2]
+        .last()
+        .map(|m| m.content.as_text())
+        .expect("the changed tail is appended at the end of request 3");
+    assert_ne!(first_tail, second_tail, "the progress bump changed the tail");
+    assert_eq!(
+        requests[3][2].content.as_text(),
+        first_tail,
+        "request 4 must keep the first tail at its position"
+    );
+    assert_eq!(
+        requests[3][7].content.as_text(),
+        second_tail,
+        "request 4 must keep the second tail at its position"
+    );
+    assert_eq!(
+        agent
+            .session
+            .tail_pins
+            .lock()
+            .expect("tail pin lock poisoned")
+            .count(),
+        2,
+        "no pin may be dropped while the history still matches"
+    );
+}
+
+#[tokio::test]
+async fn prefix_extension_resets_pins_when_history_shrinks() {
+    // Pins are valid only where the history still matches: after a compaction
+    // rewrote the conversation (or shrank it below them) the next request is the
+    // new history plus exactly ONE tail at the END. A retained pin would insert
+    // the tail mid-history, where the messages after it no longer line up.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        vec![
+            LlmEvent::TextDelta { text: "ok".into() },
+            LlmEvent::Finish {
+                reason: FinishReason::Stop,
+            },
+        ],
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+    let tail = {
+        let requests = recorded.lock().expect("request capture lock poisoned");
+        requests[0][2].content.as_text()
+    };
+
+    // A compaction that replaced the conversation with a summary: the message
+    // the tail was pinned after is gone (its hash no longer matches), and the
+    // history is longer than the pin position.
+    messages.truncate(1);
+    messages.push(Message::user_text("summarized history A"));
+    messages.push(Message::assistant_text("summarized history B"));
+    messages.push(Message::user_text("summarized history C"));
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    {
+        let requests = recorded.lock().expect("request capture lock poisoned");
+        assert_eq!(requests.len(), 2);
+        let rewritten = &requests[1];
+        assert_eq!(
+            rewritten.len(),
+            5,
+            "head + three history messages + exactly one tail"
+        );
+        assert_eq!(
+            rewritten.last().map(|m| m.content.as_text()),
+            Some(tail.clone()),
+            "the tail must be re-appended at the END, not re-inserted mid-history"
+        );
+        assert_eq!(
+            rewritten
+                .iter()
+                .filter(|m| m.content.as_text() == tail)
+                .count(),
+            1,
+            "exactly one tail rides the request"
+        );
+    }
+
+    // A shrink below the pin position: dropped as well (an out-of-range pin
+    // would make the request panic instead of resetting).
+    messages.truncate(1);
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].len(),
+        2,
+        "head + exactly one tail after the history shrank"
+    );
+    assert_eq!(requests[2].last().map(|m| m.content.as_text()), Some(tail));
+}
+
+#[tokio::test]
+async fn prefix_extension_leaves_the_conversation_unchanged() {
+    // Pinned tails are request scaffolding, never history: the persisted
+    // conversation must come out of every request byte-identical to the way it
+    // went in, so an export, a resume or a transcript never carries a tail.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::sequence(vec![
+        tool_call_response("call_1", "read_files", r#"{"files":["a.txt"]}"#),
+        vec![LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        }],
+    ]))
+    .with_model("ergo-1");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    let before = serialized_request(&messages);
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    let tail = request_tail_text(&requests[0]);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.as_text() == crate::agent::prompt::CONTEXT_FOOTER),
+        "no footer may remain in the persistent conversation"
+    );
+    assert!(
+        !messages.iter().any(|m| m.content.as_text() == tail),
+        "no volatile tail may remain in the persistent conversation"
+    );
+    // Nothing to strip: the persisted history already is the conversation.
+    assert_eq!(
+        crate::agent::prompt::strip_request_scaffolding(messages.clone()).len(),
+        messages.len(),
+        "strip_request_scaffolding must be a no-op on the persisted history"
+    );
+    // Each request minus its tails is a prefix of the final conversation — the
+    // scaffolding sat between history messages and left nothing behind.
+    let final_conversation = serialized_request(&messages);
+    for (index, request) in requests.iter().enumerate() {
+        let without_scaffolding: Vec<Message> = request
+            .iter()
+            .filter(|m| m.content.as_text() != tail)
+            .cloned()
+            .collect();
+        let history = serialized_request(&without_scaffolding);
+        assert_eq!(
+            &final_conversation[..history.len()],
+            history.as_slice(),
+            "request {index} minus its tails must be the conversation's prefix"
+        );
+    }
+    // The first user message survived the turn untouched at its position.
+    assert_eq!(&final_conversation[1..2], before.as_slice());
+}
+
+#[tokio::test]
+async fn last_message_anchor_layout_is_unchanged() {
+    // DeepSeek's cache reuses the prefix only when the request's LAST message
+    // is byte-identical to the previous request's last one, and the constant
+    // footer is what guarantees that — so a deepseek model keeps exactly
+    // today's trailing pair, roles included, with no pins and no extra
+    // message anywhere.
+    let dir = tempdir().unwrap();
+    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(
+        dir.path().join("plans"),
+    )));
+    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+    let registry = make_registry((*sandbox).clone(), workflow.clone());
+
+    let provider = RecordingProvider::new(MockProvider::single(vec![
+        LlmEvent::TextDelta { text: "ok".into() },
+        LlmEvent::Finish {
+            reason: FinishReason::Stop,
+        },
+    ]))
+    .with_model("deepseek-v4-flash");
+    let recorded = provider.requests_handle();
+    let agent = AgentLoop::new(
+        test_config(Arc::new(provider), registry, workflow, sandbox),
+        crate::project::Constitution::default(),
+    );
+
+    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let mut messages = vec![Message::user_text("hi")];
+    agent
+        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+        .await
+        .unwrap();
+
+    let requests = recorded.lock().expect("request capture lock poisoned");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request.len(),
+        4,
+        "head + user + volatile tail + footer — nothing else"
+    );
+    assert_eq!(
+        request[3].content.as_text(),
+        crate::agent::prompt::CONTEXT_FOOTER,
+        "the byte-stable footer must stay the final message"
+    );
+    assert_eq!(request[3].role, Role::User, "deepseek gets the user-role tail");
+    assert_eq!(
+        request[2].role,
+        Role::User,
+        "the volatile tail rides as a user message"
+    );
+    assert!(
+        request[2].content.as_text().contains("# CAPABILITIES"),
+        "the volatile tail must still reach the request"
     );
 }
 
@@ -15628,36 +16169,11 @@ async fn error_retries_owned_by_max_retries_not_repetition_guard() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Failure-triage wiring tests (Laya chain item 4, plan 02deea7c).
-//
-// The tool-execution site's classified behavior: tier-1 harness auto-retry
-// (no model roundtrip) for a confident `transient` READ-ONLY failure, the
-// tier-2 guidance route for everything else, the class named in the
-// MAX_RETRIES abort, and the byte-identical pre-classifier path while the
-// `[general.laya] failure_triage` flag is off.
-// ---------------------------------------------------------------------------
-
-use crate::memory::classifier::{Answer, Classifier, Question};
-use super::failure_triage::FailureTriageHandle;
-
-/// What a [`FlakyTool`] does per call — the call counter drives it, so a
-/// harness auto-retry can be made to succeed where the first attempt failed.
-#[derive(Clone, Copy)]
-enum FlakyMode {
-    /// 0-based even calls fail, odd succeed — a retry heals the failure.
-    FailOnOddCalls,
-    /// Every call fails (a hard failure retries cannot heal).
-    AlwaysFail,
-}
-
-/// A minimal AutoRun stub tool under a chosen name. Auto-retry eligibility is
-/// decided BY NAME (the read-only allowlist), so the name is the knob:
-/// `file_read` is on the allowlist, `shell` is not.
+/// A minimal AutoRun stub tool under a chosen name that always fails — the
+/// batch-level failure path's stub (the call counter proves how often it ran).
 struct FlakyTool {
     name: &'static str,
     calls: Arc<std::sync::atomic::AtomicUsize>,
-    mode: FlakyMode,
 }
 
 #[async_trait]
@@ -15679,54 +16195,10 @@ impl crate::tool::Tool for FlakyTool {
         crate::tool::SafetyLevel::AutoRun
     }
     async fn execute(&self, _args: serde_json::Value) -> crate::tool::ToolResult {
-        let n = self
-            .calls
+        self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let fail = match self.mode {
-            FlakyMode::FailOnOddCalls => n.is_multiple_of(2),
-            FlakyMode::AlwaysFail => true,
-        };
-        if fail {
-            crate::tool::ToolResult::error("connection reset by peer")
-        } else {
-            crate::tool::ToolResult::success("recovered output")
-        }
+        crate::tool::ToolResult::error("connection reset by peer")
     }
-}
-
-/// A classifier with one canned answer — `None` models a no-answer backend.
-struct FixedTriageClassifier {
-    answer: Option<Answer>,
-}
-
-#[async_trait]
-impl Classifier for FixedTriageClassifier {
-    async fn classify(&self, _state: &str, _question: &Question) -> Option<Answer> {
-        self.answer.clone()
-    }
-}
-
-/// Build a triage gate (enabled or not) answering `class` with `confidence`,
-/// logging to `log_path` — always a tempdir file, never the real `~/.mnemo`
-/// training log.
-fn triage_gate(
-    class: &str,
-    confidence: f64,
-    enabled: bool,
-    log_path: std::path::PathBuf,
-) -> FailureTriageHandle {
-    let classifier: Arc<dyn Classifier> = Arc::new(FixedTriageClassifier {
-        answer: Some(Answer::Choice {
-            label: class.to_string(),
-            confidence,
-            probabilities: std::collections::BTreeMap::new(),
-        }),
-    });
-    FailureTriageHandle::new(
-        Arc::new(std::sync::RwLock::new(Some(classifier))),
-        Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
-    )
-    .with_log_path(log_path)
 }
 
 /// One tool-call response batch carrying a single call, ending in `ToolCalls`.
@@ -15812,98 +16284,6 @@ fn tool_texts(messages: &[Message]) -> Vec<String> {
         .filter(|m| m.role == Role::Tool)
         .map(|m| m.content.as_text().to_string())
         .collect()
-}
-
-#[tokio::test]
-async fn transient_read_only_failure_is_auto_retried_without_a_model_roundtrip() {
-    // Acceptance (plan 02deea7c): a confident `transient` classification of a
-    // READ-ONLY tool call makes the HARNESS re-run the identical call — the
-    // model never sees the failure and never spends a repair roundtrip on it.
-    let dir = tempdir().unwrap();
-    let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(FlakyTool {
-        name: "file_read",
-        calls: calls.clone(),
-        mode: FlakyMode::FailOnOddCalls,
-    }));
-    let provider = Arc::new(CountingProvider::sequence(vec![
-        one_call_batch("call_1", "file_read"),
-        text_stop("done"),
-    ]));
-    let log = dir.path().join("triage.jsonl");
-    let agent = AgentLoop::new(
-        test_config(
-            provider.clone(),
-            Arc::new(registry),
-            workflow,
-            sandbox.clone(),
-        ),
-        crate::project::Constitution::default(),
-    )
-    .with_failure_triage(triage_gate("transient", 0.95, true, log.clone()));
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text("read x.txt")];
-    agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .unwrap();
-
-    // One logical call, two execution attempts (the harness auto-retry): the
-    // execution-start marker fires exactly ONCE — a re-run is part of the
-    // same logical call, so the card's timer must not reset mid-call (plan
-    // b2052a9c).
-    let mut markers = 0;
-    while let Ok((_, ev)) = fanin_rx.try_recv() {
-        if matches!(
-            ev,
-            AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == "call_1"
-        ) {
-            markers += 1;
-        }
-    }
-    assert_eq!(
-        markers, 1,
-        "the failure-triage auto-retry must not re-emit the execution marker"
-    );
-
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        2,
-        "the harness must re-run the failing call exactly once"
-    );
-    assert_eq!(
-        provider.call_count(),
-        2,
-        "one tool batch + one final response — the auto-retry must cost ZERO \
-         additional model roundtrips"
-    );
-    let texts = tool_texts(&messages);
-    assert_eq!(texts.len(), 1, "one tool result, the retried success");
-    assert!(
-        texts[0].contains("recovered output"),
-        "the model sees the retried SUCCESS; got: {}",
-        texts[0]
-    );
-    assert!(
-        !texts[0].contains("[tool error]"),
-        "the swallowed failure must never reach the model; got: {}",
-        texts[0]
-    );
-    assert!(
-        texts[0].contains("[harness note]"),
-        "the swallowed retry is disclosed; got: {}",
-        texts[0]
-    );
-    let rows = super::failure_triage::read_rows(&log);
-    assert_eq!(rows.len(), 1, "the auto-retry logs one resolved row");
-    assert_eq!(rows[0].class, "transient");
-    assert_eq!(rows[0].action, "auto_retry");
-    assert_eq!(rows[0].disposition.as_deref(), Some("retry_succeeded"));
 }
 
 #[tokio::test]
@@ -16148,75 +16528,10 @@ async fn not_run_synthesized_calls_never_get_execution_markers() {
 }
 
 #[tokio::test]
-async fn mutating_tool_failure_is_never_auto_retried() {
-    // Safety pin: `shell` is NOT on the read-only allowlist — a side-effecting
-    // call must never be re-run by the harness (a partial effect followed by a
-    // blind re-run is exactly what the allowlist exists to prevent). The
-    // classified failure takes the guidance route instead.
-    let dir = tempdir().unwrap();
-    let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(FlakyTool {
-        name: "shell",
-        calls: calls.clone(),
-        mode: FlakyMode::AlwaysFail,
-    }));
-    let provider = Arc::new(CountingProvider::sequence(vec![
-        one_call_batch("call_1", "shell"),
-        text_stop("done"),
-    ]));
-    let log = dir.path().join("triage.jsonl");
-    let agent = AgentLoop::new(
-        test_config(
-            provider.clone(),
-            Arc::new(registry),
-            workflow,
-            sandbox.clone(),
-        ),
-        crate::project::Constitution::default(),
-    )
-    .with_failure_triage(triage_gate("transient", 0.95, true, log.clone()));
-
-    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text("run it")];
-    agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "a mutating tool must never be harness-retried"
-    );
-    let texts = tool_texts(&messages);
-    assert_eq!(texts.len(), 1);
-    assert!(
-        texts[0].contains("[tool error]"),
-        "the failure is fed back; got: {}",
-        texts[0]
-    );
-    assert!(
-        texts[0].contains("[harness triage]") && texts[0].contains("TRANSIENT"),
-        "the guidance route must name the classification; got: {}",
-        texts[0]
-    );
-    assert!(
-        super::failure_triage::read_rows(&log).is_empty(),
-        "an unresolved guidance row is dropped, never guessed into the log"
-    );
-}
-
-#[tokio::test]
-async fn auto_retry_budget_exhausts_then_falls_back_to_guidance() {
-    // The per-turn budget (MAX_AUTO_RETRIES_PER_TURN = 4) bounds harness
-    // retries: the first four heals are swallowed, the fifth failure falls
-    // back to the pre-classifier path with the classification named. The
-    // turn stays alive across the first four (each batch is failure-free
-    // once the retry is swallowed — tool_error_count stays 0).
+async fn tool_failures_feed_back_unchanged_and_abort_at_max_retries() {
+    // MAX_RETRIES consecutive failing batches: every failure is fed back as a
+    // plain `[tool error]` result (no harness retry, no guidance note) and the
+    // turn aborts at the cap with the pre-existing wording.
     let dir = tempdir().unwrap();
     let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
     let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
@@ -16225,15 +16540,13 @@ async fn auto_retry_budget_exhausts_then_falls_back_to_guidance() {
     registry.register(Box::new(FlakyTool {
         name: "file_read",
         calls: calls.clone(),
-        mode: FlakyMode::FailOnOddCalls,
     }));
-    let mut responses = Vec::new();
-    for i in 1..=5 {
-        responses.push(one_call_batch(&format!("call_{i}"), "file_read"));
-    }
-    responses.push(text_stop("done"));
-    let provider = Arc::new(CountingProvider::sequence(responses));
-    let log = dir.path().join("triage.jsonl");
+    let provider = Arc::new(CountingProvider::sequence(
+        (1..=super::MAX_RETRIES)
+            .map(|i| one_call_batch(&format!("call_{i}"), "file_read"))
+            .chain(std::iter::once(text_stop("unreached")))
+            .collect(),
+    ));
     let agent = AgentLoop::new(
         test_config(
             provider.clone(),
@@ -16242,10 +16555,9 @@ async fn auto_retry_budget_exhausts_then_falls_back_to_guidance() {
             sandbox.clone(),
         ),
         crate::project::Constitution::default(),
-    )
-    .with_failure_triage(triage_gate("transient", 0.95, true, log.clone()));
+    );
 
-    let (fanin_tx, _fanin_rx) = mpsc::channel(64);
+    let (fanin_tx, mut fanin_rx) = mpsc::channel(256);
     let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
     let mut messages = vec![Message::user_text("read x.txt")];
     agent
@@ -16255,81 +16567,8 @@ async fn auto_retry_budget_exhausts_then_falls_back_to_guidance() {
 
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::Relaxed),
-        9,
-        "four healed retries (2 calls each) then one un-retried call"
-    );
-    assert_eq!(
-        provider.call_count(),
-        6,
-        "five tool batches + the final response — the retries never cost a \
-         roundtrip"
-    );
-    let texts = tool_texts(&messages);
-    assert_eq!(texts.len(), 5);
-    let swallowed = texts
-        .iter()
-        .filter(|t| t.contains("[harness note]"))
-        .count();
-    assert_eq!(swallowed, 4, "the budget must swallow exactly four retries");
-    let guided = texts
-        .iter()
-        .filter(|t| t.contains("[harness triage]"))
-        .count();
-    assert_eq!(guided, 1, "the budget-exhausted failure takes the guidance route");
-    let rows = super::failure_triage::read_rows(&log);
-    assert_eq!(rows.len(), 4, "the four heals log as resolved auto-retry rows");
-    assert!(rows.iter().all(|r| r.action == "auto_retry"));
-    assert!(rows
-        .iter()
-        .all(|r| r.disposition.as_deref() == Some("retry_succeeded")));
-}
-
-#[tokio::test]
-async fn max_retries_abort_names_the_classified_class_and_resolves_rows() {
-    // MAX_RETRIES consecutive classified failures trip the cap: the abort
-    // message names the last classified class (observability for a
-    // fine-tuned pipeline), and the pending guidance rows resolve as
-    // cap_reached — never guessed, never left dangling.
-    let dir = tempdir().unwrap();
-    let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(FlakyTool {
-        name: "shell",
-        calls: calls.clone(),
-        mode: FlakyMode::AlwaysFail,
-    }));
-    let provider = Arc::new(CountingProvider::sequence(
-        (1..=super::MAX_RETRIES)
-            .map(|i| one_call_batch(&format!("call_{i}"), "shell"))
-            .chain(std::iter::once(text_stop("unreached")))
-            .collect(),
-    ));
-    let log = dir.path().join("triage.jsonl");
-    let agent = AgentLoop::new(
-        test_config(
-            provider.clone(),
-            Arc::new(registry),
-            workflow,
-            sandbox.clone(),
-        ),
-        crate::project::Constitution::default(),
-    )
-    .with_failure_triage(triage_gate("permanent", 0.9, true, log.clone()));
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(256);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text("run it")];
-    agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
         super::MAX_RETRIES as usize,
-        "a permanent classification must not trigger a harness retry"
+        "one execution per failing batch"
     );
     assert_eq!(
         provider.call_count(),
@@ -16339,85 +16578,12 @@ async fn max_retries_abort_names_the_classified_class_and_resolves_rows() {
     let texts = tool_texts(&messages);
     assert_eq!(texts.len(), super::MAX_RETRIES as usize);
     assert!(
-        texts.iter().all(|t| t.contains("PERMANENT")),
-        "every classified failure carries the permanent guidance; got: {texts:?}"
-    );
-    let errors = terminal_errors(&mut fanin_rx);
-    let abort = errors
-        .iter()
-        .find(|e| e.contains("consecutive tool errors"))
-        .unwrap_or_else(|| panic!("MAX_RETRIES must abort the turn; got: {errors:?}"));
-    assert!(
-        abort.contains("Last classified failure: permanent."),
-        "the abort message must name the last classified class; got: {abort}"
-    );
-    let rows = super::failure_triage::read_rows(&log);
-    assert_eq!(
-        rows.len(),
-        super::MAX_RETRIES as usize,
-        "each classified failure logs exactly once"
-    );
-    assert!(rows.iter().all(|r| r.action == "guidance"));
-    assert!(rows
-        .iter()
-        .all(|r| r.disposition.as_deref() == Some("cap_reached")));
-}
-
-#[tokio::test]
-async fn disabled_triage_keeps_the_pre_classifier_failure_path() {
-    // Acceptance (byte-identical while the flag is off): no classification,
-    // no auto-retry, no guidance, the original abort message, and not a
-    // single training-log write.
-    let dir = tempdir().unwrap();
-    let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(FlakyTool {
-        name: "file_read",
-        calls: calls.clone(),
-        mode: FlakyMode::AlwaysFail,
-    }));
-    let provider = Arc::new(CountingProvider::sequence(
-        (1..=super::MAX_RETRIES)
-            .map(|i| one_call_batch(&format!("call_{i}"), "file_read"))
-            .chain(std::iter::once(text_stop("unreached")))
-            .collect(),
-    ));
-    let log = dir.path().join("triage.jsonl");
-    let agent = AgentLoop::new(
-        test_config(
-            provider.clone(),
-            Arc::new(registry),
-            workflow,
-            sandbox.clone(),
-        ),
-        crate::project::Constitution::default(),
-    )
-    .with_failure_triage(triage_gate("transient", 0.95, false, log.clone()));
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(256);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text("read x.txt")];
-    agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        super::MAX_RETRIES as usize,
-        "a disabled gate must never auto-retry"
-    );
-    let texts = tool_texts(&messages);
-    assert_eq!(texts.len(), super::MAX_RETRIES as usize);
-    assert!(
         texts.iter().all(|t| t.contains("[tool error]")),
-        "failures feed back exactly as before; got: {texts:?}"
+        "failures feed back unchanged; got: {texts:?}"
     );
     assert!(
         texts.iter().all(|t| !t.contains("[harness triage]")),
-        "no guidance may ride a disabled gate's failures; got: {texts:?}"
+        "no guidance note rides a tool failure; got: {texts:?}"
     );
     let errors = terminal_errors(&mut fanin_rx);
     let abort = errors
@@ -16426,16 +16592,12 @@ async fn disabled_triage_keeps_the_pre_classifier_failure_path() {
         .unwrap_or_else(|| panic!("MAX_RETRIES must abort the turn; got: {errors:?}"));
     assert!(
         !abort.contains("Last classified failure"),
-        "the abort message must stay byte-identical while triage is off; got: {abort}"
-    );
-    assert!(
-        !log.exists(),
-        "a disabled gate must not write a single training row"
+        "the abort message names no classifier; got: {abort}"
     );
 }
 
-/// A counting pass-through over [`MockProvider`] — the "the harness auto-retry
-/// cost ZERO model roundtrips" assertion hook. A wrapper (rather than a field
+/// A counting pass-through over [`MockProvider`] — proves how many REQUESTS a
+/// turn made (the scripted queue alone cannot). A wrapper (rather than a field
 /// on the mock itself) keeps the ~23 existing `MockProvider { .. }` literals
 /// untouched; the scripted queue alone cannot prove how many REQUESTS were
 /// made, which is exactly what the retry tests must measure.
@@ -16487,160 +16649,6 @@ impl LlmClient for CountingProvider {
         self.inner.complete(messages, tools, tool_choice).await
     }
 }
-// ---------------------------------------------------------------------------
-// Bad-JSON repair-loop triage (review HIGH-1 fix, plan 02deea7c): a confident
-// `permanent` aborts the repair loop before its 8-strike cap; every other
-// class, and any fallback, keeps today's ladder byte-identical.
-// ---------------------------------------------------------------------------
-
-/// One tool-call response batch with malformed arguments (the bad-JSON
-/// trigger), ending in `ToolCalls`.
-fn one_bad_json_call() -> Vec<LlmEvent> {
-    vec![
-        LlmEvent::ToolCallStart {
-            index: 0,
-            id: "call_1".to_string(),
-            name: "file_read".to_string(),
-        },
-        LlmEvent::ToolCallArgumentDelta {
-            index: 0,
-            fragment: "{bad json}".to_string(),
-        },
-        LlmEvent::Finish {
-            reason: FinishReason::ToolCalls,
-        },
-    ]
-}
-
-#[tokio::test]
-async fn bad_json_confident_permanent_aborts_the_repair_loop_early() {
-    // Acceptance: one malformed-arguments response with a confident
-    // `permanent` classification ends the turn IMMEDIATELY — zero repair
-    // roundtrips — the abort names the class, and the log records exactly one
-    // abort_early row (site bad_json_repair) resolved as escalated.
-    let dir = tempdir().unwrap();
-    let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let provider = Arc::new(CountingProvider::sequence(vec![one_bad_json_call()]));
-    let log = dir.path().join("triage.jsonl");
-    let agent = AgentLoop::new(
-        test_config(
-            provider.clone(),
-            make_registry((*sandbox).clone(), workflow.clone()),
-            workflow,
-            sandbox.clone(),
-        ),
-        crate::project::Constitution::default(),
-    )
-    .with_failure_triage(triage_gate("permanent", 0.95, true, log.clone()));
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text("read a file")];
-    let collector = tokio::spawn(async move {
-        let mut events = Vec::new();
-        while let Some((_id, event)) = fanin_rx.recv().await {
-            events.push(event);
-        }
-        events
-    });
-    agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .unwrap();
-    drop(fanin_tx);
-    let events = collector.await.unwrap();
-
-    assert_eq!(
-        provider.call_count(),
-        1,
-        "the confident-permanent abort must cost ZERO repair roundtrips"
-    );
-    let saw_abort = events.iter().any(|e| {
-        matches!(
-            e,
-            AgentEvent::Error {
-                retrying: false,
-                error,
-            } if error.contains("classified permanent")
-                && error.contains("repair attempts cannot help")
-        )
-    });
-    assert!(saw_abort, "the abort must name the class; got {events:?}");
-    let rows = super::failure_triage::read_rows(&log);
-    assert_eq!(rows.len(), 1, "one abort_early row, resolved immediately");
-    assert_eq!(rows[0].site, "bad_json_repair");
-    assert_eq!(rows[0].class, "permanent");
-    assert_eq!(rows[0].action, "abort_early");
-    assert_eq!(rows[0].disposition.as_deref(), Some("escalated"));
-}
-
-#[tokio::test]
-async fn bad_json_below_threshold_or_non_permanent_keeps_the_ladder() {
-    // Byte-identical acceptance at this site: a low-confidence reading and a
-    // confident non-permanent class both fall through to today's 8-strike
-    // ladder with the pre-classifier wording and no rows logged.
-    for (class, confidence) in [("permanent", 0.50), ("needs_user", 0.95)] {
-        let dir = tempdir().unwrap();
-        let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
-        let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-        let sequences: Vec<Vec<LlmEvent>> = (0..8).map(|_| one_bad_json_call()).collect();
-        let provider = Arc::new(CountingProvider::sequence(sequences));
-        let log = dir.path().join("triage.jsonl");
-        let agent = AgentLoop::new(
-            test_config(
-                provider.clone(),
-                make_registry((*sandbox).clone(), workflow.clone()),
-            workflow,
-                sandbox.clone(),
-            ),
-            crate::project::Constitution::default(),
-        )
-        .with_failure_triage(triage_gate(class, confidence, true, log.clone()));
-
-        let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-        let mut messages = vec![Message::user_text("read a file")];
-        let collector = tokio::spawn(async move {
-            let mut events = Vec::new();
-            while let Some((_id, event)) = fanin_rx.recv().await {
-                events.push(event);
-            }
-            events
-        });
-        agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .unwrap();
-        drop(fanin_tx);
-        let events = collector.await.unwrap();
-
-        assert_eq!(
-            provider.call_count(),
-            8,
-            "the ladder must run to the 8-strike cap unchanged ({class}/{confidence})"
-        );
-        let saw_cap_abort = events.iter().any(|e| {
-            matches!(
-                e,
-                AgentEvent::Error {
-                    retrying: false,
-                    error,
-                } if error.contains("kept failing to parse as JSON")
-            )
-        });
-        assert!(
-            saw_cap_abort,
-            "the pre-classifier cap wording must be byte-identical"
-        );
-        let rows = super::failure_triage::read_rows(&log);
-        assert!(
-            rows.is_empty(),
-            "a fallback (low confidence / non-permanent) never logs a row"
-        );
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────
 // Mid-run model/reasoning changes land before the next call (2027-01-25,
 // backlog fe499e37): a change made while a run is in flight must serve the
@@ -17109,259 +17117,45 @@ async fn mid_run_default_swap_never_overrides_a_forced_model() {
     );
 }
 
-use crate::agent::model_routing;
 use crate::agent::TurnOutcome;
 
-// --- Pre-prompt model routing (backlog 091e694d) ---------------------------
-
-/// A classifier with one canned answer that counts how many times it was
-/// asked -- `None` models a no-answer backend (disabled / unreachable).
-struct CountingClassifier {
-    answer: Option<Answer>,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl Classifier for CountingClassifier {
-    async fn classify(&self, _state: &str, _question: &Question) -> Option<Answer> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.answer.clone()
+/// The kernel no longer routes per turn (the Laya classifier is gone). A
+/// session that opted out of turn routing - `skip_turn_routing`, which Mnemo2
+/// stamps because it picks the tier at dispatch - resolves its provider
+/// through the SAME chain as one that did not: with no resolver attached, both
+/// turns serve the default provider.
+#[tokio::test]
+async fn turn_resolves_the_normal_chain_with_skip_turn_routing_set() {
+    let mut served = Vec::new();
+    for skip in [true, false] {
+        let dir = tempdir().unwrap();
+        let workflow = Arc::new(Mutex::new(Workflow::new(dir.path().join("plans"))));
+        let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
+        let registry = make_registry((*sandbox).clone(), workflow.clone());
+        let agent = AgentLoop::new(
+            test_config(
+                routed_provider("default-model", "from-default"),
+                registry,
+                workflow,
+                sandbox,
+            ),
+            crate::project::Constitution::default(),
+        );
+        agent.set_skip_turn_routing(skip);
+        let (fanin_tx, _fanin_rx) = mpsc::channel(256);
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let mut messages = vec![Message::user_text("hello")];
+        let outcome = agent
+            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
+            .await
+            .expect("turn completes");
+        served.push(outcome.text);
     }
-}
-
-/// Build a routing gate answering `answer` (a `(label, confidence)` pair, or
-/// `None` for a no-answer backend), counting its calls, logging to `log_path`
-/// -- always a tempdir file, never the real `~/.mnemo` routing log.
-fn routing_gate(
-    answer: Option<(&str, f64)>,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-    log_path: std::path::PathBuf,
-) -> model_routing::RoutingGate {
-    let answer = answer.map(|(label, confidence)| Answer::Choice {
-        label: label.to_string(),
-        confidence,
-        probabilities: std::collections::BTreeMap::new(),
-    });
-    let classifier: Arc<dyn Classifier> = Arc::new(CountingClassifier { answer, calls });
-    model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(classifier))))
-        .with_log_path(log_path)
-}
-
-/// A classifier that signals its first call, then waits for a test-controlled
-/// release before answering `hard`. Used to interleave a human model pick with
-/// the first-prompt classification await.
-struct BlockingRoutingClassifier {
-    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-
-#[async_trait::async_trait]
-impl Classifier for BlockingRoutingClassifier {
-    async fn classify(&self, _state: &str, _question: &Question) -> Option<Answer> {
-        if let Some(entered) = self
-            .entered
-            .lock()
-            .expect("blocking-classifier entered lock poisoned")
-            .take()
-        {
-            let _ = entered.send(());
-        }
-        let release = self
-            .release
-            .lock()
-            .expect("blocking-classifier release lock poisoned")
-            .take();
-        if let Some(release) = release {
-            let _ = release.await;
-        }
-        Some(Answer::Choice {
-            label: "hard".to_string(),
-            confidence: 0.99,
-            probabilities: std::collections::BTreeMap::new(),
-        })
-    }
-}
-
-/// First answer is routine; the later drift answer blocks before returning
-/// hard, allowing a manual pick to invalidate that detached check.
-struct StaleDriftClassifier {
-    calls: std::sync::Mutex<u32>,
-    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-
-#[async_trait::async_trait]
-impl Classifier for StaleDriftClassifier {
-    async fn classify(&self, _state: &str, _question: &Question) -> Option<Answer> {
-        let call = {
-            let mut calls = self.calls.lock().expect("stale-drift calls lock poisoned");
-            *calls += 1;
-            *calls
-        };
-        if call > 1 {
-            if let Some(entered) = self
-                .entered
-                .lock()
-                .expect("stale-drift entered lock poisoned")
-                .take()
-            {
-                let _ = entered.send(());
-            }
-            let release = self
-                .release
-                .lock()
-                .expect("stale-drift release lock poisoned")
-                .take();
-            if let Some(release) = release {
-                let _ = release.await;
-            }
-        }
-        Some(Answer::Choice {
-            label: if call == 1 { "routine" } else { "hard" }.to_string(),
-            confidence: 0.95,
-            probabilities: std::collections::BTreeMap::new(),
-        })
-    }
-}
-
-/// Resolver that blocks only the medium target used by a tool-strike nudge
-/// (a `routine` session now strikes toward `involved`, plan 87932c46). The
-/// routine first-prompt probe stays immediate, so the test can Clear while
-/// the strike path is resolving its post-snapshot target.
-struct BlockingMediumResolver {
-    inner: RoutingStubResolver,
-    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-}
-
-impl crate::model_resolver::ModelResolver for BlockingMediumResolver {
-    fn resolve(
-        &self,
-        _context: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        context: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        if target == model_routing::RouteTarget::Medium {
-            if let Some(entered) = self
-                .entered
-                .lock()
-                .expect("blocking-resolver entered lock poisoned")
-                .take()
-            {
-                let _ = entered.send(());
-            }
-            let release = self
-                .release
-                .lock()
-                .expect("blocking-resolver release lock poisoned")
-                .take();
-            if let Some(release) = release {
-                let _ = release.recv();
-            }
-        }
-        self.inner.resolve_routed(target, context)
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.inner.routing_policy()
-    }
-
-    fn build_turn_provider(
-        &self,
-        model_ref: &crate::config::ModelRef,
-        fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        self.inner.build_turn_provider(model_ref, fill_rate)
-    }
-}
-
-/// A classifier with a scripted sequence of answers and an optional per-answer
-/// delay. The delay makes the background drift check observably outlive the
-/// provider turn without a network or a real classifier.
-struct ScriptedRoutingClassifier {
-    answers: std::sync::Mutex<
-        std::collections::VecDeque<(Option<Answer>, std::time::Duration)>,
-    >,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl Classifier for ScriptedRoutingClassifier {
-    async fn classify(&self, _state: &str, _question: &Question) -> Option<Answer> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (answer, delay) = self
-            .answers
-            .lock()
-            .expect("scripted answers lock poisoned")
-            .pop_front()
-            .unwrap_or((None, std::time::Duration::ZERO));
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-        answer
-    }
-}
-
-/// Build a gate whose classifier consumes `answers` in order. Each item is an
-/// optional `(label, confidence)` answer and its artificial latency in ms.
-fn scripted_routing_gate(
-    answers: Vec<(Option<(&str, f64)>, u64)>,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-    log_path: std::path::PathBuf,
-) -> model_routing::RoutingGate {
-    let answers = answers
-        .into_iter()
-        .map(|(answer, delay_ms)| {
-            let answer = answer.map(|(label, confidence)| Answer::Choice {
-                label: label.to_string(),
-                confidence,
-                probabilities: std::collections::BTreeMap::new(),
-            });
-            (answer, std::time::Duration::from_millis(delay_ms))
-        })
-        .collect();
-    let classifier: Arc<dyn Classifier> = Arc::new(ScriptedRoutingClassifier {
-        answers: std::sync::Mutex::new(answers),
-        calls,
-    });
-    model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(classifier))))
-        .with_log_path(log_path)
-}
-
-/// A policy with a caller-selected drift threshold, offered as the full
-/// four-label set (plan 87932c46): `trivial` / `routine` / `involved` /
-/// `hard`, one per pickable tier. The first-prompt gate defaults to the
-/// four-label calibration.
-fn routing_policy_with_threshold(
-    threshold: f64,
-    enforce: bool,
-) -> model_routing::RoutingPolicy {
-    let offered = crate::agent::route_question::OfferedLabels {
-        trivial: true,
-        routine: true,
-        involved: true,
-        hard: true,
-    };
-    model_routing::RoutingPolicy {
-        threshold,
-        enforce,
-        offered,
-        first_prompt_min_confidence:
-            crate::agent::route_question::default_min_confidence(offered.count()),
-    }
-}
-
-/// The normal four-label first-prompt policy used by the route-once tests.
-fn session_routing_policy(enforce: bool) -> model_routing::RoutingPolicy {
-    routing_policy_with_threshold(0.80, enforce)
+    assert_eq!(
+        served,
+        vec!["from-default".to_string(), "from-default".to_string()],
+        "skip_turn_routing must not change which provider serves the turn"
+    );
 }
 
 /// A routing target's provider stand-in: streams one text naming the model it
@@ -17412,2404 +17206,6 @@ fn routed_provider(model: &str, text: &str) -> Arc<dyn LlmClient> {
         caps: Capabilities::openai(),
         endpoint: None,
     })
-}
-
-/// A routed provider with a real endpoint identity for 429-fallback tests.
-fn endpoint_routed_provider(
-    endpoint: &str,
-    model: &str,
-    text: &str,
-) -> Arc<dyn LlmClient> {
-    Arc::new(RoutedProvider {
-        model: model.to_string(),
-        text: text.to_string(),
-        caps: Capabilities::openai(),
-        endpoint: Some(endpoint.to_string()),
-    })
-}
-
-/// A routing resolver with an alternate endpoint for the high-tier model. The
-struct FallbackRoutingResolver {
-    inner: RoutingStubResolver,
-}
-
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for FallbackRoutingResolver {
-    fn resolve(
-        &self,
-        _context: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        context: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        self.inner.resolve_routed(target, context)
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.inner.routing_policy()
-    }
-
-    fn build_turn_provider(
-        &self,
-        model_ref: &crate::config::ModelRef,
-        _fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        Some((
-            endpoint_routed_provider(
-                &model_ref.endpoint,
-                &model_ref.model,
-                &format!("from-{}", model_ref.endpoint),
-            ),
-            context::ContextManager::new(128_000, 0.5),
-        ))
-    }
-
-    fn find_alternate_endpoint(
-        &self,
-        model_id: &str,
-        exclude_endpoint: &str,
-    ) -> Option<crate::config::ModelRef> {
-        if model_id == "high-model" && exclude_endpoint == "stub" {
-            Some(crate::config::ModelRef {
-                endpoint: "alternate".into(),
-            model: "high-model".into(),
-                reasoning_effort: None,
-            })
-        } else {
-            None
-        }
-    }
-}
-
-/// A routing resolver whose routed target advertises a tiny context window.
-/// Exercises the first-prompt "needs compaction" refusal, which must never
-/// create a deferred routed swap.
-struct SmallWindowRoutingResolver {
-    inner: RoutingStubResolver,
-}
-
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for SmallWindowRoutingResolver {
-    fn resolve(
-        &self,
-        _context: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        context: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        self.inner.resolve_routed(target, context)
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.inner.routing_policy()
-    }
-
-    fn build_turn_provider(
-        &self,
-        model_ref: &crate::config::ModelRef,
-        _fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        Some((
-            routed_provider(&model_ref.model, "from-small-window"),
-            context::ContextManager::new(1_000, 0.5),
-        ))
-    }
-}
-
-/// A model ref on the stub endpoint the routing tests configure.
-fn stub_model_ref(model: &str) -> crate::config::ModelRef {
-    crate::config::ModelRef {
-        endpoint: "stub".into(),
-        model: model.into(),
-        reasoning_effort: None,
-    }
-}
-
-/// A routing-only resolver: `resolve` declines (so the turn's default provider
-/// serves), `routing_policy` reports the caller's policy, and `resolve_routed`
-/// answers with the configured target. No HTTP client is ever built.
-struct RoutingStubResolver {
-    policy: Option<model_routing::RoutingPolicy>,
-    trivial: Option<crate::config::ModelRef>,
-    medium: Option<crate::config::ModelRef>,
-    high: Option<crate::config::ModelRef>,
-    /// When set, every routed target builds THIS provider (a scripted mock for
-    /// multi-iteration turns); otherwise a one-shot provider naming the model.
-    routed_provider: Option<Arc<dyn LlmClient>>,
-}
-
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for RoutingStubResolver {
-    fn resolve(
-        &self,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.policy
-    }
-
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        match target {
-            model_routing::RouteTarget::Trivial => self.trivial.clone(),
-            // A routine pick keeps the session's model (the first-prompt
-            // behaviour these tests pin).
-            model_routing::RouteTarget::Routine => None,
-            model_routing::RouteTarget::Medium => self.medium.clone(),
-            model_routing::RouteTarget::High => self.high.clone(),
-            // The escalate rung has no canned target here; a step-lane test
-            // that needs one builds its own resolver.
-            model_routing::RouteTarget::Escalate => None,
-        }
-    }
-
-    fn build_turn_provider(
-        &self,
-        model: &crate::config::ModelRef,
-        _fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        let provider = match &self.routed_provider {
-            Some(p) => p.clone(),
-            None => routed_provider(&model.model, &format!("from-{}", model.model)),
-        };
-        Some((provider, context::ContextManager::new(128_000, 0.5)))
-    }
-}
-
-/// A strike-test resolver whose targets use the real five-tier fold-down.
-/// The session is settled directly by the test, so no provider is rebuilt.
-struct StrikeLadderResolver {
-    policy: Option<model_routing::RoutingPolicy>,
-    ladder: crate::config::TierLadder,
-}
-
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for StrikeLadderResolver {
-    fn resolve(
-        &self,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.policy
-    }
-
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        let (_, spec) = self.ladder.resolve(target.label())?;
-        let (endpoint, model) = spec.split_once('/')?;
-        Some(crate::config::ModelRef {
-            endpoint: endpoint.into(),
-            model: model.into(),
-            reasoning_effort: None,
-        })
-    }
-
-    fn build_turn_provider(
-        &self,
-        model_ref: &crate::config::ModelRef,
-        _fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        Some((
-            routed_provider(&model_ref.model, "from-strike-ladder"),
-            context::ContextManager::new(128_000, 0.5),
-        ))
-    }
-}
-
-/// Build a routing test agent: `default_provider` serves unless a route fires,
-/// `resolver` carries the policy + targets, `gate` holds the classifier and the
-/// temp routing log.
-fn routing_agent(
-    dir: &std::path::Path,
-    default_provider: Arc<dyn LlmClient>,
-    resolver: Arc<dyn crate::model_resolver::ModelResolver>,
-    gate: model_routing::RoutingGate,
-) -> AgentLoop {
-    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(dir.join("plans"))));
-    let sandbox = Arc::new(Sandbox::new(dir).unwrap());
-    let registry = make_registry((*sandbox).clone(), workflow.clone());
-    AgentLoop::new(
-        test_config(default_provider, registry, workflow, sandbox),
-        crate::project::Constitution::default(),
-    )
-    .with_model_resolver(resolver)
-    .with_routing_gate(gate)
-}
-
-/// Read a routing log into its (decision rows, outcome rows). The file is
-/// JSONL, one row per line; the two shapes are told apart by their required
-/// fields.
-fn read_routing_log(
-    path: &std::path::Path,
-) -> (Vec<model_routing::RouteDecisionRow>, Vec<model_routing::RouteOutcomeRow>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut decisions = Vec::new();
-    let mut outcomes = Vec::new();
-    for line in text.lines() {
-        if let Ok(row) = serde_json::from_str::<model_routing::RouteDecisionRow>(line) {
-            decisions.push(row);
-        } else if let Ok(row) = serde_json::from_str::<model_routing::RouteOutcomeRow>(line) {
-            outcomes.push(row);
-        }
-    }
-    (decisions, outcomes)
-}
-
-/// Drive one turn with a single user message and return its outcome plus text.
-async fn run_routing_turn(agent: &AgentLoop, prompt: &str) -> TurnOutcome {
-    let (fanin_tx, _fanin_rx) = mpsc::channel(256);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text(prompt)];
-    agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .expect("turn completes")
-}
-
-/// Drive one prompt while retaining its event stream, including notices sent by
-/// a detached drift check after the provider turn has finished.
-async fn run_routing_turn_observed(
-    agent: &AgentLoop,
-    prompt: &str,
-) -> (
-    TurnOutcome,
-    mpsc::Receiver<(crate::runtime::AgentId, AgentEvent)>,
-) {
-    let (fanin_tx, fanin_rx) = mpsc::channel(256);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text(prompt)];
-    let outcome = agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .expect("turn completes");
-    (outcome, fanin_rx)
-}
-
-fn drain_routing_events(
-    rx: &mut mpsc::Receiver<(crate::runtime::AgentId, AgentEvent)>,
-) -> Vec<AgentEvent> {
-    let mut events = Vec::new();
-    while let Ok((_id, event)) = rx.try_recv() {
-        events.push(event);
-    }
-    events
-}
-
-fn session_log_path(routing_log: &std::path::Path) -> std::path::PathBuf {
-    routing_log.with_file_name("session_routing.jsonl")
-}
-
-/// Build a session settled on a routine first prompt with NO nudge yet, plus
-/// its redirected session-routing log.
-async fn settled_route_agent(
-    dir: &std::path::Path,
-) -> (Arc<AgentLoop>, std::path::PathBuf) {
-    let log_path = dir.join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path.clone());
-    let session_path = gate.session_log_path().to_path_buf();
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir,
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    assert_eq!(
-        run_routing_turn(&agent, "implement this routine change").await.text,
-        "from-default"
-    );
-    (agent, session_path)
-}
-
-fn read_session_routing_log(path: &std::path::Path) -> Vec<model_routing::SessionRoutingRow> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).expect("valid session-routing row"))
-        .collect()
-}
-
-#[tokio::test]
-async fn routing_disabled_never_classifies_and_keeps_todays_model() {
-    // The regression pin for the whole feature: with the `[general.laya]
-    // routing` opt-in OFF (the resolver reports no policy) a turn is not
-    // classified, nothing is logged, and the model is exactly today's.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.99)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: None,
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(outcome.text, "from-default", "model selection is unchanged");
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "no classification without the opt-in"
-    );
-    assert!(
-        !log_path.exists(),
-        "no routing log is written without the opt-in"
-    );
-}
-
-#[tokio::test]
-async fn skip_turn_routing_writes_no_routing_rows() {
-    // Plan 2ba2168a step 1: a session stamped with the skip (a Mnemo2
-    // worker or lead, routed once at dispatch) never runs the per-turn
-    // gate — no classification, no rows, and today's model.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.99)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    agent.set_skip_turn_routing(true);
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(
-        outcome.text, "from-default",
-        "a skipped session keeps today's model"
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "the turn is never classified"
-    );
-    let rows = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(
-        rows.trim().is_empty(),
-        "a skipped session writes no routing rows: {rows:?}"
-    );
-}
-
-#[tokio::test]
-async fn turn_routing_still_runs_by_default() {
-    // The per-turn-gate regression pin (plan 2ba2168a step 1): without the
-    // skip stamp the per-turn gate behaves exactly as before — one
-    // classification, one decision row.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.99)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(
-        outcome.text, "from-trivial-model",
-        "the default session still routes to the trivial tier's model"
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "classified exactly once"
-    );
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1, "one decision row");
-    assert_eq!(outcomes.len(), 1, "one outcome row");
-}
-
-#[tokio::test]
-async fn routing_with_an_empty_classifier_slot_keeps_todays_model() {
-    // Laya disabled / unconfigured = an EMPTY shared slot. Routing is opted in
-    // and a target is configured, but with no classifier the turn must not
-    // classify, must not log, and must keep today's model.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let empty_slot = Arc::new(std::sync::RwLock::new(None));
-    let gate = model_routing::RoutingGate::new(empty_slot).with_log_path(log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(outcome.text, "from-default");
-    assert!(!log_path.exists(), "no classifier means no rows at all");
-}
-
-#[tokio::test]
-async fn routing_enforced_trivial_runs_the_turn_on_the_trivial_model() {
-    // The acceptance path: routing on, enforcement on, a stub classifier
-    // answering a confident "trivial", and a configured trivial tier -> the
-    // turn runs on the trivial tier's model, and both log rows land.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.93)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(
-        outcome.text, "from-trivial-model",
-        "the routed trivial tier served the turn"
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "classified exactly once"
-    );
-
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1, "one decision row");
-    assert_eq!(outcomes.len(), 1, "one outcome row");
-    let d = &decisions[0];
-    assert_eq!(d.label, "trivial");
-    assert!((d.confidence - 0.93).abs() < 1e-9);
-    assert!((d.threshold - 0.40).abs() < 1e-9);
-    assert_eq!(d.target.as_deref(), Some("trivial"));
-    assert!(d.enforced, "enforcement was in effect");
-    assert!(!d.shadow);
-    assert_eq!(d.model.as_deref(), Some("stub/trivial-model"));
-    assert_eq!(d.task_text, "bump the version to 1.1.1");
-    assert_eq!(outcomes[0].turn_id, d.turn_id, "rows join on turn_id");
-    assert_eq!(outcomes[0].outcome, "ok");
-    assert!(outcomes[0].iterations >= 1);
-}
-
-#[tokio::test]
-async fn routing_below_threshold_keeps_the_default_model_but_logs_the_answer() {
-    // Low confidence must never change the model -- and the answer still lands
-    // in the log, because a below-threshold pick is the calibration signal.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.30)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(outcome.text, "from-default", "low confidence changes nothing");
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(outcomes.len(), 1);
-    let d = &decisions[0];
-    assert_eq!(d.label, "trivial");
-    assert!((d.confidence - 0.30).abs() < 1e-9);
-    assert_eq!(d.target, None, "below the gate no target is selected");
-    assert!(!d.enforced);
-    assert_eq!(d.model, None);
-}
-
-#[tokio::test]
-async fn routing_no_answer_writes_nothing_and_keeps_todays_model() {
-    // A dead classifier (disabled backend / timeout / malformed) answers
-    // nothing: no target, no switch, and not a single row -- there is no label
-    // to learn from.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(None, calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(outcome.text, "from-default");
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "the classifier WAS asked (it just had no answer)"
-    );
-    assert!(!log_path.exists(), "no answer means no rows");
-}
-
-#[tokio::test]
-async fn routing_shadow_logs_the_decision_but_never_switches_the_model() {
-    // Shadow mode (enforce off) is the shipping default: the decision --
-    // including the target it WOULD have used -- is logged, the model is not.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.93)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, false)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(outcome.text, "from-default", "shadow never switches the model");
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(outcomes.len(), 1);
-    let d = &decisions[0];
-    assert!(d.shadow);
-    assert!(!d.enforced);
-    assert_eq!(d.model.as_deref(), Some("stub/trivial-model"));
-    assert_eq!(
-        d.target.as_deref(),
-        Some("trivial"),
-        "the log records what shadow WOULD have used"
-    );
-    assert_eq!(outcomes[0].turn_id, d.turn_id);
-    assert_eq!(outcomes[0].outcome, "ok");
-}
-
-#[tokio::test]
-async fn routing_classifies_once_per_turn_across_iterations() {
-    // A turn with two provider iterations (a tool round, then a stop) must
-    // classify exactly ONCE -- the decision belongs to the turn, not to the
-    // iteration -- and write exactly one decision + one outcome row, with the
-    // iteration count on the outcome.
-    let dir = tempdir().unwrap();
-    std::fs::write(dir.path().join("x.txt"), "ok").unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.93)), calls.clone(), log_path.clone());
-    let scripted: Arc<dyn LlmClient> = Arc::new(MockProvider::sequence(vec![
-        one_call_batch("call_1", "read_files"),
-        text_stop("from-trivial-model"),
-    ]));
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: Some(scripted),
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(outcome.text, "from-trivial-model");
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "one classification per turn, however many iterations it runs"
-    );
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(outcomes.len(), 1);
-    assert!(
-        outcomes[0].iterations >= 2,
-        "the turn really ran multiple iterations (got {})",
-        outcomes[0].iterations
-    );
-    assert_eq!(outcomes[0].outcome, "ok");
-}
-
-#[tokio::test]
-async fn routing_never_classifies_a_subagent_turn() {
-    // The invariant is that spawned agents are not routed -- and the routing
-    // log stays user-task text: a subagent loop carrying the gate must not
-    // classify and must not write rows, even with routing configured and
-    // enforcement on.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.99)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    agent.set_is_subagent(true);
-
-    let outcome = run_routing_turn(&agent, "bump the version to 1.1.1").await;
-
-    assert_eq!(
-        outcome.text, "from-default",
-        "a spawned turn keeps its model"
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "a spawned turn is never classified"
-    );
-    assert!(
-        !log_path.exists(),
-        "a spawned turn writes no routing rows"
-    );
-}
-
-#[tokio::test]
-async fn first_prompt_routes_once_and_pins_the_model() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.90)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-
-    let (first, mut rx) = run_routing_turn_observed(&agent, "design the routing architecture").await;
-    assert_eq!(first.text, "from-high-model");
-    let events = drain_routing_events(&mut rx);
-    let changed = events.iter().position(|event| matches!(
-        event,
-        AgentEvent::ModelChanged { model, provider, .. }
-            if model == "high-model" && provider.as_deref() == Some("stub")
-    )).expect("the routed model is announced");
-    let noticed = events.iter().position(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, text }
-            if kind == "routed" && text.contains("high-model") && text.contains("0.90")
-    )).expect("the route notice is emitted");
-    assert!(changed < noticed, "the model change precedes its explanation");
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Settled { model: Some(model), .. }
-            if model == "stub/high-model"
-    ));
-
-    let second = run_routing_turn(&agent, "now implement the approved design").await;
-    assert_eq!(second.text, "from-high-model", "the state-scoped pin persists");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1,
-        "a top-label route has no higher drift target and classifies only once");
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(outcomes.len(), 1, "the classified first turn still writes its outcome row");
-    assert_eq!(read_session_routing_log(&session_log_path(&log_path)).len(), 1);
-}
-
-#[tokio::test]
-async fn routed_target_needing_compaction_is_not_applied() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.99)), calls, log_path.clone());
-    let resolver = Arc::new(SmallWindowRoutingResolver {
-        inner: RoutingStubResolver {
-            policy: Some(session_routing_policy(true)),
-            trivial: Some(stub_model_ref("trivial-model")),
-            medium: None,
-            high: Some(stub_model_ref("high-model")),
-            routed_provider: None,
-        },
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    let mut messages = Vec::new();
-    for index in 0..20 {
-        messages.push(Message::user_text(format!(
-            "history {index}: {}",
-            "lorem ipsum dolor sit amet ".repeat(20)
-        )));
-        messages.push(Message::assistant_text("acknowledged"));
-    }
-    messages.push(Message::user_text("design the routing architecture"));
-    agent.publish_message_tokens(&messages);
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let outcome = agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .expect("turn completes");
-
-    assert_eq!(outcome.text, "from-default", "no under-window route is applied");
-    assert_eq!(agent.current_model_spec(), "default-model");
-    assert!(
-        !agent.has_pending_swap(),
-        "first-prompt routing never creates a deferred swap"
-    );
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Settled { model: None, .. }
-    ));
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::ModelChanged { model, .. } if model == "high-model"
-    )));
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "routed"
-    )));
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(rows.iter().any(|row| matches!(
-        row,
-        model_routing::SessionRoutingRow::Route {
-            skip: Some(skip),
-            model: None,
-            enforced: false,
-            ..
-        } if skip == "needs_compaction"
-    )), "{rows:?}");
-}
-
-#[tokio::test]
-async fn later_turns_never_switch() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = scripted_routing_gate(
-        vec![(Some(("trivial", 0.95)), 0), (Some(("hard", 0.99)), 0)],
-        calls.clone(),
-        log_path,
-    );
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(), routed_provider("default-model", "from-default"), resolver, gate,
-    );
-    assert_eq!(run_routing_turn(&agent, "bump the package version").await.text, "from-trivial-model");
-    assert_eq!(run_routing_turn(&agent, "redesign the whole persistence layer").await.text,
-        "from-trivial-model", "a later harder answer may nudge but never switches");
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while calls.load(std::sync::atomic::Ordering::Relaxed) < 2 {
-            tokio::task::yield_now().await;
-        }
-    }).await.expect("the detached drift check ran");
-    assert_eq!(agent.current_model_spec(), "trivial-model");
-}
-
-#[tokio::test]
-async fn shadow_first_prompt_notices_but_keeps_the_model() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.93)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(false)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    let (outcome, mut rx) = run_routing_turn_observed(&agent, "rename one local variable").await;
-    assert_eq!(outcome.text, "from-default");
-    let events = drain_routing_events(&mut rx);
-    assert!(events.iter().any(|event| matches!(event,
-        AgentEvent::RoutingNotice { kind, text }
-            if kind == "routed" && text.contains("would pick trivial-model"))));
-    assert!(!events.iter().any(|event| matches!(event, AgentEvent::ModelChanged { .. })));
-    assert!(matches!(agent.route_once(), crate::agent::loop_impl::RouteOnce::Settled { model: None, .. }));
-}
-
-#[tokio::test]
-async fn short_first_prompt_turns_routing_off() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.99)), calls.clone(), log_path);
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    assert_eq!(run_routing_turn(&agent, "hi").await.text, "from-default");
-    assert_eq!(run_routing_turn(&agent, "a later full prompt").await.text, "from-default");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert!(matches!(agent.route_once(), crate::agent::loop_impl::RouteOnce::Off { reason: "too_short" }));
-}
-
-#[tokio::test]
-async fn below_gate_settles_without_a_model() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.30)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    assert_eq!(run_routing_turn(&agent, "rename this local variable").await.text, "from-default");
-    assert!(matches!(agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Settled { label: Some(label), confidence: Some(confidence), model: None }
-            if label == "trivial" && (confidence - 0.30).abs() < 1e-9));
-    let (decisions, _) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1);
-    // The first-prompt gate is now the four-label default (0.40), so the
-    // scripted 0.30 answer settles below it with no model switch.
-    assert!((decisions[0].threshold - 0.40).abs() < 1e-9);
-    let session_rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(matches!(&session_rows[0], model_routing::SessionRoutingRow::Route { cleared: false, model: None, .. }));
-}
-
-#[tokio::test]
-async fn routine_without_a_target_keeps_the_model() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    assert_eq!(run_routing_turn(&agent, "implement this focused routine change").await.text, "from-default");
-    assert!(matches!(agent.route_once(), crate::agent::loop_impl::RouteOnce::Settled { model: None, .. }));
-    let (decisions, _) = read_routing_log(&log_path);
-    assert_eq!(decisions[0].target.as_deref(), Some("routine"));
-    assert!(!decisions[0].enforced);
-    let session_rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(matches!(
-        &session_rows[0],
-        model_routing::SessionRoutingRow::Route {
-            label,
-            cleared: true,
-            enforced: false,
-            model: None,
-            skip: Some(skip),
-            ..
-        } if label == "routine" && skip == "kept"
-    ));
-}
-
-#[tokio::test]
-async fn resumed_session_is_never_routed() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.99)), calls.clone(), log_path);
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(), routed_provider("default-model", "from-default"), resolver, gate,
-    ));
-    let mut task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent.clone());
-    task.seed_messages(vec![Message::user_text("earlier question"), Message::assistant_text("earlier answer")]);
-    drop(task);
-    assert_eq!(run_routing_turn(&agent, "a new full length prompt").await.text, "from-default");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert!(matches!(agent.route_once(), crate::agent::loop_impl::RouteOnce::Off { reason: "resumed" }));
-}
-
-#[tokio::test]
-async fn claimed_nudge_is_published_before_clear_can_run() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path.clone());
-    let session_path = gate.session_log_path().to_path_buf();
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    assert_eq!(
-        run_routing_turn(&agent, "implement this routine change").await.text,
-        "from-default"
-    );
-    let (_, epoch) = agent.route_once_with_epoch();
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(8);
-    assert!(
-        AgentLoop::claim_and_publish_nudge(
-            &agent.route_session,
-            crate::agent::route_question::LABEL_HARD,
-            Some(epoch),
-            crate::agent::loop_impl::NudgeNotice {
-                agent_id: 1,
-                reason: "drift",
-                text: "this got harder; consider high-model".into(),
-                log_path: Some(session_path.clone()),
-                fanin_tx: fanin_tx.clone(),
-            },
-        )
-        .await
-    );
-
-    // Publication is complete before Clear is even called: the nudge is the
-    // first event, and its row precedes Clear's nudge_ignored row.
-    let (_, event) = fanin_rx.recv().await.expect("published nudge");
-    assert!(matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    ));
-    let mut task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent.clone());
-    task.clear_context(&fanin_tx).await;
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    )), "no nudge may arrive during or after Clear: {events:?}");
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    assert!(fanin_rx.try_recv().is_err(), "nothing arrives after Clear returns");
-
-    let rows = read_session_routing_log(&session_path);
-    let nudge = rows
-        .iter()
-        .position(|row| matches!(row, model_routing::SessionRoutingRow::Nudge { .. }))
-        .expect("nudge row");
-    let ignored = rows
-        .iter()
-        .position(|row| matches!(row, model_routing::SessionRoutingRow::NudgeIgnored { .. }))
-        .expect("nudge_ignored row");
-    assert!(nudge < ignored, "nudge must be durable before Clear's ignored row: {rows:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_event_channel_never_consumes_the_nudge_silently() {
-    let dir = tempdir().unwrap();
-    let (agent, session_path) = settled_route_agent(dir.path()).await;
-    let (_, epoch) = agent.route_once_with_epoch();
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(1);
-    fanin_tx
-        .try_send((1, AgentEvent::Started))
-        .expect("pre-fill the capacity-1 channel");
-
-    let claim_agent = agent.clone();
-    let claim_tx = fanin_tx.clone();
-    let path = session_path.clone();
-    let claim = tokio::spawn(async move {
-        AgentLoop::claim_and_publish_nudge(
-            &claim_agent.route_session,
-            crate::agent::route_question::LABEL_HARD,
-            Some(epoch),
-            crate::agent::loop_impl::NudgeNotice {
-                agent_id: 1,
-                reason: "drift",
-                text: "this got harder; consider high-model".into(),
-                log_path: Some(path),
-                fanin_tx: claim_tx,
-            },
-        )
-        .await
-    });
-
-    // While no capacity exists the nudge stays UNCLAIMED and unlogged.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        !agent.routing_nudged(),
-        "a full channel must not consume the one nudge"
-    );
-    assert!(!read_session_routing_log(&session_path)
-        .iter()
-        .any(|row| matches!(row, model_routing::SessionRoutingRow::Nudge { .. })));
-
-    // Draining one slot lets the reserved permit publish exactly once.
-    let (_, prefill) = fanin_rx.recv().await.expect("the pre-filled event");
-    assert!(matches!(prefill, AgentEvent::Started));
-    assert!(claim.await.expect("claim task joins"));
-    let (_, event) = fanin_rx.recv().await.expect("the published nudge");
-    assert!(matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    ));
-    assert!(agent.routing_nudged());
-    let nudge_rows = |rows: &Vec<model_routing::SessionRoutingRow>| {
-        rows.iter()
-            .filter(|row| matches!(row, model_routing::SessionRoutingRow::Nudge { .. }))
-            .count()
-    };
-    assert_eq!(nudge_rows(&read_session_routing_log(&session_path)), 1);
-
-    // A CLOSED channel can never publish, so that attempt claims nothing.
-    {
-        let mut state = agent.route_session.lock().expect("route-session lock");
-        let epoch = state.epoch + 1;
-        state.epoch = epoch;
-        state.route_once = crate::agent::loop_impl::RouteOnce::Settled {
-            label: Some("routine".into()),
-            confidence: Some(0.95),
-            model: None,
-        };
-        state.nudge_sent = false;
-        state.nudge_to_label = None;
-    }
-    let (_, closed_epoch) = agent.route_once_with_epoch();
-    let (closed_tx, closed_rx) = mpsc::channel(4);
-    drop(closed_rx);
-    assert!(
-        !AgentLoop::claim_and_publish_nudge(
-            &agent.route_session,
-            crate::agent::route_question::LABEL_HARD,
-            Some(closed_epoch),
-            crate::agent::loop_impl::NudgeNotice {
-                agent_id: 1,
-                reason: "drift",
-                text: "closed channel".into(),
-                log_path: Some(session_path.clone()),
-                fanin_tx: closed_tx,
-            },
-        )
-        .await,
-        "a closed channel cannot publish, so the nudge is not consumed"
-    );
-    assert!(!agent.routing_nudged());
-    assert_eq!(nudge_rows(&read_session_routing_log(&session_path)), 1);
-}
-
-#[tokio::test]
-async fn clear_makes_the_next_prompt_routable() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = scripted_routing_gate(
-        vec![(Some(("trivial", 0.95)), 0), (Some(("hard", 0.95)), 0)],
-        calls.clone(), log_path,
-    );
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(), routed_provider("default-model", "from-default"), resolver, gate,
-    ));
-    assert_eq!(run_routing_turn(&agent, "rename one local variable").await.text, "from-trivial-model");
-    let mut task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent.clone());
-    let (fanin_tx, _fanin_rx) = mpsc::channel(16);
-    task.clear_context(&fanin_tx).await;
-    assert!(matches!(agent.route_once(), crate::agent::loop_impl::RouteOnce::Pending));
-    assert_eq!(run_routing_turn(&agent, "design a new storage engine").await.text, "from-high-model");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
-}
-
-#[tokio::test]
-async fn manual_pick_turns_routing_off_and_logs_a_reroute() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.95)), calls.clone(), log_path.clone());
-    let session_path = gate.session_log_path().to_path_buf();
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    assert_eq!(run_routing_turn(&agent, "rename one local variable").await.text, "from-trivial-model");
-    let (_, epoch) = agent.route_once_with_epoch();
-    assert!(AgentLoop::claim_nudge(
-        &agent.route_session,
-        crate::agent::route_question::LABEL_HARD,
-        Some(epoch),
-    ));
-    let (from, nudged) = agent.record_manual_model_choice("stub/manual-model");
-    assert_eq!(from.as_deref(), Some("stub/trivial-model"));
-    assert!(nudged, "H3: the reroute captures the outstanding nudge");
-    assert!(matches!(agent.route_once(), crate::agent::loop_impl::RouteOnce::Off { reason: "manual" }));
-    let rows = read_session_routing_log(&session_path);
-    assert!(rows.iter().any(|row| matches!(row,
-        model_routing::SessionRoutingRow::Reroute { from: Some(from), to, nudged: true, .. }
-            if from == "stub/trivial-model" && to == "stub/manual-model")));
-    assert_eq!(run_routing_turn(&agent, "classify this later prompt").await.text, "from-trivial-model");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "a manual choice is final");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manual_pick_during_first_classification_wins() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let classifier: Arc<dyn Classifier> = Arc::new(BlockingRoutingClassifier {
-        entered: std::sync::Mutex::new(Some(entered_tx)),
-        release: std::sync::Mutex::new(Some(release_rx)),
-    });
-    let gate = model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(
-        classifier,
-    ))))
-    .with_log_path(log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let turn_agent = agent.clone();
-    let turn = tokio::spawn(async move {
-        let mut messages = vec![Message::user_text("design the routing architecture")];
-        turn_agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .expect("turn completes")
-    });
-    entered_rx.await.expect("the first classifier call started");
-
-    // This is the picker path's ordering: install the human pin, then mark the
-    // route-once session manual while Laya is still awaiting its answer.
-    agent.set_explicit_provider(
-        routed_provider("manual-model", "from-manual"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    agent.note_manual_model_choice("stub/manual-model");
-    release_tx.send(()).expect("release the classifier");
-    let outcome = turn.await.expect("turn task joins");
-
-    assert_eq!(outcome.text, "from-manual");
-    assert_eq!(agent.current_model_spec(), "manual-model");
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Off { reason: "manual" }
-    ));
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::ModelChanged { model, .. } if model == "high-model"
-    )), "the superseded route must not announce or serve its model: {events:?}");
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "routed"
-    )));
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(rows.iter().any(|row| matches!(
-        row,
-        model_routing::SessionRoutingRow::Route { skip: Some(skip), .. }
-            if skip == "superseded"
-    )));
-}
-
-#[tokio::test]
-async fn manual_mark_before_human_pin_wins() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let classifier: Arc<dyn Classifier> = Arc::new(BlockingRoutingClassifier {
-        entered: std::sync::Mutex::new(Some(entered_tx)),
-        release: std::sync::Mutex::new(Some(release_rx)),
-    });
-    let gate = model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(
-        classifier,
-    ))))
-    .with_log_path(log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let turn_agent = agent.clone();
-    let turn = tokio::spawn(async move {
-        let mut messages = vec![Message::user_text("design the routing architecture")];
-        turn_agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .expect("turn completes")
-    });
-    entered_rx.await.expect("the first classifier call started");
-
-    // Production H1 order: Off{manual}/epoch is committed FIRST. Only then is
-    // the classifier released, and the human pin installed before the test
-    // yields back to the turn on this current-thread runtime.
-    let _ = agent.record_manual_model_choice("stub/manual-model");
-    release_tx.send(()).expect("release the classifier after the manual mark");
-    agent.set_explicit_provider(
-        routed_provider("manual-model", "from-manual"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    let outcome = turn.await.expect("turn task joins");
-
-    assert_eq!(outcome.text, "from-manual");
-    assert_eq!(agent.current_model_spec(), "manual-model");
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Off { reason: "manual" }
-    ));
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::ModelChanged { model, .. } if model == "high-model"
-    )));
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "routed"
-    )));
-    assert!(read_session_routing_log(&session_log_path(&log_path))
-        .iter()
-        .any(|row| matches!(
-            row,
-            model_routing::SessionRoutingRow::Route { skip: Some(skip), .. }
-                if skip == "superseded"
-        )));
-}
-
-#[tokio::test]
-async fn global_set_provider_after_routing_serves_the_human_model() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.95)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "design the routing architecture").await.text,
-        "from-high-model"
-    );
-
-    // This is the GLOBAL set_model / Engine::swap_model surface: plain
-    // set_provider, not the per-agent explicit-pin picker.
-    agent.set_provider(
-        routed_provider("human-model", "from-human"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "serve the next full prompt").await.text,
-        "from-human",
-        "the external default swap clears Laya's explicit routed pin"
-    );
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Off { reason: "manual" }
-    ));
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert_eq!(
-        rows.iter()
-            .filter(|row| matches!(row, model_routing::SessionRoutingRow::Reroute { .. }))
-            .count(),
-        1,
-        "the kernel records exactly one reroute for the external pick: {rows:?}"
-    );
-}
-
-#[tokio::test]
-async fn engine_swap_model_counts_as_manual() {
-    let dir = tempdir().unwrap();
-    let engine_config = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let classifier: Arc<dyn Classifier> = Arc::new(BlockingRoutingClassifier {
-        entered: std::sync::Mutex::new(Some(entered_tx)),
-        release: std::sync::Mutex::new(Some(release_rx)),
-    });
-    let gate = model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(
-        classifier,
-    ))))
-    .with_log_path(log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    let engine = crate::headless::Engine::builder(crate::headless::EngineOptions {
-        workspace: crate::workspace::Workspace::new(dir.path()),
-        config_dir: Some(engine_config.path().to_path_buf()),
-        permissions: crate::agent::policy::PermissionPolicy::OverridePermissions,
-        memory: crate::headless::MemoryBackend::Disabled,
-        index_codegraph: false,
-        require_git: false,
-        auto_install_embedder: false,
-    })
-    .provider(routed_provider("engine-default", "engine-default"))
-    .start()
-    .await
-    .expect("start headless engine");
-    engine
-        .host()
-        .agent_loops
-        .lock()
-        .await
-        .insert(42, agent.clone());
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let turn_agent = agent.clone();
-    let turn = tokio::spawn(async move {
-        let mut messages = vec![Message::user_text("design the routing architecture")];
-        turn_agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .expect("turn completes")
-    });
-    entered_rx.await.expect("the gated first classification started");
-    let switched = engine
-        .swap_model(routed_provider("human-model", "from-human"), None)
-        .await;
-    assert!(switched.contains(&42));
-    release_tx.send(()).expect("release the classifier after the engine swap");
-    let outcome = turn.await.expect("turn joins");
-    assert_eq!(outcome.text, "from-human");
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Off { reason: "manual" }
-    ));
-    assert!(read_session_routing_log(&session_log_path(&log_path))
-        .iter()
-        .any(|row| matches!(
-            row,
-            model_routing::SessionRoutingRow::Route { skip: Some(skip), .. }
-                if skip == "superseded"
-        )));
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::ModelChanged { model, .. } if model == "high-model"
-    )));
-    engine.shutdown().await.expect("engine shutdown");
-}
-
-#[tokio::test]
-async fn skip_turn_routing_session_model_change_writes_no_session_row() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.99)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    agent.set_skip_turn_routing(true);
-
-    agent.set_explicit_provider(
-        routed_provider("human-model", "from-human"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "serve this short prompt").await.text,
-        "from-human",
-        "the external provider change must still take effect"
-    );
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Pending
-    ));
-    assert!(
-        !session_log_path(&log_path).exists(),
-        "a skip-turn-routing session writes no per-turn routing session rows"
-    );
-}
-
-#[tokio::test]
-async fn subagent_model_change_writes_no_session_row() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.99)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    agent.set_is_subagent(true);
-
-    agent.set_explicit_provider(
-        routed_provider("human-model", "from-human"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "serve this short prompt").await.text,
-        "from-human",
-        "the external provider change must still take effect"
-    );
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Pending
-    ));
-    assert!(
-        !session_log_path(&log_path).exists(),
-        "a subagent writes no per-turn routing session rows"
-    );
-}
-
-#[tokio::test]
-async fn same_spec_or_effort_only_change_is_not_manual() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.95)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "design the routing architecture").await.text,
-        "from-high-model"
-    );
-    agent.set_provider(
-        routed_provider("high-model", "from-same-default"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    agent.set_explicit_provider(
-        routed_provider("high-model", "from-same-pin"),
-        context::ContextManager::new(128_000, 0.5),
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "serve the next full prompt").await.text,
-        "from-same-pin"
-    );
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Settled { .. }
-    ));
-    assert!(!read_session_routing_log(&session_log_path(&log_path))
-        .iter()
-        .any(|row| matches!(row, model_routing::SessionRoutingRow::Reroute { .. })));
-}
-
-#[tokio::test]
-async fn internal_429_fallback_is_not_a_manual_pick() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.95)), calls, log_path.clone());
-    let resolver = Arc::new(FallbackRoutingResolver {
-        inner: RoutingStubResolver {
-            policy: Some(session_routing_policy(true)),
-            trivial: Some(stub_model_ref("trivial-model")),
-            medium: None,
-        high: Some(stub_model_ref("high-model")),
-            routed_provider: None,
-        },
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    );
-    assert_eq!(
-        run_routing_turn(&agent, "design the routing architecture").await.text,
-        "from-stub"
-    );
-    let info = agent.try_429_fallback().expect("alternate endpoint");
-    assert_eq!(info.to_endpoint, "alternate");
-    let (provider, _context_manager) = agent
-        .resolve_turn_provider(None)
-        .await
-        .expect("routed provider after fallback");
-    assert_eq!(provider.provider_name(), "alternate");
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Settled { .. }
-    ));
-    assert!(!read_session_routing_log(&session_log_path(&log_path))
-        .iter()
-        .any(|row| matches!(row, model_routing::SessionRoutingRow::Reroute { .. })));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_drift_nudge_is_dropped_after_manual_pick() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let classifier: Arc<dyn Classifier> = Arc::new(StaleDriftClassifier {
-        calls: std::sync::Mutex::new(0),
-        entered: std::sync::Mutex::new(Some(entered_tx)),
-        release: std::sync::Mutex::new(Some(release_rx)),
-    });
-    let gate = model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(
-        classifier,
-    ))))
-    .with_log_path(log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    assert_eq!(
-        run_routing_turn(&agent, "implement this routine change").await.text,
-        "from-default"
-    );
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let turn_agent = agent.clone();
-    let turn = tokio::spawn(async move {
-        let mut messages = vec![Message::user_text("now design the concurrent protocol")];
-        turn_agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .expect("turn completes")
-    });
-    entered_rx.await.expect("the drift classifier started");
-    turn.await.expect("provider turn joins");
-    let _ = drain_routing_events(&mut fanin_rx);
-
-    agent.note_manual_model_choice("stub/manual-model");
-    release_tx.send(()).expect("release the stale drift answer");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    )), "a stale drift answer must not nudge after the manual pick: {events:?}");
-    assert!(!agent.routing_nudged());
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Off { reason: "manual" }
-    ));
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(!rows.iter().any(|row| matches!(
-        row,
-        model_routing::SessionRoutingRow::Nudge { reason, .. } if reason == "drift"
-    )));
-}
-
-#[tokio::test]
-async fn three_failing_tool_calls_nudge_once() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: Some(stub_model_ref("medium-model")),
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let mut rounds = Vec::new();
-    for index in 0..6u32 {
-        rounds.push(vec![
-            LlmEvent::ToolCallStart { index, id: format!("failure-{index}"), name: format!("missing_tool_{index}") },
-            LlmEvent::ToolCallArgumentDelta { index, fragment: "{}".into() },
-        ]);
-    }
-    rounds.push(text_stop("done"));
-    let provider: Arc<dyn LlmClient> = Arc::new(MockProvider::sequence(rounds));
-    let agent = routing_agent(dir.path(), provider, resolver, gate);
-    let (_outcome, mut rx) = run_routing_turn_observed(&agent, "exercise the failing tools").await;
-    let events = drain_routing_events(&mut rx);
-    let nudges: Vec<_> = events.iter().filter_map(|event| match event {
-        AgentEvent::RoutingNotice { kind, text } if kind == "nudge" => Some(text),
-        _ => None,
-    }).collect();
-    assert_eq!(nudges.len(), 1, "three failures nudge; three more do not nudge again: {nudges:?}");
-    assert!(nudges[0].contains("tools keep failing") && nudges[0].contains("medium-model"));
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert_eq!(rows.iter().filter(|row| matches!(row, model_routing::SessionRoutingRow::Nudge { .. })).count(), 1);
-}
-
-async fn hard_strike_nudges(
-    escalate_model: Option<&str>,
-) -> (Vec<String>, Vec<model_routing::SessionRoutingRow>) {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.95)), calls, log_path.clone());
-    let mut ladder = crate::config::TierLadder::default();
-    for rung in &mut ladder.tiers {
-        rung.models = match rung.id.as_str() {
-            "trivial" => vec!["stub/trivial-model".into()],
-            "routine" => vec!["stub/routine-model".into()],
-            "medium" => vec!["stub/medium-model".into()],
-            "high" => vec!["stub/high-model".into()],
-            "escalate" => escalate_model
-                .map(|model| vec![format!("stub/{model}")])
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-    }
-    let resolver = Arc::new(StrikeLadderResolver {
-        policy: Some(session_routing_policy(true)),
-        ladder,
-    });
-    let mut rounds = Vec::new();
-    for index in 0..3u32 {
-        rounds.push(vec![
-            LlmEvent::ToolCallStart {
-                index,
-                id: format!("hard-strike-{index}"),
-                name: format!("missing_tool_{index}"),
-            },
-            LlmEvent::ToolCallArgumentDelta {
-                index,
-                fragment: "{}".into(),
-            },
-            LlmEvent::Finish {
-                reason: FinishReason::ToolCalls,
-            },
-        ]);
-    }
-    rounds.push(text_stop("done"));
-    let provider: Arc<dyn LlmClient> = Arc::new(MockProvider::sequence(rounds));
-    let agent = routing_agent(dir.path(), provider, resolver, gate);
-    {
-        let mut state = agent.route_session.lock().expect("route-session lock");
-        state.route_once = crate::agent::loop_impl::RouteOnce::Settled {
-            label: Some("hard".into()),
-            confidence: Some(0.95),
-            model: Some("stub/high-model".into()),
-        };
-    }
-    let (_outcome, mut rx) = run_routing_turn_observed(&agent, "exercise the failing tools").await;
-    let events = drain_routing_events(&mut rx);
-    let nudges = events
-        .iter()
-        .filter_map(|event| match event {
-            AgentEvent::RoutingNotice { kind, text } if kind == "nudge" => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    (nudges, rows)
-}
-
-#[tokio::test]
-async fn a_hard_session_strikes_toward_the_escalate_tier() {
-    let (nudges, rows) = hard_strike_nudges(Some("escalate-model")).await;
-    assert_eq!(nudges.len(), 1, "the top ordinary tier escalates once: {nudges:?}");
-    assert!(nudges[0].contains("escalate-model"), "{nudges:?}");
-    assert_eq!(
-        rows.iter()
-            .filter(|row| matches!(
-                row,
-                model_routing::SessionRoutingRow::Nudge { to_label, .. }
-                    if to_label == "escalate"
-            ))
-            .count(),
-        1,
-        "the escalation tier id is logged like every other nudge: {rows:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_hard_session_does_not_nudge_when_escalate_folds_to_its_model() {
-    let (nudges, rows) = hard_strike_nudges(None).await;
-    assert!(nudges.is_empty(), "folding back to high is not an escalation: {nudges:?}");
-    assert!(
-        !rows.iter().any(|row| matches!(
-            row,
-            model_routing::SessionRoutingRow::Nudge { .. }
-        )),
-        "a same-model fold must not claim or log a nudge: {rows:?}"
-    );
-}
-
-#[tokio::test]
-async fn an_involved_session_strikes_toward_the_high_tier() {
-    // Plan 87932c46: a confidently `involved` first prompt settles the session
-    // on the `medium` tier and runs it there (the first-prompt arm), and
-    // repeated tool failures strike from that rung: `label_above("involved")`
-    // offers `hard`, so the nudge suggests the high tier's model.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("involved", 0.95)), calls, log_path.clone());
-    let mut rounds = Vec::new();
-    for index in 0..3u32 {
-        rounds.push(vec![
-            LlmEvent::ToolCallStart { index, id: format!("involved-strike-{index}"), name: format!("missing_tool_{index}") },
-            LlmEvent::ToolCallArgumentDelta { index, fragment: "{}".into() },
-            LlmEvent::Finish {
-                reason: FinishReason::ToolCalls,
-            },
-        ]);
-    }
-    rounds.push(text_stop("done"));
-    let provider: Arc<dyn LlmClient> = Arc::new(MockProvider::sequence(rounds));
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: Some(stub_model_ref("medium-model")),
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: Some(provider),
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    let (_outcome, mut rx) = run_routing_turn_observed(&agent, "wire the feature across modules").await;
-    // Three consecutive tool errors strike the nudge (the turn itself now
-    // runs on to the MAX_RETRIES cap of 5, so it ends on the scripted
-    // "done" response), and the events still show the whole path: the
-    // involved first prompt served the turn on the medium tier's model,
-    // and the strike nudge fired toward the high tier.
-    let events = drain_routing_events(&mut rx);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, text } if kind == "routed" && text.contains("medium-model")
-    )), "the involved first prompt ran on the medium tier: {events:?}");
-    let nudges: Vec<_> = events.iter().filter_map(|event| match event {
-        AgentEvent::RoutingNotice { kind, text } if kind == "nudge" => Some(text),
-        _ => None,
-    }).collect();
-    assert_eq!(nudges.len(), 1, "three failures on an involved session nudge once: {nudges:?}");
-    assert!(nudges[0].contains("tools keep failing") && nudges[0].contains("high-model"));
-    // The first prompt itself ran on the medium tier, and the row records the
-    // ladder id.
-    let (decisions, _) = read_routing_log(&log_path);
-    assert_eq!(decisions[0].label, "involved");
-    assert_eq!(decisions[0].target.as_deref(), Some("medium"));
-    assert_eq!(decisions[0].model.as_deref(), Some("stub/medium-model"));
-    assert!(decisions[0].enforced, "enforcement was in effect");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_strike_nudge_is_dropped_after_clear() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path.clone());
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let resolver = Arc::new(BlockingMediumResolver {
-        inner: RoutingStubResolver {
-            policy: Some(session_routing_policy(true)),
-            trivial: Some(stub_model_ref("trivial-model")),
-            medium: Some(stub_model_ref("medium-model")),
-            high: Some(stub_model_ref("high-model")),
-            routed_provider: None,
-        },
-        entered: std::sync::Mutex::new(Some(entered_tx)),
-        release: std::sync::Mutex::new(Some(release_rx)),
-    });
-    let mut rounds = Vec::new();
-    for index in 0..3u32 {
-        rounds.push(vec![
-            LlmEvent::ToolCallStart {
-                index,
-                id: format!("stale-strike-{index}"),
-                name: format!("missing_tool_{index}"),
-            },
-            LlmEvent::ToolCallArgumentDelta {
-                index,
-                fragment: "{}".into(),
-            },
-        ]);
-    }
-    rounds.push(text_stop("done"));
-    let provider: Arc<dyn LlmClient> = Arc::new(MockProvider::sequence(rounds));
-    let agent = Arc::new(routing_agent(dir.path(), provider, resolver, gate));
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let turn_agent = agent.clone();
-    let turn = tokio::spawn(async move {
-        let mut messages = vec![Message::user_text("exercise the failing tools")];
-        turn_agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .expect("turn completes")
-    });
-    entered_rx
-        .await
-        .expect("strike target resolution started after its Settled/epoch snapshot");
-
-    let mut task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent.clone());
-    let (clear_tx, _clear_rx) = mpsc::channel(8);
-    task.clear_context(&clear_tx).await;
-    release_tx.send(()).expect("release stale strike resolution");
-    turn.await.expect("turn joins after Clear");
-
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    )), "the pre-Clear strike must not claim a nudge in the new epoch: {events:?}");
-    assert!(matches!(
-        agent.route_once(),
-        crate::agent::loop_impl::RouteOnce::Pending
-    ));
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(!rows.iter().any(|row| matches!(
-        row,
-        model_routing::SessionRoutingRow::Nudge { .. }
-    )));
-}
-
-#[tokio::test]
-async fn drift_nudges_once_in_the_background() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = scripted_routing_gate(
-        vec![(Some(("routine", 0.95)), 0), (Some(("hard", 0.95)), 2_000)],
-        calls.clone(), log_path.clone(),
-    );
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    assert_eq!(run_routing_turn(&agent, "implement this routine change").await.text, "from-default");
-    let (second, mut rx) = run_routing_turn_observed(&agent, "now redesign the concurrent persistence protocol").await;
-    assert_eq!(second.text, "from-default", "the provider turn never waits for drift classification");
-    assert!(!drain_routing_events(&mut rx).iter().any(|event| matches!(event, AgentEvent::RoutingNotice { kind, .. } if kind == "nudge")),
-        "the delayed answer has not arrived when the turn finishes");
-    let notice = tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        loop {
-            let (_, event) = rx.recv().await.expect("the detached sender stays alive");
-            if matches!(&event, AgentEvent::RoutingNotice { kind, .. } if kind == "nudge") {
-                break event;
-            }
-        }
-    }).await.expect("the background nudge arrives after the turn");
-    assert!(matches!(notice, AgentEvent::RoutingNotice { text, .. } if text.contains("this got harder") && text.contains("high-model")));
-    assert_eq!(agent.current_model_spec(), "default-model", "a drift nudge never switches");
-    assert_eq!(run_routing_turn(&agent, "a third full prompt").await.text, "from-default");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2, "the one nudge suppresses later drift calls");
-}
-
-/// Build a settled session with a real three-failure tool nudge outstanding.
-async fn agent_with_tool_nudge(
-    dir: &std::path::Path,
-) -> (Arc<AgentLoop>, std::path::PathBuf) {
-    let log_path = dir.join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: Some(stub_model_ref("medium-model")),
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let mut rounds = Vec::new();
-    for index in 0..3u32 {
-        rounds.push(vec![
-            LlmEvent::ToolCallStart {
-                index,
-                id: format!("end-nudge-{index}"),
-                name: format!("missing_tool_{index}"),
-            },
-            LlmEvent::ToolCallArgumentDelta {
-                index,
-                fragment: "{}".into(),
-            },
-        ]);
-    }
-    rounds.push(text_stop("done"));
-    let provider: Arc<dyn LlmClient> = Arc::new(MockProvider::sequence(rounds));
-    let agent = Arc::new(routing_agent(dir, provider, resolver, gate));
-    let (_outcome, mut rx) = run_routing_turn_observed(&agent, "exercise the failing tools").await;
-    assert!(drain_routing_events(&mut rx).iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    )));
-    assert!(agent.routing_nudged());
-    (agent, session_log_path(&log_path))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drift_claim_during_clear_is_never_lost() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("routine", 0.95)), calls, log_path);
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-
-    // Race the drift claim's linearization point directly against Clear. A
-    // winning claim MUST be returned as Clear's outstanding nudge; a Clear
-    // that wins first must make the old-epoch claim fail. Neither may vanish.
-    for _ in 0..64 {
-        let epoch = {
-            let mut state = agent.route_session.lock().expect("route-session lock");
-            state.route_once = crate::agent::loop_impl::RouteOnce::Settled {
-                label: Some("routine".into()),
-                confidence: Some(0.95),
-                model: None,
-            };
-            state.epoch
-        };
-        let claim_agent = agent.clone();
-        let claim = tokio::spawn(async move {
-            AgentLoop::claim_nudge(
-                &claim_agent.route_session,
-                crate::agent::route_question::LABEL_HARD,
-                Some(epoch),
-            )
-        });
-        let clear_agent = agent.clone();
-        let clear = tokio::spawn(async move { clear_agent.clear_route_session() });
-        let (claimed, outstanding) = tokio::join!(claim, clear);
-        let claimed = claimed.expect("claim task joins");
-        let outstanding = outstanding.expect("clear task joins");
-        assert_eq!(
-            claimed,
-            outstanding.is_some(),
-            "a successful drift claim must be handed to Clear for logging"
-        );
-        if claimed {
-            assert_eq!(outstanding.as_deref(), Some("hard"));
-        }
-    }
-}
-
-#[tokio::test]
-async fn nudge_ignored_is_logged_when_a_nudged_session_ends() {
-    let dir = tempdir().unwrap();
-    let (agent, session_path) = agent_with_tool_nudge(dir.path()).await;
-    let task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent);
-    let (cmd_tx, cmd_rx) = mpsc::channel(1);
-    drop(cmd_tx);
-    let (fanin_tx, _fanin_rx) = mpsc::channel(8);
-    task.run(cmd_rx, fanin_tx).await;
-    let rows = read_session_routing_log(&session_path);
-    assert_eq!(
-        rows.iter()
-            .filter(|row| matches!(row, model_routing::SessionRoutingRow::NudgeIgnored { .. }))
-            .count(),
-        1,
-        "session termination records the ignored nudge exactly once: {rows:?}"
-    );
-    assert!(rows.iter().any(|row| matches!(
-        row,
-        model_routing::SessionRoutingRow::NudgeIgnored { agent_id, to_label, .. }
-            if agent_id == "1" && to_label == "involved"
-    )));
-}
-
-#[tokio::test]
-async fn nudge_ignored_is_logged_once_for_clear_then_end() {
-    let dir = tempdir().unwrap();
-    let (agent, session_path) = agent_with_tool_nudge(dir.path()).await;
-    let mut task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent);
-    let (fanin_tx, _fanin_rx) = mpsc::channel(8);
-    task.clear_context(&fanin_tx).await;
-    assert_eq!(
-        read_session_routing_log(&session_path)
-            .iter()
-            .filter(|row| matches!(row, model_routing::SessionRoutingRow::NudgeIgnored { .. }))
-            .count(),
-        1
-    );
-    let (cmd_tx, cmd_rx) = mpsc::channel(1);
-    drop(cmd_tx);
-    task.run(cmd_rx, fanin_tx).await;
-    let rows = read_session_routing_log(&session_path);
-    assert_eq!(
-        rows.iter()
-            .filter(|row| matches!(row, model_routing::SessionRoutingRow::NudgeIgnored { .. }))
-            .count(),
-        1,
-        "Clear consumes the outstanding nudge, so termination adds no duplicate: {rows:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drift_after_session_end_emits_nothing() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let classifier: Arc<dyn Classifier> = Arc::new(StaleDriftClassifier {
-        calls: std::sync::Mutex::new(0),
-        entered: std::sync::Mutex::new(Some(entered_tx)),
-        release: std::sync::Mutex::new(Some(release_rx)),
-    });
-    let gate = model_routing::RoutingGate::new(Arc::new(std::sync::RwLock::new(Some(
-        classifier,
-    ))))
-    .with_log_path(log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: Some(session_routing_policy(true)),
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = Arc::new(routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-    ));
-    assert_eq!(
-        run_routing_turn(&agent, "implement this routine change").await.text,
-        "from-default"
-    );
-
-    let (fanin_tx, mut fanin_rx) = mpsc::channel(64);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let turn_agent = agent.clone();
-    let turn = tokio::spawn(async move {
-        let mut messages = vec![Message::user_text("now design the concurrent protocol")];
-        turn_agent
-            .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-            .await
-            .expect("turn completes")
-    });
-    entered_rx.await.expect("the drift classifier started");
-    turn.await.expect("provider turn joins");
-    let _ = drain_routing_events(&mut fanin_rx);
-
-    let task = crate::runtime::agent::AgentTask::new(1, "main".into(), agent);
-    let (cmd_tx, end_cmd_rx) = mpsc::channel(1);
-    drop(cmd_tx);
-    let (end_tx, _end_rx) = mpsc::channel(8);
-    task.run(end_cmd_rx, end_tx).await;
-    release_tx.send(()).expect("release drift after session termination");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    let events = drain_routing_events(&mut fanin_rx);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        AgentEvent::RoutingNotice { kind, .. } if kind == "nudge"
-    )), "a terminated session must not emit a late drift nudge: {events:?}");
-    let rows = read_session_routing_log(&session_log_path(&log_path));
-    assert!(!rows.iter().any(|row| matches!(
-        row,
-        model_routing::SessionRoutingRow::Nudge { .. }
-    )), "a terminated session must not append a late drift row: {rows:?}");
-}
-
-#[tokio::test]
-async fn routing_off_is_byte_identical() {
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("hard", 0.99)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(RoutingStubResolver {
-        policy: None,
-        trivial: Some(stub_model_ref("trivial-model")),
-        medium: None,
-        high: Some(stub_model_ref("high-model")),
-        routed_provider: None,
-    });
-    let agent = routing_agent(dir.path(), routed_provider("default-model", "from-default"), resolver, gate);
-    assert!(!agent.session_routing_enabled());
-    let (first, mut rx) = run_routing_turn_observed(&agent, "design the routing architecture").await;
-    let second = run_routing_turn(&agent, "implement the approved architecture").await;
-    assert_eq!((first.text, second.text), ("from-default".into(), "from-default".into()));
-    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert!(!log_path.exists() && !session_log_path(&log_path).exists(), "routing off writes neither corpus");
-    assert!(!drain_routing_events(&mut rx).iter().any(|event| matches!(event, AgentEvent::RoutingNotice { .. } | AgentEvent::ModelChanged { .. })));
-}
-
-/// A resolver whose routed target only appears AFTER the turn-start probe:
-/// `resolve_routed` answers `None` on its first call (the turn-start
-/// resolution inside `route_turn_start`) and the trivial tier's model on
-/// every later call -- the mid-turn Settings save that must not route a turn
-/// whose decision row already recorded `enforced: false, model: None`
-/// (review L2).
-struct LateTargetResolver {
-    calls: std::sync::atomic::AtomicUsize,
-    trivial: crate::config::ModelRef,
-}
-
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for LateTargetResolver {
-    fn resolve(
-        &self,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        Some(routing_policy_with_threshold(0.80, true))
-    }
-
-    fn resolve_routed(
-        &self,
-        _target: model_routing::RouteTarget,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        // Call 1 = the turn-start resolution; later calls = the per-iteration
-        // arm re-resolving after the target appeared mid-turn.
-        let call = self
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if call == 0 {
-            None
-        } else {
-            Some(self.trivial.clone())
-        }
-    }
-
-    fn build_turn_provider(
-        &self,
-        model: &crate::config::ModelRef,
-        _fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        Some((
-            routed_provider(&model.model, &format!("from-{}", model.model)),
-            context::ContextManager::new(128_000, 0.5),
-        ))
-    }
-}
-
-#[tokio::test]
-async fn routing_memoizes_an_unresolved_target_so_a_mid_turn_target_cannot_route() {
-    // Review L2: the turn-start resolution finds no target (first call ->
-    // None), so the decision row records `enforced: false, model: None`. A
-    // target that appears afterwards (a Settings save mid-turn, visible to the
-    // arm's re-resolution) must NOT route this turn -- the miss is memoized,
-    // so the whole turn stays on today's model and matches its own row.
-    let dir = tempdir().unwrap();
-    let log_path = dir.path().join("routing.jsonl");
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate = routing_gate(Some(("trivial", 0.99)), calls.clone(), log_path.clone());
-    let resolver = Arc::new(LateTargetResolver {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        trivial: stub_model_ref("trivial-model"),
-    });
-    let agent = routing_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver.clone(),
-        gate,
-    );
-
-    let outcome = run_routing_turn(&agent, "say hi briefly").await;
-
-    assert_eq!(
-        outcome.text, "from-default",
-        "a target that only resolved after turn start never serves the turn"
-    );
-    assert_eq!(
-        resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "the arm never re-resolved: the memoized miss kept the turn off routing"
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "classified exactly once"
-    );
-
-    let (decisions, outcomes) = read_routing_log(&log_path);
-    assert_eq!(decisions.len(), 1, "one decision row");
-    assert_eq!(outcomes.len(), 1, "one outcome row");
-    let d = &decisions[0];
-    assert_eq!(d.target.as_deref(), Some("trivial"));
-    assert!(!d.enforced, "the row records the miss: nothing was enforced");
-    assert_eq!(d.model, None, "no model was routed onto");
-    assert_eq!(outcomes[0].outcome, "ok");
 }
 
 /// The harness knows when a tool call FAILED (`ToolResult::error`), and the
@@ -19946,192 +17342,8 @@ async fn hard_stop_synthesis_marks_not_run_results_as_errors() {
     );
 }
 
-// --- Escalation lane ladder (backlog ad56c7bd) ------------------------------
-
-/// A classifier for the REFLEX question set (backlog a8495cc1): answers the
-/// three compound questions from canned labels and counts one call per PASS —
-/// a pass is one `classify_many`, the ladder's unit of classification.
-struct ReflexStubClassifier {
-    complexity: String,
-    action: String,
-    confidence: f64,
-    passes: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl Classifier for ReflexStubClassifier {
-    async fn classify(&self, _state: &str, _question: &Question) -> Option<Answer> {
-        // The ladder never asks single questions; a single ask would mean the
-        // wiring fell back to the non-batched path, so answer nothing.
-        None
-    }
-
-    async fn classify_many(
-        &self,
-        _state: &str,
-        questions: &[(&str, Question)],
-    ) -> Vec<Option<Answer>> {
-        self.passes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        questions
-            .iter()
-            .map(|(_key, question)| {
-                let label = match question {
-                    // The complexity question's criteria carries the smallest
-                    // label; the action question's carries `continue`. The
-                    // remaining (risk) question answers the safe label.
-                    Question::Choice { criteria, .. } if criteria.contains_key("small") => {
-                        self.complexity.clone()
-                    }
-                    Question::Choice { criteria, .. } if criteria.contains_key("continue") => {
-                        self.action.clone()
-                    }
-                    _ => "none".to_string(),
-                };
-                Some(Answer::Choice {
-                    label,
-                    confidence: self.confidence,
-                    probabilities: std::collections::BTreeMap::new(),
-                })
-            })
-            .collect()
-    }
-}
-
-/// The reflex handle for a lane test: the canned classifier on the shared slot,
-/// the enable flag set, logging to a tempdir file (never the real corpus).
-fn reflex_handle(
-    classifier: Arc<ReflexStubClassifier>,
-    enabled: bool,
-    log_path: std::path::PathBuf,
-) -> crate::agent::reflex::ReflexHandle {
-    let classifier: Arc<dyn Classifier> = classifier;
-    crate::agent::reflex::ReflexHandle::new(
-        Arc::new(std::sync::RwLock::new(Some(classifier))),
-        Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
-    )
-    .with_log_path(log_path)
-}
-
-/// A lane-only resolver: the pre-prompt path declines (`resolve` → None, no
-/// first-prompt tier models), while the step-lane rungs answer with the
-/// configured tier models. No HTTP client is ever built.
-struct LaneStubResolver {
-    policy: Option<model_routing::RoutingPolicy>,
-    medium: Option<crate::config::ModelRef>,
-    high: Option<crate::config::ModelRef>,
-    escalate: Option<crate::config::ModelRef>,
-}
-
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for LaneStubResolver {
-    fn resolve(
-        &self,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        None
-    }
-
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.policy
-    }
-
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        _ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        match target {
-            // The lane tests never configure the first-prompt tiers.
-            model_routing::RouteTarget::Trivial | model_routing::RouteTarget::Routine => None,
-            model_routing::RouteTarget::Medium => self.medium.clone(),
-            model_routing::RouteTarget::High => self.high.clone(),
-            model_routing::RouteTarget::Escalate => self.escalate.clone(),
-        }
-    }
-
-    fn build_turn_provider(
-        &self,
-        model: &crate::config::ModelRef,
-        _fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        Some((
-            routed_provider(&model.model, &format!("from-{}", model.model)),
-            context::ContextManager::new(128_000, 0.5),
-        ))
-    }
-}
-
-/// Build a lane test agent over an EXISTING workflow handle — the seam the
-/// plan-identity regression test needs to push a second plan mid-run.
-fn lane_agent_with_workflow(
-    dir: &std::path::Path,
-    workflow: Arc<tokio::sync::Mutex<Workflow>>,
-    default_provider: Arc<dyn LlmClient>,
-    resolver: Arc<dyn crate::model_resolver::ModelResolver>,
-    gate: model_routing::RoutingGate,
-    reflex: crate::agent::reflex::ReflexHandle,
-) -> AgentLoop {
-    let sandbox = Arc::new(Sandbox::new(dir).unwrap());
-    let registry = make_registry((*sandbox).clone(), workflow.clone());
-    AgentLoop::new(
-        test_config(default_provider, registry, workflow, sandbox),
-        crate::project::Constitution::default(),
-    )
-    .with_model_resolver(resolver)
-    .with_routing_gate(gate)
-    .with_reflex(reflex)
-}
-
-/// Build a lane test agent: the workflow starts with an ACTIVE plan (one
-/// unchecked step, titled `Lane plan`), the default provider serves unless a
-/// lane fires, and the reflex handle carries the canned classifier.
-fn lane_agent(
-    dir: &std::path::Path,
-    default_provider: Arc<dyn LlmClient>,
-    resolver: Arc<dyn crate::model_resolver::ModelResolver>,
-    gate: model_routing::RoutingGate,
-    reflex: crate::agent::reflex::ReflexHandle,
-    steps: &[&str],
-) -> AgentLoop {
-    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(dir.join("plans"))));
-    // The ladder resolves a STEP: the plan must be live before the turn runs.
-    workflow
-        .try_lock()
-        .expect("fresh workflow")
-        .create_plan(
-            "Lane plan",
-            "goal",
-            "context",
-            steps.iter().map(|s| s.to_string()).collect(),
-        )
-        .expect("plan created");
-    lane_agent_with_workflow(dir, workflow, default_provider, resolver, gate, reflex)
-}
-
-/// Drive one turn and hand back the fan-in receiver so the caller can inspect
-/// the `ModelChanged` events a lane switch emits.
-async fn run_lane_turn(
-    agent: &AgentLoop,
-    prompt: &str,
-) -> (
-    TurnOutcome,
-    mpsc::Receiver<(crate::runtime::AgentId, AgentEvent)>,
-) {
-    let (fanin_tx, fanin_rx) = mpsc::channel(256);
-    let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
-    let mut messages = vec![Message::user_text(prompt)];
-    let outcome = agent
-        .run_turn(&mut messages, &fanin_tx, 1, &mut cmd_rx, None)
-        .await
-        .expect("turn completes");
-    drop(fanin_tx);
-    (outcome, fanin_rx)
-}
-
 /// Build a budget test agent over an EXISTING workflow handle (backlog
-/// a25a5323) — no lane machinery needed: the cap gate is independent of the
-/// reflex handle and the routing gate.
+/// a25a5323) — the cap gate is independent of the routing gate.
 fn budget_agent(
     dir: &std::path::Path,
     workflow: Arc<tokio::sync::Mutex<Workflow>>,
@@ -20347,60 +17559,6 @@ async fn disabled_budget_never_asks_and_never_counts() {
     );
 }
 
-#[tokio::test]
-async fn the_pending_lane_retry_lands_on_the_live_step_at_the_gate() {
-    // A failed-cycle retry (flagged by `note_lane_escalation` via the triage
-    // sites) is counted against the step that runs next — the counter the
-    // retry cap reads. The flag is one-shot: a later gate run adds nothing.
-    let dir = tempdir().unwrap();
-    let (workflow, plan_id) = budget_workflow(dir.path());
-    let step_index = workflow
-        .try_lock()
-        .expect("fresh workflow")
-        .current_step()
-        .expect("a live step")
-        .index;
-    let provider: Arc<dyn LlmClient> = routed_provider("default-model", "ran on");
-    let agent = budget_agent(
-        dir.path(),
-        workflow.clone(),
-        provider,
-        crate::config::BudgetConfig {
-            enabled: true,
-            max_tokens_per_plan: 0,
-            max_escalations_per_plan: 1,
-            max_retries_per_lane: 3,
-        },
-    );
-    agent.with_plan_spend(|spend| spend.note_plan(&plan_id));
-    agent.set_pending_lane_retry();
-
-    let (_outcome, questions, _events) = run_budget_turn(
-        &agent,
-        "work the plan",
-        crate::runtime::UserAnswer::Choice { index: 0 },
-    )
-    .await;
-
-    assert!(questions.is_empty(), "under every cap: no pause");
-    assert_eq!(
-        agent.with_plan_spend(|spend| spend.lane_retries.get(&step_index).copied()),
-        Some(1),
-        "the failed cycle counts against the live step"
-    );
-    // One-shot: the next turn's gate adds nothing.
-    let (_outcome2, _q2, _e2) = run_budget_turn(
-        &agent,
-        "again",
-        crate::runtime::UserAnswer::Choice { index: 0 },
-    )
-    .await;
-    assert_eq!(
-        agent.with_plan_spend(|spend| spend.lane_retries.get(&step_index).copied()),
-        Some(1)
-    );
-}
-
 /// Poll the store for `n` spend rows on `plan_id` (the row write is
 /// fire-and-forget, mirroring the stats recorder) — a hard deadline keeps a
 /// regression failing instead of hanging.
@@ -20488,57 +17646,6 @@ async fn spend_rows_carry_the_plan_step_and_real_usage() {
 }
 
 #[tokio::test]
-async fn spend_rows_mark_the_failed_cycle_retry() {
-    // A pending failed-cycle retry makes the next request's row reason=retry,
-    // and the cap gate counts the same fact against the live step — the
-    // ledger and the caps read one truth.
-    let dir = tempdir().unwrap();
-    let (workflow, plan_id) = budget_workflow(dir.path());
-    let store = spend_store();
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let registry = make_registry((*sandbox).clone(), workflow.clone());
-    let mut cfg = test_config(
-        usage_provider(500, 20, 0),
-        registry,
-        workflow.clone(),
-        sandbox,
-    );
-    cfg.memory = Some(store.clone());
-    let agent = AgentLoop::new(cfg, crate::project::Constitution::default())
-        .with_budget_config(Arc::new(std::sync::RwLock::new(crate::config::BudgetConfig {
-            enabled: true,
-            max_tokens_per_plan: 0,
-            max_escalations_per_plan: 1,
-            max_retries_per_lane: 3,
-        })));
-    agent.with_plan_spend(|spend| spend.note_plan(&plan_id));
-    agent.set_pending_lane_retry();
-
-    let (_outcome, questions, _events) = run_budget_turn(
-        &agent,
-        "work the plan",
-        crate::runtime::UserAnswer::Choice { index: 0 },
-    )
-    .await;
-    assert!(questions.is_empty(), "under every cap: no pause");
-
-    let rows = wait_for_spend_rows(&store, &plan_id, 1).await;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].reason, "retry");
-    assert_eq!(rows[0].tokens_in, 500);
-    let step_index = workflow
-        .try_lock()
-        .expect("fresh workflow")
-        .current_step()
-        .map(|s| s.index);
-    assert_eq!(
-        agent.with_plan_spend(|spend| spend.lane_retries.get(&step_index.unwrap()).copied()),
-        Some(1),
-        "the gate counted the same failed cycle"
-    );
-}
-
-#[tokio::test]
 async fn a_planless_turn_never_consumes_a_stale_spend_attribution() {
     // Regression (round-1 finding L1, backlog a25a5323): a request that
     // reports no usage leaves its stamp in the slot; the next PLANLESS turn
@@ -20589,721 +17696,10 @@ async fn a_planless_turn_never_consumes_a_stale_spend_attribution() {
     );
 }
 
-/// A lane resolver that serves the MEDIUM lane with a usage-REPORTING
-/// provider (the routed spend-row test needs real tokens from the lane that
-/// actually served); everything else delegates to the standard stub.
-struct LaneUsageResolver {
-    inner: LaneStubResolver,
-    medium_provider: Arc<dyn LlmClient>,
-}
 
-#[async_trait::async_trait]
-impl crate::model_resolver::ModelResolver for LaneUsageResolver {
-    fn resolve(
-        &self,
-        ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        self.inner.resolve(ctx)
-    }
 
-    fn routing_policy(&self) -> Option<model_routing::RoutingPolicy> {
-        self.inner.routing_policy()
-    }
 
-    fn resolve_routed(
-        &self,
-        target: model_routing::RouteTarget,
-        ctx: crate::model_resolver::ModelContext,
-    ) -> Option<crate::config::ModelRef> {
-        self.inner.resolve_routed(target, ctx)
-    }
 
-    fn build_turn_provider(
-        &self,
-        model: &crate::config::ModelRef,
-        fill_rate: f64,
-    ) -> Option<(Arc<dyn LlmClient>, context::ContextManager)> {
-        if model.model == "medium-model" {
-            return Some((
-                self.medium_provider.clone(),
-                context::ContextManager::new(128_000, 0.5),
-            ));
-        }
-        self.inner.build_turn_provider(model, fill_rate)
-    }
-}
-
-#[tokio::test]
-async fn spend_rows_follow_the_enforced_lane_switch() {
-    // The ledger's lane-switch acceptance (backlog a25a5323): an ENFORCED
-    // medium-lane iteration records the row with the lane and reason that
-    // priced it — plus the real tokens the lane provider reported.
-    let dir = tempdir().unwrap();
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        dir.path().join("reflex.jsonl"),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        dir.path().join("routing.jsonl"),
-    );
-    let resolver = Arc::new(LaneUsageResolver {
-        inner: LaneStubResolver {
-            policy: Some(routing_policy_with_threshold(0.80, true)),
-            medium: Some(stub_model_ref("medium-model")),
-            high: None,
-            escalate: None,
-        },
-        medium_provider: usage_provider(900, 40, 0),
-    });
-    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(dir.path().join("plans"))));
-    workflow
-        .try_lock()
-        .expect("fresh workflow")
-        .create_plan(
-            "Lane plan",
-            "goal",
-            "context",
-            vec!["classify the step".to_string()],
-        )
-        .expect("plan created");
-    let plan_id = workflow
-        .try_lock()
-        .expect("fresh workflow")
-        .plan_id()
-        .expect("a live plan")
-        .to_string();
-    let store = spend_store();
-    let mut agent = lane_agent_with_workflow(
-        dir.path(),
-        workflow.clone(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-    );
-    agent.memory = Some(store.clone());
-
-    let (outcome, _fanin) = run_lane_turn(&agent, "work the next plan step").await;
-    assert_eq!(outcome.text, "ran", "the medium lane served the step");
-
-    let rows = wait_for_spend_rows(&store, &plan_id, 1).await;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    let row = &rows[0];
-    assert_eq!(row.reason, "route", "a lane decision priced the request");
-    assert_eq!(row.lane.as_deref(), Some("medium"));
-    assert_eq!(row.model, "mock", "the provider that actually served");
-    assert_eq!(row.tokens_in, 900);
-    assert_eq!(row.tokens_out, 40);
-    assert_eq!(row.step_index, Some(0));
-}
-
-/// The harness-run verify handle for a loop test (see
-/// [`crate::agent::step_verify`]): the shared config handle + the default
-/// optimizer config, rooted at `root`.
-fn step_verify_handle(
-    enabled: bool,
-    command: &str,
-    root: &std::path::Path,
-) -> crate::agent::step_verify::StepVerifyHandle {
-    let cfg = Arc::new(std::sync::RwLock::new(crate::config::VerifyConfig {
-        enabled,
-        test_command: command.to_string(),
-        timeout_secs: 60,
-    }));
-    let optimizer = Arc::new(std::sync::RwLock::new(
-        crate::config::OptimizerConfig::default(),
-    ));
-    crate::agent::step_verify::StepVerifyHandle::new(cfg, optimizer).with_root(root.to_path_buf())
-}
-
-#[tokio::test]
-async fn lane_verify_action_re_runs_the_checks_and_rides_the_note_on_the_tail() {
-    // The action=verify wiring (the cost-saving chain's verification item): a
-    // decided `verify` makes the HARNESS re-run the configured checks and the
-    // compact evidence note rides the next request's volatile tail — no model
-    // roundtrip spent deciding to run them. Shadow mode (enforce off) proves
-    // it is evidence, not routing.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "verify".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, false)),
-        medium: None,
-        high: None,
-        escalate: None,
-    });
-    let recorder = Arc::new(RecordingProvider::new(MockProvider::sequence(vec![vec![
-        LlmEvent::TextDelta {
-            text: "done".into(),
-        },
-        LlmEvent::Finish {
-            reason: FinishReason::Stop,
-        },
-    ]])));
-    let provider: Arc<dyn LlmClient> = recorder.clone();
-    let agent = lane_agent(
-        dir.path(),
-        provider,
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    )
-    .with_step_verify(step_verify_handle(true, "echo ok", dir.path()));
-
-    let (_outcome, _rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    let tails = recorder.request_tails();
-    assert!(
-        tails
-            .iter()
-            .any(|tail| tail.contains("[verify] `echo ok` — passed (exit 0)")),
-        "the evidence note must ride the volatile tail: {tails:?}"
-    );
-}
-
-#[tokio::test]
-async fn lane_verify_action_without_a_handle_stashes_no_note() {
-    // The action is inert without the handle: no checks run, no note, and the
-    // tail stays byte-identical to a ladder-free turn.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "verify".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, false)),
-        medium: None,
-        high: None,
-        escalate: None,
-    });
-    let recorder = Arc::new(RecordingProvider::new(MockProvider::sequence(vec![vec![
-        LlmEvent::TextDelta {
-            text: "done".into(),
-        },
-        LlmEvent::Finish {
-            reason: FinishReason::Stop,
-        },
-    ]])));
-    let provider: Arc<dyn LlmClient> = recorder.clone();
-    let agent = lane_agent(
-        dir.path(),
-        provider,
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-
-    let (_outcome, _rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    let tails = recorder.request_tails();
-    assert!(
-        !tails.iter().any(|tail| tail.contains("[verify]")),
-        "no handle must mean no note: {tails:?}"
-    );
-}
-
-#[tokio::test]
-async fn verify_note_is_one_shot() {
-    // The request seam DRAINS the note, so it is delivered exactly once and
-    // the volatile tail stays byte-identical when the slot is empty.
-    let dir = tempdir().unwrap();
-    let sandbox = Arc::new(Sandbox::new(dir.path()).unwrap());
-    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(dir.path().join("plans"))));
-    let registry = make_registry((*sandbox).clone(), workflow.clone());
-    let agent = AgentLoop::new(
-        test_config(routed_provider("m", "from-m"), registry, workflow, sandbox),
-        crate::project::Constitution::default(),
-    );
-    agent.set_verify_note("the evidence note".to_string());
-    assert_eq!(agent.take_verify_note().as_deref(), Some("the evidence note"));
-    assert_eq!(agent.take_verify_note(), None, "one-shot by construction");
-}
-
-#[tokio::test]
-async fn lane_enforced_medium_serves_the_step_and_announces_the_switch() {
-    // The acceptance path: the ladder is armed (reflex on + routing opted in +
-    // enforce), the reflex call answers `medium`, and the medium lane target
-    // is configured -> the iteration runs on that model and the switch is
-    // announced so the tab's model label follows.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        medium: Some(stub_model_ref("medium-model")),
-        high: None,
-        escalate: None,
-    });
-    let agent = lane_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-
-    let (outcome, mut fanin_rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    assert_eq!(
-        outcome.text, "from-medium-model",
-        "the medium lane must serve the step"
-    );
-    let events = take_model_changed(&mut fanin_rx);
-    assert!(
-        events.iter().any(|(model, _)| model == "medium-model"),
-        "a mid-run lane switch must be announced: {events:?}"
-    );
-    assert_eq!(
-        passes.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "one compound pass per step per attempt"
-    );
-
-    let (decisions, _) = read_routing_log(&routing_log);
-    let lane = decisions
-        .iter()
-        .find(|row| row.lane.is_some())
-        .expect("a lane decision row");
-    assert_eq!(lane.lane.as_deref(), Some("medium"));
-    assert_eq!(lane.label, "medium");
-    assert_eq!(lane.target.as_deref(), Some("medium"));
-    assert_eq!(lane.step_index, Some(0));
-    assert!(!lane.shadow);
-    assert!(lane.enforced);
-    assert_eq!(lane.model.as_deref(), Some("stub/medium-model"));
-
-    let corpus = std::fs::read_to_string(&reflex_log).expect("reflex corpus row");
-    assert!(
-        corpus.contains("medium"),
-        "the compound decision is logged: {corpus}"
-    );
-}
-
-#[tokio::test]
-async fn lane_shadow_logs_the_decision_but_never_switches_the_model() {
-    // Shadow-first (enforce off): the ladder classifies and logs, and the
-    // model is byte-identical to a ladder-free turn.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, false)),
-        medium: Some(stub_model_ref("medium-model")),
-        high: None,
-        escalate: None,
-    });
-    let agent = lane_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-
-    let (outcome, mut fanin_rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    assert_eq!(outcome.text, "from-default", "shadow never switches a model");
-    assert_eq!(
-        passes.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "shadow still classifies -- the corpus is what validates the ladder"
-    );
-    let events = take_model_changed(&mut fanin_rx);
-    assert!(
-        events.iter().all(|(model, _)| model != "medium-model"),
-        "shadow must not announce the lane model: {events:?}"
-    );
-
-    let (decisions, _) = read_routing_log(&routing_log);
-    let lane = decisions
-        .iter()
-        .find(|row| row.lane.is_some())
-        .expect("a lane decision row");
-    assert_eq!(lane.lane.as_deref(), Some("medium"));
-    assert!(lane.shadow);
-    assert!(!lane.enforced);
-    assert!(lane.model.is_none());
-}
-
-#[tokio::test]
-async fn lane_reflex_flag_off_never_asks_the_classifier() {
-    // The `[general.laya] reflex` opt-in is off: zero classifier calls, no
-    // corpus row, no lane row, and the model selection is untouched.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        false,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        medium: Some(stub_model_ref("medium-model")),
-        high: None,
-        escalate: None,
-    });
-    let agent = lane_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-
-    let (outcome, _fanin_rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    assert_eq!(outcome.text, "from-default");
-    assert_eq!(
-        passes.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "flag off = zero classifier calls"
-    );
-    assert!(!reflex_log.exists(), "no corpus without the opt-in");
-    let (decisions, _) = read_routing_log(&routing_log);
-    assert!(
-        decisions.iter().all(|row| row.lane.is_none()),
-        "no lane rows without the opt-in"
-    );
-}
-
-#[tokio::test]
-async fn lane_skip_turn_routing_never_asks_the_classifier() {
-    // The acceptance path is fully armed (reflex on, a live routing policy,
-    // enforce, an active plan step) but the session routes once at dispatch
-    // (`skip_turn_routing`, set by Mnemo2 for its lead and workers): it
-    // enters neither the per-turn router nor the per-step lane — the
-    // classifier call counter stays at zero, no corpus row is written, no
-    // lane decision lands in the log, and the iteration's model is
-    // untouched.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        medium: Some(stub_model_ref("medium-model")),
-        high: None,
-        escalate: None,
-    });
-    let agent = lane_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-    agent.set_skip_turn_routing(true);
-
-    let (outcome, mut fanin_rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    assert_eq!(
-        outcome.text, "from-default",
-        "the lane must not switch a session that routes once at dispatch"
-    );
-    assert_eq!(
-        passes.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "skip_turn_routing = zero classifier calls"
-    );
-    assert!(!reflex_log.exists(), "no corpus without a lane entry");
-    let (decisions, _) = read_routing_log(&routing_log);
-    assert!(
-        decisions.iter().all(|row| row.lane.is_none()),
-        "no lane rows for a session that routes once at dispatch"
-    );
-    let events = take_model_changed(&mut fanin_rx);
-    assert!(
-        events.iter().all(|(model, _)| model != "medium-model"),
-        "the lane model must never be announced: {events:?}"
-    );
-}
-
-#[tokio::test]
-async fn lane_routing_flag_off_never_asks_the_classifier() {
-    // The `[general.laya] routing` opt-in is off (no policy): the ladder must
-    // not classify either -- one gate, both routing layers.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: None,
-        medium: Some(stub_model_ref("medium-model")),
-        high: None,
-        escalate: None,
-    });
-    let agent = lane_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-
-    let (outcome, _fanin_rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    assert_eq!(outcome.text, "from-default");
-    assert_eq!(
-        passes.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "no routing policy = no lane classification"
-    );
-    assert!(!reflex_log.exists());
-}
-
-#[tokio::test]
-async fn lane_without_a_target_falls_through_without_error() {
-    // The rung is selected but its target is UNSET: the ladder records the
-    // rung and keeps the configured model (the fail-safe -- never a built-in
-    // model id, never an error).
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        medium: None,
-        high: None,
-        escalate: None,
-    });
-    let agent = lane_agent(
-        dir.path(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-        &["classify the step"],
-    );
-
-    let (outcome, _fanin_rx) = run_lane_turn(&agent, "work the next plan step").await;
-
-    assert_eq!(
-        outcome.text, "from-default",
-        "an unset lane target keeps the turn's configured model"
-    );
-    assert_eq!(passes.load(std::sync::atomic::Ordering::Relaxed), 1);
-
-    let (decisions, _) = read_routing_log(&routing_log);
-    let lane = decisions
-        .iter()
-        .find(|row| row.lane.is_some())
-        .expect("the rung is still recorded");
-    assert_eq!(lane.lane.as_deref(), Some("medium"));
-    assert!(!lane.enforced, "an unarmed rung is not enforced");
-    assert!(lane.model.is_none());
-}
-
-#[tokio::test]
-async fn lane_memo_is_fresh_for_a_new_plan_that_repeats_the_title() {
-    // Review finding L1 (backlog ad56c7bd): the memo keys a plan by its ID, so
-    // a second plan carrying the SAME title — entering the same step index
-    // under an unchanged escalation epoch — must classify its own first
-    // attempt instead of reusing its predecessor's decision.
-    let dir = tempdir().unwrap();
-    let routing_log = dir.path().join("routing.jsonl");
-    let reflex_log = dir.path().join("reflex.jsonl");
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reflex = reflex_handle(
-        Arc::new(ReflexStubClassifier {
-            complexity: "medium".into(),
-            action: "continue".into(),
-            confidence: 0.9,
-            passes: passes.clone(),
-        }),
-        true,
-        reflex_log.clone(),
-    );
-    let gate = routing_gate(
-        None,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        routing_log.clone(),
-    );
-    let resolver = Arc::new(LaneStubResolver {
-        policy: Some(routing_policy_with_threshold(0.80, true)),
-        medium: Some(stub_model_ref("medium-model")),
-        high: None,
-        escalate: None,
-    });
-    let workflow = Arc::new(tokio::sync::Mutex::new(Workflow::new(dir.path().join("plans"))));
-    workflow
-        .lock()
-        .await
-        .create_plan(
-            "Lane plan",
-            "goal",
-            "context",
-            vec!["classify the step".into()],
-        )
-        .expect("plan created");
-    let agent = lane_agent_with_workflow(
-        dir.path(),
-        workflow.clone(),
-        routed_provider("default-model", "from-default"),
-        resolver,
-        gate,
-        reflex,
-    );
-
-    let (first, _rx) = run_lane_turn(&agent, "work the first plan").await;
-    assert_eq!(first.text, "from-medium-model");
-    assert_eq!(passes.load(std::sync::atomic::Ordering::Relaxed), 1);
-
-    // A SECOND plan with the SAME title and the same step index: only its
-    // generated id differs — exactly what the memo must key on.
-    workflow
-        .lock()
-        .await
-        .create_plan(
-            "Lane plan",
-            "goal",
-            "context",
-            vec!["classify the step".into()],
-        )
-        .expect("second plan created");
-
-    let (second, _rx) = run_lane_turn(&agent, "work the second plan").await;
-    assert_eq!(second.text, "from-medium-model");
-    assert_eq!(
-        passes.load(std::sync::atomic::Ordering::Relaxed),
-        2,
-        "a new plan must classify again, never reuse the previous plan's memo"
-    );
-}
 /// The shared fixture of the `external_policy_*` tests: a real loop, its
 /// fan-in channel (the emission needs the agent id + the fan-in, the ask
 /// site's two loop facts) and the base policy the layer wraps. The tempdir is

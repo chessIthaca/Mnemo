@@ -32,6 +32,10 @@ use zeroize::Zeroize;
 
 use crate::error::Result;
 
+/// Formerly the hosted Laya classifier's key; the name stays reserved and a
+/// stale entry is pruned on save.
+pub const LAYA_HOSTED_KEY: &str = "laya-hosted";
+
 /// One entry in `keys.toml`: `[<endpoint-name>]` with an `api_key`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyEntry {
@@ -76,6 +80,11 @@ impl KeyStore {
     /// Insert or replace a key for an endpoint.
     pub fn insert(&mut self, endpoint_name: String, key: String) {
         self.keys.insert(endpoint_name, key);
+    }
+
+    /// Remove the key stored under `name`; `true` when one was there.
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.keys.remove(name).is_some()
     }
 
     /// Number of stored keys.
@@ -483,6 +492,17 @@ api_key = "sk-xyz"
         assert_eq!(reloaded.get("openai"), Some("sk-abc"));
         assert_eq!(reloaded.get("ollama-local"), Some("dummy"));
         assert_eq!(reloaded.len(), 2);
+    }
+
+    #[test]
+    fn remove_drops_only_the_named_key() {
+        let mut store = KeyStore::default();
+        store.insert(LAYA_HOSTED_KEY.to_string(), "k1".to_string());
+        store.insert("openai".to_string(), "sk".to_string());
+        assert!(store.remove(LAYA_HOSTED_KEY));
+        assert!(!store.remove(LAYA_HOSTED_KEY), "a second remove finds nothing");
+        assert_eq!(store.get(LAYA_HOSTED_KEY), None);
+        assert_eq!(store.get("openai"), Some("sk"));
     }
 
     #[test]

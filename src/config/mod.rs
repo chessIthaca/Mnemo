@@ -30,11 +30,10 @@ pub mod settings_dto;
 
 pub use endpoints::{Endpoint, EndpointKind, ModelSpec, PricingEntry, Tier, TierLadder, kind_wire};
 pub use general::{
-    BudgetConfig, EmbeddingModel, GeneralConfig, GeneralSection, GitConfig, LayaConfig, MachineConfig,
-    MarkdownConfig, ModelRef, ModelsConfig, OptimizerConfig, RoutingConfig, SafetyMode,
-    ShellFilterConfig, ShellFilterOverride, TraceConfig, VerifyConfig, VisionModel,
-    DEFAULT_HEAVY_COMMANDS, EMBEDDING_MODEL_SENTINEL_HASH, MAX_HEAVY_COMMANDS,
-    MIN_HEAVY_COMMANDS,
+    BudgetConfig, EmbeddingModel, GeneralConfig, GeneralSection, GitConfig, MachineConfig,
+    MarkdownConfig, ModelRef, ModelsConfig, OptimizerConfig, SafetyMode, ShellFilterConfig,
+    ShellFilterOverride, TraceConfig, VerifyConfig, VisionModel, DEFAULT_HEAVY_COMMANDS,
+    EMBEDDING_MODEL_SENTINEL_HASH, MAX_HEAVY_COMMANDS, MIN_HEAVY_COMMANDS,
 };
 pub use keys::KeyStore;
 pub use mcp::McpServerDef;
@@ -383,6 +382,12 @@ impl Config {
             // `mcp-*` entries (the OAuth namespace) that memory lacks;
             // everything else comes from memory (user edits win, deletions
             // still stick for endpoint keys).
+            //
+            // The retired hosted-classifier key (`laya-hosted`) is deliberately
+            // NOT preserved any more: its only writer was the removed hosted
+            // mode, the endpoint-name reservation survives (patch.rs), and an
+            // endpoints save prunes the stale entry so no new endpoint can
+            // inherit the old Jev key.
             let mut keys = self.keys.clone();
             let keys_path = config_dir.join("keys.toml");
             if let Ok(disk) = KeyStore::load_or_default(&keys_path) {
@@ -1427,6 +1432,80 @@ api_key = "sk-super-secret"
     }
 
     #[test]
+    fn endpoints_save_prunes_laya_hosted_key() {
+        // The hosted-classifier key is no longer an endpoint key and has no
+        // writer (its write path went with the hosted mode). An endpoints
+        // save rebuilds keys.toml from memory, so a stale `laya-hosted` entry
+        // must not survive — otherwise the reserved endpoint name could still
+        // hand a new endpoint the old Jev key.
+        let dir = tempdir().unwrap();
+        let keys_path = dir.path().join("keys.toml");
+        let mut disk = KeyStore::default();
+        disk.insert(keys::LAYA_HOSTED_KEY.to_string(), "k1".to_string());
+        disk.insert("mcp-x".to_string(), "tok".to_string());
+        disk.save(&keys_path).unwrap();
+
+        Config::default().save_all(dir.path()).unwrap();
+
+        let reloaded = KeyStore::load_or_default(&keys_path).unwrap();
+        assert_eq!(reloaded.get(keys::LAYA_HOSTED_KEY), None, "pruned");
+        assert_eq!(
+            reloaded.get("mcp-x"),
+            Some("tok"),
+            "OAuth tokens are still preserved"
+        );
+    }
+
+    #[test]
+    fn old_general_tables_are_dropped_on_save() {
+        // config.toml from an older build still LOADS: `[general.laya]` and
+        // `[general.routing]` are no longer modelled and no config struct
+        // denies unknown fields. The next save rewrites the file without
+        // either table and keeps the settings that still exist.
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            r#"
+[general]
+bundled_embedding_model = "hash"
+
+[general.laya]
+enabled = true
+hosted_url = "https://jev.example.com"
+
+[general.routing]
+threshold = 0.9
+enforce = true
+
+[ui]
+theme = "dark"
+"#,
+        );
+
+        let cfg = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            cfg.general.general.bundled_embedding_model.as_deref(),
+            Some("hash")
+        );
+        cfg.save_all(dir.path()).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            !text.contains("laya"),
+            "the retired classifier table is dropped"
+        );
+        assert!(
+            !text.contains("[general.routing]"),
+            "the retired routing table is dropped"
+        );
+        let reloaded = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.general.general.bundled_embedding_model.as_deref(),
+            Some("hash")
+        );
+    }
+
+    #[test]
     fn save_all_round_trips_everything() {
         let dir = tempdir().unwrap();
         // Seed an initial config so load has something to round-trip.
@@ -1925,8 +2004,7 @@ model = "top"
         for (id, models) in expected {
             assert_eq!(config.tiers.get(id).unwrap().models, models, "{id}");
         }
-        assert!((config.general.general.routing.threshold - 0.7).abs() < 1e-9);
-        assert!(config.general.general.routing.enforce);
+
         assert_eq!(config.tiers.get("high").unwrap().effort.as_deref(), Some("high"));
 
         let backup = dir.path().join("config.toml.lanes.bak");
@@ -1935,8 +2013,7 @@ model = "top"
         for lane in ["cheap", "routine", "capable", "lane_medium", "lane_high", "escalate"] {
             assert!(!migrated.contains(lane), "saved config still contains {lane}");
         }
-        assert!(migrated.contains("threshold"));
-        assert!(migrated.contains("enforce"));
+
         let endpoints = fs::read_to_string(dir.path().join("endpoints.toml")).unwrap();
         assert!(endpoints.contains("[[tier]]"));
         assert!(!endpoints.contains("[tiers]"));

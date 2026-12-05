@@ -15,5 +15,7 @@ mod headless;
 mod headless_kernel;
 mod headless_setup;
 mod ipc_bridge;
+mod openspec;
+mod openspec_hygiene;
 mod policy;
 mod workflow_integration;

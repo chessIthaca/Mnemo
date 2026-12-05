@@ -1,6 +1,7 @@
 +++
 title = "Mnemo1 and Mnemo2 share one Laya routing question in src/agent/route_question.rs"
 created = "2026-11-03"
+status = "superseded"
 +++
 
 src/agent/route_question.rs holds the routing question both apps ask Laya:

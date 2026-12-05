@@ -4,7 +4,7 @@
 
 #![deny(warnings)]
 
-//! Laya's routing decisions travelling with the repository and the installer.
+//! The routing decisions travelling with the repository and the installer.
 //!
 //! The dispatch routing log only grows on the machine that wrote its rows. A
 //! project that keeps a `.coding/laya/` folder carries a verbatim copy of its
@@ -258,14 +258,45 @@ fn row_plan_id(line: &str) -> Option<String> {
     value.get("plan_id")?.as_str().map(str::to_string)
 }
 
+/// The `event` tag a routing row carries, if the line parses.
+fn row_event(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    value.get("event")?.as_str().map(str::to_string)
+}
+
+/// The `plan_id` an imported label's `source_ref` names, when it is a
+/// `plan:<plan_id>#<step>` ref with a numeric step. `route:<worker_id>` and
+/// `synthetic` refs name no plan.
+fn label_import_plan_id(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let source = value.get("source_ref")?.as_str()?;
+    let (plan_id, step) = source.strip_prefix("plan:")?.split_once('#')?;
+    if step.is_empty() || !step.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(plan_id.to_string())
+}
+
 /// Whether a routing row belongs to the project whose plans live in
 /// `plans_dir`: its plan id is a plain file stem and the plan file exists.
 ///
 /// Shared with the quality report, which reads the machine-wide routing log and
 /// must count only this project's rows, the same test the learnings export uses
 /// to decide which rows travel with the repository.
+///
+/// An imported `label_import` row carries no `plan_id`, so its membership
+/// comes from its `source_ref`: only an import judged from one of this
+/// project's plan steps (`plan:<plan_id>#<step>` with a numeric step) travels
+/// with the repository. Imports named after a route row or synthetic ones —
+/// and imports naming another project's plan — stay machine-local (plan
+/// d4d7605c).
 pub(crate) fn is_project_row(line: &str, plans_dir: &Path) -> bool {
-    let Some(plan_id) = row_plan_id(line) else {
+    let plan_id = if row_event(line).as_deref() == Some("label_import") {
+        label_import_plan_id(line)
+    } else {
+        row_plan_id(line)
+    };
+    let Some(plan_id) = plan_id else {
         return false;
     };
     if plan_id.is_empty() || !plan_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
@@ -485,6 +516,77 @@ mod tests {
         let no_plan = route_row_without_plan("w3");
         let log = log_path(root.path());
         write_text(&log, &format!("{keep}\n{other}\n{no_plan}\n"));
+        assert!(export_project_learnings(&log, root.path()).expect("export"));
+        assert_eq!(
+            std::fs::read_to_string(bundle_path(root.path())).expect("bundle"),
+            format!("{keep}\n")
+        );
+    }
+
+    /// One imported label row judged from the source `source_ref` names.
+    fn label_import_row(source_ref: &str) -> String {
+        format!(
+            r#"{{"event":"label_import","ts":1,"case_id":"ab12","text":"a judged step","tier":"high","origin":"judged","judge":"opus","source_ref":"{source_ref}"}}"#
+        )
+    }
+
+    #[test]
+    fn plan_sourced_label_import_travels() {
+        // An import judged from one of this project's plan steps travels
+        // with the repository's bundle (plan d4d7605c).
+        let root = project_root();
+        std::fs::create_dir_all(root.path().join(LEARNINGS_DIR)).expect("learnings dir");
+        add_plan(root.path(), "plan0001");
+        let keep = route_row("w1", "plan0001");
+        let import = label_import_row("plan:plan0001#3");
+        let log = log_path(root.path());
+        write_text(&log, &format!("{keep}\n{import}\n"));
+        assert!(export_project_learnings(&log, root.path()).expect("export"));
+        assert_eq!(
+            std::fs::read_to_string(bundle_path(root.path())).expect("bundle"),
+            format!("{keep}\n{import}\n")
+        );
+    }
+
+    #[test]
+    fn route_and_synthetic_label_imports_stay_local() {
+        // Imports named after a route row or made up wholesale name no plan:
+        // they never travel, however this project's plans look. A plan ref
+        // without a numeric step is malformed and stays local too.
+        let root = project_root();
+        std::fs::create_dir_all(root.path().join(LEARNINGS_DIR)).expect("learnings dir");
+        add_plan(root.path(), "plan0001");
+        let keep = route_row("w1", "plan0001");
+        let log = log_path(root.path());
+        write_text(
+            &log,
+            &format!(
+                "{keep}\n{}\n{}\n{}\n",
+                label_import_row("route:w1"),
+                label_import_row("synthetic"),
+                label_import_row("plan:plan0001#step"),
+            ),
+        );
+        assert!(export_project_learnings(&log, root.path()).expect("export"));
+        assert_eq!(
+            std::fs::read_to_string(bundle_path(root.path())).expect("bundle"),
+            format!("{keep}\n")
+        );
+    }
+
+    #[test]
+    fn other_project_plan_label_import_stays_local() {
+        // An import judged from ANOTHER project's plan step stays
+        // machine-local: its plan file does not exist here.
+        let root = project_root();
+        std::fs::create_dir_all(root.path().join(LEARNINGS_DIR)).expect("learnings dir");
+        add_plan(root.path(), "plan0001");
+        let keep = route_row("w1", "plan0001");
+        let log = log_path(root.path());
+        write_text(
+            &log,
+            &format!("{keep}\n{}\n", label_import_row("plan:plan0002#1")),
+        );
         assert!(export_project_learnings(&log, root.path()).expect("export"));
         assert_eq!(
             std::fs::read_to_string(bundle_path(root.path())).expect("bundle"),

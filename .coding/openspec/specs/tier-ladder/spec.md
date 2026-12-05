@@ -6,10 +6,19 @@ The five worker tiers in `endpoints.toml`, how an empty tier resolves, and how c
 ## Requirements
 
 ### Requirement: Five fixed tiers
-The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id, a name, a definition, an ordered model list and an optional reasoning effort. Escalate SHALL never be offered to Laya or the kNN overlay as a routing answer, and the lead's team_dispatch SHALL refuse it for fresh work; team_resume and team_route_fix MAY move an existing worker to it.
+The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id, a name, a definition, an ordered model list and an optional reasoning effort. Escalate SHALL never be a kNN routing hint answer, and the lead's team_dispatch SHALL refuse it for fresh work; team_resume and team_route_fix MAY move an existing worker to it.
+
+**Why:** The ladder is the vocabulary the lead, the kNN hint and the settings page all share, so its order and its ids cannot drift: five rungs in a fixed order, each carrying the definition a dispatcher reads. Escalate is a rung but not a first pick — it exists to move an existing worker up when its work outgrew its tier (plan b5d961b5), and letting a fresh dispatch start there would spend the top model on work nobody has judged yet.
+
+**Decisions:**
+- Escalate is escalation-only: the kNN hint never answers it and team_dispatch refuses it for fresh work, while team_resume and team_route_fix may move an existing worker onto it (plan b5d961b5).
+
+**History:**
+- 2026-11-05 · modified · plan b5d961b5 "team_dispatch refuses escalate as a first pick" · The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id,… · [change](../../changes/archive/2026-11-05-b5d961b5-team-dispatch-refuses-escalate-as-a-first/)
+- 2026-12-03 · modified · plan d834ee41 "Remove Laya from Mnemo: the lead picks the tier, kNN over past outcomes is a…" · The system SHALL keep exactly five tiers in fixed order: trivial, routine, medium, high and escalate, each with an id,… · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)
 
 #### Scenario: Routing never picks escalate
-- **WHEN** routing mode is auto and Laya classifies a dispatch
+- **WHEN** the lead dispatches with tier auto and the kNN hint clears
 - **THEN** the chosen tier is one of trivial, routine, medium or high
 
 #### Scenario: Lead picks escalate for fresh work
@@ -24,6 +33,11 @@ The system SHALL keep exactly five tiers in fixed order: trivial, routine, mediu
 ### Requirement: Empty tiers fold down
 The system SHALL resolve a tier without models to the nearest lower tier that has one, and SHALL require the lowest tier (trivial) to have a model.
 
+**Why:** The ladder is edited by hand, so a tier can end up with no model after a rename or a removed endpoint. Failing every dispatch that lands on it would make the ladder unusable, so an empty tier resolves to the nearest lower rung that has a model. Trivial is the floor and has nothing below it, which is why it alone must keep one: that is what makes the fold-down total instead of a loop with no bottom.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan 87932c46
+
 #### Scenario: Empty medium
 - **WHEN** the medium tier has no model and the lead dispatches with tier `medium`
 - **THEN** the worker runs on the routine tier's first model
@@ -35,6 +49,11 @@ The system SHALL resolve a tier without models to the nearest lower tier that ha
 ### Requirement: Retired tier ids
 The system SHALL refuse the retired ids simple, average and difficult in tool calls and SHALL convert them (to trivial, routine and high) only in stored data, writing a converted file back once.
 
+**Why:** The ladder was renamed (`simple`, `average`, `difficult` → `trivial`, `routine`, `high`) and stored data outlives a rename: saved runs, logs and older clients still carry the old ids. Tools refuse them and list the current ids, because accepting `average` silently would route at a rung nobody configured any more. Stored data is converted on read and written back once, so the conversion does not run again on every load.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan 87932c46
+
 #### Scenario: Old id in a dispatch
 - **WHEN** the lead dispatches with tier `average`
 - **THEN** the dispatch is refused as an unknown tier, listing the current tier ids
@@ -42,19 +61,37 @@ The system SHALL refuse the retired ids simple, average and difficult in tool ca
 ### Requirement: Serialized configuration writes
 The system SHALL hold an exclusive OS file lock on `<config>/config.write.lock` for every write of config.toml, endpoints.toml, keys.toml and mcp.toml, for the legacy migration and for crash recovery, retrying every 50 ms for up to 5 seconds. A cached Config save SHALL never write the ladder.
 
+**Why:** Several Mnemo2 instances run side by side, one per project, and they all write the same config folder, so two saves at once could interleave and lose one writer's edits. An OS file lock around every write — the normal saves, the legacy migration and crash recovery — serializes them across processes, not just threads inside one. The retry loop is bounded because a stuck lock must fail the save with an error rather than hang the app.
+
+**History:**
+- 2026-12-03 · added · backfilled from plan 87932c46
+
 #### Scenario: Two writers at once
 - **WHEN** two processes save endpoints.toml at the same time
 - **THEN** one waits for the other's lock and both edits are kept
 
 ### Requirement: One Tiers page
-The system SHALL configure the ladder, the Laya routing choice (shown on top) and the Laya settings (at the bottom) on one Settings > Tiers page in Mnemo2.
+The system SHALL configure the ladder and the routing hint on one Settings > Tiers page in Mnemo2. The page MUST NOT offer any Laya install, hosted service or Laya feature settings.
 
-#### Scenario: Laya not configured
-- **WHEN** Laya is not running and the user picks a routing choice that needs Laya
-- **THEN** the Tiers page says the choice needs Laya and the lead's tier stands until then
+**Why:** The ladder, the routing hint and the classifier knobs were spread over pages and the Laya controls made the page impossible to read, so the user asked for one place to configure routing. With Laya removed from the product (plan d834ee41) the page configures the ladder and the hint only; keeping an install or hosted-service control would offer settings that no longer do anything.
+
+**History:**
+- 2026-12-03 · modified · plan d834ee41 "Remove Laya from Mnemo: the lead picks the tier, kNN over past outcomes is a…" · The system SHALL configure the ladder and the routing hint on one Settings > Tiers page in Mnemo2. · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)
+
+#### Scenario: Routing hint block
+- **WHEN** the user opens Settings > Tiers
+- **THEN** the page shows how many finished steps the hint has learned from and when hints start
 
 ### Requirement: A tier can run as a Claude Code agent
 Every tier except escalate MAY carry `claude_agent` set to opus, sonnet, haiku or fable. When an external Claude Code lead is attached and a dispatch settles on such a tier, the step SHALL be handed to the lead's own Claude Code agent with that model instead of a Mnemo worker session; without an external lead the tier SHALL resolve to its models exactly as before.
+
+**Why:** The user leads Mnemo projects from Claude Code and keeps high-risk steps on Claude agents (FactoryGame, 2026-11-22), so a tier now says "this runs on a Claude Code agent" with a chosen model instead of only naming models. The tier keeps its model list: without an attached external lead it resolves exactly as before, because an in-app lead has no agent to hand the step to.
+
+**Decisions:**
+- The hand-off happens only while an external Claude Code lead is attached; the tier's own models stay the fallback (plan e21c4820).
+
+**History:**
+- 2026-11-22 · added · plan e21c4820 "A tier can run as a Claude Code agent (Opus, Sonnet, Haiku, Fable)" · Every tier except escalate MAY carry `claude_agent` set to opus, sonnet, haiku or fable. · [change](../../changes/archive/2026-11-22-e21c4820-a-tier-can-run-as-a-claude-code-agent-opu/)
 
 #### Scenario: Agent tier with Claude Code leading
 - **WHEN** Claude Code is attached as lead
@@ -75,12 +112,22 @@ Every tier except escalate MAY carry `claude_agent` set to opus, sonnet, haiku o
 ### Requirement: An agent tier's worker is tracked
 A worker that runs on an agent tier SHALL be tracked through its agent's transcript once registered, so its activity counts like a Mnemo worker's.
 
+**Why:** An agent worker's real activity lives in the agent's transcript, not in Mnemo's own counters: without tracking it, a worker that was working looked idle and one that had stalled looked busy, which is what happened in FactoryGame on 2026-11-22. Registering the agent makes its transcript the activity source, so an agent worker counts like any other in team_status and Mission Control.
+
+**History:**
+- 2026-11-22 · added · plan ca7f2177 "Claude Code agent workers are observable and work like Mnemo workers" · A worker that runs on an agent tier SHALL be tracked through its agent's transcript once registered, so its activity… · [change](../../changes/archive/2026-11-22-ca7f2177-claude-code-agent-workers-are-observable/)
+
 #### Scenario: Registered agent
 - **WHEN** the lead registers the agent of an agent-tier worker
 - **THEN** the worker's activity comes from the agent's transcript
 
 ### Requirement: An agent tier can carry an effort
 A tier with claude_agent MAY carry claude_agent_effort set to low, medium, high, xhigh or max. The dispatch claude_agent block SHALL carry that effort, and the tier guidance line SHALL name it. A claude_agent_effort without claude_agent MUST fail validation.
+
+**Why:** Opus and Sonnet expose a reasoning effort, and the tier is the only place that says how hard a worker on that rung should think; without it the agent ran at its default and the choice was not reproducible. The effort is meaningless without an agent to carry it, so an effort without `claude_agent` fails validation instead of being silently ignored.
+
+**History:**
+- 2026-11-22 · added · plan e5d93df3 "Workers start fresh and review rounds run faster" · A tier with claude_agent MAY carry claude_agent_effort set to low, medium, high, xhigh or max. · [change](../../changes/archive/2026-11-22-e5d93df3-workers-start-fresh-and-review-rounds-run/)
 
 #### Scenario: Opus at xhigh
 - **WHEN** the high tier runs as a Claude Code agent opus with effort xhigh
@@ -94,6 +141,11 @@ A tier with claude_agent MAY carry claude_agent_effort set to low, medium, high,
 ### Requirement: Tier model health is reported
 For each tier, Mnemo SHALL report each configured model as available, unavailable until a time after a usage limit, or not configured, and the tier and model a dispatch would resolve to now.
 
+**Why:** A provider that hits a usage limit is unavailable for a measured time, and the lead has to know which model a dispatch will actually resolve to before it dispatches. Guessing from a stale tool description was exactly the FactoryGame failure of 2026-11-22, when the High tier had been switched to an agent and the lead never knew. Reporting each model's state and the tier a dispatch would resolve to now makes the ladder's real state readable at the moment of the decision.
+
+**History:**
+- 2026-11-22 · added · plan e52e0be1 "The lead sees and follows the live tier setup" · For each tier, Mnemo SHALL report each configured model as available, unavailable until a time after a usage limit, or… · [change](../../changes/archive/2026-11-22-e52e0be1-the-lead-sees-and-follows-the-live-tier-s/)
+
 #### Scenario: Unavailable first model
 - **WHEN** a tier's first model is unavailable after a usage limit
 - **THEN** the tier resolves to its next available model, or folds down
@@ -102,6 +154,22 @@ For each tier, Mnemo SHALL report each configured model as available, unavailabl
 ### Requirement: Pools return to the ladder's workers when no worker needs them
 A pool checkout held by an audit that has reported, or by a stopped or failed worker whose plan step is done, SHALL be released with its build output kept, so a later dispatch on any tier can reuse it warm.
 
+**Why:** A pool checkout is expensive to warm — a full cargo build — and it sits on a branch any later worker of any tier can reuse. Holding it after an audit has reported, or after a stopped worker's step is done, starves the next dispatch, while discarding its build output throws away the work the pool exists for. So the checkout is released with its target folder intact, ready for the next warm dispatch.
+
+**History:**
+- 2026-11-23 · added · plan 4d920eec "Claude Code agents run in warm Mnemo pools through Claude's own worktree…" · A pool checkout held by an audit that has reported, or by a stopped or failed worker whose plan step is done, SHALL be… · [change](../../changes/archive/2026-11-23-4d920eec-claude-code-agents-run-in-warm-mnemo-pool/)
+
 #### Scenario: Reported audit
 - **WHEN** an audit worker delivers its report
 - **THEN** its pool is released and its record keeps the report
+
+## Removed Requirements
+
+### Where Laya runs
+Removed 2026-12-03 by plan d834ee41 "Remove Laya from Mnemo: the lead picks the tier, kNN over past outcomes is a…": Laya is removed from the product. · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)
+
+**Why:** Not recorded when this requirement was added.
+
+**History:**
+- 2026-12-02 · added · plan d8810c85 "Hosted Jev-compatible classifier in Settings (URL + API key)" · The Tiers page SHALL let the user choose whether Laya runs on this computer or on a hosted Jev-compatible service. · [change](../../changes/archive/2026-12-02-d8810c85-hosted-jev-compatible-classifier-in-setti/)
+- 2026-12-03 · removed · plan d834ee41 "Remove Laya from Mnemo: the lead picks the tier, kNN over past outcomes is a…" · Laya is removed from the product. · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)

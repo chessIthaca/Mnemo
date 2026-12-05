@@ -82,18 +82,6 @@ pub struct Brain {
     /// the circuit breaker's transitions surface live to the UI.
     /// `pub(crate)` so console mode can drive the deferred embedder load.
     pub embedder_status: Arc<RwLock<crate::memory::embedder::EmbedderStatus>>,
-    /// The shared classifier status — the same `Arc` held by `IpcState`, so
-    /// the enabled/disabled/failed state surfaces live to Settings. `Disabled`
-    /// unless the config enables Laya.
-    pub classifier_status: Arc<RwLock<crate::memory::classifier::ClassifierStatus>>,
-    /// The shared classifier SLOT (the live handle, backlog a147b63c):
-    /// created in `wire_brain` and shared by the factory's
-    /// `memory_write` tools (call-time read) and the headless `Setup`'s
-    /// live handles (rewire swaps it) — one Arc, no rebuilds. The
-    /// auto-typing FLAG mirror lives in the factory's gate handle
-    /// (Settings saves flip it via `set_auto_typing_enabled`).
-    pub classifier_slot:
-        Arc<RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>>,
     /// A configured bundled embedding model that wasn't installed at startup
     /// (first run): the store started on the hash embedder and the setup hook
     /// must download this model in the background, swapping it into the live
@@ -465,34 +453,6 @@ pub(crate) fn wire_brain(
             _ => (embedder, pending_download, pending_load),
         };
 
-    // The optional Laya classifier (opt-in; disabled by default). Built only
-    // when [general.laya] enables it — otherwise `None` with
-    // status Disabled and no HTTP client at all, so the app behaves exactly as
-    // before. Constructing the client does no I/O: startup is never blocked.
-    let classifier_status = Arc::new(RwLock::new(
-        crate::memory::classifier::ClassifierStatus::Disabled,
-    ));
-    // The classifier itself is attached by the HOST after the build (the
-    // managed runtime is host-owned — the app's attach_laya fills the
-    // shared slot below before the first agent spawns), so the kernel
-    // brain leaves it empty here.
-    let classifier: Option<Arc<dyn crate::memory::classifier::Classifier>> = None;
-    // The shared classifier SLOT + the auto-typing flag (backlog a147b63c):
-    // one Arc pair feeds the factory's memory_write tools (call-time read)
-    // and the IPC RuntimeState (rewire swaps the slot; Settings saves flip
-    // the flag via `set_auto_typing_enabled`).
-    let classifier_slot: Arc<
-        RwLock<Option<Arc<dyn crate::memory::classifier::Classifier>>>,
-    > = Arc::new(RwLock::new(classifier.clone()));
-    let auto_typing_flag = Arc::new(std::sync::atomic::AtomicBool::new(
-        config.general.general.laya.auto_type_memories,
-    ));
-    // The tool-choice flag (backlog e2c47d5f): the SAME classifier slot feeds
-    // the search/search_read tools; Settings saves flip this flag via
-    // `set_tool_choice_enabled`.
-    let tool_choice_flag = Arc::new(std::sync::atomic::AtomicBool::new(
-        config.general.general.laya.steer_tool_choice,
-    ));
     // G8 (§5.9.8 :726-728): the Rust-only INJECTED store — overrides the
     // backend wiring entirely (the serde enum stays the wire). No own
     // concrete store is opened: the agent funnel (the tools, recall +
@@ -530,67 +490,9 @@ pub(crate) fn wire_brain(
         }
     };
 
-    // The failure-triage gate (backlog 1a4049c1): the SAME shared classifier
-    // slot plus the `[general.laya] failure_triage` flag mirror. The factory
-    // hands it to every loop it builds; the loop's dispatch site and both
-    // provider retry layers read both at failure time, and a Settings save
-    // flips the flag via `set_failure_triage_enabled` (no rebuild).
-    //
-    // The opt-in kNN overlay (item 4b, `failure_triage_knn`): a local
-    // classifier over the failure-triage training log, consulted by the
-    // gate BEFORE the shared slot while its flag is on. Its embedder
-    // getter reads the store's LIVE shared embedder slot per
-    // classification (a background bundled-model load or a
-    // Settings-driven embedder swap flows in — the index re-embeds on
-    // the model-id change), and its index tracks the training-log FILE,
-    // so dispositions appended by any writer are picked up on the next
-    // classification — genuinely online, no retraining, no `laya-serve`.
-    // Lazy by construction: with the flag off nothing is ever read or
-    // embedded. Constructed AFTER the store so the getter can capture a
-    // store clone.
-    let failure_triage_handle = crate::agent::failure_triage::FailureTriageHandle::new(
-        classifier_slot.clone(),
-        Arc::new(std::sync::atomic::AtomicBool::new(
-            config.general.general.laya.failure_triage,
-        )),
-    );
-    let failure_triage_handle = if let Some(store_for_knn) = store.clone() {
-        failure_triage_handle.with_knn(
-            Arc::new(crate::agent::failure_triage_knn::KnnClassifier::new(
-                Arc::new(move || store_for_knn.embedder_handle()),
-                crate::agent::failure_triage::training_log_path(),
-            )),
-            config.general.general.laya.failure_triage_knn,
-        )
-    } else {
-        // 3b.1 (D1): no store → no kNN overlay (its embedder getter is
-        // store-backed); the failure-triage flag mirror still works.
-        failure_triage_handle
-    };
-
-    // The pre-prompt routing gate (backlog 091e694d): the SAME shared
-    // classifier slot. The `[general.laya] routing` opt-in and the
-    // `[general.routing]` threshold / enforce are read from the live config
-    // by the model resolver per turn, so this gate carries no flag mirror and
-    // a Settings save needs no rewire.
-    let routing_gate = crate::agent::model_routing::RoutingGate::new(classifier_slot.clone());
-
-    // The compound-reflex handle (backlog a8495cc1) -- the escalation lane
-    // ladder's classifier (backlog ad56c7bd): the SAME shared classifier slot
-    // plus the `[general.laya] reflex` flag mirror, read at every plan-step
-    // boundary. A Settings save flips the flag live via `set_reflex_enabled`
-    // (no rebuild); the `[general.routing]` lane targets ride the live config
-    // the resolver reads per request.
-    let reflex_handle = crate::agent::reflex::ReflexHandle::new(
-        classifier_slot.clone(),
-        Arc::new(std::sync::atomic::AtomicBool::new(
-            config.general.general.laya.reflex,
-        )),
-    );
-
     // Install the [memory] retrieval knobs (decay, caps, digest budgets) from
     // the loaded config — recall + memory_write read the store's snapshot per
-    // call. Settings saves update it via rewire_vision_embedder_and_classifier.
+    // call. Settings saves update it via rewire_vision_embedder.
     if let Some(store) = &store {
         store.set_memory_search_config(config.general.memory.clone());
     }
@@ -1247,41 +1149,7 @@ pub(crate) fn wire_brain(
     // Wire the machine-wide heavy-command slots ([general.machine]): the limit
     // and the slot directory are read per command by shell / run_checks / jobs /
     // step_verify, so a Settings save lands on the next heavy command.
-    .with_machine_config(machine_config, machine_dir)
-    // Wire the shared Laya auto-typing gate (backlog a147b63c):
-    // memory_write reads the classifier slot + flag at call time, and
-    // Settings saves flip the flag via `set_auto_typing_enabled` — no
-    // registry rebuild ever needed.
-    .with_auto_typing(crate::tool::memory::AutoTypingHandle {
-        classifier: classifier_slot.clone(),
-        enabled: auto_typing_flag.clone(),
-    })
-    // Wire the shared Laya tool-choice gate (backlog e2c47d5f): the search /
-    // search_read tools read the classifier slot + flag at call time, and a
-    // Settings save flips the flag via `set_tool_choice_enabled` — no rebuild.
-    .with_tool_choice(crate::tool::agent::tool_choice::ToolChoiceHandle {
-        classifier: classifier_slot.clone(),
-        enabled: tool_choice_flag.clone(),
-        // The app logs to the default `~/.mnemo/laya/training/` home.
-        log_path: None,
-    })
-    // Wire the shared Laya failure-triage gate (backlog 1a4049c1): every loop
-    // the factory builds carries the classifier slot + flag, so the
-    // tool-dispatch auto-retry and both provider retry layers act on
-    // confident classifications — and a Settings save flips the flag live via
-    // `set_failure_triage_enabled` (no rebuild).
-    .with_failure_triage(failure_triage_handle)
-    // Wire the shared Laya pre-prompt routing gate (backlog 091e694d): every
-    // loop the factory builds reads the classifier slot at turn start; the
-    // opt-in flag + the [general.routing] threshold/enforce ride the live
-    // config the resolver reads per turn (no rebuild, no flag mirror).
-    .with_routing_gate(routing_gate)
-    // Wire the shared compound-reflex handle (backlog a8495cc1) -- the
-    // escalation lane ladder's classifier (backlog ad56c7bd): every loop reads
-    // the same classifier slot + the `[general.laya] reflex` flag mirror at
-    // each plan-step boundary, and a Settings save flips the flag live via
-    // `set_reflex_enabled` (no rebuild).
-    .with_reflex(reflex_handle);
+    .with_machine_config(machine_config, machine_dir);
     // Share the headless debug browser with the IPC layer (Browser tab) —
     // 3a.1 (D1): only on the browser feature; the factory's `with_browser`
     // is equally gated, and the bare build simply has no browser to share.
@@ -1378,8 +1246,6 @@ pub(crate) fn wire_brain(
         #[cfg(feature = "browser")]
         browser,
         embedder_status,
-        classifier_status,
-        classifier_slot,
         pending_model_download: pending_download,
         pending_model_load: pending_load,
         embedder_rewire_chain: Arc::new(std::sync::Mutex::new(None)),

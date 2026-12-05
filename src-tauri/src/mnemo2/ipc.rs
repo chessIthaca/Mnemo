@@ -66,7 +66,7 @@ pub const TEAM_CHANGED_CHANNEL: &str = "mnemo2://team-changed";
 /// ledger saves reaches the window as at most about four signals a second.
 const TEAM_CHANGED_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The Tauri event carrying the copies of Laya's learnings waiting for an
+/// The Tauri event carrying the copies of routing learnings waiting for an
 /// answer: the full list, which may be empty when a stale question closes.
 pub const LAYA_LEARNINGS_CHANNEL: &str = "mnemo2://laya-learnings";
 
@@ -98,7 +98,7 @@ pub struct Mnemo2State {
     marker_root: Mutex<Option<PathBuf>>,
     preferences: Mutex<Option<(PathBuf, ProjectPreferences)>>,
     notified: Mutex<HashSet<String>>,
-    /// The conflicting copies of Laya's learnings the window is asking about,
+    /// The conflicting copies of routing learnings the window is asking about,
     /// each with the source its answer applies to.
     learnings_offers: Mutex<Vec<(LearningsSource, LearningsOffer)>>,
     /// The canonical `--project` from the command line, until the frontend
@@ -748,13 +748,6 @@ pub async fn lead_open(
             }
         }
     });
-    // The Laya check (plan 8106337a) starts with the project: unforced, it
-    // skips silently when routing is off, Laya is down or the record's
-    // fingerprint still matches. It must come after the indexing forwarder
-    // so the pass is visible, and an error never fails the open.
-    if let Err(error) = runtime.start_laya_check(false).await {
-        eprintln!("mnemo2: the Laya check could not start: {error}");
-    }
     let mut check_events = team.subscribe_check_activity();
     let check_app = app.clone();
     let check_team = team.clone();
@@ -798,9 +791,9 @@ pub async fn lead_open(
     state.sync_run_file(Some(&root));
     crate::mnemo2::show_open_project(&app, Some(&root));
 
-    // The Laya learnings check rides along with the open: it runs off the open
-    // path and its offers arrive on [`LAYA_LEARNINGS_CHANNEL`]. A failed check
-    // never fails an open.
+    // The routing learnings check rides along with the open: it runs off the
+    // open path and its offers arrive on [`LAYA_LEARNINGS_CHANNEL`]. A failed
+    // check never fails an open.
     spawn_learnings_check(app.clone(), root.clone());
     Ok(snapshot)
 }
@@ -818,7 +811,7 @@ fn offers_for_the_current_sources(
         .collect()
 }
 
-/// Check the shipped copies of Laya's learnings in the background: a copy this
+/// Check the shipped copies of routing learnings in the background: a copy this
 /// computer has no conflicting decisions for imports silently, a conflicting
 /// one becomes an offer the window asks about. Never blocks and never fails a
 /// project open.
@@ -836,13 +829,13 @@ fn spawn_learnings_check(app: AppHandle, root: PathBuf) {
                     Ok(laya_learnings::CheckResult::Nothing) => {}
                     Ok(laya_learnings::CheckResult::Imported { rows }) => {
                         eprintln!(
-                            "mnemo2: imported {rows} Laya learning rows from {}",
+                            "mnemo2: imported {rows} routing learning rows from {}",
                             source.label
                         );
                     }
                     Ok(laya_learnings::CheckResult::Offer(offer)) => found.push((source, offer)),
                     Err(error) => eprintln!(
-                        "mnemo2: could not check {} for Laya learnings: {error}",
+                        "mnemo2: could not check {} for routing learnings: {error}",
                         source.path.display()
                     ),
                 }
@@ -853,7 +846,7 @@ fn spawn_learnings_check(app: AppHandle, root: PathBuf) {
         let offers = match found {
             Ok(offers) => offers,
             Err(error) => {
-                eprintln!("mnemo2: the Laya learnings check could not finish: {error}");
+                eprintln!("mnemo2: the routing learnings check could not finish: {error}");
                 return;
             }
         };
@@ -875,7 +868,7 @@ fn spawn_learnings_check(app: AppHandle, root: PathBuf) {
     });
 }
 
-/// The copies of Laya's learnings waiting for the user's answer.
+/// The copies of routing learnings waiting for the user's answer.
 #[tauri::command]
 pub async fn laya_learnings_offers(
     state: State<'_, Mnemo2State>,

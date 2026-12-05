@@ -1001,6 +1001,20 @@ mod tests {
         .await
     }
 
+    #[test]
+    fn kind_group_record_type_narrows_one_type_and_openspec() {
+        assert_eq!(
+            KindGroup::One(MemoryRecordType::Bug).record_type(),
+            Some(MemoryRecordType::Bug)
+        );
+        assert_eq!(
+            KindGroup::OpenSpec.record_type(),
+            Some(MemoryRecordType::Spec)
+        );
+        assert_eq!(KindGroup::All.record_type(), None);
+        assert_eq!(KindGroup::Other.record_type(), None);
+    }
+
     #[tokio::test]
     async fn list_pages_newest_first_and_skips_the_working_tier() {
         let (_dir, store) = corpus().await;
@@ -1087,6 +1101,57 @@ mod tests {
             .expect("past the end");
         assert!(past.rows.is_empty());
         assert!(!past.has_more);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_exactly_fills_the_store_reports_no_more() {
+        let (_dir, store) = seeded(&[
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: first row",
+                "first row",
+                100,
+            ),
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: second row",
+                "second row",
+                200,
+            ),
+        ])
+        .await;
+        let page = list_page(store.as_ref(), KindGroup::All, None, 0, 2)
+            .await
+            .expect("list exact page");
+        assert_eq!(page.rows.len(), 2);
+        assert!(!page.has_more, "two rows fill the page exactly");
+
+        let (_dir, store) = seeded(&[
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: first row",
+                "first row",
+                100,
+            ),
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: second row",
+                "second row",
+                200,
+            ),
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: third row",
+                "third row",
+                300,
+            ),
+        ])
+        .await;
+        let page = list_page(store.as_ref(), KindGroup::All, None, 0, 2)
+            .await
+            .expect("list overfull page");
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.has_more, "a third row remains beyond the page");
     }
 
     #[tokio::test]
@@ -1332,6 +1397,52 @@ See [[spec/2026-01-01-typed-records]].",
             only.iter().map(|hit| hit.row.title.as_str()).collect::<Vec<_>>()
         );
         assert!(only.iter().any(|hit| hit.row.title == "zeta / Workers are followed"));
+    }
+
+    #[tokio::test]
+    async fn a_chip_search_finds_its_group_past_higher_ranked_other_rows() {
+        let query = "memory search ranking";
+        let (_dir, store) = seeded(&[
+            Seed::new(
+                MemoryTier::Semantic,
+                "BUG: chip search misses its own group",
+                "memory search ranking across a chip filter",
+                100,
+            ),
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: ranking notes one",
+                "memory search ranking memory search ranking memory search ranking",
+                200,
+            ),
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: ranking notes two",
+                "memory search ranking memory search ranking memory search ranking memory search ranking",
+                300,
+            ),
+            Seed::new(
+                MemoryTier::Semantic,
+                "DECISION: ranking notes three",
+                "memory search ranking memory search ranking memory search ranking memory search ranking memory search ranking",
+                400,
+            ),
+        ])
+        .await;
+        // Several other-type rows repeat the query, so the narrow limit-1 recall
+        // would keep one of them before the BUG row unless the chip filters the
+        // candidate set to its record type.
+        let hits = search_hits(
+            store.as_ref(),
+            query,
+            1,
+            KindGroup::One(MemoryRecordType::Bug),
+        )
+        .await
+        .expect("search bug chip");
+        assert_eq!(hits.len(), 1, "the bug chip finds its own record");
+        assert_eq!(hits[0].row.title, "BUG: chip search misses its own group");
+        assert_eq!(hits[0].row.kind, "bug");
     }
 
     #[tokio::test]

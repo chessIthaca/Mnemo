@@ -67,6 +67,13 @@ pub(crate) struct SessionState {
     /// whenever compaction rewrites the conversation (the earlier injection
     /// is gone with it).
     pub recall_delta: std::sync::Mutex<super::recall_delta::RecallDeltaCache>,
+    /// The volatile tails already sent in this conversation, at the position
+    /// each must keep, for the append-only layout of a prefix-extension prompt
+    /// cache ([`crate::provider::policy::CacheReuse::PrefixExtension`], ergo on
+    /// Ollama). Request scaffolding only: never persisted, and dropped whenever
+    /// the history no longer matches where the pins were placed
+    /// ([`super::turn::TailPins`]).
+    pub tail_pins: std::sync::Mutex<super::turn::TailPins>,
 }
 
 impl SessionState {
@@ -80,6 +87,7 @@ impl SessionState {
             recall_delta: std::sync::Mutex::new(
                 super::recall_delta::RecallDeltaCache::default(),
             ),
+            tail_pins: std::sync::Mutex::new(super::turn::TailPins::default()),
         }
     }
 }

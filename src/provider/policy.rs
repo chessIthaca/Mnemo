@@ -174,6 +174,38 @@ pub enum Vendor {
     Other,
 }
 
+/// How a model's prompt cache decides whether it can reuse a cached request.
+///
+/// The two rules are mutually exclusive, so the request layout is chosen per
+/// model rather than globally (`turn.rs::install_system_messages`):
+///
+/// - [`CacheReuse::LastMessageAnchor`] — DeepSeek and every provider measured
+///   so far: the cached prefix is reused only when the request's LAST message
+///   is byte-identical to the previous request's last message (empirical cache
+///   law, `.coding/analysis/cache-hit-2-report.md`). The constant
+///   [`crate::agent::prompt::CONTEXT_FOOTER`] is what guarantees that, so the
+///   request ends with the volatile tail and then the footer.
+/// - [`CacheReuse::PrefixExtension`] — ergo served by Ollama: a cached request
+///   is reused only when the new request starts with the ENTIRE previous
+///   request. A moving tail costs the whole cache (measured in FactoryGame:
+///   11,840 of 17.1M prompt tokens cached across 256 requests, one hit, while
+///   deepseek/glm on the same endpoint hit 87-94%), and neither sending the
+///   trailing notes as a user message nor folding them into the last message
+///   helped — only position matters. Probes: `scripts/probe-ollama-cache.mjs`
+///   (`--pair` replays two real consecutive requests; as sent, the next turn
+///   cached 0 of 19,672 tokens; with the request an exact prefix of the next,
+///   15,440 of 19,604). So the tail is pinned where it was first sent and a
+///   changed tail is appended at the end instead of replacing it, and no
+///   footer is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheReuse {
+    /// Reuse only when the request's last message is unchanged (footer last).
+    LastMessageAnchor,
+    /// Reuse only when the request starts with the whole previous request
+    /// (append-only tail, no footer).
+    PrefixExtension,
+}
+
 /// One provider's reasoning-state-continuity contract.
 ///
 /// The request builder consults this value instead of branching on provider
@@ -226,6 +258,10 @@ pub struct ProviderPolicy {
     /// miss: measured 2026-09-14, 5.1-9.0% hit with 115-120K tokens re-billed
     /// per check-off (.coding/analysis/cache-hit-6-aggregates.txt).
     pub tail_as_user_messages: bool,
+    /// How this model's prompt cache decides whether it can reuse a cached
+    /// request — i.e. which layout `turn.rs` gives the volatile tail.
+    /// [`CacheReuse::LastMessageAnchor`] everywhere except ergo on Ollama.
+    pub cache_reuse: CacheReuse,
 }
 
 impl ProviderPolicy {
@@ -255,6 +291,21 @@ impl ProviderPolicy {
                     kimi()
                 } else if m.contains("glm") {
                     glm()
+                } else if m.contains("ergo") {
+                    // ergo (the Ollama-served model). Everything resolves
+                    // exactly as it does today for this kind — the vLLM default
+                    // on a self-hosted endpoint, the OpenAI Responses default
+                    // otherwise — with only the prompt-cache reuse rule
+                    // changed: ergo reuses a cached request only when the new
+                    // one starts with ALL of it (see [`CacheReuse`]), so the
+                    // request must be append-only and carry no footer.
+                    let mut policy = if kind == ProviderKind::Local {
+                        vllm_default()
+                    } else {
+                        openai_responses()
+                    };
+                    policy.cache_reuse = CacheReuse::PrefixExtension;
+                    policy
                 } else if kind == ProviderKind::Local {
                     // Self-hosted (vLLM/Ollama/LM Studio) with an unrecognized
                     // model id. vLLM's reasoning field depends on the server
@@ -342,6 +393,7 @@ fn claude() -> ProviderPolicy {
         retention: ReasoningRetention::NEVER_STRIP,
         signatures_portable_across_models: true,
         vendor: Vendor::Anthropic,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -376,6 +428,7 @@ fn gemini() -> ProviderPolicy {
         },
         signatures_portable_across_models: true,
         vendor: Vendor::Google,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -398,6 +451,7 @@ fn openai_responses() -> ProviderPolicy {
         retention: ReasoningRetention::NEVER_STRIP,
         signatures_portable_across_models: true,
         vendor: Vendor::OpenAI,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -432,6 +486,7 @@ fn deepseek() -> ProviderPolicy {
         },
         signatures_portable_across_models: false,
         vendor: Vendor::DeepSeek,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: true,
     }
 }
@@ -447,6 +502,7 @@ fn qwen() -> ProviderPolicy {
         retention: ReasoningRetention::NEVER_STRIP,
         signatures_portable_across_models: false,
         vendor: Vendor::Alibaba,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -462,6 +518,7 @@ fn kimi() -> ProviderPolicy {
         retention: ReasoningRetention::NEVER_STRIP,
         signatures_portable_across_models: false,
         vendor: Vendor::Moonshot,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -477,6 +534,7 @@ fn glm() -> ProviderPolicy {
         retention: ReasoningRetention::NEVER_STRIP,
         signatures_portable_across_models: false,
         vendor: Vendor::Zhipu,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -495,6 +553,7 @@ fn vllm_default() -> ProviderPolicy {
         retention: ReasoningRetention::NEVER_STRIP,
         signatures_portable_across_models: false,
         vendor: Vendor::SelfHosted,
+        cache_reuse: CacheReuse::LastMessageAnchor,
         tail_as_user_messages: false,
     }
 }
@@ -613,6 +672,72 @@ mod tests {
         assert_eq!(p.vendor, Vendor::SelfHosted);
         assert_eq!(p.reasoning_field, Some("reasoning_content"));
         assert_eq!(p.stateful_key, None);
+    }
+
+    #[test]
+    fn ergo_resolves_to_prefix_extension() {
+        // ergo (on Ollama) reuses a cached request only when the next request
+        // starts with all of it — measured in FactoryGame: 1 hit in 256
+        // requests (11,840 of 17.1M prompt tokens) while deepseek/glm on the
+        // same endpoint hit 87-94%; see `CacheReuse`. Case-insensitive and on
+        // both kinds.
+        for (kind, model) in [
+            (ProviderKind::Local, "ergo"),
+            (ProviderKind::Local, "Ergo"),
+            (ProviderKind::OpenAI, "ergo-1"),
+        ] {
+            let p = ProviderPolicy::for_kind_and_model(kind, model);
+            assert_eq!(p.cache_reuse, CacheReuse::PrefixExtension, "{model}");
+        }
+    }
+
+    #[test]
+    fn ergo_keeps_every_other_field_of_the_kind_default_policy() {
+        // Only the cache-reuse rule is ergo's: its reasoning field, vendor,
+        // retention and stateful key resolve exactly as they do today for the
+        // endpoint kind (the vLLM default on a self-hosted endpoint, the
+        // OpenAI Responses default elsewhere) — no ergo-specific policy.
+        for (kind, ergo_model, default_model) in [
+            (ProviderKind::Local, "ergo", "llama3.1"),
+            (ProviderKind::OpenAI, "ergo-1", "gpt-4o"),
+        ] {
+            let ergo = ProviderPolicy::for_kind_and_model(kind, ergo_model);
+            let default = ProviderPolicy::for_kind_and_model(kind, default_model);
+            assert_eq!(ergo.vendor, default.vendor, "{ergo_model}");
+            assert_eq!(ergo.reasoning_field, default.reasoning_field, "{ergo_model}");
+            assert_eq!(ergo.reasoning_required, default.reasoning_required);
+            assert_eq!(ergo.retention, default.retention, "{ergo_model}");
+            assert_eq!(ergo.stateful_key, default.stateful_key, "{ergo_model}");
+            assert_eq!(
+                ergo.tail_as_user_messages, default.tail_as_user_messages,
+                "{ergo_model}"
+            );
+            assert_eq!(ergo.include_params, default.include_params);
+        }
+    }
+
+    #[test]
+    fn last_message_anchor_is_the_default_for_every_other_model() {
+        // DeepSeek's cache reuses the prefix only when the last message is
+        // byte-identical (the CONTEXT_FOOTER law), and no other measured
+        // provider asks for the append-only layout — so they all keep today's.
+        for (kind, model) in [
+            (ProviderKind::OpenAI, "deepseek-v4-flash"),
+            (ProviderKind::OpenAI, "glm-4.7"),
+            (ProviderKind::OpenAI, "kimi-k2.6"),
+            (ProviderKind::OpenAI, "qwen-3.5-coder"),
+            (ProviderKind::OpenAI, "gemini-3.0-flash"),
+            (ProviderKind::Anthropic, "claude-sonnet-4-5"),
+            (ProviderKind::OpenAI, "gpt-4o"),
+            (ProviderKind::Local, "llama3.1"),
+        ] {
+            let p = ProviderPolicy::for_kind_and_model(kind, model);
+            assert_eq!(
+                p.cache_reuse,
+                CacheReuse::LastMessageAnchor,
+                "{model} must keep the last-message-anchor layout"
+            );
+        }
     }
 
     #[test]

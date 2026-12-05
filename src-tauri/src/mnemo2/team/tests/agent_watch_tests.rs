@@ -42,6 +42,47 @@ async fn team_agent_started_records_the_agent_and_its_transcript() {
     .await;
 }
 
+#[tokio::test]
+async fn agent_image_reads_a_registered_agent_workers_transcript_image() {
+    crate::mnemo2::test_budget::within_budget("agent_image_reads_a_registered_agent_workers_transcript_image", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentImage01").await;
+        let team = &fixture.team;
+        let before_start = team
+            .agent_image("agentImage01", "agent-image:shot/0")
+            .await
+            .expect_err("an unregistered agent has no transcript image");
+        assert!(
+            before_start.contains("has no registered agent"),
+            "{before_start}"
+        );
+
+        write_agent_transcript(
+            &transcript,
+            concat!(
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"shot\",\"name\":\"Read\",\"input\":{}}]}}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"shot\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}]}}\n",
+            ),
+        );
+        let started = start_agent(team, "agentImage01", serde_json::json!({})).await;
+        assert!(started.success, "{}", started.output);
+
+        assert_eq!(
+            team.agent_image("agentImage01", "agent-image:shot/0")
+                .await
+                .as_deref(),
+            Ok("data:image/png;base64,iVBORw0KGgo=")
+        );
+        let missing = team
+            .agent_image("agentImage01", "agent-image:shot/1")
+            .await
+            .expect_err("only one image exists");
+        assert!(missing.contains("has no image 1"), "{missing}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+
 /// Bug 471525a2: an agent worker whose agent Claude Code started in a
 /// worktree of its own (`<repo>/.claude/worktrees/agent-<id>` on
 /// `worktree-agent-<id>`, from the pool's tip) instead of the worker's pool.

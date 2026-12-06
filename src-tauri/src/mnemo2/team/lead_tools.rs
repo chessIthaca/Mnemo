@@ -177,8 +177,8 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_resume".to_string(),
-                description: "Resume a stopped, interrupted, or failed worker (including an audit that has not reported) from its saved transcript through TeamManager. Returns the same worker ID with a new session generation. To move the worker to another model (it failed, or its model does not fit the work), pass `tier` or `model` (and optionally `reasoning_effort`): an idle worker is restarted on it with its transcript kept; a working one must be stopped first. The resumed worker is idle: send it a team_message to continue.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"tier":tier,"model":model,"reasoning_effort":reasoning_effort,"host":{"type":"string","description":"Optional. \"local\" continues a worker from another host on this computer, from its last synced commit. Omit it to continue the worker where it ran."}},"required":["worker_id"]}),
+                description: "Resume a stopped, interrupted, or failed worker (including an audit that has not reported) from its saved transcript through TeamManager. Returns the same worker ID with a new session generation. To move the worker to another model (it failed, or its model does not fit the work), pass `tier` or `model` (and optionally `reasoning_effort`): an idle worker is restarted on it with its transcript kept; a working one must be stopped first. The resumed worker is idle: send it a team_message to continue. A resume keeps the worker's runtime: onto a tier that runs as your Claude Code agent it resumes on that tier's Mnemo model unless you pass claude_agent: true to hand the step to your agent.".to_string(),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"tier":tier,"model":model,"reasoning_effort":reasoning_effort,"host":{"type":"string","description":"Optional. \"local\" continues a worker from another host on this computer, from its last synced commit. Omit it to continue the worker where it ran."},"claude_agent":{"type":"boolean","description":"Optional. While Claude Code leads, true hands the worker to your Claude Code agent on a tier that runs as one (answer: a claude_agent block). Default false: the worker stays a Mnemo worker on the tier's Mnemo model."}},"required":["worker_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },
@@ -1310,6 +1310,12 @@ impl TeamRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|host| !host.is_empty());
+        // Opt-in only (user decision 2026-12-06): a plain resume keeps the
+        // worker's runtime, even onto a tier that runs as a Claude Code agent.
+        let claude_agent = args
+            .get("claude_agent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let remote_agent = host == Some("local")
             && self.worker(worker_id).await.is_ok_and(|worker| {
                 worker.remote.is_some() && agent_watch::runs_as_agent(&worker)
@@ -1321,6 +1327,9 @@ impl TeamRuntime {
             return Box::pin(self.relocate_agent_local(worker_id)).await;
         }
         if tier.is_none() && model.is_none() && reasoning_effort.is_none() {
+            if claude_agent {
+                return Err("claude_agent: true needs a tier.".to_string());
+            }
             let worker = Box::pin(self.resume_keeping_on(worker_id, keep_changes, host)).await?;
             return Ok(super::control::TierResume {
                 worker,
@@ -1337,6 +1346,7 @@ impl TeamRuntime {
                 reasoning_effort,
                 keep_changes,
                 host,
+                agent: claude_agent,
             },
         ))
         .await

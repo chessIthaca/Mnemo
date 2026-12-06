@@ -1983,7 +1983,7 @@ fn checkout_label(worker: &WorkerRecord) -> String {
 /// The ways to continue a handed-back worker, as the notices name them.
 fn handed_back_recovery(worker_id: &str) -> String {
     format!(
-        "To continue it:\n- team_agent_started (worker_id={worker_id}, agent_id=<the agent's id>) reclaims it with an agent you launched for it;\n- team_resume (worker_id={worker_id}, tier=<a tier that runs as a Claude Code agent>) starts a fresh agent on it;\n- team_resume onto a Mnemo tier runs it on a Mnemo model, which is refused while its checkout has uncommitted changes unless you pass keep_changes: true."
+        "To continue it:\n- team_agent_started (worker_id={worker_id}, agent_id=<the agent's id>) reclaims it with an agent you launched for it;\n- team_resume (worker_id={worker_id}, tier=<a tier that runs as a Claude Code agent>, claude_agent: true) starts a fresh agent on it;\n- team_resume onto a Mnemo tier runs it on a Mnemo model, which is refused while its checkout has uncommitted changes unless you pass keep_changes: true."
     )
 }
 

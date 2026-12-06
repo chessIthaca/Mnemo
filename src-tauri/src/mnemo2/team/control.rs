@@ -48,14 +48,18 @@ use super::routing::{
 const CLOSING_RESUME_ERROR: &str = "Mnemo2 is closing; the worker cannot be resumed now";
 
 /// What the lead chose for a resume onto a tier: the tier or model, the
-/// effort, whether a handed-back worker's dirty checkout may be taken over, and
-/// where the worker continues (`"local"` or nothing).
+/// effort, whether a handed-back worker's dirty checkout may be taken over,
+/// where the worker continues (`"local"` or nothing), and whether the step runs
+/// as the lead's Claude Code agent instead of resuming on Mnemo.
 pub(super) struct ResumeChoice<'a> {
     pub(super) tier: Option<&'a str>,
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: Option<String>,
     pub(super) keep_changes: bool,
     pub(super) host: Option<&'a str>,
+    /// Hand the step to the lead's Claude Code agent on a tier that runs as
+    /// one (`team_resume`'s `claude_agent: true`).
+    pub(super) agent: bool,
 }
 
 /// What a resume onto a tier did: the worker, and the `claude_agent` block
@@ -649,7 +653,10 @@ impl TeamRuntime {
     ///
     /// A tier (with no pinned model) that runs as a Claude Code agent while
     /// Claude Code leads hands the step to the lead's agent instead, through
-    /// [`Self::hand_to_agent_locked`].
+    /// [`Self::hand_to_agent_locked`]: always for an audit, and for a Mnemo
+    /// worker only when the lead asked for the hand-off with `claude_agent:
+    /// true` — a plain resume keeps the worker's runtime (user decision
+    /// 2026-12-06).
     pub(super) async fn resume_on_tier(
         &self,
         worker_id: &str,
@@ -662,14 +669,29 @@ impl TeamRuntime {
             reasoning_effort,
             keep_changes,
             host,
+            agent,
         } = choice;
         let pinned = model.is_some();
+        // A hand-off runs the step as the lead's Claude Code agent on a tier: a
+        // pinned model would be a Mnemo model the agent never runs.
+        if agent && pinned {
+            return Err(
+                "claude_agent: true runs the step as a Claude Code agent; pass a tier, not a model."
+                    .to_string(),
+            );
+        }
+        // A hand-off names the agent tier it runs on; an effort-only resume
+        // has none.
+        if agent && tier.is_none() {
+            return Err("claude_agent: true needs a tier.".to_string());
+        }
         let model = self.lead_model_choice(tier, model);
         let _guard = self.merge_lock.lock().await;
         self.proving_guard(worker_id)?;
         // A Claude Code agent worker has no session to reroute: the lead
         // continues it with its own agent, and Mnemo finishes it when that agent ends.
-        if let Some(refusal) = agent_resume_refusal(&self.worker(worker_id).await?) {
+        let record = self.worker(worker_id).await?;
+        if let Some(refusal) = agent_resume_refusal(&record) {
             return Err(refusal);
         }
         // Only a worker that can be resumed at all moves to this computer, and
@@ -677,11 +699,22 @@ impl TeamRuntime {
         // own agent here.
         Box::pin(self.rehome_local(worker_id, host)).await?;
         if let (false, Some(tier)) = (pinned, tier) {
-            // Boxed: this resume path already runs on a deep future.
-            if let Some(handed) =
-                Box::pin(self.hand_to_agent_locked(worker_id, tier, source)).await?
-            {
-                return Ok(handed);
+            // An audit that has not reported keeps going straight to the
+            // hand-off (plan c0387e12); a Mnemo worker only when the lead asked
+            // for the agent (user decision 2026-12-06).
+            let audit = record.kind == "audit";
+            if audit || agent {
+                // Boxed: this resume path already runs on a deep future.
+                if let Some(handed) =
+                    Box::pin(self.hand_to_agent_locked(worker_id, tier, source)).await?
+                {
+                    return Ok(handed);
+                }
+                if agent && !audit {
+                    return Err(format!(
+                        "tier '{tier}' does not run as a Claude Code agent while you lead; drop claude_agent or pick an agent tier."
+                    ));
+                }
             }
         }
         Box::pin(self.resume_on_tier_locked_keeping(

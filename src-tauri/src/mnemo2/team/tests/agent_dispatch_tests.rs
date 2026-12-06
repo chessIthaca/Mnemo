@@ -271,7 +271,7 @@ async fn resume_onto_an_agent_tier_returns_a_claude_agent_block() {
             .team
             .handle_lead_host_tool_from(
                 "team_resume",
-                json!({"worker_id": "handOne01", "tier": "high"}),
+                json!({"worker_id": "handOne01", "tier": "high", "claude_agent": true}),
                 MessageSender::ExternalLead,
             )
             .await;
@@ -302,6 +302,133 @@ async fn resume_onto_an_agent_tier_returns_a_claude_agent_block() {
             Some(DispatchRoutingRow::LeadReroute { to_tier, to_model, nudged: false, .. })
                 if to_tier == "high" && to_model.as_deref() == Some("claude-code/opus")
         ));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// A lead's `team_resume` of a Mnemo worker onto a tier that runs as a Claude
+/// Code agent keeps it a Mnemo worker (user decision 2026-12-06): the hand-off
+/// is opt-in through `claude_agent: true`, so a plain resume switches its model
+/// instead of spending an agent slot.
+#[tokio::test]
+async fn team_resume_keeps_a_mnemo_worker_on_its_runtime() {
+    crate::mnemo2::test_budget::within_budget("team_resume_keeps_a_mnemo_worker_on_its_runtime", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let started = external_dispatch(&fixture, "keepRun01", Some("routine"), None).await;
+        assert!(started.success, "{}", started.output);
+        let before = fixture.team.worker("keepRun01").await.expect("worker");
+        assert!(before.claude_agent.is_none(), "routine runs a Mnemo worker");
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_resume",
+                json!({"worker_id": "keepRun01", "tier": "high"}),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(answer.success, "{}", answer.output);
+        let data = answer.data.clone().expect("resume data");
+        assert!(
+            data["claude_agent"].is_null(),
+            "a plain resume keeps the worker on Mnemo: {data}"
+        );
+        let worker = fixture.team.worker("keepRun01").await.expect("worker");
+        assert!(worker.claude_agent.is_none(), "no agent took the step");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        assert_eq!(worker.model.as_deref(), Some("test/scripted-difficult"));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// `claude_agent: true` runs the step as the lead's Claude Code agent on a
+/// tier, so a pinned model — which only a Mnemo session runs — is refused.
+#[tokio::test]
+async fn team_resume_claude_agent_with_a_model_is_refused() {
+    crate::mnemo2::test_budget::within_budget("team_resume_claude_agent_with_a_model_is_refused", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let started = external_dispatch(&fixture, "claModel1", Some("routine"), None).await;
+        assert!(started.success, "{}", started.output);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_resume",
+                json!({
+                    "worker_id": "claModel1",
+                    "tier": "high",
+                    "model": "test/scripted-simple",
+                    "claude_agent": true,
+                }),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(!answer.success, "{}", answer.output);
+        assert_eq!(
+            answer.output,
+            "claude_agent: true runs the step as a Claude Code agent; pass a tier, not a model."
+        );
+        let worker = fixture.team.worker("claModel1").await.expect("worker");
+        assert!(worker.claude_agent.is_none(), "the refusal changed nothing");
+        assert_eq!(worker.tier.as_deref(), Some("routine"));
+        assert_eq!(worker.model.as_deref(), Some("test/scripted-average"));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// `claude_agent: true` needs a tier that runs as the lead's Claude Code
+/// agent: a Mnemo tier is refused instead of silently switching models.
+#[tokio::test]
+async fn team_resume_claude_agent_on_a_mnemo_tier_is_refused() {
+    crate::mnemo2::test_budget::within_budget("team_resume_claude_agent_on_a_mnemo_tier_is_refused", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let started = external_dispatch(&fixture, "claMnemo1", Some("routine"), None).await;
+        assert!(started.success, "{}", started.output);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_resume",
+                json!({"worker_id": "claMnemo1", "tier": "routine", "claude_agent": true}),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(!answer.success, "{}", answer.output);
+        assert_eq!(
+            answer.output,
+            "tier 'routine' does not run as a Claude Code agent while you lead; drop claude_agent or pick an agent tier."
+        );
+        let worker = fixture.team.worker("claMnemo1").await.expect("worker");
+        assert!(worker.claude_agent.is_none(), "the refusal changed nothing");
+        assert_eq!(worker.tier.as_deref(), Some("routine"));
+        assert_eq!(worker.model.as_deref(), Some("test/scripted-average"));
         fixture.team.shutdown().await;
     })
     .await;
@@ -1159,7 +1286,7 @@ async fn a_hand_off_counts_toward_the_waiting_rule() {
             .team
             .handle_lead_host_tool_from(
                 "team_resume",
-                json!({"worker_id": "handMove01", "tier": "high"}),
+                json!({"worker_id": "handMove01", "tier": "high", "claude_agent": true}),
                 MessageSender::ExternalLead,
             )
             .await;

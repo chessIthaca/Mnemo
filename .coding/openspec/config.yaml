@@ -140,6 +140,7 @@ governed_files:
   # plan-board delta).
   plan-board:
     - src/app/plan_board.rs
+    - src/app/plan_drafts.rs
     - src/app/tool/workflow/board.rs
     - src/app/openspec/schema.rs
     - src/app/openspec/capability_spec.rs

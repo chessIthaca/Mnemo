@@ -7607,10 +7607,10 @@
     },
     {
       "id": "55ffe93e",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796552858120,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796565333272,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-55ffe93e-20261206-135533.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -7767,8 +7767,161 @@
           "modified": [],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A merge happens only on the reviewed, checked tip",
+              "text": "`team_merge` SHALL refuse a worker unless, at the tip being merged: the worker is `in_review` and idle; the review is recorded at that tip and carries the structured evidence its lane requires; every finding is closed as fixed or `wontfix` with a written reason; at least one check is recorded and every recorded check passed at that tip; a bug fix's regression test is proven red at that tip (or the proof is waived by a resolved `wontfix` finding); and, for `review_risk: \"high\"`, a completed read-only audit is linked to the same tip with the lead's written adjudication. When the only unmet condition is a check run or regression proof still running for that tip, `team_merge` SHALL queue the merge instead of refusing it, as the queued-merge requirement describes. The lead's checkout SHALL be clean and the lead idle, an audit worker SHALL be refused in every state, and a remote worker whose node holds uncommitted changes SHALL be refused before the merge.",
+              "why": "A worker's branch is where a plan step's evidence lives, so the gate is the one place that decides the evidence is about the commit that will actually land. Every condition answers a failure that shipped before it existed. The queued exception does not weaken the gate: a queued merge runs the same validation once the run finishes, and only saves the lead a retry loop.",
+              "change": "A still-running check run or regression proof queues the merge instead of refusing it.",
+              "scenarios": [
+                {
+                  "name": "An open finding",
+                  "when": [
+                    "a worker's review has one finding still open"
+                  ],
+                  "then": [
+                    "the merge is refused"
+                  ],
+                  "and": [
+                    "the refusal names the finding"
+                  ]
+                },
+                {
+                  "name": "A check from an earlier tip",
+                  "when": [
+                    "a worker's only passing check was recorded at an older tip and no check run is running for the current tip"
+                  ],
+                  "then": [
+                    "the merge is refused"
+                  ],
+                  "and": [
+                    "the refusal says the check has not passed on the merge-time tip"
+                  ]
+                },
+                {
+                  "name": "A check run still running",
+                  "when": [
+                    "the only unmet condition is a check run still running for the tip"
+                  ],
+                  "then": [
+                    "team_merge answers queued and merges when the run passes"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "High-risk work without an audit",
+                  "when": [
+                    "a worker is review_risk high and its review links no completed audit at the same tip"
+                  ],
+                  "then": [
+                    "the merge is refused"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "An audit worker",
+                  "when": [
+                    "the lead asks to merge an audit worker"
+                  ],
+                  "then": [
+                    "the merge is refused before any other gate"
+                  ],
+                  "and": [
+                    "the refusal says the audit is adjudicated on its implementation worker's review"
+                  ]
+                }
+              ]
+            },
+            {
+              "requirement": "A conflict halts the merge and leaves nothing behind",
+              "text": "A conflicting merge SHALL be aborted, the lead branch SHALL be left clean, and the worker SHALL move to `conflict` with the conflicting paths in its error and with its review and checks cleared, so it cannot merge again until it is re-reviewed at a new tip. A merge that fails before Git runs SHALL leave the record exactly as it was. Nothing SHALL be auto-rebased or force-resolved. The lead's own `.coding` bookkeeping commit, made before the merge attempt, SHALL stay on the lead branch when the merge conflicts.",
+              "why": "A conflict is a real disagreement between the two branches, and resolving it inside the merge path would land a resolution nobody reviewed. Aborting and clearing the review is the honest state: the lead branch holds nothing from the worker, only the lead's own bookkeeping committed before the attempt, and the worker has to come back through the same evidence the gate demands. A stale base is a decision for the lead, not something the merge path papers over.",
+              "change": "States that the pre-merge bookkeeping commit stays on a conflict.",
+              "scenarios": [
+                {
+                  "name": "Two branches disagree",
+                  "when": [
+                    "the merge hits a conflict"
+                  ],
+                  "then": [
+                    "the merge is aborted and the lead branch is clean"
+                  ],
+                  "and": [
+                    "the worker's status is conflict with the paths in its error"
+                  ]
+                },
+                {
+                  "name": "Merging a conflicted worker again",
+                  "when": [
+                    "the lead merges a conflict worker without a new review"
+                  ],
+                  "then": [
+                    "the merge is refused"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [],
+          "removed": [],
+          "renamed": [
+            {
+              "from": "A conflict halts the merge and leaves nothing behind",
+              "to": "A conflict halts the merge and leaves nothing of the worker behind"
+            }
+          ]
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "merge-gate",
+          "excerpt": "`team_merge` SHALL refuse a worker unless, at the tip being merged: the worker is `in_review` and idle; the review is recorded at that tip and carries the structured evidence its lane requires; every ",
+          "explanation": "The new queued-merge requirement says `team_merge` answers that a merge is queued instead of refusing it when the only obstacle is a still-running check run or regression proof, so the two requirements mandate incompatible responses for that state.",
+          "status": "waived",
+          "reason": "The quoted refusal rule is kept on purpose; the modified requirement now says a still-running check run or regression proof queues the merge instead of refusing it, so it no longer conflicts with the queued-merge requirement."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "merge-gate",
+          "excerpt": "Aborting and clearing the review is the honest state: the lead branch is exactly as it was, and the worker has to come back through the same evidence the gate demands.",
+          "explanation": "The new auto-bookkeeping requirement commits the lead's .coding bookkeeping before the merge attempt, so a conflicting merge leaves that commit on the lead branch rather than leaving the branch exactly as it was.",
+          "status": "fixed",
+          "reason": "the excerpt is gone from the merged spec"
+        },
+        {
+          "id": "d3",
+          "kind": "stale_statement",
+          "capability": "merge-gate",
+          "excerpt": "A conflict halts the merge and leaves nothing behind",
+          "explanation": "The modified requirement now says the lead's pre-merge `.coding` bookkeeping commit stays on the lead branch after a conflict, so a conflict does leave that commit behind.",
+          "status": "waived",
+          "reason": "The plan renames the requirement to \"A conflict halts the merge and leaves nothing of the worker behind\"; the old title only remains in the merged preview because the modification is keyed by the old name."
+        },
+        {
+          "id": "d4",
+          "kind": "stale_statement",
+          "capability": "agent-workers",
+          "excerpt": "What makes a worker on an agent tier real plumbing rather than a convention: the Claude Code plugin and helper Mnemo ships and connects, the one stdio bridge a Claude Code session uses to reach Mnemo,",
+          "explanation": "The new requirement adds automatic discovery and registration of launched agents as part of the agent-worker plumbing, but this purpose list still presents only the old set of mechanisms and omits it.",
+          "status": "waived",
+          "reason": "The Purpose is an overview, not an exhaustive list; launch discovery is fully specified by its own new requirement in the same spec."
+        }
+      ],
+      "drift_hash": "03d782a856c2e2acbc0043bd114d6b2d1cf6ae7bc438a76207484dab0ceae799",
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Marks three flaky timing tests as ignored; no behaviour changes."
@@ -7786,10 +7939,10 @@
     },
     {
       "id": "0f861a63",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796561762501,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796565561070,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0f861a63-20261206-135921.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -7831,6 +7984,7 @@
           "renamed": []
         }
       ],
+      "drift_hash": "33119957d702dbf856e6c9ad52d5e23cf68392cee3047926ea173d4b246545a0",
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "The behaviour change is team_resume's routing, covered by the external-lead delta. control.rs changes only that path, not the worker brief. agent_watch.rs changes only the wording of the hand-back recovery line to name claude_agent: true; agent-workers behaviour is unchanged."

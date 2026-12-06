@@ -57,10 +57,18 @@ async fn a_high_tier_audit_runs_as_a_claude_agent_when_claude_code_leads() {
         let block = &answer_json["result"]["claude_agent"];
         assert_eq!(block["model"], json!("opus"), "{answer_json}");
         assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{answer_json}");
+        // The block carries a short pointer; the audit prompt is in the file.
         let prompt = block["prompt"].as_str().expect("the audit prompt");
         assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
-        assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
-        assert!(prompt.contains("Audit the step independently."), "{prompt}");
+        assert!(prompt.chars().count() <= 1_200, "{prompt}");
+        assert!(answer.output.len() < 4_000, "the reply is {} bytes", answer.output.len());
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "agentaudit01");
+        assert!(prompt.contains(&file.display().to_string()), "{prompt}");
+        let full = std::fs::read_to_string(&file).expect("the prompt file");
+        assert!(full.contains("# Independent read-only audit"), "{full}");
+        assert!(full.contains("Audit the step independently."), "{full}");
+        assert!(!full.contains("IMPLEMENTER SUMMARY"), "never the worker's summary: {full}");
+        assert!(!full.contains("commit your work"), "an audit commits nothing: {full}");
         assert!(!prompt.contains("IMPLEMENTER SUMMARY"), "never the worker's summary: {prompt}");
         assert!(!prompt.contains("commit your work"), "an audit commits nothing: {prompt}");
         // The agent gate tells the audit's launch apart, without spending it.
@@ -205,9 +213,14 @@ async fn a_claude_agent_audit_prompt_fits_the_lead_tool_output() {
         let answer_json: Value =
             serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
                 .expect("the audit answer JSON");
-        let prompt = answer_json["result"]["claude_agent"]["prompt"]
+        // The reply stays small; the full audit prompt is in the prompt file.
+        assert!(answer.output.len() < 4_000, "the reply is {} bytes", answer.output.len());
+        let pointer = answer_json["result"]["claude_agent"]["prompt"]
             .as_str()
             .expect("the audit prompt");
+        assert!(pointer.chars().count() <= 1_200, "{pointer}");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "bigaudit0001");
+        let prompt = &std::fs::read_to_string(&file).expect("the prompt file");
         let chars = prompt.chars().count();
         assert!(chars <= 30_000, "the prompt is {chars} chars");
         assert!(prompt.contains("### Changed files (read them in your checkout)"), "{prompt}");
@@ -384,8 +397,10 @@ async fn an_unreported_audit_resumed_onto_an_agent_tier_gets_the_audit_agent_blo
         let block = &data["claude_agent"];
         assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{data}");
         assert_eq!(block["model"], json!("opus"), "{data}");
-        let prompt = block["prompt"].as_str().expect("the audit prompt");
-        assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
+        let pointer = block["prompt"].as_str().expect("the audit prompt");
+        assert!(pointer.starts_with("Mnemo launch token: mnemo-launch-"), "{pointer}");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, &audit.id);
+        let prompt = std::fs::read_to_string(&file).expect("the prompt file");
         assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
         assert!(!prompt.contains("already worked on this step"), "{prompt}");
         let resumed = fixture.team.worker(&audit.id).await.expect("the audit");

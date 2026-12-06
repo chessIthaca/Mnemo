@@ -577,6 +577,74 @@ fn high_risk_dispatch_refuses_spec_changes_without_complete_scenarios() {
     });
 }
 
+/// `team_status` with `detail` leaves out each worker's opening prompt and
+/// brief (they repeat the plan) unless `include` names them (plan 55ffe93e
+/// step 5); `data` keeps the whole record either way.
+#[tokio::test]
+async fn team_status_detail_omits_the_opening_prompt_unless_included() {
+    crate::mnemo2::test_budget::within_budget("team_status_detail_omits_the_opening_prompt_unless_included", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let mut reviewed = reviewed_worker(root.path(), "00000001000000000001");
+        let long_prompt = "the plan text repeated. ".repeat(400);
+        reviewed.opening_prompt = Some(long_prompt.clone());
+        reviewed.brief = "the brief repeated. ".repeat(200);
+        let team = open_test_team(&git, root.path(), state.path(), vec![reviewed]).await;
+
+        let detail = team
+            .handle_lead_host_tool("team_status", json!({"detail": true}))
+            .await;
+        assert!(detail.success, "{}", detail.output);
+        let answer: Value = serde_json::from_str(&detail.output).expect("JSON");
+        let entry = &answer["result"][0];
+        assert!(entry.get("opening_prompt").is_none(), "{entry}");
+        assert!(entry.get("brief").is_none(), "{entry}");
+        // The rest of the record is still there.
+        assert_eq!(entry["review"]["evidence"]["residual_risk"], "the whole residual risk");
+        // `data` keeps the whole record for internal callers.
+        assert_eq!(
+            detail.data.as_ref().expect("data")[0]["opening_prompt"].as_str(),
+            Some(long_prompt.as_str())
+        );
+
+        let only_prompt = team
+            .handle_lead_host_tool(
+                "team_status",
+                json!({"detail": true, "include": ["opening_prompt"]}),
+            )
+            .await;
+        let answer: Value = serde_json::from_str(&only_prompt.output).expect("JSON");
+        let entry = &answer["result"][0];
+        assert_eq!(entry["opening_prompt"].as_str(), Some(long_prompt.as_str()));
+        assert!(entry.get("brief").is_none(), "{entry}");
+
+        let both = team
+            .handle_lead_host_tool(
+                "team_status",
+                json!({"detail": true, "include": ["opening_prompt", "brief"]}),
+            )
+            .await;
+        let answer: Value = serde_json::from_str(&both.output).expect("JSON");
+        assert!(answer["result"][0]["brief"].is_string(), "{answer}");
+
+        // Size: the default detail answer is at least the two fields smaller.
+        assert!(
+            detail.output.len() + 9_000 < both.output.len(),
+            "detail {} vs include {}",
+            detail.output.len(),
+            both.output.len()
+        );
+        // The compact default does not change.
+        let compact = team_status_answer(&team, json!({})).await;
+        assert!(compact["result"][0].get("brief").is_none(), "{compact}");
+        assert!(compact.to_string().len() < detail.output.len(), "{compact}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// `team_status` answers compactly by default — the answer lands in the
 /// lead's own context — and with the whole record on `detail`.
 #[tokio::test]
@@ -656,8 +724,10 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
         let entries = full["result"].as_array().expect("a worker array");
         assert_eq!(entries.len(), 2);
         let entry = &entries[0];
-        assert_eq!(entry["brief"], "the whole brief");
-        assert_eq!(entry["opening_prompt"], "the whole opening prompt");
+        // The opening prompt and the brief only on `include` (plan 55ffe93e
+        // step 5; team_status_detail_omits_the_opening_prompt_unless_included).
+        assert!(entry.get("brief").is_none(), "{entry}");
+        assert!(entry.get("opening_prompt").is_none(), "{entry}");
         assert_eq!(entry["checks"][0]["detail"], "the whole check output");
         assert_eq!(entry["findings"].as_array().map(Vec::len), Some(2));
         assert_eq!(

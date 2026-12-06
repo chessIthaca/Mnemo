@@ -700,9 +700,78 @@ impl Tool for PlanUpdateTool {
 #[derive(Debug, Deserialize)]
 struct ShowArgs {
     plan_id: String,
+    /// Print done steps in full too; by default they show their header only.
+    #[serde(default)]
+    full: bool,
 }
 
-/// `plan_show` — one plan in full.
+/// The longest header a done step keeps when it has no bold title.
+const DONE_STEP_HEADER_MAX: usize = 120;
+
+/// A done step's header line: its marker and number with the bold title when
+/// the step opens with one, else its first [`DONE_STEP_HEADER_MAX`] chars.
+fn done_step_header(line: &str) -> String {
+    let (marker, rest) = line.split_at(6.min(line.len()));
+    // "N. " after the marker, then the step text.
+    let (number, text) = match rest.split_once(". ") {
+        Some((number, text)) if number.chars().all(|c| c.is_ascii_digit()) => {
+            (format!("{number}. "), text)
+        }
+        _ => (String::new(), rest),
+    };
+    if let Some(title) = text
+        .strip_prefix("**")
+        .and_then(|after| after.split_once("**"))
+        .map(|(title, _)| title)
+    {
+        return format!("{marker}{number}**{title}**");
+    }
+    if text.chars().count() <= DONE_STEP_HEADER_MAX {
+        return line.to_string();
+    }
+    let head: String = text.chars().take(DONE_STEP_HEADER_MAX).collect();
+    format!("{marker}{number}{head}…")
+}
+
+/// `markdown` with every done step of its `## Steps` section cut to its
+/// header line ([`done_step_header`]) and the lines that continue it dropped;
+/// open steps and every other section stay as written.
+fn abbreviate_done_steps(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut in_steps = false;
+    let mut in_done = false;
+    let mut abbreviated = 0usize;
+    for line in markdown.lines() {
+        if line.starts_with("## ") {
+            in_steps = line.trim_end() == "## Steps";
+            in_done = false;
+        } else if in_steps {
+            let is_done = line.starts_with("- [x] ") || line.starts_with("- [X] ");
+            if is_done {
+                in_done = true;
+                abbreviated += 1;
+                out.push_str(&done_step_header(line));
+                out.push('\n');
+                continue;
+            }
+            if line.starts_with("- [") || line.trim().is_empty() {
+                in_done = false;
+            } else if in_done {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if abbreviated > 0 {
+        out.push_str(&format!(
+            "\n({abbreviated} done step(s) shown by header only; plan_show with full: true prints them in full.)\n"
+        ));
+    }
+    out
+}
+
+/// `plan_show` — one plan: done steps by their header, the rest in full.
 pub struct PlanShowTool {
     board: Arc<PlanBoard>,
 }
@@ -726,10 +795,13 @@ impl Tool for PlanShowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "plan_show",
-            "Show one plan in full: status, goal, context, acceptance scenarios, steps, decisions, interfaces, progress.",
+            "Show one plan: status, goal, context, acceptance scenarios, steps, decisions, interfaces, progress. Done steps show their header line only; pass full true to print them in full.",
             json!({
                 "type": "object",
-                "properties": {"plan_id": {"type": "string"}},
+                "properties": {
+                    "plan_id": {"type": "string"},
+                    "full": {"type": "boolean", "description": "Print done steps in full too (default false: header line only)."}
+                },
                 "required": ["plan_id"]
             }),
         )
@@ -751,6 +823,11 @@ impl Tool for PlanShowTool {
         let markdown = match self.board.read_markdown(&args.plan_id) {
             Ok(text) => text,
             Err(e) => return ToolResult::error(e),
+        };
+        let markdown = if args.full {
+            markdown
+        } else {
+            abbreviate_done_steps(&markdown)
         };
         let mut output = format!(
             "Plan {} — status: {}\n\n{markdown}",
@@ -2271,6 +2348,54 @@ mod tests {
         assert!(!res.success);
         assert_eq!(ledger.asked.lock().unwrap()[1].1, Some(0));
         assert!(!board.get(&id).unwrap().steps[0].done);
+    }
+
+    #[tokio::test]
+    async fn plan_show_abbreviates_done_steps_unless_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let open_step = full_spec_step().replace("**Load the config**", "**Save the config**");
+        let res = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Config loader",
+                "goal": "Load and save the configuration",
+                "context": "Why: configuration needs an explicit loader. Verify: cargo test --lib config.",
+                "steps": [full_spec_step(), open_step]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        let id = res.data.unwrap()["id"].as_str().unwrap().to_string();
+        let done = PlanStepDoneTool::new(board.clone(), Arc::new(FakeLedger::passing()))
+            .execute(json!({"plan_id": id, "step": 1}))
+            .await;
+        assert!(done.success, "{}", done.output);
+
+        let show = PlanShowTool::new(board.clone());
+        let short = show.execute(json!({"plan_id": id})).await;
+        assert!(short.success, "{}", short.output);
+        let full = show.execute(json!({"plan_id": id, "full": true})).await;
+        assert!(full.success, "{}", full.output);
+
+        // The done step keeps its header line only; the open step is whole.
+        assert!(
+            short.output.contains("- [x] 1. **Load the config**\n"),
+            "{}",
+            short.output
+        );
+        assert!(short.output.contains("- [ ] 2. **Save the config** — edit src/config.rs"), "{}", short.output);
+        assert!(short.output.contains("full: true"), "{}", short.output);
+        let rule = "The loader keeps every existing default";
+        assert_eq!(short.output.matches(rule).count(), 10, "only the open step's text: {}", short.output);
+        // `full` prints everything as before.
+        assert_eq!(full.output.matches(rule).count(), 20, "{}", full.output);
+        assert!(full.output.contains("- [x] 1. **Load the config** — edit src/config.rs"), "{}", full.output);
+        // Size: the done step's body (over 800 chars) is gone from the default.
+        assert!(
+            short.output.len() + 800 < full.output.len(),
+            "short {} vs full {}",
+            short.output.len(),
+            full.output.len()
+        );
     }
 
     #[tokio::test]

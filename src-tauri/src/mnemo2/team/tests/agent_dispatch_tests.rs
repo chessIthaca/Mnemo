@@ -280,7 +280,11 @@ async fn resume_onto_an_agent_tier_returns_a_claude_agent_block() {
         let block = &data["claude_agent"];
         assert_eq!(block["model"], "opus", "{data}");
         assert_eq!(block["branch"], json!(before.branch));
-        let prompt = block["prompt"].as_str().expect("prompt");
+        // The block points at the prompt file, which holds the continuation.
+        let pointer = block["prompt"].as_str().expect("prompt");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "handOne01");
+        assert!(pointer.contains(&file.display().to_string()), "{pointer}");
+        let prompt = std::fs::read_to_string(&file).expect("the prompt file");
         assert!(prompt.ends_with(&continuation(&previous, &base)), "{prompt}");
         assert!(prompt.contains("This step runs as a Claude Code agent"), "{prompt}");
         let output: Value = serde_json::from_str(answer.output.lines().next().unwrap()).expect("json");
@@ -347,10 +351,10 @@ async fn auto_escalation_onto_an_agent_tier_notifies_the_lead_with_a_block() {
         let block: Value =
             serde_json::from_str(notice.lines().last().expect("block line")).expect("block json");
         assert_eq!(block["model"], "opus");
-        assert!(
-            block["prompt"].as_str().unwrap().ends_with(&continuation(&previous, &base)),
-            "{block}"
-        );
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "handTwo01");
+        assert!(block["prompt"].as_str().unwrap().contains(&file.display().to_string()), "{block}");
+        let prompt = std::fs::read_to_string(&file).expect("the prompt file");
+        assert!(prompt.ends_with(&continuation(&previous, &base)), "{prompt}");
 
         let worker = fixture.team.worker("handTwo01").await.expect("worker");
         assert_eq!(worker.status, WorkerStatus::Working);

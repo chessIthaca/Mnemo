@@ -197,7 +197,7 @@ async fn agent_tier_dispatch_prepares_the_checkout_without_a_session() {
             Ok((record.clone(), false)),
             "team_dispatch",
             RoutingMode::Off,
-
+            None,
             false,
             Vec::new(),
         );
@@ -230,6 +230,88 @@ async fn agent_tier_dispatch_prepares_the_checkout_without_a_session() {
             block["prompt"].as_str(),
             "the reuse returns the same prompt"
         );
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// The dispatch answer's `claude_agent` block carries a short pointer prompt
+/// and the full prompt goes to `.coding/tmp/agent-prompts/<id>.md` (plan
+/// 55ffe93e step 5): the launch token stays on the pointer's first line, and
+/// a later answer overwrites the file.
+#[tokio::test]
+async fn claude_agent_prompt_is_a_short_pointer_to_the_prompt_file() {
+    crate::mnemo2::test_budget::within_budget("claude_agent_prompt_is_a_short_pointer_to_the_prompt_file", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let brief = "Write the agent prompt to a file. ".repeat(60);
+        let (record, _) = fixture
+            .team
+            .dispatch_request(agent_dispatch_request(&fixture.plan_id, &brief, "shortptr01"))
+            .await
+            .expect("the agent dispatch prepares the step");
+        let full_block = claude_agent_block(&record).expect("the full block");
+        let full = full_block["prompt"].as_str().expect("the full prompt");
+        assert!(full.chars().count() > 2_000, "the full prompt is long: {}", full.len());
+
+        let root = fixture.team.workspace_root.clone();
+        let answer = dispatch_result(
+            Ok((record.clone(), false)),
+            "team_dispatch",
+            RoutingMode::Off,
+            Some(&root),
+            false,
+            Vec::new(),
+        );
+        let file = super::dispatch::agent_prompt_file(&root, "shortptr01");
+        assert!(file.ends_with(".coding/tmp/agent-prompts/shortptr01.md"), "{}", file.display());
+        // The file holds the old full prompt, without the launch token line.
+        let written = std::fs::read_to_string(&file).expect("the prompt file");
+        assert_eq!(written, super::record::agent_prompt(&record));
+        assert!(full.ends_with(&written), "the block's full prompt is the file plus its token line");
+
+        let result: Value = serde_json::from_str(answer.output.lines().next().expect("JSON line"))
+            .expect("the dispatch answer JSON");
+        let block = &result["result"]["claude_agent"];
+        let prompt = block["prompt"].as_str().expect("the pointer prompt");
+        assert!(prompt.chars().count() <= 1_200, "the pointer is {} chars: {prompt}", prompt.chars().count());
+        assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
+        assert_eq!(
+            fixture.team.launch_token_owner(prompt).await.map(|(id, _)| id),
+            Some("shortptr01".to_string()),
+            "the gate still finds the token"
+        );
+        assert!(
+            prompt.contains(&format!("Read {} with the Read tool before anything else", file.display())),
+            "{prompt}"
+        );
+        assert!(prompt.contains("shortptr01"), "{prompt}");
+        assert!(prompt.contains(&record.worktree.display().to_string()), "{prompt}");
+        assert!(
+            super::agent_watch::prompt_names_branch(prompt, &record.branch),
+            "the launch sweep still matches the branch: {prompt}"
+        );
+        assert!(prompt.contains("Never push"), "{prompt}");
+        assert!(prompt.contains("team_*"), "{prompt}");
+        assert!(!prompt.contains(brief.trim()), "no brief in the pointer: {prompt}");
+        // The other fields are unchanged, in the text and in data.
+        for key in ["model", "worktree", "branch", "effort", "instruction", "isolation"] {
+            assert_eq!(block[key], full_block[key], "{key}");
+        }
+        assert_eq!(answer.data.as_ref().expect("data")["claude_agent"]["prompt"].as_str(), Some(prompt));
+        // Size: the whole answer text is small.
+        assert!(answer.output.len() < 4_000, "the answer is {} bytes", answer.output.len());
+
+        // Without a root (no lead root to write to) the block keeps the full prompt.
+        let plain = dispatch_result(Ok((record, false)), "team_dispatch", RoutingMode::Off, None, false, Vec::new());
+        assert_eq!(plain.data.as_ref().expect("data")["claude_agent"]["prompt"].as_str(), Some(full));
         fixture.team.shutdown().await;
     })
     .await;
@@ -1028,7 +1110,7 @@ async fn agent_dispatch_read_back_uses_the_updated_record_and_reuses_the_same_bl
             Ok((record, false)),
             "team_dispatch",
             RoutingMode::Auto,
-
+            None,
             false,
             Vec::new(),
         );

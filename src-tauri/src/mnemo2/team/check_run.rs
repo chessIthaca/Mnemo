@@ -74,6 +74,9 @@ pub(super) const LEAD_SNAPSHOT_DIR: &str = "check-lead";
 /// What the tool says when the project configured no checks.
 const NO_CHECKS: &str = "no checks configured: add commands to .coding/checks.toml";
 
+/// The tip a claimed run checks and the commands it records there.
+type RunAt = (String, Vec<String>);
+
 /// The worker ids (or [`LEAD_KEY`]) whose check runs are in progress.
 ///
 /// A worker whose checks run must not merge, take a message, resume or get a
@@ -103,6 +106,13 @@ pub(super) struct CheckRuns {
     pub(super) saved: SavedQueue,
     /// What the line's runs are doing, for the Checks view (memory only).
     pub(super) activity: CheckActivity,
+    /// The tip and the commands each claimed worker run records, so a lead
+    /// call queued behind the run ([`super::merge::QueuedCalls`]) knows the
+    /// run is for the tip it waits on.
+    runs_at: Arc<StdMutex<HashMap<String, RunAt>>>,
+    /// Woken whenever a claim is released, so a queued lead call runs as soon
+    /// as the run ends.
+    released: Arc<tokio::sync::Notify>,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
@@ -118,6 +128,8 @@ impl Default for CheckRuns {
             train: TrainSeats::default(),
             saved: SavedQueue::default(),
             activity: CheckActivity::default(),
+            runs_at: Arc::default(),
+            released: Arc::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
         }
@@ -125,6 +137,32 @@ impl Default for CheckRuns {
 }
 
 impl CheckRuns {
+    /// The signal a released claim sends.
+    pub(super) fn released(&self) -> Arc<tokio::sync::Notify> {
+        self.released.clone()
+    }
+
+    /// Note the tip `key`'s claimed run checks and the commands it records
+    /// there; forgotten with the claim.
+    pub(super) fn note_run(&self, key: &str, tip: &str, commands: &[String]) {
+        self.runs_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), (tip.to_string(), commands.to_vec()));
+    }
+
+    /// The tip and the commands `key`'s run in progress records, when known.
+    pub(super) fn run_at(&self, key: &str) -> Option<(String, Vec<String>)> {
+        if !self.is_active(key) {
+            return None;
+        }
+        self.runs_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
     /// The check runs of a team whose line is saved under `state_dir` and
     /// frozen once `closed` (the ledger's shutdown flag) is set.
     pub(super) fn saved_under(
@@ -410,10 +448,16 @@ impl Drop for CheckRunGuard {
         // same worker may save its own entry.
         self.runs.saved.remove(&self.key);
         self.runs
+            .runs_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.runs
             .ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
+        self.runs.released.notify_waiters();
     }
 }
 
@@ -2552,6 +2596,7 @@ impl TeamRuntime {
                 // The hub shadow holds the node's tip: the branch's own list
                 // is read there, through the git seam.
                 let commands = self.worker_commands(&worker.worktree, &tip).await?;
+                self.check_runs.note_run(worker_id, &tip, &commands);
                 let ctx = self.check_ctx();
                 let id = worker_id.to_string();
                 let started = short(&tip).to_string();
@@ -2578,6 +2623,7 @@ impl TeamRuntime {
             let tip = self.worker_tip(&worker).await?;
             let worktree = worker.worktree.clone();
             let commands = self.worker_commands(&worktree, &tip).await?;
+            self.check_runs.note_run(worker_id, &tip, &commands);
             let ctx = self.check_ctx();
             let id = worker_id.to_string();
             let started = short(&tip).to_string();

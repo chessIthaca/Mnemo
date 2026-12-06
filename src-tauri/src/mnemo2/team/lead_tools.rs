@@ -26,6 +26,7 @@ use super::audit::{audit_agent_started_refusal, AuditDispatch};
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
 use super::findings_ledger;
+use super::merge::QueuedCall;
 use super::record::{
     session_name, with_launch_token, ChangeSource, MessageSender, RemoteCheckout, WorkerRecord,
     WorkerStatus,
@@ -952,6 +953,37 @@ impl TeamRuntime {
         } else {
             None
         };
+        // A team_merge or team_route_fix that would be refused only because
+        // the worker's regression proof or check run is still running waits
+        // for it (plan 55ffe93e step 4). Either call replaces what was queued
+        // for the worker before.
+        let queueable = matches!(name, "team_merge" | "team_route_fix");
+        let replaced = if queueable {
+            self.queued_calls.remove(worker_id).map(|call| call.tool())
+        } else {
+            None
+        };
+        if queueable {
+            let early = match Box::pin(self.queue_lead_call(name, worker_id, &args)).await {
+                Ok(None) => None,
+                Ok(Some(mut output)) => {
+                    if let Some(stale) = stale.as_ref() {
+                        output = format!(
+                            "{output}\n{}",
+                            stale_base_line(stale.missing, worker_id, &stale.lead_branch)
+                        );
+                    }
+                    Some(ToolResult::success(output))
+                }
+                Err(err) => Some(worker_result(Err(err), name)),
+            };
+            if let Some(mut answer) = early {
+                if let Some(tool) = replaced {
+                    answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
+                }
+                return answer;
+            }
+        }
         // A team_resume that handed the step to the lead's Claude Code agent
         // (plan e52e0be1 decision 5) answers with the block to launch.
         let mut handoff_block: Option<Value> = None;
@@ -1085,32 +1117,13 @@ impl TeamRuntime {
                 if worker.claude_agent.is_some()
                     && matches!(name, "team_message" | "team_route_fix") =>
             {
-                // The answer names the SSH connection the worker's host is
-                // linked to now, never the one its record stored: a relink
-                // since placement is the user's approval to start the session
-                // there. A host whose link was withdrawn gets no connection in
-                // the block, plus the line that says so. The stored record is
-                // unchanged (plan e8cb5112, step 2).
-                let mut answer_worker = worker;
-                let unlinked = self.withhold_unlinked_session(&mut answer_worker);
-                // No registered agent: the lead launches a new one with this
-                // message, which carries a fresh one-time launch token. A
-                // session on a host never gets one.
-                let token = if answer_worker.claude_agent_id.is_none()
-                    && answer_worker.remote.is_none()
-                {
-                    self.issue_launch_token(&answer_worker.id).await.ok()
-                } else {
-                    None
-                };
-                let mut answer = continue_agent_answer(&answer_worker, name, token.as_deref());
-                if let Some(line) = unlinked {
-                    answer.output = format!("{}\n{line}", answer.output);
-                }
-                answer
+                self.agent_continue_answer(worker, name).await
             }
             (result, _, _) => worker_result(result, name),
         };
+        if let Some(tool) = replaced {
+            answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
+        }
         if let (true, Some(stale)) = (answer.success, stale) {
             answer.output = format!(
                 "{}\n{}",
@@ -1151,6 +1164,82 @@ impl TeamRuntime {
             }
         }
         answer
+    }
+
+    /// The `team_message` or `team_route_fix` answer for a worker that runs
+    /// as a Claude Code agent, with the launch token a new agent needs.
+    async fn agent_continue_answer(&self, worker: WorkerRecord, name: &str) -> ToolResult {
+        // The answer names the SSH connection the worker's host is
+        // linked to now, never the one its record stored: a relink
+        // since placement is the user's approval to start the session
+        // there. A host whose link was withdrawn gets no connection in
+        // the block, plus the line that says so. The stored record is
+        // unchanged (plan e8cb5112, step 2).
+        let mut answer_worker = worker;
+        let unlinked = self.withhold_unlinked_session(&mut answer_worker);
+        // No registered agent: the lead launches a new one with this
+        // message, which carries a fresh one-time launch token. A
+        // session on a host never gets one.
+        let token = if answer_worker.claude_agent_id.is_none() && answer_worker.remote.is_none() {
+            self.issue_launch_token(&answer_worker.id).await.ok()
+        } else {
+            None
+        };
+        let mut answer = continue_agent_answer(&answer_worker, name, token.as_deref());
+        if let Some(line) = unlinked {
+            answer.output = format!("{}\n{line}", answer.output);
+        }
+        answer
+    }
+
+    /// Queue a `team_merge` or `team_route_fix` that waits only for the
+    /// worker's running regression proof or check run: the answer to give at
+    /// once, `None` when the call runs now (nothing runs, or this runtime
+    /// cannot follow a queued call), or the refusal the call gets anyway.
+    async fn queue_lead_call(
+        &self,
+        name: &str,
+        worker_id: &str,
+        args: &Value,
+    ) -> Result<Option<String>, String> {
+        // Without its own handle the runtime cannot run the call later: the
+        // call then runs (and refuses) as it always did.
+        if self.usage_limits.team().is_none() {
+            return Ok(None);
+        }
+        let (call, wait, tip) = if name == "team_merge" {
+            let reason = args.get("spec_impact_reason").and_then(Value::as_str);
+            let Some((wait, tip)) = self.merge_wait(worker_id, true, reason).await? else {
+                return Ok(None);
+            };
+            let call = QueuedCall::Merge {
+                spec_impact_reason: reason.map(str::to_string),
+                by_lead: true,
+            };
+            (call, wait, tip)
+        } else {
+            let finding_id = args.get("finding_id").and_then(Value::as_str).unwrap_or("");
+            let tier = args.get("tier").and_then(Value::as_str);
+            let Some((wait, tip)) = self.route_fix_wait(worker_id, finding_id, tier).await? else {
+                return Ok(None);
+            };
+            let call = QueuedCall::RouteFix {
+                finding_id: finding_id.to_string(),
+                tier: tier.map(str::to_string),
+            };
+            (call, wait, tip)
+        };
+        Ok(self.queue_call(worker_id, call, tip, wait))
+    }
+
+    /// The text a queued call's notice carries when it ran: the answer the
+    /// lead's own call would have given.
+    pub(super) async fn queued_call_output(&self, call: &QueuedCall, worker: WorkerRecord) -> String {
+        let name = call.tool();
+        if worker.claude_agent.is_some() && name == "team_route_fix" {
+            return self.agent_continue_answer(worker, name).await.output;
+        }
+        worker_answer(&worker, name).output
     }
 
     /// Point a dispatch answer's copy of an agent worker on a host at the SSH
@@ -1789,6 +1878,11 @@ fn continue_agent_answer(worker: &WorkerRecord, action: &str, token: Option<&str
     let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(format!("{output}\n{how}\n\n{message}"))
         .with_data(json!({"worker": data, "continue_agent": block}))
+}
+
+/// The line a call adds when it replaced a call queued for the same worker.
+fn replaced_line(tool: &str, worker_id: &str) -> String {
+    format!("The queued {tool} for {worker_id} is dropped: this call replaces it.")
 }
 
 /// A team tool answer for one worker.

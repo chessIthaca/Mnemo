@@ -15,7 +15,18 @@ You (Claude Code) are the lead. You understand the request, plan it on the plan 
 - Mnemo2 owns the state: workers, branches, merges and the plan board. You read and change it only through the Mnemo tools. Claude Code lists them as `mcp__plugin_mnemo_mnemo__<name>`; this guide uses the short names.
 - Mission control in the Mnemo2 window shows the same state live. `open_mission_control` brings it to the front. While you lead it shows "Lead: Claude Code (external)", and worker notices come to you instead of Mnemo2's own lead.
 
-Do not implement features yourself when a worker can. Your own source edits go on the lead branch and must be committed before a merge: a merge needs a clean lead checkout. Never commit `.coding/plans`, `.coding/reviews` or `.coding/knowledge` yourself: Mnemo commits them as `coding: bookkeeping` before each dispatch and merge.
+Do not implement features yourself when a worker can. Your own source edits go on the lead branch and must be committed before a merge: a merge needs a clean lead checkout. Bookkeeping is Mnemo's (habit 2 below).
+
+## Lean lead habits
+
+Each habit saves a round trip or a chunk of context, and a tool answers it, so none needs a check of your own:
+
+1. Run `spec_owners` on the files a plan's steps touch before `plan_create`. A refused `plan_create` is held as a draft: retry with `draft_id` plus only the changed fields.
+2. Never commit `.coding/plans`, `.coding/reviews` or `.coding/knowledge` yourself: Mnemo commits them as `coding: bookkeeping` before each dispatch and merge.
+3. Put the full evidence (`intent`, `execution`, `integration`, `test_quality`, `residual_risk`) into the first `team_review` of a tip, so a missing field never costs a second review.
+4. Never retry or poll a call that answered `queued` or "wait for its notice": the notice comes by itself.
+5. Keep one `wait --follow` waiter running under the Monitor tool; never start a second.
+6. Read `plan_show` once per worker, not every round, and pass `team_status` `detail`/`include` only when you need them.
 
 ## First use: the permission offer
 
@@ -118,7 +129,7 @@ Give whole, self-contained implementation tasks. Never send read-only, content-o
 
 Parallel steps need disjoint files. If two steps share a file or module boundary, record the contract first with `plan_update` `interface`. When steps run in parallel Mnemo2 appends an "Integration check" step to the plan. Run the combined result yourself (`team_run_checks` with no `worker_id` is the lead check: it runs the worker-scope and lead-scope commands on a snapshot of the lead branch's tip and names the on_request ones it left out; pass `on_request` true only when the human asks for those checks, the real-git tier), then `plan_step_done`.
 
-A dispatch result's `warnings` names uncommitted `.coding/` files in the lead checkout that the worker's checkout will not contain; commit them first if the worker needs them. It also carries the tier warnings above.
+A dispatch result's `warnings` names uncommitted files in the lead checkout that the worker's checkout will not contain. Plans, reviews and knowledge are committed for you; anything else named there is yours to commit. It also carries the tier warnings above.
 
 ### Fresh bases and other branches
 
@@ -255,7 +266,7 @@ Keep records current: `memory_supersede` when a new fact makes a stored one obso
 
 One gate and one nudge ride the plan board while you lead. The gate is the `memory_search` above: `plan_create` is refused until it ran. The nudge is at close: an `implementation` or `research` plan closes either way, and when no durable knowledge record was written, amended or superseded since the plan was created — a live `SPEC:`, `DECISION:` or `HOW:` record (a `BUG:` record counts too), never a plan-scoped note — the close result says so and names `memory_write`. Record what the plan established, and skip the write if the plan taught nothing the repository cannot show. A `bug_fixing` plan is never nudged: its `BUG:` record is captured automatically at close. The `team_merge` result and the "Plan X is closed" notice end with one memory line — the nudge, or a reminder to record `SPEC:`/`DECISION:`/`HOW:` learnings and supersede stale records.
 
-Knowledge files live on the lead branch; a merge allows uncommitted changes there, but commit them with your other lead-branch edits.
+Knowledge files live on the lead branch; Mnemo commits uncommitted ones as `coding: bookkeeping` before each dispatch and merge (habit 2), so never commit them yourself.
 
 ### Searching code and history
 

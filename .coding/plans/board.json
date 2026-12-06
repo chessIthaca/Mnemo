@@ -7437,6 +7437,140 @@
       ],
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "f189c640",
+      "status": "open",
+      "created_at_ms": 1796545539162,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "A refused plan is held as a draft and resumed by draft_id",
+              "text": "When plan_create refuses a plan it SHALL hold the submitted arguments as a draft and name the draft id in the refusal. A plan_create call carrying that draft_id MUST take the draft's fields for every field it does not send, and step_edits MUST replace single steps of the draft. A successful create SHALL delete its draft, and drafts older than seven days SHALL be discarded.",
+              "why": "Plans are written as full step specs (7-19 kB), so a refusal that forces the lead to resend the whole plan costs 15-40s of model output per retry; in FactoryGame half the creates hit a refusal and one took 150s. Rejected alternatives: weakening the gates (they catch real gaps), and a separate validate tool (the lead would still write the plan twice).",
+              "decisions": [
+                "Drafts are raw argument JSON under the git-ignored .coding/tmp/plan-drafts/, not board rows, so a refusal still writes no plan."
+              ],
+              "change": "Refused plans are held as drafts and resumed by draft_id.",
+              "scenarios": [
+                {
+                  "name": "Retry only the missing step",
+                  "when": [
+                    "plan_create is refused because step 2 names no file"
+                  ],
+                  "then": [
+                    "the refusal names a draft id",
+                    "plan_create with that draft_id and a step_edits entry for step 2 creates the plan"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unknown draft",
+                  "when": [
+                    "plan_create names a draft id that does not exist"
+                  ],
+                  "then": [
+                    "it is refused with a message asking for the whole plan"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "One refusal lists the issues of every plan_create gate",
+              "text": "plan_create SHALL check the resumability, spec-delta, spec-edit, spec-impact and strict-ownership gates together and MUST report every failing gate's issues in one refusal, skipping only a gate whose input an earlier failure makes meaningless.",
+              "why": "The gates used to stop at the first failure, so a plan that was both thin and missing a spec delta was refused twice in a row, each refusal costing a full rewrite. Reporting all at once lets one corrected retry pass.",
+              "change": "plan_create reports all failing gates in one refusal.",
+              "scenarios": [
+                {
+                  "name": "Thin and missing a delta",
+                  "when": [
+                    "a plan has a step naming no file and another step touching a governed file without a spec delta"
+                  ],
+                  "then": [
+                    "one refusal lists both issues"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "A missed recall is run for the lead and the plan is held",
+              "text": "When an attached external lead calls plan_create without the required memory_search, Mnemo SHALL run that search on the plan's title and goal (and the bug-record search for a bug_fixing plan), record it as the lead's search, hold the plan as a draft, and refuse with the search results and the draft id, so that a retry with the draft id alone MUST pass the recall gate.",
+              "why": "The recall gate was the most frequent plan_create refusal and was reported only after the lead had written the whole plan, which the retry then rewrote unchanged. Running the search ourselves keeps the gate's purpose (the lead reads prior knowledge before the plan exists) without the rewrite. Rejected: silently creating the plan with the search appended, since the lead would never weigh the results before the plan exists.",
+              "change": "The recall gate runs the missed search and holds the plan as a draft.",
+              "scenarios": [
+                {
+                  "name": "Plan without recall",
+                  "when": [
+                    "an attached external lead calls plan_create with no memory_search since its last plan"
+                  ],
+                  "then": [
+                    "the result is a refusal holding a draft id and memory_search results",
+                    "plan_create with only that draft id creates the plan"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "The lead can look up which capabilities govern files before planning",
+              "text": "The board SHALL offer a read-only spec_owners tool that names, for each given path, every capability whose governed_files match it, using the same matching as the plan_create spec-impact gate, and the plan_create description MUST open with a pre-send checklist naming the step-path rule, spec_owners, and the external lead's memory_search.",
+              "why": "The spec-impact gate was the second most frequent plan_create refusal (~30 in FactoryGame) and the ownership map lives in per-project config the lead cannot see in a tool description; shared anchor files are governed by two capabilities, which even a lead that read config.yaml missed. A lookup before writing turns a refusal plus a full-plan resend into one cheap call. Rejected: listing the map in the description (project-specific and long).",
+              "change": "Added the spec_owners lookup and the plan_create pre-send checklist.",
+              "scenarios": [
+                {
+                  "name": "A shared anchor file",
+                  "when": [
+                    "spec_owners is called with a file governed by two capabilities"
+                  ],
+                  "then": [
+                    "both capabilities are named"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Lookup and gate agree",
+                  "when": [
+                    "a plan's steps touch the files spec_owners was asked about"
+                  ],
+                  "then": [
+                    "the spec-impact refusal names exactly the capabilities spec_owners named"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "mcp_server.rs (tool-suite) and plan_board.rs (worker-brief) are shared anchor files; no tool-suite or worker-brief behaviour changes. The changed behaviour is specified by this plan's plan-board and external-lead deltas."
     }
   ]
 }

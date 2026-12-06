@@ -1129,3 +1129,64 @@ async fn a_restart_keeps_the_run_floor_so_an_old_handback_does_not_finish() {
     .await;
 }
 
+// --- plan 55ffe93e step 3: the launch sweep keeps the audit gate ---
+
+#[tokio::test]
+async fn the_launch_sweep_leaves_an_unclaimed_audit_alone() {
+    crate::mnemo2::test_budget::within_budget("the_launch_sweep_leaves_an_unclaimed_audit_alone", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let team = &fixture.team;
+        let audit = claude_audit_in(&fixture, "tgtsweep01", "sweepaudit01").await;
+        assert!(super::agent_watch::waits_for_local_agent(&audit), "{audit:?}");
+        let projects = tempfile::tempdir().expect("projects folder");
+        team.agent_watch
+            .set_projects_root_for_test(projects.path().to_path_buf());
+        // A transcript that names the audit's branch, as its prompt does, but
+        // no gated WorktreeCreate claim handed the agent the checkout.
+        let transcript = std::fs::canonicalize(projects.path())
+            .expect("canonical projects folder")
+            .join("D--proj")
+            .join("session1")
+            .join("subagents")
+            .join("agent-rogue42.jsonl");
+        let prompt = format!(
+            "Audit below.\nYou run in your own checkout of this project on branch {}; change nothing.",
+            audit.branch
+        );
+        write_agent_transcript(
+            &transcript,
+            &format!(
+                "{}\n",
+                json!({"type": "user", "message": {"role": "user", "content": prompt}})
+            ),
+        );
+        let mut notices = team.signals.subscribe();
+        team.drain_external_notices();
+        let since = super::agent_watch::agent_since_ms(&audit);
+        team.sweep_launched_agents().await;
+        team.sweep_launched_agents_at(since + super::agent_watch::UNFOUND_AGENT_MS).await;
+        team.sweep_launched_agents_at(since + 2 * super::agent_watch::UNFOUND_AGENT_MS).await;
+        let after = team.worker("sweepaudit01").await.expect("the audit");
+        assert!(after.claude_agent_id.is_none(), "{after:?}");
+        assert!(after.launch_token.is_some(), "the launch prompt is not spent");
+        assert!(super::agent_watch::waits_for_local_agent(&after));
+        assert!(count_notices(&mut notices, "sweepaudit01").is_empty());
+        assert!(
+            team.drain_external_notices()
+                .iter()
+                .all(|notice| !notice.contains("sweepaudit01")),
+            "no notice for the audit"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+

@@ -153,7 +153,9 @@ pub(super) fn audit_guardrails() -> Guardrails {
 const EXECUTOR_GIT_DENY: &str = concat!(
     "TeamManager owns branches and integration: workers never push, merge, rebase, ",
     "switch or delete branches, manage worktrees, or use `gh pr`. Commit on your own ",
-    "branch and report with message_parent."
+    "branch and report with message_parent. To get the lead branch (or another branch) into ",
+    "yours, ask the lead in message_parent to run team_integrate with your worker id and that ",
+    "branch; it merges in your checkout and tells you."
 );
 
 /// The refusal for git stash: every worktree of the repository shares
@@ -359,6 +361,26 @@ mod tests {
             assert!(
                 identity.contains("image_analysis"),
                 "audit prompt must name image_analysis: {identity}"
+            );
+        });
+    }
+
+    /// A worker the gate keeps out of integration is told the route that still
+    /// works: ask the lead for team_integrate (plan 55ffe93e step 8).
+    #[test]
+    fn git_deny_names_team_integrate() {
+        crate::mnemo2::test_budget::within_budget_sync("git_deny_names_team_integrate", move || {
+            assert!(
+                EXECUTOR_GIT_DENY.contains(
+                    "Commit on your own branch and report with message_parent. To get the lead "
+                ),
+                "the team_integrate sentence follows the commit-and-report one: {EXECUTOR_GIT_DENY}"
+            );
+            assert!(
+                EXECUTOR_GIT_DENY.contains(
+                    "run team_integrate with your worker id and that branch; it merges in your "
+                ),
+                "the refusal must name team_integrate as the route: {EXECUTOR_GIT_DENY}"
             );
         });
     }

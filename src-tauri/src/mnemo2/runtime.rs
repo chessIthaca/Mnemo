@@ -2096,15 +2096,35 @@ fn tiers_of(config_dir: &Path) -> mnemo::headless::TiersDto {
         .unwrap_or_default()
 }
 
+/// The reasoning effort the close-time drift pass asks for when the chosen
+/// tier sets none of its own.
+const DRIFT_REASONING_EFFORT: &str = "low";
+
 /// The cheap-model client the close-time drift pass asks, with the tier spec
 /// it came from.
 ///
 /// Walks the first three rungs in ladder order — `trivial`, then `routine`,
-/// then `medium` — like the team's own folding, and takes each tier's first
-/// model. `None` when no configured tier model resolves to a client on this
-/// host, which leaves the close on the deterministic check alone.
+/// then `medium` — like the team's own folding, and takes the first one whose
+/// model resolves to a client. `None` when no configured tier model resolves
+/// on this host, which leaves the close on the deterministic check alone.
 fn drift_client(config_dir: &Path, engine: &Engine) -> Option<(String, Arc<dyn LlmClient>)> {
     let tiers = tiers_of(config_dir);
+    for (spec, model) in drift_model_candidates(&tiers) {
+        if let Some(client) = engine.model_client(&model) {
+            return Some((spec, client));
+        }
+    }
+    None
+}
+
+/// The drift pass's model candidates in ladder order — `trivial`, then
+/// `routine`, then `medium` — each picking up that tier's first model at the
+/// tier's reasoning effort (see [`model_ref_for_tier`]).
+///
+/// The pure half of [`drift_client`]: it never touches the engine, so a test
+/// can read the model reference the checker would run with.
+fn drift_model_candidates(tiers: &mnemo::headless::TiersDto) -> Vec<(String, ModelRef)> {
+    let mut candidates = Vec::new();
     for id in ["trivial", "routine", "medium"] {
         let Some(tier) = tiers.tiers.iter().find(|tier| tier.id == id) else {
             continue;
@@ -2112,14 +2132,26 @@ fn drift_client(config_dir: &Path, engine: &Engine) -> Option<(String, Arc<dyn L
         let Some(spec) = tier.models.first() else {
             continue;
         };
-        let Some(model) = model_ref_from_spec(spec) else {
+        let Some(model) = model_ref_for_tier(tier, spec) else {
             continue;
         };
-        if let Some(client) = engine.model_client(&model) {
-            return Some((spec.clone(), client));
-        }
+        candidates.push((spec.clone(), model));
     }
-    None
+    candidates
+}
+
+/// A tier's model spec as a [`ModelRef`] at the tier's own reasoning effort,
+/// or at [`DRIFT_REASONING_EFFORT`] when the tier sets none: the drift check
+/// must not inherit the model's default thinking budget, which is what made a
+/// close-time pass spend tens of thousands of reasoning tokens per spec.
+fn model_ref_for_tier(tier: &mnemo::headless::TierDto, spec: &str) -> Option<ModelRef> {
+    let mut model = model_ref_from_spec(spec)?;
+    model.reasoning_effort = Some(
+        tier.effort
+            .clone()
+            .unwrap_or_else(|| DRIFT_REASONING_EFFORT.to_string()),
+    );
+    Some(model)
 }
 
 /// Split an `endpoint/model` tier spec into a model reference.

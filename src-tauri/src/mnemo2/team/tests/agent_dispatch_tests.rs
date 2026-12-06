@@ -900,7 +900,10 @@ async fn integrating_the_lead_branch_clears_stale_base() {
     run_git(&settled.worktree, &["commit", "-q", "-m", "worker commit"]);
     lead_commit(&TestGit::Real, root, "lead.txt", "lead moves on");
     let worker = fixture.team.worker("routingworker").await.expect("record");
-    assert_eq!(fixture.team.stale_base(&worker).await, Some(1));
+    assert_eq!(
+        fixture.team.stale_base(&worker).await.map(|stale| stale.missing),
+        Some(1)
+    );
 
     let lead = git_stdout(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let answer = integrate(&fixture, &lead).await;

@@ -33,7 +33,8 @@ use super::record::{
 use super::remote::{checks_hash, HostDirectory, Qualification};
 use super::routing::tier_ids;
 use super::dispatch::{
-    BoxFuture, DispatchRequest, DispatchSource, PlanRef, dispatch_result, stale_base_line,
+    BoxFuture, DispatchRequest, DispatchSource, PlanRef, StaleBase, dispatch_result, integrate_call,
+    stale_base_line,
 };
 use super::TeamRuntime;
 
@@ -299,7 +300,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_integrate".to_string(),
-                description: "Merge an existing local branch into a worker's branch, in the worker's checkout, done by TeamManager: use it when a step needs another branch's work, or to bring a stale worker up to the lead branch. A conflict aborts the merge, changes nothing and lists the conflicting files. Refused while the worker is busy or its checkout is dirty.".to_string(),
+                description: "Bring a worker up to date: when team_status, team_check or team_merge reports stale_base and the missing lead commits matter, call this with the lead branch. Merge an existing local branch into a worker's branch, in the worker's checkout, done by TeamManager: use it when a step needs another branch's work, or to bring a stale worker up to the lead branch. A conflict aborts the merge, changes nothing and lists the conflicting files. Refused while the worker is busy or its checkout is dirty.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string","description":"The worker whose branch receives the merge."},
                     "branch":{"type":"string","description":"An existing local branch to merge in, for example the lead branch or another worker's wt/agent-* branch."}
@@ -1110,8 +1111,12 @@ impl TeamRuntime {
             }
             (result, _, _) => worker_result(result, name),
         };
-        if let (true, Some(missing)) = (answer.success, stale) {
-            answer.output = format!("{}\n{}", answer.output, stale_base_line(missing));
+        if let (true, Some(stale)) = (answer.success, stale) {
+            answer.output = format!(
+                "{}\n{}",
+                answer.output,
+                stale_base_line(stale.missing, worker_id, &stale.lead_branch)
+            );
         }
         if let (true, Some(line)) = (answer.success, check_run_line) {
             answer.output = format!("{}\n{line}", answer.output);
@@ -1269,10 +1274,19 @@ impl TeamRuntime {
                         object.insert("agent_phase".to_string(), json!(phase));
                     }
                 }
-                if let (Some(missing), Some(object)) =
+                if let (Some(stale), Some(object)) =
                     (self.stale_base(worker).await, view.as_object_mut())
                 {
-                    object.insert("stale_base".to_string(), json!(missing));
+                    object.insert("stale_base".to_string(), json!(stale.missing));
+                    // The hint rides where the lead looks: the stale count
+                    // itself names the call that fixes it (never in `detail`,
+                    // which is the whole record).
+                    if !detail {
+                        object.insert(
+                            "hint".to_string(),
+                            json!(integrate_call(&worker.id, &stale.lead_branch)),
+                        );
+                    }
                 }
                 views.push(view);
             }
@@ -1281,7 +1295,7 @@ impl TeamRuntime {
     }
 
     /// The stale base of one worker, `None` when unknown or not worth reporting.
-    fn stale_base_of<'a>(&'a self, worker_id: &'a str) -> BoxFuture<'a, Option<u64>> {
+    fn stale_base_of<'a>(&'a self, worker_id: &'a str) -> BoxFuture<'a, Option<StaleBase>> {
         Box::pin(async move {
             let worker = self.worker(worker_id).await.ok()?;
             self.stale_base(&worker).await

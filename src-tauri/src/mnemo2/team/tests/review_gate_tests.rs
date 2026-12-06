@@ -402,6 +402,114 @@ async fn merge_gate_accepts_a_light_review() {
     .await;
 }
 
+/// The lead's own bookkeeping is never a commit to make by hand: before the
+/// merge commit, Mnemo commits it itself.
+#[tokio::test]
+async fn merge_commits_dirty_bookkeeping_first() {
+    crate::mnemo2::test_budget::within_budget("merge_commits_dirty_bookkeeping_first", async move {
+        // Real git: the merge's commit order is what this test reads.
+        let git = TestGit::Real;
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        git.init(
+            root.path(),
+            "main",
+            &[
+                ("README.md", "seed\n"),
+                (".gitignore", ".worktrees/\n"),
+                (".coding/plans/previous.md", "# previous plan\n"),
+            ],
+        );
+        // A merge refuses main, so the fixture merges on a real lead branch.
+        git.create_branch(root.path(), "wt/lead");
+        let record = worker(root.path(), "bookkeep0001");
+        provision_agent_worktree(
+            git.as_git(),
+            root.path().to_path_buf(),
+            record.id.clone(),
+            "wt/lead".to_string(),
+        )
+        .await
+        .expect("provision the worker worktree");
+        git.commit_files(
+            &record.worktree,
+            "worker change",
+            &[("src/lib.rs", "pub fn worker() {}\n")],
+        );
+        let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+        team.review(&record.id, "test change".into(), Vec::new(), evidence())
+            .await
+            .expect("the review records");
+        team.record_check(&record.id, "cargo test".into(), "passed".into(), None)
+            .await
+            .expect("record the check");
+        std::fs::write(
+            root.path().join(".coding").join("plans").join("previous.md"),
+            "# previous plan\nledger line\n",
+        )
+        .expect("dirty the lead's plan");
+
+        let merged = team
+            .merge(&record.id)
+            .await
+            .expect("dirty bookkeeping does not block the merge");
+        assert_eq!(merged.status, WorkerStatus::Merged);
+        assert_eq!(
+            git.as_git()
+                .subject(root.path(), "HEAD~1")
+                .await
+                .expect("subject"),
+            "coding: bookkeeping",
+            "the bookkeeping commit lands directly under the merge commit"
+        );
+        assert_eq!(
+            git.status_text(root.path()).trim(),
+            "",
+            "the lead is clean after the merge"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The lead's source edits stay the lead's: a dirty source file still refuses
+/// the merge, and Mnemo commits nothing of it.
+#[tokio::test]
+async fn merge_refuses_a_dirty_source_file_and_commits_nothing() {
+    crate::mnemo2::test_budget::within_budget("merge_refuses_a_dirty_source_file_and_commits_nothing", async move {
+            let (root, _state, team, record, git) = lane_fixture(
+                "dirtysrc001",
+                &[("src/lib.rs", "pub fn worker() {}\n".to_string())],
+            )
+            .await;
+            team.review(&record.id, "test change".into(), Vec::new(), evidence())
+                .await
+                .expect("the review records");
+            team.record_check(&record.id, "cargo test".into(), "passed".into(), None)
+                .await
+                .expect("record the check");
+            let before = git.tip(root.path());
+            std::fs::write(root.path().join("README.md"), "the lead's own edit\n")
+                .expect("dirty a source file");
+            let refused = team
+                .merge(&record.id)
+                .await
+                .expect_err("a dirty source file still refuses");
+            assert!(
+                refused.contains("the lead working tree must be clean"),
+                "{refused}"
+            );
+            assert_eq!(git.tip(root.path()), before, "nothing was committed");
+            assert!(
+                git.status_text(root.path()).contains("README.md"),
+                "the source file stays dirty"
+            );
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
 #[test]
 fn high_risk_dispatch_requires_observable_acceptance_scenarios() {
     crate::mnemo2::test_budget::within_budget_sync("high_risk_dispatch_requires_observable_acceptance_scenarios", move || {

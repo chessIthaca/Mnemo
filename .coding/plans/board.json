@@ -7364,10 +7364,10 @@
     },
     {
       "id": "0888d69b",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796540198416,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796541005462,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0888d69b-20261206-071005.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},

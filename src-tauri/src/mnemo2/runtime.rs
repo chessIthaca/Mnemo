@@ -665,7 +665,7 @@ impl LeadRuntime {
     pub(crate) fn board_tools(&self) -> Vec<Box<dyn mnemo::tool::Tool>> {
         use mnemo::app::tool::workflow::board::{
             PlanAbandonTool, PlanBackfillSpecTool, PlanCreateTool, PlanListTool, PlanShowTool,
-            PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool,
+            PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool, SpecOwnersTool,
         };
 
         let Some(board) = self.board_handle() else {
@@ -682,6 +682,7 @@ impl LeadRuntime {
             Box::new(PlanSpecFindingTool::new(board.clone())),
             Box::new(PlanBackfillSpecTool::new(board.clone(), ledger)),
             Box::new(SpecHygieneTool::new(board.clone())),
+            Box::new(SpecOwnersTool::new(board.clone())),
             Box::new(PlanAbandonTool::new(board)),
         ]
     }

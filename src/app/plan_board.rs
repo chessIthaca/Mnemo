@@ -2178,6 +2178,31 @@ impl PlanBoard {
         Ok(())
     }
 
+    /// The capabilities that govern each of `paths`, in input order — the
+    /// read-only lookup a lead runs before writing a plan.
+    ///
+    /// The `plan_create` spec-impact gate refuses a plan whose steps touch a
+    /// capability's governed file without a spec delta for that capability,
+    /// and the map lives in per-project config a lead cannot see, so a lead
+    /// asks first instead of paying a refusal and a whole-plan resend. Both
+    /// this lookup and the gate run [`governed_capabilities`], so the two can
+    /// never disagree about who governs a file.
+    pub fn spec_owners(&self, paths: &[String]) -> Result<Vec<(String, Vec<String>)>, String> {
+        let config = OpenSpecConfig::load(&self.openspec_dir())?;
+        let hits = governed_capabilities(&config, paths);
+        Ok(paths
+            .iter()
+            .map(|path| {
+                let capabilities = hits
+                    .iter()
+                    .filter(|(_, touched)| touched.contains(path))
+                    .map(|(capability, _)| capability.clone())
+                    .collect();
+                (path.clone(), capabilities)
+            })
+            .collect())
+    }
+
     /// The spec-impact gate (2026-11-05): OpenSpec is enforced, not
     /// encouraged. A plan whose steps touch a capability's governed files
     /// (config.yaml `governed_files`) must carry a spec delta for that
@@ -2199,18 +2224,11 @@ impl PlanBoard {
         let mut issues = Vec::new();
         if !declared_none {
             let paths: Vec<String> = steps.iter().flat_map(|text| step_paths(text)).collect();
-            for (capability, files) in &config.governed_files {
-                if files.is_empty()
-                    || deltas.iter().any(|delta| delta.capability == *capability)
-                {
-                    continue;
-                }
-                let touched: Vec<&str> = paths
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|path| files.iter().any(|file| governed_hit(path, file)))
-                    .collect();
-                if touched.is_empty() {
+            // One matcher for the gate and for the read-only `spec_owners`
+            // lookup, so a plan refused here names exactly the capabilities a
+            // lookup before writing named.
+            for (capability, touched) in governed_capabilities(&config, &paths) {
+                if deltas.iter().any(|delta| delta.capability == capability) {
                     continue;
                 }
                 issues.push(format!(
@@ -3001,6 +3019,32 @@ fn governed_hit(path: &str, governed: &str) -> bool {
     } else {
         same_repo_path(path, governed)
     }
+}
+
+/// The capabilities whose `governed_files` entries match `paths`, each with
+/// the paths that hit it, in config (map) order.
+///
+/// The one matcher behind both [`PlanBoard::spec_owners`] and the spec-impact
+/// gate ([`PlanBoard`]'s `spec_impact_issues`), so a lookup made before a
+/// plan is written and the refusal that plan gets can never disagree. A
+/// capability with an empty or absent list gates nothing and is skipped.
+fn governed_capabilities(
+    config: &OpenSpecConfig,
+    paths: &[String],
+) -> Vec<(String, Vec<String>)> {
+    let mut hits = Vec::new();
+    for (capability, files) in &config.governed_files {
+        let touched: Vec<String> = paths
+            .iter()
+            .filter(|path| files.iter().any(|file| governed_hit(path, file)))
+            .cloned()
+            .collect();
+        if touched.is_empty() {
+            continue;
+        }
+        hits.push((capability.clone(), touched));
+    }
+    hits
 }
 
 /// Bulleted plain-words lines for a plan's spec changes: one per

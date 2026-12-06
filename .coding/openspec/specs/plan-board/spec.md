@@ -376,7 +376,28 @@ The board SHALL offer a read-only spec_owners tool that names, for each given pa
 - **WHEN** a plan's steps touch the files spec_owners was asked about
 - **THEN** the spec-impact refusal names exactly the capabilities spec_owners named
 
+### Requirement: The close-time drift pass is bounded and incremental
+The drift pass SHALL check the touched specs concurrently, SHALL give each spec's model check at most 90 seconds before falling back to the deterministic check for that spec, and SHALL re-check on a later close attempt only the specs whose merged text or change lines differ from the last successful check. A spec whose model check failed or timed out SHALL be checked again on the next attempt.
+
+**Why:** A sequential, unbounded pass made FactoryGame's 7-spec close take 8–10 minutes per attempt, and every retry after fixing one finding paid for all specs again. Rejected: dropping the model pass (it is what catches stale prose) and a plan-wide cache only (any plan_update invalidated it).
+
+**Decisions:**
+- Findings keep their ids in capability order although the checks run concurrently.
+- The checker runs at the trivial tier's low reasoning effort.
+
+**History:**
+- 2026-12-06 · added · plan 2c211deb "Fast close-time drift pass: parallel per-spec calls, low effort, per-spec reuse, time limit" · [change](../../changes/archive/2026-12-06-2c211deb-fast-close-time-drift-pass-parallel-per-s/)
+
+#### Scenario: A slow model check
+- **WHEN** one spec's drift model call takes longer than 90 seconds
+- **THEN** that spec's deterministic findings stand and the close continues
+
+#### Scenario: A retry after a fix
+- **WHEN** the lead fixes a finding in spec A and retries the close of a plan touching specs A and B
+- **THEN** only spec A is checked again
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Closing a plan commits its spec merge" — close commits its spec files and archive folder (revised during plan); added "Every source file has one owning capability" — ownership lint with globs, warnings at plan_create and strict mode; added "Specs keep a spec-level History and prose edits go through the plan" — spec-level History section and plan-carried prose edits; added "Requirements revised during a plan keep their rejected versions" — revisions inside a plan keep superseded versions with reasons; added "A close-time drift pass gates the close" — close-time drift findings with fix or waive; added "Already-merged plans can be backfilled" — the backfill report counts only plans closed after the capability's spec was first committed (revised during plan); added "Spec changes and spec hygiene are shown in plain words" — plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan f189c640 "plan_create refusals stop costing a full plan rewrite: held drafts, one refusal for every gate, recall run on refusal" · added "A refused plan is held as a draft and resumed by draft_id" — Refused plans are held as drafts and resumed by draft_id.; added "One refusal lists the issues of every plan_create gate" — plan_create reports all failing gates in one refusal.; added "The lead can look up which capabilities govern files before planning" — Added the spec_owners lookup and the plan_create pre-send checklist. · [change](../../changes/archive/2026-12-06-f189c640-plan-create-refusals-stop-costing-a-full/)
+- 2026-12-06 · plan 2c211deb "Fast close-time drift pass: parallel per-spec calls, low effort, per-spec reuse, time limit" · added "The close-time drift pass is bounded and incremental" · [change](../../changes/archive/2026-12-06-2c211deb-fast-close-time-drift-pass-parallel-per-s/)

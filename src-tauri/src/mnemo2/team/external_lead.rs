@@ -32,6 +32,31 @@ pub const EXTERNAL_LEAD_MEMORY_REMINDER: &str = "Record durable SPEC:/DECISION:/
 /// The most notices an unread external queue keeps; the oldest are dropped.
 const EXTERNAL_QUEUE_CAP: usize = 256;
 
+/// Which search an external lead still owes `plan_create`, per
+/// [`TeamRuntime::external_plan_create_missing_recall`]. The server runs the
+/// missed search itself and holds the plan as a draft (plan f189c640 D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingRecall {
+    /// No `memory_search` ran since the lead's previous plan.
+    MemorySearch,
+    /// A `bug_fixing` plan has not searched bug records.
+    BugSearch,
+}
+
+impl MissingRecall {
+    /// The plain refusal that names the missing search, used when running it
+    /// on the lead's behalf fails.
+    pub fn refusal(self) -> String {
+        match self {
+            MissingRecall::MemorySearch => {
+                "plan_create refused: call memory_search first, then retry plan_create.".to_string()
+            }
+            MissingRecall::BugSearch => "plan_create refused for kind bug_fixing: call memory_search with record_type \"bug\", then retry plan_create."
+                .to_string(),
+        }
+    }
+}
+
 /// The notice body for a Claude Code audit whose agent ended: the
 /// adjudication request a Mnemo audit's finish sends, with the agent's
 /// report, or on failure that it cannot be linked and how to replace it.
@@ -615,7 +640,9 @@ impl TeamRuntime {
                 }
                 continue;
             }
-            if agent_watch::waits_for_agent(&worker) && self.register_launched_agent(&worker).await {
+            if agent_watch::waits_for_agent(&worker)
+                && self.register_launched_agent(&worker).await.is_some()
+            {
                 continue;
             }
             due.push(worker);
@@ -685,16 +712,77 @@ impl TeamRuntime {
                 .is_some_and(|seen| !seen.failed && seen.session.is_none())
     }
 
-    /// Before an agent worker that awaits its launch is handed back, look
-    /// for the agent the lead did launch for it (plan ee73bd2f decision 2)
-    /// and register it as `team_agent_started` would. Returns whether one
-    /// was registered. The caller holds the merge lock.
-    async fn register_launched_agent(&self, worker: &WorkerRecord) -> bool {
+    /// While a lead is attached, register the launched agent of every local
+    /// agent worker that waits for its launch, as the hand-back does
+    /// ([`Self::register_launched_agent`]), so the lead need not call
+    /// `team_agent_started`; the lead gets one notice per agent registered.
+    /// A worker whose agent is still unfound [`agent_watch::UNFOUND_AGENT_MS`]
+    /// after its dispatch (or last reroute onto the agent tier) gets one
+    /// notice asking for `team_agent_started`. The watcher runs this every
+    /// few seconds; a pass that finds the merge lock taken is skipped.
+    pub(super) async fn sweep_launched_agents(&self) {
+        self.sweep_launched_agents_at(u128::from(unix_ms())).await;
+    }
+
+    /// [`Self::sweep_launched_agents`] at `now_ms` (tests move the clock).
+    pub(super) async fn sweep_launched_agents_at(&self, now_ms: u128) {
+        if !self.external_lead_attached() {
+            return;
+        }
+        // Under the merge lock, as the hand-back and the WorktreeCreate claim
+        // register: a claim never races a registration from here.
+        let Ok(_guard) = self.merge_lock.try_lock() else {
+            return;
+        };
+        let waiting: Vec<WorkerRecord> = self
+            .records
+            .lock()
+            .await
+            .iter()
+            // An audit registers only through its gated claim (plan c0387e12).
+            .filter(|worker| agent_watch::waits_for_local_agent(worker) && worker.kind != "audit")
+            .cloned()
+            .collect();
+        for worker in waiting {
+            let id = &worker.id;
+            let (key, text) = if let Some(agent_id) = self.register_launched_agent(&worker).await {
+                (
+                    format!("agent-found:{id}:{agent_id}"),
+                    format!(
+                        "worker_id={id}
+{id}: its Claude Code agent {agent_id} was found and registered; no team_agent_started needed."
+                    ),
+                )
+            } else {
+                let since = agent_watch::agent_since_ms(&worker);
+                if now_ms.saturating_sub(since) < agent_watch::UNFOUND_AGENT_MS
+                    || !self.agent_watch.note_unfound(id, since)
+                {
+                    continue;
+                }
+                (
+                    format!("agent-unfound:{id}:{since}"),
+                    format!(
+                        "worker_id={id}
+{id}'s Claude Code agent was not found 3 minutes after its dispatch. If you launched it, call team_agent_started with worker_id={id} and the agent's id; if not, launch the Agent with its claude_agent block."
+                    ),
+                )
+            };
+            let _ = self.signals.send(super::BoardSignal::Notice { key, text });
+        }
+    }
+
+    /// Look for the agent the lead launched for an agent worker that awaits
+    /// its launch and register it as `team_agent_started` would: before the
+    /// worker is handed back (plan ee73bd2f decision 2), and on the launch
+    /// sweep while a lead is attached ([`Self::sweep_launched_agents`]).
+    /// Returns the agent registered. The caller holds the merge lock.
+    async fn register_launched_agent(&self, worker: &WorkerRecord) -> Option<String> {
         // An audit's agent registers only through the gated WorktreeCreate
         // claim (plan c0387e12): a transcript that names its branch proves
         // nothing about which agent type ran.
         if worker.kind == "audit" {
-            return false;
+            return None;
         }
         // Newer than the dispatch, or than the last reroute onto the agent
         // tier when the worker moved there later.
@@ -707,11 +795,8 @@ impl TeamRuntime {
             .filter(|other| other.id != worker.id)
             .filter_map(|other| other.claude_agent_id.clone())
             .collect();
-        let Some(launched) =
-            agent_watch::find_launched_agent(&self.agent_watch, worker, since_ms, &taken)
-        else {
-            return false;
-        };
+        let launched =
+            agent_watch::find_launched_agent(&self.agent_watch, worker, since_ms, &taken)?;
         if launched.matches > 1 {
             eprintln!(
                 "team: {} launched agent transcripts name {}; registering the newest, agent {}",
@@ -725,17 +810,17 @@ impl TeamRuntime {
         {
             Ok(_) => {
                 eprintln!(
-                    "team: found the launched agent {} of {} under ~/.claude/projects and registered it instead of handing the worker back",
+                    "team: found the launched agent {} of {} under ~/.claude/projects and registered it",
                     launched.agent_id, worker.id
                 );
-                true
+                Some(launched.agent_id)
             }
             Err(error) => {
                 eprintln!(
                     "team: could not register the launched agent {} of {}: {error}",
                     launched.agent_id, worker.id
                 );
-                false
+                None
             }
         }
     }
@@ -745,24 +830,29 @@ impl TeamRuntime {
         self.external_state().since_ms.is_some()
     }
 
-    /// Refuse an external-lead plan until its attachment searched memory.
-    /// Bug-fixing plans additionally require a search narrowed to bug records.
-    pub fn external_plan_create_refusal(&self, bug_fixing: bool) -> Option<String> {
+    /// Which recall an external-lead `plan_create` still owes: `None` when
+    /// nothing is missing or when no external lead is attached. A `bug_fixing`
+    /// plan additionally requires a search narrowed to bug records.
+    pub fn external_plan_create_missing_recall(
+        &self,
+        bug_fixing: bool,
+    ) -> Option<MissingRecall> {
         let state = self.external_state();
         state.since_ms?;
         if !state.memory_search_since_plan_create {
-            return Some(
-                "plan_create refused: call memory_search first, then retry plan_create."
-                    .to_string(),
-            );
+            return Some(MissingRecall::MemorySearch);
         }
         if bug_fixing && !state.bug_search_since_plan_create {
-            return Some(
-                "plan_create refused for kind bug_fixing: call memory_search with record_type \"bug\", then retry plan_create."
-                    .to_string(),
-            );
+            return Some(MissingRecall::BugSearch);
         }
         None
+    }
+
+    /// Refuse an external-lead plan until its attachment searched memory.
+    /// Bug-fixing plans additionally require a search narrowed to bug records.
+    pub fn external_plan_create_refusal(&self, bug_fixing: bool) -> Option<String> {
+        self.external_plan_create_missing_recall(bug_fixing)
+            .map(MissingRecall::refusal)
     }
 
     /// Record a successful external-lead memory search for the current

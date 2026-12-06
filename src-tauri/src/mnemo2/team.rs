@@ -103,7 +103,8 @@ pub(crate) use record::{is_audit_subagent_type, AUDIT_SUBAGENT_TYPE};
 pub(crate) use nudge::tool_errors_text;
 pub(crate) use spawn::WorkerSessionSpec;
 pub use external_lead::{
-    ExternalWait, ExternalWaitStatus, EXTERNAL_LEAD_IDLE_MS, EXTERNAL_LEAD_MEMORY_REMINDER,
+    ExternalWait, ExternalWaitStatus, MissingRecall, EXTERNAL_LEAD_IDLE_MS,
+    EXTERNAL_LEAD_MEMORY_REMINDER,
 };
 pub use record::{
     ChangeSource, HandedBack, InboxEntry, InboxKind, MessageSender, RemoteCheckout, ToolErrorNote,
@@ -558,6 +559,9 @@ pub struct TeamRuntime {
     /// (plan a4cdac51): the queue is saved in the state dir and restored at
     /// open.
     mutation_sweeps: mutation_sweep::MutationSweeps,
+    /// The lead's team_merge and team_route_fix calls queued behind a running
+    /// regression proof or check run (plan 55ffe93e step 4). In memory only.
+    queued_calls: merge::QueuedCalls,
 }
 
 /// Upper bound for concurrently live worker sessions in one project.
@@ -887,6 +891,7 @@ impl TeamRuntime {
             external_wake: tokio::sync::Notify::new(),
             git: options.git,
             mutation_sweeps,
+            queued_calls: merge::QueuedCalls::default(),
         };
         runtime.persist().await?;
         // A grace of 0 hands back at once, as before the grace existed; the

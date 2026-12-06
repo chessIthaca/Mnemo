@@ -156,6 +156,11 @@ pub(super) fn dispatch_lead_override_row(
     }
 }
 
+/// What a `claude_agent` block tells the lead to do with it: launch the
+/// agent; Mnemo registers it itself (the WorktreeCreate claim, or the launch
+/// sweep) and finishes the worker when the agent ends.
+pub(super) const CLAUDE_AGENT_INSTRUCTION: &str = "Launch the Agent with this block; Mnemo registers it by itself and follows it to its end. team_agent_done is only for marking a failed run or giving a fuller report.";
+
 /// The `claude_agent` block of a dispatch answer: everything the lead's own
 /// Claude Code agent needs to run the step — the model, the agent effort (or
 /// `null`), the prepared worktree and branch, and the full self-contained
@@ -176,8 +181,9 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
             "model": worker.claude_agent,
             "worktree": worker.worktree,
             "branch": worker.branch,
-            "prompt": with_launch_token(audit_agent_prompt(worker), worker.launch_token.as_deref()),
+            "prompt": with_launch_token(claude_agent_full_prompt(worker), worker.launch_token.as_deref()),
             "effort": worker.claude_agent_effort,
+            "instruction": CLAUDE_AGENT_INSTRUCTION,
         }));
     }
     Some(json!({
@@ -187,9 +193,90 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
         "model": worker.claude_agent,
         "worktree": worker.worktree,
         "branch": worker.branch,
-        "prompt": with_launch_token(agent_prompt(worker), worker.launch_token.as_deref()),
+        "prompt": with_launch_token(claude_agent_full_prompt(worker), worker.launch_token.as_deref()),
         "effort": worker.claude_agent_effort,
+        "instruction": CLAUDE_AGENT_INSTRUCTION,
     }))
+}
+
+/// Where a `claude_agent` block's full prompt is written, under the project
+/// root (plan 55ffe93e step 5): `.coding/tmp` is git-ignored.
+pub(super) const AGENT_PROMPT_DIR: [&str; 3] = [".coding", "tmp", "agent-prompts"];
+
+/// The file a worker's full agent prompt is written to, with the platform's
+/// own separators so the path the agent is told reads as one.
+pub(super) fn agent_prompt_file(root: &Path, worker_id: &str) -> std::path::PathBuf {
+    let mut file = root.to_path_buf();
+    file.extend(AGENT_PROMPT_DIR);
+    file.push(format!("{worker_id}.md"));
+    file
+}
+
+/// The short prompt a `claude_agent` block carries in place of the full one:
+/// the launch token line, the worker, its checkout and branch, the rules the
+/// full prompt opens with, and the file holding the full prompt.
+pub(super) fn agent_pointer_prompt(worker: &WorkerRecord, file: &Path) -> String {
+    let read_tools = format!(
+        "Use Mnemo's read tools (memory_search with worker_id \"{id}\", search, search_read, graph_context, graph_impact) before Grep and wide reads; use no team_*, plan_*, memory_write or other writing Mnemo tool.",
+        id = worker.id
+    );
+    let rules = if worker.kind == "audit" {
+        format!(
+            "You are Mnemo's read-only audit {id}. Your checkout is {checkout}, on branch {branch} at the audited tip. Change no file, create no file, commit nothing, never switch branches.",
+            id = worker.id,
+            checkout = worker.worktree.display(),
+            branch = worker.branch,
+        )
+    } else {
+        format!(
+            "You are Mnemo worker {id}. Your shell starts in your checkout {checkout}, on branch {branch}; commit your work there. Never push, never use git stash, never merge, never switch branches.",
+            id = worker.id,
+            checkout = worker.worktree.display(),
+            branch = worker.branch,
+        )
+    };
+    with_launch_token(
+        format!(
+            "{rules}\n{read_tools}\n\nRead {file} with the Read tool before anything else: it is your complete brief.",
+            file = file.display(),
+        ),
+        worker.launch_token.as_deref(),
+    )
+}
+
+/// Write `full` (a `claude_agent` prompt without its launch token line) to
+/// the worker's prompt file under `root`, replacing an earlier one, and point
+/// `block`'s prompt at it. A failed write keeps the full prompt in the block,
+/// so the agent still gets its brief.
+pub(super) fn point_block_at_prompt_file(
+    root: &Path,
+    worker: &WorkerRecord,
+    full: &str,
+    block: &mut Value,
+) {
+    let file = agent_prompt_file(root, &worker.id);
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&file, full));
+    match written {
+        Ok(()) => block["prompt"] = json!(agent_pointer_prompt(worker, &file)),
+        Err(error) => eprintln!(
+            "team: could not write {}'s agent prompt to {}: {error}",
+            worker.id,
+            file.display()
+        ),
+    }
+}
+
+/// The full prompt of a worker's `claude_agent` block, without its launch
+/// token line.
+pub(super) fn claude_agent_full_prompt(worker: &WorkerRecord) -> String {
+    if worker.kind == "audit" {
+        audit_agent_prompt(worker)
+    } else {
+        agent_prompt(worker)
+    }
 }
 
 /// What the lead tells the desktop app its remote Claude Code session is.
@@ -231,11 +318,14 @@ pub(super) fn claude_session_block(worker: &WorkerRecord) -> Option<Value> {
 
 /// A dispatch answer: the compact worker entry next to the idempotent-reuse
 /// flag. `data` keeps the whole record, as the single-worker answers do.
+/// With `prompt_root`, the `claude_agent` block's full prompt is written to
+/// the worker's prompt file there and the block carries the short pointer
+/// prompt ([`point_block_at_prompt_file`]).
 pub(super) fn dispatch_result(
     result: Result<(WorkerRecord, bool), String>,
     action: &str,
     mode: RoutingMode,
-
+    prompt_root: Option<&Path>,
     explicit_model: bool,
     warnings: Vec<String>,
 ) -> ToolResult {
@@ -264,7 +354,10 @@ pub(super) fn dispatch_result(
                 }
                 _ => None,
             };
-            let claude_agent = claude_agent_block(&worker);
+            let mut claude_agent = claude_agent_block(&worker);
+            if let (Some(root), Some(block)) = (prompt_root, claude_agent.as_mut()) {
+                point_block_at_prompt_file(root, &worker, &claude_agent_full_prompt(&worker), block);
+            }
             let claude_session = claude_session_block(&worker);
             let mut result = json!({
                 "worker": worker_status_view(&worker, false),
@@ -1251,11 +1344,14 @@ impl TeamRuntime {
         })
     }
 
-    /// How many lead-branch commits the worker's branch lacks, when that is
-    /// worth reporting: an implementation worker with a branch that is not
-    /// Merged, Merging or Cancelled, and more than 0 missing. One git call;
-    /// a git error is logged and reports nothing.
-    pub(super) async fn stale_base(&self, worker: &WorkerRecord) -> Option<u64> {
+    /// How far a worker's branch is behind the lead branch: the lead commits
+    /// it lacks and the lead branch's name, so a report can name the
+    /// `team_integrate` call that brings it up to date.
+    ///
+    /// `None` unless that is worth reporting: an implementation worker with a
+    /// branch that is not Merged, Merging or Cancelled, and more than 0
+    /// missing. One git call; a git error is logged and reports nothing.
+    pub(super) async fn stale_base(&self, worker: &WorkerRecord) -> Option<StaleBase> {
         if worker.kind != "implementation"
             || worker.branch.is_empty()
             || matches!(
@@ -1266,9 +1362,19 @@ impl TeamRuntime {
             return None;
         }
         let lead = current_branch(&*self.git, &self.workspace_root).await.ok()?;
-        match commits_missing(&*self.git, self.workspace_root.clone(), worker.branch.clone(), lead).await {
+        match commits_missing(
+            &*self.git,
+            self.workspace_root.clone(),
+            worker.branch.clone(),
+            lead.clone(),
+        )
+        .await
+        {
             Ok(0) => None,
-            Ok(missing) => Some(missing),
+            Ok(missing) => Some(StaleBase {
+                missing,
+                lead_branch: lead,
+            }),
             Err(err) => {
                 eprintln!("team: stale base of {} not counted: {err}", worker.id);
                 None
@@ -1359,9 +1465,26 @@ fn with_base_line(prompt: &str, line: &str) -> String {
     format!("{body}\n\n{line}")
 }
 
-/// The line `team_check` and `team_merge` append for a stale worker branch.
-pub(super) fn stale_base_line(missing: u64) -> String {
+/// How far a worker's branch is behind the lead branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StaleBase {
+    /// The lead-branch commits the worker's branch does not have.
+    pub(super) missing: u64,
+    /// The lead checkout's current branch.
+    pub(super) lead_branch: String,
+}
+
+/// The `team_integrate` call that brings `worker_id`'s branch up to date with
+/// `lead_branch`, quoted in the stale-base report and its `hint`.
+pub(super) fn integrate_call(worker_id: &str, lead_branch: &str) -> String {
+    format!("team_integrate {{\"worker_id\":\"{worker_id}\",\"branch\":\"{lead_branch}\"}}")
+}
+
+/// The line `team_check` and `team_merge` append for a stale worker branch,
+/// naming the `team_integrate` call that brings it up to date.
+pub(super) fn stale_base_line(missing: u64, worker_id: &str, lead_branch: &str) -> String {
     format!(
-        "stale base: the lead branch has {missing} commit(s) this branch does not; the checks ran without them. Rebase or merge deliberately if they matter."
+        "stale base: the lead branch has {missing} commit(s) this branch does not; the checks ran without them. If they matter, run {}; checks and review then start over.",
+        integrate_call(worker_id, lead_branch)
     )
 }

@@ -245,6 +245,19 @@ The MCP server SHALL expose plan_spec_finding, plan_backfill_spec and spec_hygie
 - **WHEN** the lead lists Mnemo's tools
 - **THEN** plan_spec_finding, plan_backfill_spec and spec_hygiene are present
 
+### Requirement: The waiter can follow notices without exiting
+`mnemo2-mcp wait --follow` SHALL print every notice as one line and keep running, draining a notice only when it is printed, and SHALL exit with a final stopped line when no Mnemo2 instance answers for five minutes or the lead is released.
+
+**Why:** The plain waiter exits after the first notice, so the lead restarted it about 850 times in FactoryGame. A line-per-notice follower works with Claude Code's Monitor tool, which wakes the lead per line, removing the restart round trip. Rejected: pushing notices only through the PostToolUse hook (it fires only when the lead is already calling tools).
+
+**History:**
+- 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Added wait --follow. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+
+#### Scenario: Two notices
+- **WHEN** two notices arrive while wait --follow runs
+- **THEN** two lines are printed and the process keeps running
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec hygiene tools are available to the lead" — new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+- 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "The waiter can follow notices without exiting" — Added wait --follow. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)

@@ -271,7 +271,7 @@ async fn resume_onto_an_agent_tier_returns_a_claude_agent_block() {
             .team
             .handle_lead_host_tool_from(
                 "team_resume",
-                json!({"worker_id": "handOne01", "tier": "high"}),
+                json!({"worker_id": "handOne01", "tier": "high", "claude_agent": true}),
                 MessageSender::ExternalLead,
             )
             .await;
@@ -280,7 +280,11 @@ async fn resume_onto_an_agent_tier_returns_a_claude_agent_block() {
         let block = &data["claude_agent"];
         assert_eq!(block["model"], "opus", "{data}");
         assert_eq!(block["branch"], json!(before.branch));
-        let prompt = block["prompt"].as_str().expect("prompt");
+        // The block points at the prompt file, which holds the continuation.
+        let pointer = block["prompt"].as_str().expect("prompt");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "handOne01");
+        assert!(pointer.contains(&file.display().to_string()), "{pointer}");
+        let prompt = std::fs::read_to_string(&file).expect("the prompt file");
         assert!(prompt.ends_with(&continuation(&previous, &base)), "{prompt}");
         assert!(prompt.contains("This step runs as a Claude Code agent"), "{prompt}");
         let output: Value = serde_json::from_str(answer.output.lines().next().unwrap()).expect("json");
@@ -298,6 +302,133 @@ async fn resume_onto_an_agent_tier_returns_a_claude_agent_block() {
             Some(DispatchRoutingRow::LeadReroute { to_tier, to_model, nudged: false, .. })
                 if to_tier == "high" && to_model.as_deref() == Some("claude-code/opus")
         ));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// A lead's `team_resume` of a Mnemo worker onto a tier that runs as a Claude
+/// Code agent keeps it a Mnemo worker (user decision 2026-12-06): the hand-off
+/// is opt-in through `claude_agent: true`, so a plain resume switches its model
+/// instead of spending an agent slot.
+#[tokio::test]
+async fn team_resume_keeps_a_mnemo_worker_on_its_runtime() {
+    crate::mnemo2::test_budget::within_budget("team_resume_keeps_a_mnemo_worker_on_its_runtime", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let started = external_dispatch(&fixture, "keepRun01", Some("routine"), None).await;
+        assert!(started.success, "{}", started.output);
+        let before = fixture.team.worker("keepRun01").await.expect("worker");
+        assert!(before.claude_agent.is_none(), "routine runs a Mnemo worker");
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_resume",
+                json!({"worker_id": "keepRun01", "tier": "high"}),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(answer.success, "{}", answer.output);
+        let data = answer.data.clone().expect("resume data");
+        assert!(
+            data["claude_agent"].is_null(),
+            "a plain resume keeps the worker on Mnemo: {data}"
+        );
+        let worker = fixture.team.worker("keepRun01").await.expect("worker");
+        assert!(worker.claude_agent.is_none(), "no agent took the step");
+        assert_eq!(worker.tier.as_deref(), Some("high"));
+        assert_eq!(worker.model.as_deref(), Some("test/scripted-difficult"));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// `claude_agent: true` runs the step as the lead's Claude Code agent on a
+/// tier, so a pinned model — which only a Mnemo session runs — is refused.
+#[tokio::test]
+async fn team_resume_claude_agent_with_a_model_is_refused() {
+    crate::mnemo2::test_budget::within_budget("team_resume_claude_agent_with_a_model_is_refused", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let started = external_dispatch(&fixture, "claModel1", Some("routine"), None).await;
+        assert!(started.success, "{}", started.output);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_resume",
+                json!({
+                    "worker_id": "claModel1",
+                    "tier": "high",
+                    "model": "test/scripted-simple",
+                    "claude_agent": true,
+                }),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(!answer.success, "{}", answer.output);
+        assert_eq!(
+            answer.output,
+            "claude_agent: true runs the step as a Claude Code agent; pass a tier, not a model."
+        );
+        let worker = fixture.team.worker("claModel1").await.expect("worker");
+        assert!(worker.claude_agent.is_none(), "the refusal changed nothing");
+        assert_eq!(worker.tier.as_deref(), Some("routine"));
+        assert_eq!(worker.model.as_deref(), Some("test/scripted-average"));
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// `claude_agent: true` needs a tier that runs as the lead's Claude Code
+/// agent: a Mnemo tier is refused instead of silently switching models.
+#[tokio::test]
+async fn team_resume_claude_agent_on_a_mnemo_tier_is_refused() {
+    crate::mnemo2::test_budget::within_budget("team_resume_claude_agent_on_a_mnemo_tier_is_refused", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let started = external_dispatch(&fixture, "claMnemo1", Some("routine"), None).await;
+        assert!(started.success, "{}", started.output);
+
+        let answer = fixture
+            .team
+            .handle_lead_host_tool_from(
+                "team_resume",
+                json!({"worker_id": "claMnemo1", "tier": "routine", "claude_agent": true}),
+                MessageSender::ExternalLead,
+            )
+            .await;
+        assert!(!answer.success, "{}", answer.output);
+        assert_eq!(
+            answer.output,
+            "tier 'routine' does not run as a Claude Code agent while you lead; drop claude_agent or pick an agent tier."
+        );
+        let worker = fixture.team.worker("claMnemo1").await.expect("worker");
+        assert!(worker.claude_agent.is_none(), "the refusal changed nothing");
+        assert_eq!(worker.tier.as_deref(), Some("routine"));
+        assert_eq!(worker.model.as_deref(), Some("test/scripted-average"));
         fixture.team.shutdown().await;
     })
     .await;
@@ -347,10 +478,10 @@ async fn auto_escalation_onto_an_agent_tier_notifies_the_lead_with_a_block() {
         let block: Value =
             serde_json::from_str(notice.lines().last().expect("block line")).expect("block json");
         assert_eq!(block["model"], "opus");
-        assert!(
-            block["prompt"].as_str().unwrap().ends_with(&continuation(&previous, &base)),
-            "{block}"
-        );
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "handTwo01");
+        assert!(block["prompt"].as_str().unwrap().contains(&file.display().to_string()), "{block}");
+        let prompt = std::fs::read_to_string(&file).expect("the prompt file");
+        assert!(prompt.ends_with(&continuation(&previous, &base)), "{prompt}");
 
         let worker = fixture.team.worker("handTwo01").await.expect("worker");
         assert_eq!(worker.status, WorkerStatus::Working);
@@ -900,7 +1031,10 @@ async fn integrating_the_lead_branch_clears_stale_base() {
     run_git(&settled.worktree, &["commit", "-q", "-m", "worker commit"]);
     lead_commit(&TestGit::Real, root, "lead.txt", "lead moves on");
     let worker = fixture.team.worker("routingworker").await.expect("record");
-    assert_eq!(fixture.team.stale_base(&worker).await, Some(1));
+    assert_eq!(
+        fixture.team.stale_base(&worker).await.map(|stale| stale.missing),
+        Some(1)
+    );
 
     let lead = git_stdout(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let answer = integrate(&fixture, &lead).await;
@@ -1152,7 +1286,7 @@ async fn a_hand_off_counts_toward_the_waiting_rule() {
             .team
             .handle_lead_host_tool_from(
                 "team_resume",
-                json!({"worker_id": "handMove01", "tier": "high"}),
+                json!({"worker_id": "handMove01", "tier": "high", "claude_agent": true}),
                 MessageSender::ExternalLead,
             )
             .await;
@@ -1792,6 +1926,168 @@ async fn hub_injected_worker_text_names_no_os() {
                 assert!(!text.contains(word), "{label} names {word}: {text}");
             }
         }
+        team.shutdown().await;
+    })
+    .await;
+}
+
+// --- plan 55ffe93e step 3: launched agents register themselves ---
+
+/// Write the transcript of an agent the lead launched for `worker`: its
+/// first user message says it runs on the worker's branch, as the
+/// claude_agent prompt does. Returns the transcript path.
+fn write_launched_transcript(
+    projects: &tempfile::TempDir,
+    worker: &WorkerRecord,
+    agent_id: &str,
+) -> std::path::PathBuf {
+    let path = std::fs::canonicalize(projects.path())
+        .expect("canonical projects folder")
+        .join("D--proj")
+        .join("session1")
+        .join("subagents")
+        .join(format!("agent-{agent_id}.jsonl"));
+    let prompt = format!(
+        "Your task is below.\nYou run in your own checkout of this project on branch {}; commit your work there.",
+        worker.branch
+    );
+    let first = json!({"type": "user", "message": {"role": "user", "content": prompt}});
+    write_agent_transcript(&path, &format!("{first}\n"));
+    path
+}
+
+#[tokio::test]
+async fn a_launched_agent_is_registered_without_team_agent_started() {
+    crate::mnemo2::test_budget::within_budget("a_launched_agent_is_registered_without_team_agent_started", async move {
+        let (fixture, projects, _transcript) = agent_watch_fixture("selfReg01").await;
+        let team = &fixture.team;
+        let mut notices = team.signals.subscribe();
+        let worker = team.worker("selfReg01").await.expect("worker");
+        assert!(super::agent_watch::waits_for_agent(&worker));
+        let block = claude_agent_block(&worker).expect("the agent block");
+        assert_eq!(
+            block["instruction"],
+            "Launch the Agent with this block; Mnemo registers it by itself and follows it to its end. team_agent_done is only for marking a failed run or giving a fuller report."
+        );
+        // Nothing launched yet: the sweep registers nothing and says nothing.
+        team.sweep_launched_agents().await;
+        assert!(team.worker("selfReg01").await.expect("worker").claude_agent_id.is_none());
+        assert!(count_notices(&mut notices, "selfReg01").is_empty());
+
+        // The lead launches the Agent and never calls team_agent_started.
+        let transcript = write_launched_transcript(&projects, &worker, "found77");
+        team.sweep_launched_agents().await;
+        let worker = team.worker("selfReg01").await.expect("worker");
+        assert_eq!(worker.claude_agent_id.as_deref(), Some("found77"));
+        assert_eq!(
+            worker.claude_agent_transcript.as_deref(),
+            Some(transcript.to_string_lossy().as_ref())
+        );
+        assert_eq!(worker.status, WorkerStatus::Working);
+        assert_eq!(
+            count_notices(&mut notices, "selfReg01"),
+            vec!["worker_id=selfReg01\nselfReg01: its Claude Code agent found77 was found and registered; no team_agent_started needed.".to_string()],
+        );
+        // Registered, the next sweep leaves it alone.
+        team.sweep_launched_agents().await;
+        assert!(count_notices(&mut notices, "selfReg01").is_empty());
+
+        // The agent ends: the watcher finishes the worker with its report.
+        append_agent_jsonl(&transcript, FINISHED_TRANSCRIPT);
+        append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+        team.agent_watch_tick().await;
+        let worker = team.worker("selfReg01").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Completed, "{worker:?}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_launch_sweep_waits_for_an_attached_lead() {
+    crate::mnemo2::test_budget::within_budget("the_launch_sweep_waits_for_an_attached_lead", async move {
+        let (fixture, projects, _transcript) = agent_watch_fixture("selfReg02").await;
+        let team = &fixture.team;
+        let worker = team.worker("selfReg02").await.expect("worker");
+        write_launched_transcript(&projects, &worker, "found78");
+        assert!(team.detach_external_lead());
+        team.sweep_launched_agents().await;
+        assert!(team.worker("selfReg02").await.expect("worker").claude_agent_id.is_none());
+        assert!(team.attach_external_lead());
+        team.sweep_launched_agents().await;
+        assert_eq!(
+            team.worker("selfReg02").await.expect("worker").claude_agent_id.as_deref(),
+            Some("found78")
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn registering_the_same_agent_twice_is_a_no_op() {
+    crate::mnemo2::test_budget::within_budget("registering_the_same_agent_twice_is_a_no_op", async move {
+        let (fixture, projects, _transcript) = agent_watch_fixture("selfReg03").await;
+        let team = &fixture.team;
+        let worker = team.worker("selfReg03").await.expect("worker");
+        // The sweep registers the agent first; the lead's call comes after.
+        write_launched_transcript(&projects, &worker, "a1b2c3");
+        team.sweep_launched_agents().await;
+        let before = team.worker("selfReg03").await.expect("worker");
+        assert_eq!(before.claude_agent_id.as_deref(), Some("a1b2c3"));
+        let again = start_agent(team, "selfReg03", json!({})).await;
+        assert!(again.success, "{}", again.output);
+        assert!(
+            again.output.contains("is already registered for selfReg03"),
+            "{}",
+            again.output
+        );
+        let after = team.worker("selfReg03").await.expect("worker");
+        assert_eq!(after.claude_agent_id, before.claude_agent_id);
+        assert_eq!(after.claude_agent_transcript, before.claude_agent_transcript);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.last_activity_ms, before.last_activity_ms, "no new activity");
+        // A different agent while one is registered replaces it, as before.
+        let other = team
+            .handle_lead_host_tool(
+                "team_agent_started",
+                json!({"worker_id": "selfReg03", "agent_id": "other99"}),
+            )
+            .await;
+        assert!(other.success, "{}", other.output);
+        assert!(other.output.contains("Registered Claude Code agent other99"), "{}", other.output);
+        assert_eq!(
+            team.worker("selfReg03").await.expect("worker").claude_agent_id.as_deref(),
+            Some("other99")
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unfound_agent_is_reported_once_after_three_minutes() {
+    crate::mnemo2::test_budget::within_budget("an_unfound_agent_is_reported_once_after_three_minutes", async move {
+        let (fixture, _projects, _transcript) = agent_watch_fixture("selfReg04").await;
+        let team = &fixture.team;
+        let mut notices = team.signals.subscribe();
+        let worker = team.worker("selfReg04").await.expect("worker");
+        let since = super::agent_watch::agent_since_ms(&worker);
+        let limit = super::agent_watch::UNFOUND_AGENT_MS;
+        team.sweep_launched_agents_at(since + limit - 1).await;
+        assert!(count_notices(&mut notices, "selfReg04").is_empty(), "not yet");
+        team.sweep_launched_agents_at(since + limit).await;
+        let unfound = count_notices(&mut notices, "selfReg04");
+        assert_eq!(unfound.len(), 1, "{unfound:?}");
+        assert!(
+            unfound[0].contains("call team_agent_started with worker_id=selfReg04"),
+            "{}",
+            unfound[0]
+        );
+        team.sweep_launched_agents_at(since + limit + 60_000).await;
+        team.sweep_launched_agents_at(since + 2 * limit).await;
+        assert!(count_notices(&mut notices, "selfReg04").is_empty(), "once");
+        assert!(team.worker("selfReg04").await.expect("worker").claude_agent_id.is_none());
         team.shutdown().await;
     })
     .await;

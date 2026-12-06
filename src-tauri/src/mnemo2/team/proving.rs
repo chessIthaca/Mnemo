@@ -66,9 +66,23 @@ const MARKER_DIR: &str = ".coding/mnemo2/proving";
 #[derive(Clone, Debug, Default)]
 pub(super) struct Proving {
     ids: Arc<StdMutex<HashSet<String>>>,
+    /// Woken whenever a claim is released, so a lead call queued behind a
+    /// proof ([`super::merge::QueuedCalls`]) runs as soon as the proof ends.
+    released: Arc<tokio::sync::Notify>,
 }
 
 impl Proving {
+    /// The signal a released claim sends.
+    pub(super) fn released(&self) -> Arc<tokio::sync::Notify> {
+        self.released.clone()
+    }
+
+    /// Release a claim [`Proving::hold_for_test`] took. Tests only.
+    #[cfg(test)]
+    pub(super) fn release_for_test(&self, worker_id: &str) {
+        self.release(worker_id);
+    }
+
     /// Whether `worker_id`'s proofs are running.
     pub(super) fn is_active(&self, worker_id: &str) -> bool {
         self.ids
@@ -106,6 +120,7 @@ impl Proving {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(worker_id);
+        self.released.notify_waiters();
     }
 }
 

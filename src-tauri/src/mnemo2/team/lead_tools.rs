@@ -26,6 +26,7 @@ use super::audit::{audit_agent_started_refusal, AuditDispatch};
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
 use super::findings_ledger;
+use super::merge::QueuedCall;
 use super::record::{
     session_name, with_launch_token, ChangeSource, MessageSender, RemoteCheckout, WorkerRecord,
     WorkerStatus,
@@ -33,7 +34,8 @@ use super::record::{
 use super::remote::{checks_hash, HostDirectory, Qualification};
 use super::routing::tier_ids;
 use super::dispatch::{
-    BoxFuture, DispatchRequest, DispatchSource, PlanRef, dispatch_result, stale_base_line,
+    BoxFuture, DispatchRequest, DispatchSource, PlanRef, StaleBase, dispatch_result, integrate_call,
+    stale_base_line,
 };
 use super::TeamRuntime;
 
@@ -156,11 +158,12 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_status".to_string(),
-                description: "Read authoritative TeamManager state for every worker or one exact returned worker_id. This is the only worker lifecycle/ID authority; never infer status from Git, worktrees, timestamps, or files. Pass plan_id to see one plan's workers. Each worker is a compact entry by default (id, name, status, kind, tier, model, plan, branch, worktree, error, pending, open findings, checks, review summary, merge commit, cost, last activity); pass detail true for the full record with all review evidence. The answer also carries `lead`: whether Claude Code leads the team (kind external, attached true), idled out after a silent spell (attached false, idle_since_ms set), or the in-app lead leads (kind in_app). Ask when you need it; status is not pushed.".to_string(),
+                description: "Read authoritative TeamManager state for every worker or one exact returned worker_id. This is the only worker lifecycle/ID authority; never infer status from Git, worktrees, timestamps, or files. Pass plan_id to see one plan's workers. Each worker is a compact entry by default (id, name, status, kind, tier, model, plan, branch, worktree, error, pending, open findings, checks, review summary, merge commit, cost, last activity); pass detail true for the full record with all review evidence (its opening prompt and brief only when include names them). The answer also carries `lead`: whether Claude Code leads the team (kind external, attached true), idled out after a silent spell (attached false, idle_since_ms set), or the in-app lead leads (kind in_app). Ask when you need it; status is not pushed.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string"},
                     "plan_id":{"type":"string","description":"Only the workers dispatched on this board plan."},
-                    "detail":{"type":"boolean","description":"Return each worker's full record instead of the compact entry."}
+                    "detail":{"type":"boolean","description":"Return each worker's full record instead of the compact entry (without its opening prompt and brief)."},
+                    "include":{"type":"array","items":{"type":"string","enum":["opening_prompt","brief"]},"description":"With detail: also return these long fields of the record."}
                 }}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -174,8 +177,8 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_resume".to_string(),
-                description: "Resume a stopped, interrupted, or failed worker (including an audit that has not reported) from its saved transcript through TeamManager. Returns the same worker ID with a new session generation. To move the worker to another model (it failed, or its model does not fit the work), pass `tier` or `model` (and optionally `reasoning_effort`): an idle worker is restarted on it with its transcript kept; a working one must be stopped first. The resumed worker is idle: send it a team_message to continue.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"tier":tier,"model":model,"reasoning_effort":reasoning_effort,"host":{"type":"string","description":"Optional. \"local\" continues a worker from another host on this computer, from its last synced commit. Omit it to continue the worker where it ran."}},"required":["worker_id"]}),
+                description: "Resume a stopped, interrupted, or failed worker (including an audit that has not reported) from its saved transcript through TeamManager. Returns the same worker ID with a new session generation. To move the worker to another model (it failed, or its model does not fit the work), pass `tier` or `model` (and optionally `reasoning_effort`): an idle worker is restarted on it with its transcript kept; a working one must be stopped first. The resumed worker is idle: send it a team_message to continue. A resume keeps the worker's runtime: onto a tier that runs as your Claude Code agent it resumes on that tier's Mnemo model unless you pass claude_agent: true to hand the step to your agent.".to_string(),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"tier":tier,"model":model,"reasoning_effort":reasoning_effort,"host":{"type":"string","description":"Optional. \"local\" continues a worker from another host on this computer, from its last synced commit. Omit it to continue the worker where it ran."},"claude_agent":{"type":"boolean","description":"Optional. While Claude Code leads, true hands the worker to your Claude Code agent on a tier that runs as one (answer: a claude_agent block). Default false: the worker stays a Mnemo worker on the tier's Mnemo model."}},"required":["worker_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },
@@ -188,7 +191,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_review".to_string(),
-                description: "Persist your review of the current worker tip and its complete finding list. Review more than the worker's summary: read the diff unanchored first, then record substantive evidence — intent, and, unless Mnemo2 finds the change light, also execution path, integration, test quality, and residual risk. Light means not high risk and either at most 60 changed lines, or only Markdown (.md) and test files changed; the answer says which rule applied. A passing test count alone is not a review. Re-review after every fix. Example finding: {\"title\":\"main.js uses a default import\",\"detail\":\"game.js exports Game as a named export, so the page fails to load\",\"file\":\"src/main.js\",\"line\":1,\"severity\":\"high\"}.".to_string(),
+                description: "Persist your review of the current worker tip and its complete finding list. Review more than the worker's summary: read the diff unanchored first, then record substantive evidence — intent, and, unless Mnemo2 finds the change light, also execution path, integration, test quality, and residual risk. Light means not high risk and either at most 60 changed lines, or only Markdown (.md) and test files changed; the answer says which rule applied. A passing test count alone is not a review. Send the full evidence in this first review of a tip: a second review only for a missing evidence field costs a round trip. Re-review after every fix. Example finding: {\"title\":\"main.js uses a default import\",\"detail\":\"game.js exports Game as a named export, so the page fails to load\",\"file\":\"src/main.js\",\"line\":1,\"severity\":\"high\"}.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string"},
                     "summary":{"type":"string"},
@@ -253,7 +256,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_merge".to_string(),
-                description: "Merge one reviewed worker only after exact-tip checks and findings close; never targets main and never pushes. After a clean merge Mnemo2 closes the worker's session, releases its checkout (legacy folders are removed; pool folders stay detached for reuse) and deletes its branch (a safe delete: a branch that is not fully merged is kept), so never delete worker branches yourself; the merge commit keeps the worker's tip as its second parent.".to_string(),
+                description: "Merge one reviewed worker only after exact-tip checks and findings close; never targets main and never pushes. While its check run or regression proof is still running the answer is `queued`: do not call it again or poll — Mnemo runs the same merge through every gate when that run ends and its result arrives as a notice. After a clean merge Mnemo2 closes the worker's session, releases its checkout (legacy folders are removed; pool folders stay detached for reuse) and deletes its branch (a safe delete: a branch that is not fully merged is kept), so never delete worker branches yourself; the merge commit keeps the worker's tip as its second parent.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"spec_impact_reason":{"type":"string","description":"Required only when the worker's plan declared no spec impact and its diff adds public types or fields, bumps a save-format version or adds keys to a configured data file: why that behaviour is not specified. Recorded as a plan decision (at least 20 characters)."}},"required":["worker_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(120_000),
@@ -299,7 +302,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_integrate".to_string(),
-                description: "Merge an existing local branch into a worker's branch, in the worker's checkout, done by TeamManager: use it when a step needs another branch's work, or to bring a stale worker up to the lead branch. A conflict aborts the merge, changes nothing and lists the conflicting files. Refused while the worker is busy or its checkout is dirty.".to_string(),
+                description: "Bring a worker up to date: when team_status, team_check or team_merge reports stale_base and the missing lead commits matter, call this with the lead branch. Merge an existing local branch into a worker's branch, in the worker's checkout, done by TeamManager: use it when a step needs another branch's work, or to bring a stale worker up to the lead branch. A conflict aborts the merge, changes nothing and lists the conflicting files. Refused while the worker is busy or its checkout is dirty.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string","description":"The worker whose branch receives the merge."},
                     "branch":{"type":"string","description":"An existing local branch to merge in, for example the lead branch or another worker's wt/agent-* branch."}
@@ -741,7 +744,14 @@ impl TeamRuntime {
                 .as_mut()
                 .ok()
                 .and_then(|(worker, _)| self.withhold_unlinked_session(worker));
-            let mut answer = dispatch_result(result, "team_dispatch", mode, explicit_model, warnings);
+            let mut answer = dispatch_result(
+                result,
+                "team_dispatch",
+                mode,
+                Some(&self.workspace_root),
+                explicit_model,
+                warnings,
+            );
             if let Some(text) = unlinked {
                 answer.output = format!("{}\n{text}", answer.output);
             }
@@ -778,7 +788,14 @@ impl TeamRuntime {
                 sender,
             }))
             .await;
-            return dispatch_result(result, "team_audit_dispatch", RoutingMode::Off, explicit_model, Vec::new());
+            return dispatch_result(
+                result,
+                "team_audit_dispatch",
+                RoutingMode::Off,
+                Some(&self.workspace_root),
+                explicit_model,
+                Vec::new(),
+            );
         }
         if name == "team_prove_regression" || name == "team_mutation_check" {
             let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
@@ -927,6 +944,7 @@ impl TeamRuntime {
             // The compact entry is the default because the answer lands in the
             // lead's own context; `detail` asks for the whole record.
             let detail = args.get("detail").and_then(Value::as_bool).unwrap_or(false);
+            let include = status_include(&args);
             let result = match result {
                 Ok(workers) => Ok(self.status_views(&workers, detail).await),
                 Err(err) => Err(err),
@@ -936,6 +954,7 @@ impl TeamRuntime {
                 self.lead_status(),
                 self.check_runs.activity.compact(),
                 self.spec_hygiene_line().await,
+                &include,
             );
         }
         if name == "session_search" {
@@ -951,6 +970,37 @@ impl TeamRuntime {
         } else {
             None
         };
+        // A team_merge or team_route_fix that would be refused only because
+        // the worker's regression proof or check run is still running waits
+        // for it (plan 55ffe93e step 4). Either call replaces what was queued
+        // for the worker before.
+        let queueable = matches!(name, "team_merge" | "team_route_fix");
+        let replaced = if queueable {
+            self.queued_calls.remove(worker_id).map(|call| call.tool())
+        } else {
+            None
+        };
+        if queueable {
+            let early = match Box::pin(self.queue_lead_call(name, worker_id, &args)).await {
+                Ok(None) => None,
+                Ok(Some(mut output)) => {
+                    if let Some(stale) = stale.as_ref() {
+                        output = format!(
+                            "{output}\n{}",
+                            stale_base_line(stale.missing, worker_id, &stale.lead_branch)
+                        );
+                    }
+                    Some(ToolResult::success(output))
+                }
+                Err(err) => Some(worker_result(Err(err), name)),
+            };
+            if let Some(mut answer) = early {
+                if let Some(tool) = replaced {
+                    answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
+                }
+                return answer;
+            }
+        }
         // A team_resume that handed the step to the lead's Claude Code agent
         // (plan e52e0be1 decision 5) answers with the block to launch.
         let mut handoff_block: Option<Value> = None;
@@ -1084,34 +1134,19 @@ impl TeamRuntime {
                 if worker.claude_agent.is_some()
                     && matches!(name, "team_message" | "team_route_fix") =>
             {
-                // The answer names the SSH connection the worker's host is
-                // linked to now, never the one its record stored: a relink
-                // since placement is the user's approval to start the session
-                // there. A host whose link was withdrawn gets no connection in
-                // the block, plus the line that says so. The stored record is
-                // unchanged (plan e8cb5112, step 2).
-                let mut answer_worker = worker;
-                let unlinked = self.withhold_unlinked_session(&mut answer_worker);
-                // No registered agent: the lead launches a new one with this
-                // message, which carries a fresh one-time launch token. A
-                // session on a host never gets one.
-                let token = if answer_worker.claude_agent_id.is_none()
-                    && answer_worker.remote.is_none()
-                {
-                    self.issue_launch_token(&answer_worker.id).await.ok()
-                } else {
-                    None
-                };
-                let mut answer = continue_agent_answer(&answer_worker, name, token.as_deref());
-                if let Some(line) = unlinked {
-                    answer.output = format!("{}\n{line}", answer.output);
-                }
-                answer
+                self.agent_continue_answer(worker, name).await
             }
             (result, _, _) => worker_result(result, name),
         };
-        if let (true, Some(missing)) = (answer.success, stale) {
-            answer.output = format!("{}\n{}", answer.output, stale_base_line(missing));
+        if let Some(tool) = replaced {
+            answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
+        }
+        if let (true, Some(stale)) = (answer.success, stale) {
+            answer.output = format!(
+                "{}\n{}",
+                answer.output,
+                stale_base_line(stale.missing, worker_id, &stale.lead_branch)
+            );
         }
         if let (true, Some(line)) = (answer.success, check_run_line) {
             answer.output = format!("{}\n{line}", answer.output);
@@ -1146,6 +1181,82 @@ impl TeamRuntime {
             }
         }
         answer
+    }
+
+    /// The `team_message` or `team_route_fix` answer for a worker that runs
+    /// as a Claude Code agent, with the launch token a new agent needs.
+    async fn agent_continue_answer(&self, worker: WorkerRecord, name: &str) -> ToolResult {
+        // The answer names the SSH connection the worker's host is
+        // linked to now, never the one its record stored: a relink
+        // since placement is the user's approval to start the session
+        // there. A host whose link was withdrawn gets no connection in
+        // the block, plus the line that says so. The stored record is
+        // unchanged (plan e8cb5112, step 2).
+        let mut answer_worker = worker;
+        let unlinked = self.withhold_unlinked_session(&mut answer_worker);
+        // No registered agent: the lead launches a new one with this
+        // message, which carries a fresh one-time launch token. A
+        // session on a host never gets one.
+        let token = if answer_worker.claude_agent_id.is_none() && answer_worker.remote.is_none() {
+            self.issue_launch_token(&answer_worker.id).await.ok()
+        } else {
+            None
+        };
+        let mut answer = continue_agent_answer(&answer_worker, name, token.as_deref());
+        if let Some(line) = unlinked {
+            answer.output = format!("{}\n{line}", answer.output);
+        }
+        answer
+    }
+
+    /// Queue a `team_merge` or `team_route_fix` that waits only for the
+    /// worker's running regression proof or check run: the answer to give at
+    /// once, `None` when the call runs now (nothing runs, or this runtime
+    /// cannot follow a queued call), or the refusal the call gets anyway.
+    async fn queue_lead_call(
+        &self,
+        name: &str,
+        worker_id: &str,
+        args: &Value,
+    ) -> Result<Option<String>, String> {
+        // Without its own handle the runtime cannot run the call later: the
+        // call then runs (and refuses) as it always did.
+        if self.usage_limits.team().is_none() {
+            return Ok(None);
+        }
+        let (call, wait, tip) = if name == "team_merge" {
+            let reason = args.get("spec_impact_reason").and_then(Value::as_str);
+            let Some((wait, tip)) = self.merge_wait(worker_id, true, reason).await? else {
+                return Ok(None);
+            };
+            let call = QueuedCall::Merge {
+                spec_impact_reason: reason.map(str::to_string),
+                by_lead: true,
+            };
+            (call, wait, tip)
+        } else {
+            let finding_id = args.get("finding_id").and_then(Value::as_str).unwrap_or("");
+            let tier = args.get("tier").and_then(Value::as_str);
+            let Some((wait, tip)) = self.route_fix_wait(worker_id, finding_id, tier).await? else {
+                return Ok(None);
+            };
+            let call = QueuedCall::RouteFix {
+                finding_id: finding_id.to_string(),
+                tier: tier.map(str::to_string),
+            };
+            (call, wait, tip)
+        };
+        Ok(self.queue_call(worker_id, call, tip, wait))
+    }
+
+    /// The text a queued call's notice carries when it ran: the answer the
+    /// lead's own call would have given.
+    pub(super) async fn queued_call_output(&self, call: &QueuedCall, worker: WorkerRecord) -> String {
+        let name = call.tool();
+        if worker.claude_agent.is_some() && name == "team_route_fix" {
+            return self.agent_continue_answer(worker, name).await.output;
+        }
+        worker_answer(&worker, name).output
     }
 
     /// Point a dispatch answer's copy of an agent worker on a host at the SSH
@@ -1199,6 +1310,12 @@ impl TeamRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|host| !host.is_empty());
+        // Opt-in only (user decision 2026-12-06): a plain resume keeps the
+        // worker's runtime, even onto a tier that runs as a Claude Code agent.
+        let claude_agent = args
+            .get("claude_agent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let remote_agent = host == Some("local")
             && self.worker(worker_id).await.is_ok_and(|worker| {
                 worker.remote.is_some() && agent_watch::runs_as_agent(&worker)
@@ -1210,6 +1327,9 @@ impl TeamRuntime {
             return Box::pin(self.relocate_agent_local(worker_id)).await;
         }
         if tier.is_none() && model.is_none() && reasoning_effort.is_none() {
+            if claude_agent {
+                return Err("claude_agent: true needs a tier.".to_string());
+            }
             let worker = Box::pin(self.resume_keeping_on(worker_id, keep_changes, host)).await?;
             return Ok(super::control::TierResume {
                 worker,
@@ -1226,6 +1346,7 @@ impl TeamRuntime {
                 reasoning_effort,
                 keep_changes,
                 host,
+                agent: claude_agent,
             },
         ))
         .await
@@ -1269,10 +1390,19 @@ impl TeamRuntime {
                         object.insert("agent_phase".to_string(), json!(phase));
                     }
                 }
-                if let (Some(missing), Some(object)) =
+                if let (Some(stale), Some(object)) =
                     (self.stale_base(worker).await, view.as_object_mut())
                 {
-                    object.insert("stale_base".to_string(), json!(missing));
+                    object.insert("stale_base".to_string(), json!(stale.missing));
+                    // The hint rides where the lead looks: the stale count
+                    // itself names the call that fixes it (never in `detail`,
+                    // which is the whole record).
+                    if !detail {
+                        object.insert(
+                            "hint".to_string(),
+                            json!(integrate_call(&worker.id, &stale.lead_branch)),
+                        );
+                    }
                 }
                 views.push(view);
             }
@@ -1281,7 +1411,7 @@ impl TeamRuntime {
     }
 
     /// The stale base of one worker, `None` when unknown or not worth reporting.
-    fn stale_base_of<'a>(&'a self, worker_id: &'a str) -> BoxFuture<'a, Option<u64>> {
+    fn stale_base_of<'a>(&'a self, worker_id: &'a str) -> BoxFuture<'a, Option<StaleBase>> {
         Box::pin(async move {
             let worker = self.worker(worker_id).await.ok()?;
             self.stale_base(&worker).await
@@ -1459,6 +1589,41 @@ fn without_transcripts(value: &mut Value) {
     }
 }
 
+/// The long record fields `team_status` with `detail` leaves out unless its
+/// `include` names them (plan 55ffe93e step 5): a worker's opening prompt and
+/// brief repeat the plan, and the lead already has both.
+pub(super) const STATUS_LONG_FIELDS: [&str; 2] = ["opening_prompt", "brief"];
+
+/// The `include` names of a `team_status` call that are [`STATUS_LONG_FIELDS`].
+fn status_include(args: &Value) -> Vec<String> {
+    args.get("include")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| STATUS_LONG_FIELDS.contains(name))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Drop each worker entry's [`STATUS_LONG_FIELDS`] that `include` does not
+/// name. The compact entry carries none of them, so only `detail` changes.
+fn without_long_fields(entries: &mut Value, include: &[String]) {
+    let Value::Array(entries) = entries else {
+        return;
+    };
+    for object in entries.iter_mut().filter_map(Value::as_object_mut) {
+        for field in STATUS_LONG_FIELDS {
+            if !include.iter().any(|name| name == field) {
+                object.remove(field);
+            }
+        }
+    }
+}
+
 /// Who leads the team in a `team_status` answer: an external Claude Code
 /// session that leads or idled out, or the in-app lead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1617,6 +1782,7 @@ fn team_status_result(
     lead: TeamLeadStatus,
     check_activity: Value,
     spec_hygiene: Option<String>,
+    include: &[String],
 ) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
@@ -1625,6 +1791,7 @@ fn team_status_result(
     let data = Value::Array(entries);
     let mut reported = data.clone();
     without_transcripts(&mut reported);
+    without_long_fields(&mut reported, include);
     let mut payload = json!({
         "action": "team_status",
         "result": reported,
@@ -1775,6 +1942,11 @@ fn continue_agent_answer(worker: &WorkerRecord, action: &str, token: Option<&str
     let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(format!("{output}\n{how}\n\n{message}"))
         .with_data(json!({"worker": data, "continue_agent": block}))
+}
+
+/// The line a call adds when it replaced a call queued for the same worker.
+fn replaced_line(tool: &str, worker_id: &str) -> String {
+    format!("The queued {tool} for {worker_id} is dropped: this call replaces it.")
 }
 
 /// A team tool answer for one worker.

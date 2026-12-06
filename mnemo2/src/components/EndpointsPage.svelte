@@ -50,6 +50,19 @@
   const isNew = $derived(originalName === null);
   trackUnsaved(() => dirty);
 
+  /** The context window Mnemo assumes for a provider kind that sets none of its own. */
+  const KIND_DEFAULT_CONTEXT: Record<string, number> = { openai: 128000, local: 32768, anthropic: 200000 };
+
+  /** The assumed context window for a provider kind, falling back to the openai one. */
+  function kindDefaultContext(kind: string): number {
+    return KIND_DEFAULT_CONTEXT[kind] ?? KIND_DEFAULT_CONTEXT.openai;
+  }
+
+  /** True when neither the model nor the endpoint draft gives a context size. */
+  function contextUnset(model: ModelDetailDto): boolean {
+    return (model.max_context ?? null) === null && (draft?.max_context ?? null) === null;
+  }
+
   function clone<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
   }
@@ -246,6 +259,15 @@
       saveError = "Enter a base URL.";
       return;
     }
+    if (draft.max_context === 0) {
+      saveError = "Endpoint max context must be greater than 0";
+      return;
+    }
+    const zeroContext = draft.models.find((model) => model.max_context === 0);
+    if (zeroContext) {
+      saveError = `Context size must be greater than 0 (model ${zeroContext.id})`;
+      return;
+    }
     saving = true;
     saveError = "";
     try {
@@ -374,7 +396,7 @@
               <div class="models" role="table" aria-label="Models">
                 <div class="m-row m-head" role="row">
                   <span role="columnheader"></span><span role="columnheader">Model id</span><span role="columnheader">Tier</span>
-                  <span role="columnheader" class="num">$ in</span><span role="columnheader" class="num">$ out</span><span role="columnheader" class="num">Context</span><span role="columnheader" class="num">Output</span>
+                  <span role="columnheader" class="num">$ in</span><span role="columnheader" class="num">$ out</span><span role="columnheader" class="num">$ cached</span><span role="columnheader" class="num">Context</span><span role="columnheader" class="num">Output</span>
                 </div>
                 {#each draft.models as model, index (index)}
                   <div class="m-row" role="row">
@@ -385,15 +407,18 @@
                     <span class="tier-label">{tiersListing(tiers, `${originalName ?? draft.name}/${model.id}`).join(", ") || "—"}</span>
                     <input class="num" type="number" min="0" step="any" aria-label={`Input price for ${model.id}`} value={model.price?.input_per_1m ?? ""} onchange={(event) => price(model, "input_per_1m", event)} />
                     <input class="num" type="number" min="0" step="any" aria-label={`Output price for ${model.id}`} value={model.price?.output_per_1m ?? ""} onchange={(event) => price(model, "output_per_1m", event)} />
-                    <input class="num" type="number" min="0" step="1" aria-label={`Context for ${model.id}`} bind:value={model.max_context} />
+                    <input class="num" type="number" min="0" step="any" aria-label={`Cached price for ${model.id}`} value={model.price?.cached_per_1m ?? ""} onchange={(event) => price(model, "cached_per_1m", event)} />
+                    <input class="num" class:warn={contextUnset(model)} type="number" min="1" step="1" placeholder={contextUnset(model) ? "not set" : undefined} aria-label={`Context for ${model.id}`} bind:value={model.max_context} />
                     <input class="num" type="number" min="0" step="1" aria-label={`Max output tokens for ${model.id}`} title="Most tokens one reply may use, reasoning included; empty uses the endpoint's value" bind:value={model.max_output_tokens} />
                   </div>
+                  {#if contextUnset(model)}
+                    <p class="ctx-warn" role="note">No context size for {model.id}: Mnemo assumes {kindDefaultContext(draft.kind).toLocaleString("en-US")} tokens, the {draft.kind} default, which is almost always wrong. Enter the model's real context window.</p>
+                  {/if}
                   {#if expanded === index}
                     <div class="m-advanced">
                       <p class="micro">ADVANCED · {model.id}</p>
                       <div class="grid-adv">
                         <label class="field"><span>Temperature</span><input type="number" min="0" step="any" aria-label={`Temperature for ${model.id}`} bind:value={model.temperature} /></label>
-                        <label class="field"><span>Cached price / 1M</span><input type="number" min="0" step="any" aria-label={`Cached price for ${model.id}`} value={model.price?.cached_per_1m ?? ""} onchange={(event) => price(model, "cached_per_1m", event)} /></label>
                         <label class="field"><span>Vision</span>
                           <select aria-label={`Vision for ${model.id}`} value={model.multimodal === null ? "inherit" : model.multimodal ? "on" : "off"} onchange={(event) => { const v = (event.currentTarget as HTMLSelectElement).value; model.multimodal = v === "inherit" ? null : v === "on"; }}>
                             <option value="inherit">Inherit</option><option value="on">On</option><option value="off">Off</option>
@@ -442,7 +467,7 @@
           <details class="group">
             <summary><span class="micro">ADVANCED</span></summary>
             <div class="grid-adv">
-              <label class="field"><span>Max context</span><input type="number" min="0" step="1" aria-label="Endpoint max context" bind:value={draft.max_context} /></label>
+              <label class="field"><span>Max context</span><input type="number" min="1" step="1" aria-label="Endpoint max context" bind:value={draft.max_context} /></label>
               {#if draft.kind !== "anthropic"}
                 <label class="field"><span>Max requests at once (all windows)</span>
                   <input type="number" min="1" max="64" step="1" placeholder="unlimited" aria-label="Endpoint max concurrent requests" bind:value={draft.max_concurrent} />
@@ -561,10 +586,12 @@
   .result.bad { margin: 6px 0 0; color: var(--danger); }
   .empty-note { margin: 0 0 8px; color: var(--muted); font-size: var(--text-body); }
   .models { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-  .m-row { display: grid; align-items: center; grid-template-columns: 26px minmax(0, 1.6fr) minmax(0, 0.8fr) 66px 66px 84px 84px; gap: 6px; padding: 5px 8px; }
+  .m-row { display: grid; align-items: center; grid-template-columns: 26px minmax(0, 1.6fr) minmax(0, 0.8fr) 66px 66px 66px 84px 84px; gap: 6px; padding: 5px 8px; }
   .m-row + .m-row, .m-row + .m-advanced { border-top: 1px solid var(--line); }
   .m-head { background: var(--surface-soft); color: var(--muted); font-size: var(--text-meta); }
   .m-head .num { text-align: right; }
+  .ctx-warn { margin: 0; padding: 5px 8px 6px 34px; border-top: 1px solid var(--line); color: var(--warning); font-size: var(--text-meta); line-height: 1.45; }
+  .num.warn { border-color: var(--warning-line); background: var(--warning-soft); }
   .tier-label { overflow: hidden; color: var(--muted); font-size: var(--text-meta); text-overflow: ellipsis; white-space: nowrap; }
   .icon-button.tiny { width: 22px; height: 22px; border-radius: 6px; }
   .m-advanced { display: grid; gap: 8px; padding: 10px 12px 12px 34px; border-top: 1px solid var(--line); background: var(--canvas); }

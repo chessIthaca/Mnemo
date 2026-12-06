@@ -337,6 +337,58 @@ team_status SHALL include a spec_hygiene line counting unowned files, uncommitte
 - **WHEN** all counts are zero
 - **THEN** team_status has no spec_hygiene field
 
+### Requirement: A missed recall is run for the lead and the plan is held
+When an attached external lead calls plan_create without the required memory_search, Mnemo SHALL run that search on the plan's title and goal (and the bug-record search for a bug_fixing plan), record it as the lead's search, hold the plan as a draft, and refuse with the search results and the draft id, so that a retry with the draft id alone MUST pass the recall gate.
+
+**Why:** The recall gate was the most frequent plan_create refusal and was reported only after the lead had written the whole plan, which the retry then rewrote unchanged. Running the search ourselves keeps the gate's purpose (the lead reads prior knowledge before the plan exists) without the rewrite. Rejected: silently creating the plan with the search appended, since the lead would never weigh the results before the plan exists.
+
+**History:**
+- 2026-12-06 · added · plan f189c640 "plan_create refusals stop costing a full plan rewrite: held drafts, one refusal for every gate, recall run on refusal" · The recall gate runs the missed search and holds the plan as a draft. · [change](../../changes/archive/2026-12-06-f189c640-plan-create-refusals-stop-costing-a-full/)
+
+#### Scenario: Plan without recall
+- **WHEN** an attached external lead calls plan_create with no memory_search since its last plan
+- **THEN** the result is a refusal holding a draft id and memory_search results
+- **AND** plan_create with only that draft id creates the plan
+
+### Requirement: Lead tool replies are short by default
+The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and the stale-base report SHALL name the team_integrate call that brings the worker up to date.
+
+**Why:** Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it).
+
+**History:**
+- 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Short replies: prompt files, include on team_status, team_integrate named at stale base. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+
+#### Scenario: Audit dispatch
+- **WHEN** the lead calls team_audit_dispatch
+- **THEN** the reply is under 4 kB
+- **AND** the agent prompt names the prompt file
+
+#### Scenario: Stale worker
+- **WHEN** team_merge reports stale_base for a worker
+- **THEN** the line names team_integrate with that worker id and the lead branch
+
+### Requirement: team_resume keeps a Mnemo-run worker's runtime
+While Claude Code leads, team_resume of a non-audit Mnemo worker onto a tier that runs as a Claude Code agent SHALL resume the worker on that tier's Mnemo model unless the lead passes claude_agent: true; with claude_agent: true it SHALL hand the step to the lead's agent and answer with the claude_agent block. Escalation and the usage-limit resume SHALL hand off as before.
+
+**Why:** A lead resuming an interrupted Mnemo worker (for example after a Mnemo rebuild) wants it to continue where it ran; turning it into an agent changed its runtime unasked and hit the 3-agent cap. Rejected: falling back only at the cap (still changes runtime silently).
+
+**Decisions:**
+- User decision 2026-12-06: keep its runtime; the agent hand-off on team_resume is opt-in.
+
+**History:**
+- 2026-12-06 · added · plan 0f861a63 "team_resume keeps a Mnemo-run worker on Mnemo unless the lead asks for an agent" · [change](../../changes/archive/2026-12-06-0f861a63-team-resume-keeps-a-mnemo-run-worker-on-m/)
+
+#### Scenario: plain resume stays on Mnemo
+- **WHEN** the lead calls team_resume with tier high and no claude_agent for a Mnemo-run worker
+- **THEN** the worker resumes on the high tier's Mnemo model and the answer carries no claude_agent block
+
+#### Scenario: opt-in hand-off
+- **WHEN** the lead calls team_resume with tier high and claude_agent true
+- **THEN** the answer carries the claude_agent block and the worker becomes an agent worker
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+- 2026-12-06 · plan f189c640 "plan_create refusals stop costing a full plan rewrite: held drafts, one refusal for every gate, recall run on refusal" · added "A missed recall is run for the lead and the plan is held" — The recall gate runs the missed search and holds the plan as a draft. · [change](../../changes/archive/2026-12-06-f189c640-plan-create-refusals-stop-costing-a-full/)
+- 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Lead tool replies are short by default" — Short replies: prompt files, include on team_status, team_integrate named at stale base. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-06 · plan 0f861a63 "team_resume keeps a Mnemo-run worker on Mnemo unless the lead asks for an agent" · added "team_resume keeps a Mnemo-run worker's runtime" · [change](../../changes/archive/2026-12-06-0f861a63-team-resume-keeps-a-mnemo-run-worker-on-m/)

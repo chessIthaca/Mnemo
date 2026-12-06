@@ -955,6 +955,23 @@ fn the_agent_prompt_names_the_read_tools_and_no_cd_rule() {
     });
 }
 
+/// The agent rule names the route to the lead branch's newer commits, which
+/// the agent can never merge itself (plan 55ffe93e step 8).
+#[test]
+fn agent_prompt_names_team_integrate() {
+    crate::mnemo2::test_budget::within_budget_sync("agent_prompt_names_team_integrate", move || {
+        let mut record = worker(std::path::Path::new("D:/proj"), "agentWatch07");
+        record.claude_agent = Some("opus".into());
+        let prompt = super::record::agent_prompt(&record);
+        assert!(
+            prompt.contains(
+                "end your turn asking the lead to run team_integrate for your worker id; it merges them into your checkout."
+            ),
+            "{prompt}"
+        );
+    });
+}
+
 #[test]
 fn the_audit_agent_prompt_names_the_read_tools_and_forbids_writing_ones() {
     crate::mnemo2::test_budget::within_budget_sync("the_audit_agent_prompt_names_the_read_tools_and_forbids_writing_ones", move || {

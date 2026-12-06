@@ -52,6 +52,18 @@ fn notices_reply(
     })
 }
 
+/// The waiter lines the hooks teach, pinned word for word: the follow form
+/// for Claude Code's Monitor tool, then the background fallback.
+fn waiter_text(env: &Env, session: Option<&str>) -> String {
+    let helper = env.helper.display();
+    let named = session.map(|session| format!(" --session {session}")).unwrap_or_default();
+    format!(
+        "Start it once with Claude Code's Monitor tool (one line per notice, it keeps running): \
+         \"{helper}\" wait --follow{named}. Fallback without Monitor, as a background command \
+         restarted after each return: Bash: \"{helper}\" wait{named} \u{2014} PowerShell: & \"{helper}\" wait{named}"
+    )
+}
+
 // ---- notices --drain -------------------------------------------------------
 
 #[test]
@@ -68,7 +80,6 @@ fn drain_prints_the_queued_notices_as_post_tool_use_context() {
         NoticesMode::Drain,
         &hook_stdin(&sandbox.deep, json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash" })),
     );
-    let helper = env.helper.display();
     // Workers are running and no waiter: the context repeats the waiter
     // command named for this session, so a compacted session still finds it.
     assert_eq!(
@@ -79,8 +90,8 @@ fn drain_prints_the_queued_notices_as_post_tool_use_context() {
                 "additionalContext": format!(
                     "Mnemo notices:\n- worker a finished its turn\n- worker b failed\n\n\
                      1 Mnemo worker(s) are still running and no waiter is active. \
-                     Start this as a background command so you are woken when one reports. \
-                     Bash: \"{helper}\" wait --session s-1 \u{2014} PowerShell: & \"{helper}\" wait --session s-1"
+                     Start one so you are woken when one reports. {}",
+                    waiter_text(&env, Some("s-1"))
                 ),
             }
         })
@@ -211,7 +222,6 @@ fn session_start_adds_the_summary_any_queued_notices_and_the_waiter_command() {
         NoticesMode::SessionStart,
         &hook_stdin(&sandbox.deep, json!({ "hook_event_name": "SessionStart", "source": "startup" })),
     );
-    let helper = env.helper.display();
     // The session is taught its own waiter command right away: it names the
     // session, so only its own hooks can re-attach it after an idle release.
     assert_eq!(
@@ -221,9 +231,9 @@ fn session_start_adds_the_summary_any_queued_notices_and_the_waiter_command() {
                 "hookEventName": "SessionStart",
                 "additionalContext": format!(
                     "Mnemo: board 3 open, 1 worker, lead model X.\n\nMnemo notices:\n- worker c merged\n\n\
-                     Whenever you start a Mnemo waiter, use this command (it names your Claude Code \
-                     session, so your own hooks can re-attach you after an idle release). \
-                     Bash: \"{helper}\" wait --session s-1 \u{2014} PowerShell: & \"{helper}\" wait --session s-1"
+                     Whenever you start a Mnemo waiter, use these commands (they name your Claude Code \
+                     session, so your own hooks can re-attach you after an idle release). {}",
+                    waiter_text(&env, Some("s-1"))
                 ),
             }
         })
@@ -237,14 +247,13 @@ fn session_start_with_only_a_summary_and_not_attached() {
     let _server = server_with(&sandbox, "/lead/notices", notices_reply(true, &[], 0, false, "Mnemo: idle."));
     let env = sandbox.env();
     let output = notices(&env, NoticesMode::SessionStart, &hook_stdin(&sandbox.deep, json!({})));
-    let helper = env.helper.display();
     assert_eq!(
         parsed(output)["hookSpecificOutput"]["additionalContext"],
         format!(
             "Mnemo: idle.\n\n\
-             Whenever you start a Mnemo waiter, use this command (it names your Claude Code \
-             session, so your own hooks can re-attach you after an idle release). \
-             Bash: \"{helper}\" wait --session s-1 \u{2014} PowerShell: & \"{helper}\" wait --session s-1"
+             Whenever you start a Mnemo waiter, use these commands (they name your Claude Code \
+             session, so your own hooks can re-attach you after an idle release). {}",
+            waiter_text(&env, Some("s-1"))
         )
     );
 
@@ -283,11 +292,11 @@ fn stop_check_blocks_when_workers_run_and_nobody_waits() {
     let output = notices(&env, NoticesMode::StopCheck, &hook_stdin(&sandbox.deep, json!({ "stop_hook_active": false })));
     let value = parsed(output);
     assert_eq!(value["decision"], "block");
-    let helper = env.helper.display();
     assert_eq!(
         value["reason"],
         format!(
-            "2 Mnemo worker(s) are still running and no waiter is active. Start this as a background command so you are woken when one reports. Bash: \"{helper}\" wait --session s-1 \u{2014} PowerShell: & \"{helper}\" wait --session s-1"
+            "2 Mnemo worker(s) are still running and no waiter is active. Start one so you are woken when one reports. {}",
+            waiter_text(&env, Some("s-1"))
         )
     );
     // The check must not consume notices.
@@ -962,13 +971,123 @@ fn stop_check_without_a_session_id_suggests_the_plain_wait() {
     })
     .to_string();
     let value = parsed(notices(&env, NoticesMode::StopCheck, &stdin));
-    let helper = env.helper.display();
     assert_eq!(
         value["reason"],
         format!(
-            "2 Mnemo worker(s) are still running and no waiter is active. Start this as a background command so you are woken when one reports. Bash: \"{helper}\" wait \u{2014} PowerShell: & \"{helper}\" wait"
+            "2 Mnemo worker(s) are still running and no waiter is active. Start one so you are woken when one reports. {}",
+            waiter_text(&env, None)
         )
     );
+}
+
+/// The marker a `wait --follow` waiter keeps, as [`FollowMarker`] writes it.
+fn write_follow_marker(sandbox: &Sandbox, pid: u32, session: Option<&str>) -> std::path::PathBuf {
+    let mut marker = FollowMarker::new(&sandbox.env(), pid, session);
+    marker.point_at(&sandbox.project_str());
+    let path = sandbox.run_dir.join(format!("waiter-{pid}.json"));
+    // Keep the file: the marker's owner here is the test, not a waiter.
+    std::mem::forget(marker);
+    path
+}
+
+#[test]
+fn stop_check_counts_a_follow_waiter() {
+    // The server sees no open long-poll (the follow waiter is between two
+    // rounds), but a live follow waiter for this project and session runs.
+    let sandbox = Sandbox::new();
+    let _server = server_with(&sandbox, "/lead/notices", notices_reply(true, &[], 2, false, ""));
+    let env = sandbox.env();
+    let stdin = hook_stdin(&sandbox.deep, json!({ "stop_hook_active": false }));
+    let marker = write_follow_marker(&sandbox, std::process::id(), Some("s-1"));
+    assert!(notices(&env, NoticesMode::StopCheck, &stdin).is_none(), "no nag while it runs");
+
+    // A waiter named for another session does not count for this one.
+    std::fs::remove_file(&marker).expect("marker");
+    let other = write_follow_marker(&sandbox, std::process::id(), Some("s-other"));
+    assert!(notices(&env, NoticesMode::StopCheck, &stdin).is_some());
+    std::fs::remove_file(&other).expect("marker");
+
+    // A marker a killed waiter left behind names a dead pid: it is ignored
+    // and cleared.
+    let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let dead = child.id();
+    child.wait().expect("exit");
+    let stale = write_follow_marker(&sandbox, dead, Some("s-1"));
+    assert!(notices(&env, NoticesMode::StopCheck, &stdin).is_some());
+    assert!(!stale.exists(), "the stale marker is cleared");
+}
+
+#[test]
+fn follow_prints_each_notice_as_one_line_and_stops_when_mnemo2_is_gone() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project_str();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server = FakeServer::start("tok", {
+        let (project, calls) = (project.clone(), calls.clone());
+        move |req| match req.path.as_str() {
+            "/health" => health(55, Some(&project)),
+            "/lead/wait" => match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => json_reply(json!({ "notices": ["w1 finished\nits turn", "w2 failed"], "status": "notices" })),
+                1 => json_reply(json!({ "notices": [], "status": "timeout" })),
+                2 => json_reply(json!({ "notices": ["w3\r\ndone"], "status": "notices" })),
+                _ => Reply::Status(500, String::new()),
+            },
+            _ => Reply::Status(404, String::new()),
+        }
+    });
+    let run = sandbox.write_run(55, server.port, "tok", Some(&project));
+    let env = sandbox.env();
+    let mut lines = Vec::new();
+    let marker = sandbox.run_dir.join(format!("waiter-{}.json", std::process::id()));
+    let reason = follow(&env, 1, Some("s-1"), &mut |line| {
+        // The marker is up while the waiter runs.
+        assert!(marker.exists());
+        lines.push(line.to_string());
+        if lines.len() == 3 {
+            // Mnemo2 goes away after the third notice.
+            let _ = std::fs::remove_file(&run);
+        }
+        true
+    });
+    assert_eq!(
+        lines,
+        vec![
+            "[mnemo] w1 finished \u{b6} its turn".to_string(),
+            "[mnemo] w2 failed".to_string(),
+            "[mnemo] w3 \u{b6} done".to_string(),
+        ]
+    );
+    assert!(reason.starts_with("no Mnemo2 instance answered"), "{reason}");
+    assert!(!marker.exists(), "the marker goes with the waiter");
+    assert_eq!(
+        follow_stopped_line("x"),
+        "[mnemo] waiter stopped: x"
+    );
+    // Every round named the session, as the plain wait does.
+    for sent in server.requests_to("/lead/wait") {
+        assert_eq!(sent.json()["session"], "s-1");
+    }
+}
+
+#[test]
+fn follow_stops_when_the_lead_is_released_or_stdout_closes() {
+    let sandbox = Sandbox::new();
+    let _server = server_with(&sandbox, "/lead/wait", json!({ "notices": [], "status": "detached" }));
+    assert_eq!(follow(&sandbox.env(), 5, None, &mut |_| true), DETACHED);
+
+    let closed = Sandbox::new();
+    let _server = server_with(&closed, "/lead/wait", json!({ "notices": ["n"], "status": "notices" }));
+    let mut printed = 0;
+    let reason = follow(&closed.env(), 5, None, &mut |_| {
+        printed += 1;
+        false
+    });
+    assert_eq!(printed, 1);
+    assert!(reason.contains("stdout is closed"), "{reason}");
 }
 
 #[test]

@@ -57,10 +57,18 @@ async fn a_high_tier_audit_runs_as_a_claude_agent_when_claude_code_leads() {
         let block = &answer_json["result"]["claude_agent"];
         assert_eq!(block["model"], json!("opus"), "{answer_json}");
         assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{answer_json}");
+        // The block carries a short pointer; the audit prompt is in the file.
         let prompt = block["prompt"].as_str().expect("the audit prompt");
         assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
-        assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
-        assert!(prompt.contains("Audit the step independently."), "{prompt}");
+        assert!(prompt.chars().count() <= 1_200, "{prompt}");
+        assert!(answer.output.len() < 4_000, "the reply is {} bytes", answer.output.len());
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "agentaudit01");
+        assert!(prompt.contains(&file.display().to_string()), "{prompt}");
+        let full = std::fs::read_to_string(&file).expect("the prompt file");
+        assert!(full.contains("# Independent read-only audit"), "{full}");
+        assert!(full.contains("Audit the step independently."), "{full}");
+        assert!(!full.contains("IMPLEMENTER SUMMARY"), "never the worker's summary: {full}");
+        assert!(!full.contains("commit your work"), "an audit commits nothing: {full}");
         assert!(!prompt.contains("IMPLEMENTER SUMMARY"), "never the worker's summary: {prompt}");
         assert!(!prompt.contains("commit your work"), "an audit commits nothing: {prompt}");
         // The agent gate tells the audit's launch apart, without spending it.
@@ -205,9 +213,14 @@ async fn a_claude_agent_audit_prompt_fits_the_lead_tool_output() {
         let answer_json: Value =
             serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
                 .expect("the audit answer JSON");
-        let prompt = answer_json["result"]["claude_agent"]["prompt"]
+        // The reply stays small; the full audit prompt is in the prompt file.
+        assert!(answer.output.len() < 4_000, "the reply is {} bytes", answer.output.len());
+        let pointer = answer_json["result"]["claude_agent"]["prompt"]
             .as_str()
             .expect("the audit prompt");
+        assert!(pointer.chars().count() <= 1_200, "{pointer}");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "bigaudit0001");
+        let prompt = &std::fs::read_to_string(&file).expect("the prompt file");
         let chars = prompt.chars().count();
         assert!(chars <= 30_000, "the prompt is {chars} chars");
         assert!(prompt.contains("### Changed files (read them in your checkout)"), "{prompt}");
@@ -384,8 +397,10 @@ async fn an_unreported_audit_resumed_onto_an_agent_tier_gets_the_audit_agent_blo
         let block = &data["claude_agent"];
         assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{data}");
         assert_eq!(block["model"], json!("opus"), "{data}");
-        let prompt = block["prompt"].as_str().expect("the audit prompt");
-        assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
+        let pointer = block["prompt"].as_str().expect("the audit prompt");
+        assert!(pointer.starts_with("Mnemo launch token: mnemo-launch-"), "{pointer}");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, &audit.id);
+        let prompt = std::fs::read_to_string(&file).expect("the prompt file");
         assert!(prompt.contains("# Independent read-only audit"), "{prompt}");
         assert!(!prompt.contains("already worked on this step"), "{prompt}");
         let resumed = fixture.team.worker(&audit.id).await.expect("the audit");
@@ -1125,6 +1140,67 @@ async fn a_restart_keeps_the_run_floor_so_an_old_handback_does_not_finish() {
         assert_eq!(worker.report.as_deref(), Some("Second run: tests pass."));
         assert_eq!(finished_notices(&reopened, "agentFloor01").len(), 1);
         reopened.shutdown().await;
+    })
+    .await;
+}
+
+// --- plan 55ffe93e step 3: the launch sweep keeps the audit gate ---
+
+#[tokio::test]
+async fn the_launch_sweep_leaves_an_unclaimed_audit_alone() {
+    crate::mnemo2::test_budget::within_budget("the_launch_sweep_leaves_an_unclaimed_audit_alone", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        assert!(fixture.team.attach_external_lead());
+        let team = &fixture.team;
+        let audit = claude_audit_in(&fixture, "tgtsweep01", "sweepaudit01").await;
+        assert!(super::agent_watch::waits_for_local_agent(&audit), "{audit:?}");
+        let projects = tempfile::tempdir().expect("projects folder");
+        team.agent_watch
+            .set_projects_root_for_test(projects.path().to_path_buf());
+        // A transcript that names the audit's branch, as its prompt does, but
+        // no gated WorktreeCreate claim handed the agent the checkout.
+        let transcript = std::fs::canonicalize(projects.path())
+            .expect("canonical projects folder")
+            .join("D--proj")
+            .join("session1")
+            .join("subagents")
+            .join("agent-rogue42.jsonl");
+        let prompt = format!(
+            "Audit below.\nYou run in your own checkout of this project on branch {}; change nothing.",
+            audit.branch
+        );
+        write_agent_transcript(
+            &transcript,
+            &format!(
+                "{}\n",
+                json!({"type": "user", "message": {"role": "user", "content": prompt}})
+            ),
+        );
+        let mut notices = team.signals.subscribe();
+        team.drain_external_notices();
+        let since = super::agent_watch::agent_since_ms(&audit);
+        team.sweep_launched_agents().await;
+        team.sweep_launched_agents_at(since + super::agent_watch::UNFOUND_AGENT_MS).await;
+        team.sweep_launched_agents_at(since + 2 * super::agent_watch::UNFOUND_AGENT_MS).await;
+        let after = team.worker("sweepaudit01").await.expect("the audit");
+        assert!(after.claude_agent_id.is_none(), "{after:?}");
+        assert!(after.launch_token.is_some(), "the launch prompt is not spent");
+        assert!(super::agent_watch::waits_for_local_agent(&after));
+        assert!(count_notices(&mut notices, "sweepaudit01").is_empty());
+        assert!(
+            team.drain_external_notices()
+                .iter()
+                .all(|notice| !notice.contains("sweepaudit01")),
+            "no notice for the audit"
+        );
+        team.shutdown().await;
     })
     .await;
 }

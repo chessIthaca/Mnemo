@@ -10,6 +10,7 @@
 //! project's own `.coding/plans/` and `.coding/reviews/` bookkeeping.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -264,6 +265,9 @@ struct CreateArgs {
     goal: String,
     context: String,
     steps: Vec<String>,
+    /// The id of a held draft this call resumes (resolved before parsing).
+    #[serde(default)]
+    draft_id: Option<String>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -282,6 +286,27 @@ struct CreateArgs {
     backlog_id: Option<String>,
     #[serde(default)]
     spec_impact: Option<SpecImpact>,
+}
+
+/// Turn a refused `plan_create` into one that holds its arguments as a draft.
+///
+/// The refusal gains the draft id and the retry hint, so the retry sends the
+/// id plus only the fields to change instead of the whole plan. A failed save
+/// returns the plain error: the refusal still names the issue, the lead just
+/// resends the whole plan.
+fn hold_refusal(
+    root: &Path,
+    args: &serde_json::Value,
+    draft_id: Option<&str>,
+    error: String,
+) -> ToolResult {
+    match crate::app::plan_drafts::save_draft(root, args, draft_id) {
+        Ok(id) => ToolResult::error(format!(
+            "{error}\n{}",
+            crate::app::plan_drafts::retry_hint(&id)
+        )),
+        Err(_) => ToolResult::error(error),
+    }
 }
 
 /// `plan_create` — open a new plan on the board.
@@ -308,28 +333,33 @@ impl Tool for PlanCreateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "plan_create",
-            "Open a new plan on the board. Plan ALL real work first; any number of plans may \
+            "Before sending: (1) every step names the file paths it touches; (2) run spec_owners \
+             on those files and add a spec_deltas entry per governing capability, or spec_impact \
+             none with a reason; (3) as the external lead, run memory_search first. A refused \
+             plan is held as a draft: retry with draft_id plus only the changed fields. \
+             Open a new plan on the board. Plan ALL real work first; any number of plans may \
              run at once. The plan is the record of intent that every worker receives, so put \
              the substance in `context`: why the work exists, constraints, intent, decisions already \
              taken, file anchors, how to verify; code carries none of it. Context is stable \
              intent that every worker reads, so never put execution state in it (commits, \
              review status, what is next belongs in plan_update `progress`). When two steps \
              touch the same file or module boundary, record the contract in `interfaces` \
-             (or later with plan_update `interface`) before dispatching them. Every step must name the file path(s) it touches; a bug_fixing plan's context must name its regression test (which test, which file, how it fails without the fix). One step per independently deliverable unit; \
-             name the files each step touches. List the observable outcomes in \
-             `acceptance_scenarios` (or add them later with plan_update \
+             (or later with plan_update `interface`) before dispatching them. A bug_fixing \
+             plan's context must name its regression test (which test, which file, how it fails \
+             without the fix). One step per independently deliverable unit. List the observable \
+             outcomes in `acceptance_scenarios` (or add them later with plan_update \
              `add_acceptance_scenarios`): workers receive them, and a review_risk='high' \
               dispatch on this plan requires at least one. OpenSpec `spec_deltas` are checked \
-              against .coding/openspec/specs/ and REQUIRED when the steps touch a capability's \
-              governed files (.coding/openspec/config.yaml `governed_files`) — plan_create \
-             refuses without one; delta scenarios also count as acceptance scenarios. An added \
-             or modified requirement needs a `why` of at least 40 characters (the problem it \
-             solves and the alternatives rejected), may carry `decisions`, and takes a one-line \
-             `change` note for its History entry. A plan that changes no specified behavior \
-             declares that explicitly with `spec_impact`. \
+              against .coding/openspec/specs/; delta scenarios also count as acceptance \
+             scenarios. An added or modified requirement needs a `why` of at least 40 characters \
+             (the problem it solves and the alternatives rejected), may carry `decisions`, and \
+             takes a one-line `change` note for its History entry. A plan that changes no \
+             specified behavior declares that explicitly with `spec_impact`. \
              When the plan fulfils a backlog idea handed over with Plan this, pass its \
              `backlog_id` to mark the item done with this plan (an unknown id only warns). \
-             Delegate each step with team_dispatch(plan_id, step, ...). The plan stays on disk after it closes.",
+             A refused plan is held as a draft: title, goal, context and steps are required \
+             unless draft_id names one. Delegate each step with team_dispatch(plan_id, step, \
+             ...). The plan stays on disk after it closes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -345,9 +375,11 @@ impl Tool for PlanCreateTool {
                     "spec_edits": spec_edits_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id. The schema's refusal names any required section and supplies its template and rules."},
                     "backlog_id": {"type": "string", "description": "The id of the backlog item this plan fulfils (the id a Plan this notice named). The item is marked done with this plan's id and title; an unknown id is only a warning."},
+                    "draft_id": {"type": "string", "description": "The id of a plan held as a draft by an earlier refusal. Send it with only the fields to change; a retry of the held plan sends the draft id alone and it is created. A successful create removes the draft."},
+                    "step_edits": {"type": "array", "items": {"type": "object", "properties": {"step": {"type": "integer", "minimum": 1, "description": "1-based step number in the held draft."}, "text": {"type": "string", "description": "The step's new full text."}}, "required": ["step", "text"]}, "description": "Patch single steps of a draft named by draft_id. A step past the end is refused — send `steps` whole to add steps."},
                     "spec_impact": spec_impact_schema(),
                 },
-                "required": ["title", "goal", "context", "steps"]
+                "required": []
             }),
         )
     }
@@ -357,16 +389,44 @@ impl Tool for PlanCreateTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        // Resume a held draft before any parsing: the retry sends the draft id
+        // plus only the fields to change (plan f189c640).
+        let root = self.board.project_root();
+        let args = match crate::app::plan_drafts::resolve_draft(root, args) {
+            Ok(args) => args,
+            Err(error) => return ToolResult::error(format!("plan_create failed: {error}")),
+        };
+        if args
+            .get("draft_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            let missing: Vec<&str> = ["title", "goal", "context", "steps"]
+                .into_iter()
+                .filter(|field| args.get(field).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return ToolResult::error(format!(
+                    "plan_create needs title, goal, context and steps (or draft_id of a held \
+                     draft); missing: {}",
+                    missing.join(", ")
+                ));
+            }
+        }
+        // The merged arguments as a refusal holds them; `draft_id` names the
+        // draft to overwrite or delete.
+        let held = args.clone();
         let args: CreateArgs = match parse_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return e,
         };
+        let draft_id = args.draft_id.clone();
         let kind = match kind_from(args.kind.as_deref()) {
             Ok(k) => k,
             Err(e) => return ToolResult::error(e),
         };
         if let Some(missing) = missing_why(&args.spec_deltas) {
-            return ToolResult::error(missing);
+            return hold_refusal(root, &held, draft_id.as_deref(), missing);
         }
         let query = match &args.bug {
             Some(bug) => format!("{} {} {bug}", args.title, args.goal),
@@ -392,8 +452,18 @@ impl Tool for PlanCreateTool {
             .create_with_sections(draft, args.sections.unwrap_or_default())
         {
             Ok(plan) => plan,
-            Err(e) => return ToolResult::error(format!("plan_create failed: {e}")),
+            Err(error) => {
+                return hold_refusal(
+                    root,
+                    &held,
+                    draft_id.as_deref(),
+                    format!("plan_create failed: {error}"),
+                )
+            }
         };
+        if let Some(id) = draft_id.as_deref() {
+            crate::app::plan_drafts::discard_draft(root, id);
+        }
         let mut output = format!(
             "Created plan {} \"{}\" ({}) with {} steps:\n{}\nDelegate with team_dispatch(plan_id: \"{}\", step: N, ...).",
             plan.id,
@@ -630,9 +700,78 @@ impl Tool for PlanUpdateTool {
 #[derive(Debug, Deserialize)]
 struct ShowArgs {
     plan_id: String,
+    /// Print done steps in full too; by default they show their header only.
+    #[serde(default)]
+    full: bool,
 }
 
-/// `plan_show` — one plan in full.
+/// The longest header a done step keeps when it has no bold title.
+const DONE_STEP_HEADER_MAX: usize = 120;
+
+/// A done step's header line: its marker and number with the bold title when
+/// the step opens with one, else its first [`DONE_STEP_HEADER_MAX`] chars.
+fn done_step_header(line: &str) -> String {
+    let (marker, rest) = line.split_at(6.min(line.len()));
+    // "N. " after the marker, then the step text.
+    let (number, text) = match rest.split_once(". ") {
+        Some((number, text)) if number.chars().all(|c| c.is_ascii_digit()) => {
+            (format!("{number}. "), text)
+        }
+        _ => (String::new(), rest),
+    };
+    if let Some(title) = text
+        .strip_prefix("**")
+        .and_then(|after| after.split_once("**"))
+        .map(|(title, _)| title)
+    {
+        return format!("{marker}{number}**{title}**");
+    }
+    if text.chars().count() <= DONE_STEP_HEADER_MAX {
+        return line.to_string();
+    }
+    let head: String = text.chars().take(DONE_STEP_HEADER_MAX).collect();
+    format!("{marker}{number}{head}…")
+}
+
+/// `markdown` with every done step of its `## Steps` section cut to its
+/// header line ([`done_step_header`]) and the lines that continue it dropped;
+/// open steps and every other section stay as written.
+fn abbreviate_done_steps(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut in_steps = false;
+    let mut in_done = false;
+    let mut abbreviated = 0usize;
+    for line in markdown.lines() {
+        if line.starts_with("## ") {
+            in_steps = line.trim_end() == "## Steps";
+            in_done = false;
+        } else if in_steps {
+            let is_done = line.starts_with("- [x] ") || line.starts_with("- [X] ");
+            if is_done {
+                in_done = true;
+                abbreviated += 1;
+                out.push_str(&done_step_header(line));
+                out.push('\n');
+                continue;
+            }
+            if line.starts_with("- [") || line.trim().is_empty() {
+                in_done = false;
+            } else if in_done {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if abbreviated > 0 {
+        out.push_str(&format!(
+            "\n({abbreviated} done step(s) shown by header only; plan_show with full: true prints them in full.)\n"
+        ));
+    }
+    out
+}
+
+/// `plan_show` — one plan: done steps by their header, the rest in full.
 pub struct PlanShowTool {
     board: Arc<PlanBoard>,
 }
@@ -656,10 +795,13 @@ impl Tool for PlanShowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "plan_show",
-            "Show one plan in full: status, goal, context, acceptance scenarios, steps, decisions, interfaces, progress.",
+            "Show one plan: status, goal, context, acceptance scenarios, steps, decisions, interfaces, progress. Done steps show their header line only; pass full true to print them in full.",
             json!({
                 "type": "object",
-                "properties": {"plan_id": {"type": "string"}},
+                "properties": {
+                    "plan_id": {"type": "string"},
+                    "full": {"type": "boolean", "description": "Print done steps in full too (default false: header line only)."}
+                },
                 "required": ["plan_id"]
             }),
         )
@@ -681,6 +823,11 @@ impl Tool for PlanShowTool {
         let markdown = match self.board.read_markdown(&args.plan_id) {
             Ok(text) => text,
             Err(e) => return ToolResult::error(e),
+        };
+        let markdown = if args.full {
+            markdown
+        } else {
+            abbreviate_done_steps(&markdown)
         };
         let mut output = format!(
             "Plan {} — status: {}\n\n{markdown}",
@@ -1262,8 +1409,117 @@ impl Tool for SpecHygieneTool {
     }
 }
 
+// ── spec_owners ───────────────────────────────────────────────────────────
+
+/// How many paths one `spec_owners` call may look up.
+const SPEC_OWNERS_MAX_PATHS: usize = 50;
+
+/// The closing line of every `spec_owners` result: what a governing
+/// capability obliges the plan to carry.
+const SPEC_OWNERS_CLOSING: &str = "A plan whose steps touch a governed file needs a \
+    spec_deltas entry for each such capability, or spec_impact {\"none\": true, \"reason\": \
+    ...} when it changes none of their behaviour.";
+
+#[derive(Debug, Deserialize)]
+struct SpecOwnersArgs {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+/// `spec_owners` — the capabilities whose governed files cover given paths.
+pub struct SpecOwnersTool {
+    board: Arc<PlanBoard>,
+}
+
+impl SpecOwnersTool {
+    /// The tool over one board.
+    pub fn new(board: Arc<PlanBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait]
+impl Tool for SpecOwnersTool {
+    fn name(&self) -> &str {
+        "spec_owners"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "spec_owners",
+            "Which capabilities govern repo files (.coding/openspec/config.yaml `governed_files`), \
+             one line per path, with `data` carrying the same matches. Run it before plan_create \
+             on the files the plan's steps touch: a plan touching a governed file needs a \
+             spec_deltas entry for each capability named here, or spec_impact none with a \
+             reason. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": SPEC_OWNERS_MAX_PATHS,
+                        "description": "Repo-relative file paths as the plan's steps name them, 1 to 50."
+                    }
+                },
+                "required": ["paths"]
+            }),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        let args: SpecOwnersArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let paths: Vec<String> = args
+            .paths
+            .into_iter()
+            .map(|path| path.trim().replace('\\', "/"))
+            .filter(|path| !path.is_empty())
+            .collect();
+        if paths.is_empty() || paths.len() > SPEC_OWNERS_MAX_PATHS {
+            return ToolResult::error(format!(
+                "spec_owners needs 1 to {SPEC_OWNERS_MAX_PATHS} paths; got {}",
+                paths.len()
+            ));
+        }
+        let owners = match self.board.spec_owners(&paths) {
+            Ok(owners) => owners,
+            Err(error) => return ToolResult::error(format!("spec_owners failed: {error}")),
+        };
+        let mut lines = Vec::new();
+        let mut data = Vec::new();
+        for (path, capabilities) in owners {
+            lines.push(if capabilities.is_empty() {
+                format!("{path} — not governed")
+            } else {
+                format!("{path} — governed by {}", capabilities.join(", "))
+            });
+            data.push(json!({"path": path, "capabilities": capabilities}));
+        }
+        lines.push(SPEC_OWNERS_CLOSING.to_string());
+        ToolResult {
+            success: true,
+            output: lines.join("\n"),
+            data: Some(json!({"paths": data})),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::app::backlog::{BacklogStatus, BacklogStore};
     use crate::app::team_ledger::fake::FakeLedger;
@@ -1301,6 +1557,160 @@ mod tests {
              `load_rejects_empty` asserts the error. Done: `cargo test --lib config` is green. {}",
             rule.repeat(10)
         )
+    }
+
+    /// Write the OpenSpec config beside the plans folder a test board uses.
+    fn write_openspec_config(dir: &std::path::Path, text: &str) {
+        let openspec = dir.join("openspec");
+        std::fs::create_dir_all(&openspec).unwrap();
+        std::fs::write(openspec.join("config.yaml"), text).unwrap();
+    }
+
+    /// Two capabilities that both govern `src/app/plan_board.rs`, one of them
+    /// also through a directory glob.
+    const OWNERS_CONFIG: &str = "governed_files:\n  board:\n    - src/app/plan_board.rs\n  tools:\n    - src/app/plan_board.rs\n    - src/app/tool/**\n";
+
+    /// The capabilities named by a `spec_owners` result's "governed by" lines.
+    fn lookup_capabilities(output: &str) -> BTreeSet<String> {
+        let mut caps = BTreeSet::new();
+        for line in output.lines() {
+            if let Some((_, rest)) = line.split_once(" — governed by ") {
+                caps.extend(rest.split(", ").map(|cap| cap.trim().to_string()));
+            }
+        }
+        caps
+    }
+
+    /// The capabilities the spec-impact refusal names.
+    fn gate_capabilities(output: &str) -> BTreeSet<String> {
+        let mut caps = BTreeSet::new();
+        let mut rest = output;
+        while let Some((_, tail)) = rest.split_once("governed by the '") {
+            match tail.split_once('\'') {
+                Some((capability, after)) => {
+                    caps.insert(capability.to_string());
+                    rest = after;
+                }
+                None => break,
+            }
+        }
+        caps
+    }
+
+    #[tokio::test]
+    async fn spec_owners_names_every_governing_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        write_openspec_config(dir.path(), OWNERS_CONFIG);
+        let res = SpecOwnersTool::new(board(dir.path()))
+            .execute(json!({"paths": [
+                "src/app/plan_board.rs",
+                "src/app/tool/workflow/board.rs",
+                "src/app/plan_drafts.rs"
+            ]}))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output
+                .contains("src/app/plan_board.rs — governed by board, tools"),
+            "a file governed by two capabilities lists both: {}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("src/app/tool/workflow/board.rs — governed by tools"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("src/app/plan_drafts.rs — not governed"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.ends_with(SPEC_OWNERS_CLOSING), "{}", res.output);
+        let data = res.data.expect("the matches travel as data");
+        assert_eq!(data["paths"][0]["path"], "src/app/plan_board.rs");
+        assert_eq!(data["paths"][0]["capabilities"][0], "board");
+        assert_eq!(data["paths"][0]["capabilities"][1], "tools");
+        assert_eq!(data["paths"][2]["path"], "src/app/plan_drafts.rs");
+        assert!(data["paths"][2]["capabilities"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn spec_owners_agrees_with_the_spec_impact_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        write_openspec_config(dir.path(), OWNERS_CONFIG);
+        let board = board(dir.path());
+        let paths = [
+            "src/app/plan_board.rs",
+            "src/app/tool/workflow/board.rs",
+            "src/app/plan_drafts.rs",
+        ];
+        let lookup = SpecOwnersTool::new(board.clone())
+            .execute(json!({"paths": paths}))
+            .await;
+        assert!(lookup.success, "{}", lookup.output);
+        let named = lookup_capabilities(&lookup.output);
+        let expected: BTreeSet<String> = ["board", "tools"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(named, expected, "{}", lookup.output);
+
+        let refused = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Board lookups",
+                "goal": "Let a lead look up which capabilities govern its files",
+                "context": "Why: the spec-impact gate refuses a plan that touches a governed file without a delta, after the whole plan was written. Verify: cargo test --lib board.",
+                "steps": ["**Lookup** — add spec_owners over src/app/plan_board.rs and src/app/tool/workflow/board.rs, then run cargo test --lib board."]
+            }))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("spec impact not covered"),
+            "{}",
+            refused.output
+        );
+        assert_eq!(
+            gate_capabilities(&refused.output),
+            named,
+            "the refusal names exactly the capabilities the lookup named: {}",
+            refused.output
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_create_description_starts_with_the_checklist() {
+        let dir = tempfile::tempdir().unwrap();
+        let description = PlanCreateTool::new(board(dir.path())).schema().description;
+        assert!(
+            description
+                .starts_with("Before sending: (1) every step names the file paths it touches;"),
+            "{description}"
+        );
+        assert!(
+            description.contains("run spec_owners on those files"),
+            "{description}"
+        );
+        assert!(
+            description.contains("run memory_search first"),
+            "{description}"
+        );
+        assert!(
+            description.contains("A refused plan is held as a draft: retry with draft_id"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("REQUIRED when the steps touch"),
+            "the checklist replaced the spec-deltas-REQUIRED sentence: {description}"
+        );
+        assert!(
+            !description.contains("Every step must name the file path(s) it touches"),
+            "the checklist replaced the path rule: {description}"
+        );
     }
 
     #[tokio::test]
@@ -1361,6 +1771,60 @@ mod tests {
             ),
             "{}",
             res.output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_plan_is_held_and_resumed_by_draft_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let tool = PlanCreateTool::new(board.clone());
+        let refused = tool
+            .execute(json!({
+                "title": "Importer",
+                "goal": "Fix the importer",
+                "context": "Rows vanish on empty cells; keep the CLI flags. Verify with cargo test --lib import.",
+                "steps": ["Fix src/import.rs", "Test the importer"]
+            }))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("names no file path"),
+            "{}",
+            refused.output
+        );
+        let id = refused
+            .output
+            .split("Held as draft ")
+            .nth(1)
+            .and_then(|tail| tail.split(':').next())
+            .expect("the refusal names the held draft")
+            .to_string();
+        assert_eq!(id.len(), 8, "{}", refused.output);
+        assert!(refused.output.contains("plus only the fields to change"));
+        let path = dir
+            .path()
+            .join(crate::app::plan_drafts::DRAFTS_DIR)
+            .join(format!("{id}.json"));
+        assert!(path.is_file(), "a refusal holds the draft");
+
+        // The retry patches the one step and sends nothing else.
+        let retried = tool
+            .execute(json!({
+                "draft_id": id,
+                "step_edits": [{"step": 2, "text": "Test tests/import.rs"}]
+            }))
+            .await;
+        assert!(retried.success, "{}", retried.output);
+        assert!(!path.exists(), "a successful create removes its draft");
+        let created = retried.data.as_ref().unwrap()["id"].as_str().unwrap();
+        let shown = PlanShowTool::new(board)
+            .execute(json!({"plan_id": created}))
+            .await;
+        assert!(
+            shown.output.contains("Test tests/import.rs"),
+            "{}",
+            shown.output
         );
     }
 
@@ -1884,6 +2348,54 @@ mod tests {
         assert!(!res.success);
         assert_eq!(ledger.asked.lock().unwrap()[1].1, Some(0));
         assert!(!board.get(&id).unwrap().steps[0].done);
+    }
+
+    #[tokio::test]
+    async fn plan_show_abbreviates_done_steps_unless_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let open_step = full_spec_step().replace("**Load the config**", "**Save the config**");
+        let res = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Config loader",
+                "goal": "Load and save the configuration",
+                "context": "Why: configuration needs an explicit loader. Verify: cargo test --lib config.",
+                "steps": [full_spec_step(), open_step]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        let id = res.data.unwrap()["id"].as_str().unwrap().to_string();
+        let done = PlanStepDoneTool::new(board.clone(), Arc::new(FakeLedger::passing()))
+            .execute(json!({"plan_id": id, "step": 1}))
+            .await;
+        assert!(done.success, "{}", done.output);
+
+        let show = PlanShowTool::new(board.clone());
+        let short = show.execute(json!({"plan_id": id})).await;
+        assert!(short.success, "{}", short.output);
+        let full = show.execute(json!({"plan_id": id, "full": true})).await;
+        assert!(full.success, "{}", full.output);
+
+        // The done step keeps its header line only; the open step is whole.
+        assert!(
+            short.output.contains("- [x] 1. **Load the config**\n"),
+            "{}",
+            short.output
+        );
+        assert!(short.output.contains("- [ ] 2. **Save the config** — edit src/config.rs"), "{}", short.output);
+        assert!(short.output.contains("full: true"), "{}", short.output);
+        let rule = "The loader keeps every existing default";
+        assert_eq!(short.output.matches(rule).count(), 10, "only the open step's text: {}", short.output);
+        // `full` prints everything as before.
+        assert_eq!(full.output.matches(rule).count(), 20, "{}", full.output);
+        assert!(full.output.contains("- [x] 1. **Load the config** — edit src/config.rs"), "{}", full.output);
+        // Size: the done step's body (over 800 chars) is gone from the default.
+        assert!(
+            short.output.len() + 800 < full.output.len(),
+            "short {} vs full {}",
+            short.output.len(),
+            full.output.len()
+        );
     }
 
     #[tokio::test]

@@ -402,6 +402,115 @@ async fn merge_gate_accepts_a_light_review() {
     .await;
 }
 
+/// The lead's own bookkeeping is never a commit to make by hand: before the
+/// merge commit, Mnemo commits it itself.
+#[tokio::test]
+#[ignore = "real-git tier"]
+async fn merge_commits_dirty_bookkeeping_first() {
+    crate::mnemo2::test_budget::within_budget("merge_commits_dirty_bookkeeping_first", async move {
+        // Real git: the merge's commit order is what this test reads.
+        let git = TestGit::Real;
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        git.init(
+            root.path(),
+            "main",
+            &[
+                ("README.md", "seed\n"),
+                (".gitignore", ".worktrees/\n"),
+                (".coding/plans/previous.md", "# previous plan\n"),
+            ],
+        );
+        // A merge refuses main, so the fixture merges on a real lead branch.
+        git.create_branch(root.path(), "wt/lead");
+        let record = worker(root.path(), "bookkeep0001");
+        provision_agent_worktree(
+            git.as_git(),
+            root.path().to_path_buf(),
+            record.id.clone(),
+            "wt/lead".to_string(),
+        )
+        .await
+        .expect("provision the worker worktree");
+        git.commit_files(
+            &record.worktree,
+            "worker change",
+            &[("src/lib.rs", "pub fn worker() {}\n")],
+        );
+        let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+        team.review(&record.id, "test change".into(), Vec::new(), evidence())
+            .await
+            .expect("the review records");
+        team.record_check(&record.id, "cargo test".into(), "passed".into(), None)
+            .await
+            .expect("record the check");
+        std::fs::write(
+            root.path().join(".coding").join("plans").join("previous.md"),
+            "# previous plan\nledger line\n",
+        )
+        .expect("dirty the lead's plan");
+
+        let merged = team
+            .merge(&record.id)
+            .await
+            .expect("dirty bookkeeping does not block the merge");
+        assert_eq!(merged.status, WorkerStatus::Merged);
+        assert_eq!(
+            git.as_git()
+                .subject(root.path(), "HEAD~1")
+                .await
+                .expect("subject"),
+            "coding: bookkeeping",
+            "the bookkeeping commit lands directly under the merge commit"
+        );
+        assert_eq!(
+            git.status_text(root.path()).trim(),
+            "",
+            "the lead is clean after the merge"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The lead's source edits stay the lead's: a dirty source file still refuses
+/// the merge, and Mnemo commits nothing of it.
+#[tokio::test]
+async fn merge_refuses_a_dirty_source_file_and_commits_nothing() {
+    crate::mnemo2::test_budget::within_budget("merge_refuses_a_dirty_source_file_and_commits_nothing", async move {
+            let (root, _state, team, record, git) = lane_fixture(
+                "dirtysrc001",
+                &[("src/lib.rs", "pub fn worker() {}\n".to_string())],
+            )
+            .await;
+            team.review(&record.id, "test change".into(), Vec::new(), evidence())
+                .await
+                .expect("the review records");
+            team.record_check(&record.id, "cargo test".into(), "passed".into(), None)
+                .await
+                .expect("record the check");
+            let before = git.tip(root.path());
+            std::fs::write(root.path().join("README.md"), "the lead's own edit\n")
+                .expect("dirty a source file");
+            let refused = team
+                .merge(&record.id)
+                .await
+                .expect_err("a dirty source file still refuses");
+            assert!(
+                refused.contains("the lead working tree must be clean"),
+                "{refused}"
+            );
+            assert_eq!(git.tip(root.path()), before, "nothing was committed");
+            assert!(
+                git.status_text(root.path()).contains("README.md"),
+                "the source file stays dirty"
+            );
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
 #[test]
 fn high_risk_dispatch_requires_observable_acceptance_scenarios() {
     crate::mnemo2::test_budget::within_budget_sync("high_risk_dispatch_requires_observable_acceptance_scenarios", move || {
@@ -466,6 +575,74 @@ fn high_risk_dispatch_refuses_spec_changes_without_complete_scenarios() {
         )
         .expect_err("a scenario without THEN must not pass");
     });
+}
+
+/// `team_status` with `detail` leaves out each worker's opening prompt and
+/// brief (they repeat the plan) unless `include` names them (plan 55ffe93e
+/// step 5); `data` keeps the whole record either way.
+#[tokio::test]
+async fn team_status_detail_omits_the_opening_prompt_unless_included() {
+    crate::mnemo2::test_budget::within_budget("team_status_detail_omits_the_opening_prompt_unless_included", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let mut reviewed = reviewed_worker(root.path(), "00000001000000000001");
+        let long_prompt = "the plan text repeated. ".repeat(400);
+        reviewed.opening_prompt = Some(long_prompt.clone());
+        reviewed.brief = "the brief repeated. ".repeat(200);
+        let team = open_test_team(&git, root.path(), state.path(), vec![reviewed]).await;
+
+        let detail = team
+            .handle_lead_host_tool("team_status", json!({"detail": true}))
+            .await;
+        assert!(detail.success, "{}", detail.output);
+        let answer: Value = serde_json::from_str(&detail.output).expect("JSON");
+        let entry = &answer["result"][0];
+        assert!(entry.get("opening_prompt").is_none(), "{entry}");
+        assert!(entry.get("brief").is_none(), "{entry}");
+        // The rest of the record is still there.
+        assert_eq!(entry["review"]["evidence"]["residual_risk"], "the whole residual risk");
+        // `data` keeps the whole record for internal callers.
+        assert_eq!(
+            detail.data.as_ref().expect("data")[0]["opening_prompt"].as_str(),
+            Some(long_prompt.as_str())
+        );
+
+        let only_prompt = team
+            .handle_lead_host_tool(
+                "team_status",
+                json!({"detail": true, "include": ["opening_prompt"]}),
+            )
+            .await;
+        let answer: Value = serde_json::from_str(&only_prompt.output).expect("JSON");
+        let entry = &answer["result"][0];
+        assert_eq!(entry["opening_prompt"].as_str(), Some(long_prompt.as_str()));
+        assert!(entry.get("brief").is_none(), "{entry}");
+
+        let both = team
+            .handle_lead_host_tool(
+                "team_status",
+                json!({"detail": true, "include": ["opening_prompt", "brief"]}),
+            )
+            .await;
+        let answer: Value = serde_json::from_str(&both.output).expect("JSON");
+        assert!(answer["result"][0]["brief"].is_string(), "{answer}");
+
+        // Size: the default detail answer is at least the two fields smaller.
+        assert!(
+            detail.output.len() + 9_000 < both.output.len(),
+            "detail {} vs include {}",
+            detail.output.len(),
+            both.output.len()
+        );
+        // The compact default does not change.
+        let compact = team_status_answer(&team, json!({})).await;
+        assert!(compact["result"][0].get("brief").is_none(), "{compact}");
+        assert!(compact.to_string().len() < detail.output.len(), "{compact}");
+        team.shutdown().await;
+    })
+    .await;
 }
 
 /// `team_status` answers compactly by default — the answer lands in the
@@ -547,8 +724,10 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
         let entries = full["result"].as_array().expect("a worker array");
         assert_eq!(entries.len(), 2);
         let entry = &entries[0];
-        assert_eq!(entry["brief"], "the whole brief");
-        assert_eq!(entry["opening_prompt"], "the whole opening prompt");
+        // The opening prompt and the brief only on `include` (plan 55ffe93e
+        // step 5; team_status_detail_omits_the_opening_prompt_unless_included).
+        assert!(entry.get("brief").is_none(), "{entry}");
+        assert!(entry.get("opening_prompt").is_none(), "{entry}");
         assert_eq!(entry["checks"][0]["detail"], "the whole check output");
         assert_eq!(entry["findings"].as_array().map(Vec::len), Some(2));
         assert_eq!(
@@ -1827,6 +2006,7 @@ async fn spec_hygiene_fixture(
 const MONSTERS_SPEC: &str = "# monsters\n\n## Purpose\n\nMonsters exist.\n\n## Requirements\n\n### Requirement: Monsters spawn\n\nThe system SHALL spawn monsters.\n";
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_refuses_undeclared_spec_file_edit() {
     crate::mnemo2::test_budget::within_budget("merge_refuses_undeclared_spec_file_edit", async move {
         let (_root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1859,6 +2039,7 @@ async fn merge_refuses_undeclared_spec_file_edit() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_accepts_declared_spec_edit_and_records_it() {
     crate::mnemo2::test_budget::within_budget("merge_accepts_declared_spec_edit_and_records_it", async move {
             let (root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1891,6 +2072,7 @@ async fn merge_accepts_declared_spec_edit_and_records_it() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_under_no_spec_impact_with_signals_needs_reason() {
     crate::mnemo2::test_budget::within_budget("merge_under_no_spec_impact_with_signals_needs_reason", async move {
             let (_root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1918,6 +2100,7 @@ async fn merge_under_no_spec_impact_with_signals_needs_reason() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_with_reason_records_decision_and_merges() {
     crate::mnemo2::test_budget::within_budget("merge_with_reason_records_decision_and_merges", async move {
             let (root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1958,6 +2141,7 @@ async fn merge_with_reason_records_decision_and_merges() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_without_signals_needs_no_reason() {
     crate::mnemo2::test_budget::within_budget("merge_without_signals_needs_no_reason", async move {
         let (_root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1981,6 +2165,7 @@ async fn merge_without_signals_needs_no_reason() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_warns_on_unowned_files() {
     crate::mnemo2::test_budget::within_budget("merge_warns_on_unowned_files", async move {
         let (_root, _state, team, record, _board) = spec_hygiene_fixture(

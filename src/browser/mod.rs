@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::browser::{Browser, BrowserConfig, BrowserConfigBuilder};
 use chromiumoxide::cdp::browser_protocol::log::EventEntryAdded;
 use chromiumoxide::cdp::js_protocol::runtime::{EvaluateParams, EventConsoleApiCalled};
 use chromiumoxide::listeners::EventStream;
@@ -329,24 +329,10 @@ impl BrowserManager {
             .prefix("mnemo-browser-")
             .tempdir_in(std::env::temp_dir())
             .map_err(|e| Error::Browser(format!("failed to create browser profile dir: {e}")))?;
-        let (browser, mut handler) = Browser::launch(
-            BrowserConfig::builder()
-                // chromiumoxide 0.9 made `HeadlessMode` unreachable (the config
-                // module is private; only BrowserConfig/BrowserConfigBuilder are
-                // re-exported), so the typed setter can no longer be called from
-                // outside the crate. The builder's `new_headless_mode()` sets
-                // exactly HeadlessMode::New — the mode this app wants.
-                .new_headless_mode()
-                .user_data_dir(profile.path())
-                // No plugins in this app: forbid extension loading explicitly
-                // (the throwaway profile already blocks extensions; this makes
-                // the policy explicit in case a profile dir is ever reused).
-                .args(vec!["--disable-extensions".to_string()])
-                .build()
-                .map_err(|e| Error::Browser(format!("invalid browser config: {e}")))?,
-        )
-        .await
-        .map_err(|e| Error::Browser(format!("failed to launch headless Chromium: {e}")))?;
+        let config = browser_config(BrowserConfig::builder(), profile.path())?;
+        let (browser, mut handler) = Browser::launch(config)
+            .await
+            .map_err(|e| Error::Browser(format!("failed to launch headless Chromium: {e}")))?;
         // The profile is owned by a live browser from here until it is
         // retired (reap/close/drop): the registry entry + fresh marker keep
         // every sweep — this process's or another instance's — away from it.
@@ -1255,6 +1241,37 @@ impl Default for BrowserManager {
     }
 }
 
+/// Build the config the headless browser launches with: the app's headless
+/// mode, a throwaway profile dir, and no extensions (see the inline comments).
+///
+/// A builder passed in explicitly lets the regression test pin an executable
+/// (`BrowserConfig::build()` would otherwise search the machine for one);
+/// production always calls it with `BrowserConfig::builder()`.
+fn browser_config(builder: BrowserConfigBuilder, profile: &Path) -> Result<BrowserConfig> {
+    builder
+        // chromiumoxide 0.9 made `HeadlessMode` unreachable (the config
+        // module is private; only BrowserConfig/BrowserConfigBuilder are
+        // re-exported), so the typed setter can no longer be called from
+        // outside the crate. The builder's `new_headless_mode()` sets
+        // exactly HeadlessMode::New — the mode this app wants.
+        .new_headless_mode()
+        .user_data_dir(profile)
+        // No plugins in this app: forbid extension loading explicitly
+        // (the throwaway profile already blocks extensions; this makes
+        // the policy explicit in case a profile dir is ever reused).
+        .args(vec!["--disable-extensions".to_string()])
+        // A Mnemo started from Claude Code inherits that app's environment,
+        // which carries `__COMPAT_LAYER=DetectorsAppHealth` (a Windows
+        // application-compatibility variable). Edge — the only Chromium here —
+        // then exits 0 before printing its "DevTools listening on ws://…"
+        // address, so the launch fails. `process_envs` is applied on top of the
+        // inherited environment, so an empty value overrides it. Harmless off
+        // Windows, so it is set on every platform.
+        .env("__COMPAT_LAYER", "")
+        .build()
+        .map_err(|e| Error::Browser(format!("invalid browser config: {e}")))
+}
+
 /// Normalize a URL input (omnibox-style scheme autodetection + scheme
 /// allow-list). The single choke point shared by the agent tool and the UI URL
 /// bar: scheme-less hostnames get an
@@ -1991,6 +2008,33 @@ mod tests {
         assert!(
             manager.state.lock().await.profile.is_none(),
             "close must take the profile out of the state"
+        );
+    }
+
+    /// Regression: Mnemo can inherit `__COMPAT_LAYER=DetectorsAppHealth` from
+    /// the environment it was started in (Claude Code's MCP server does this).
+    /// Edge then exits 0 before printing its DevTools address, so the launch
+    /// fails; the config must override the inherited value with an empty one.
+    /// Pure config test — nothing is launched.
+    #[test]
+    fn browser_config_clears_the_compat_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = browser_config(
+            // An explicit executable keeps `build()` from searching the machine
+            // for a real browser; the path is never opened.
+            BrowserConfig::builder().chrome_executable(
+                std::env::current_exe().expect("current test executable path"),
+            ),
+            dir.path(),
+        )
+        .expect("config should build");
+        let envs = config
+            .process_envs
+            .expect("the launched browser's environment should be overridden");
+        assert_eq!(
+            envs.get("__COMPAT_LAYER").map(String::as_str),
+            Some(""),
+            "a Mnemo started under __COMPAT_LAYER must still launch the browser; got {envs:?}"
         );
     }
 

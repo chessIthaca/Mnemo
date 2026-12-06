@@ -7372,6 +7372,71 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "A launch-environment fix inside the browser manager; no specified behaviour changes."
+    },
+    {
+      "id": "892de584",
+      "status": "open",
+      "created_at_ms": 1796541052008,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "Back-to-back single edits to one file are nudged toward a batch",
+              "text": "When a `file_edit` call in single mode succeeds on the same file as the previous successful single-mode `file_edit` of that tool instance, its result SHALL carry one advisory note recommending one `file_edit` call with `ops` for that file and one `multi_edit` across files. The note SHALL appear once per streak (on the second edit only), SHALL NOT change the edit or turn a success into an error, and an `ops`-mode edit or an edit to another file SHALL end the streak; a failed edit neither counts nor ends it.",
+              "why": "Measured on an ergo worker: 47 of 76 single file_edit calls came directly after an edit to the same file, each a full round trip re-sending about 100k tokens of context, while the tools already offer an ordered ops batch. A prompt rule alone did not change such habits in earlier steering work; advice at the moment of tool choice did. Blocking or auto-merging edits was rejected: an edit must always apply as sent.",
+              "decisions": [
+                "Advisory only, once per streak, to avoid noise",
+                "State per tool instance (each worker has its own), never persisted",
+                "Other tool calls between two edits do not break the streak, since edit, read, edit is the common shape"
+              ],
+              "change": "added: a same-file single-edit streak note on file_edit's result",
+              "scenarios": [
+                {
+                  "name": "Second single edit to the same file",
+                  "when": [
+                    "a worker's file_edit in single mode succeeds on a.txt",
+                    "its next file_edit in single mode succeeds on a.txt"
+                  ],
+                  "then": [
+                    "the second result carries the batching note",
+                    "the first result does not"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The note fires once per streak",
+                  "when": [
+                    "a third consecutive single-mode file_edit succeeds on a.txt"
+                  ],
+                  "then": [
+                    "its result carries no batching note"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "An ops edit or another file ends the streak",
+                  "when": [
+                    "single edit a.txt, then an ops-mode edit of a.txt, then a single edit of a.txt"
+                  ],
+                  "then": [
+                    "no result carries the batching note"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

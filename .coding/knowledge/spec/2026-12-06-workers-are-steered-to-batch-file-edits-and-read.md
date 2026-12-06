@@ -1,0 +1,7 @@
++++
+title = "workers are steered to batch file edits and reads (prompt rule + same-file edit nudge)"
+created = "2026-12-06"
+evidence = "Tests: file_tool_rules_ask_for_batched_edits_and_reads (prompt.rs), a_second_single_edit_to_the_same_file_notes_batching, the_batching_note_fires_once_per_streak, an_edit_to_another_file_or_an_ops_edit_resets_the_streak, a_failed_edit_does_not_count_toward_the_streak (file_edit.rs)"
++++
+
+Two layers push workers toward one round trip per batch. (1) The FILE_TOOL_RULES block in src/agent/prompt.rs carries a BATCH paragraph: several edits to one file go in one file_edit call with `ops`, cross-file edits in one multi_edit, up to 10 reads in one read_files call (read_files MAX_FILES = 10), and independent calls in the same response. Workers are told not to re-read a file after an edit, because the returned diff shows the new text. The multi_edit description also points single-file batches at file_edit ops. (2) FileEditTool (src/tool/agent/file_edit.rs) keeps a per-instance EditStreak, one per agent registry and therefore per worker. The 2nd consecutive successful single-mode edit to the same validated path appends a note starting with SAME_FILE_STREAK_NOTE_PREFIX ("NOTE: second single edit to "). It fires once per streak. An ops edit or another path resets the streak, and a failed edit neither counts nor resets it. The note is advisory only and never changes the edit. Motivation: a FactoryGame ergo worker made 76 edits one call per turn, 47 of them back-to-back on the same file.

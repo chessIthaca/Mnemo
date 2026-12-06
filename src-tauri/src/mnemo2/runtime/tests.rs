@@ -9217,3 +9217,75 @@ async fn resumed_worker_keeps_its_pinned_task() {
     })
     .await;
 }
+
+/// The close-time drift checker runs at the chosen tier's own reasoning
+/// effort — the trivial tier's `low` — and at `low` when the tier sets none,
+/// never at the model's default (high) thinking budget.
+#[test]
+fn the_drift_checker_runs_at_the_tiers_low_effort() {
+    crate::mnemo2::test_budget::within_budget_sync("the_drift_checker_runs_at_the_tiers_low_effort", drift_checker_effort_assertions);
+}
+
+/// The assertions of [`the_drift_checker_runs_at_the_tiers_low_effort`]: the
+/// candidates' reasoning effort and their ladder order.
+fn drift_checker_effort_assertions() {
+    let mut tiers = mnemo::headless::TiersDto::default();
+    let trivial = tiers
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.id == "trivial")
+        .expect("trivial rung");
+    trivial.models = vec!["test/scripted-a".to_string()];
+    trivial.effort = Some("low".to_string());
+
+    let candidates = drift_model_candidates(&tiers);
+    assert_eq!(candidates.len(), 1, "only the trivial rung has a model: {candidates:?}");
+    assert_eq!(candidates[0].0, "test/scripted-a");
+    assert_eq!(
+        candidates[0].1.reasoning_effort.as_deref(),
+        Some("low"),
+        "the trivial tier's own effort is used"
+    );
+
+    // A tier that sets no effort still runs at `low`, not the model default.
+    trivial_effort(&mut tiers, None);
+    let candidates = drift_model_candidates(&tiers);
+    assert_eq!(
+        candidates[0].1.reasoning_effort.as_deref(),
+        Some("low"),
+        "a tier without an effort defaults to low"
+    );
+
+    // A rung's own effort survives the ladder walk.
+    trivial_effort(&mut tiers, Some("medium"));
+    let candidates = drift_model_candidates(&tiers);
+    assert_eq!(candidates[0].1.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(candidates[0].1.endpoint, "test");
+    assert_eq!(candidates[0].1.model, "scripted-a");
+
+    // `routine` joins the ladder after `trivial`, in that order.
+    tiers
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.id == "routine")
+        .expect("routine rung")
+        .models = vec!["test/scripted-b".to_string()];
+    let candidates = drift_model_candidates(&tiers);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|(spec, _)| spec.as_str())
+            .collect::<Vec<_>>(),
+        vec!["test/scripted-a", "test/scripted-b"]
+    );
+}
+
+/// Set the trivial rung's reasoning effort in a tiers DTO.
+fn trivial_effort(tiers: &mut mnemo::headless::TiersDto, effort: Option<&str>) {
+    tiers
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.id == "trivial")
+        .expect("trivial rung")
+        .effort = effort.map(str::to_string);
+}

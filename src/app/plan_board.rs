@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
 use crate::app::openspec::archive::{self, DeclaredSpecEdit, SpecEdit};
-use crate::app::openspec::drift::{run_drift, DriftInput, DriftKind, SpecDriftChecker};
+use crate::app::openspec::drift::{
+    run_drift_with_timeout, DriftInput, DriftKind, SpecDriftChecker, DRIFT_CALL_TIMEOUT,
+};
 use crate::app::openspec::hygiene::HygieneReport;
 use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
@@ -318,6 +320,11 @@ struct BoardEntry {
     /// The hash of the deltas and edits the last drift pass ran over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     drift_hash: Option<String>,
+    /// The per-capability hash of the merged text and change lines the last
+    /// completed drift check ran over, so a retry after a fix re-checks only
+    /// the specs whose merged text changed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drift_checked: BTreeMap<String, String>,
     /// The schema selected at creation; later config changes do not replace it.
     #[serde(default = "default_schema_reference")]
     schema: String,
@@ -527,13 +534,22 @@ impl PlanBoard {
     /// Run the close-time drift pass over the plan's merged specs.
     ///
     /// Runs only while the plan is open, has spec changes, and is not already
-    /// archived, and only when the deltas and edits changed since the last
-    /// pass (their hash is what the entry remembers). Findings already on the
-    /// entry — resolved or open, matched by capability and excerpt — are never
-    /// re-added. No lock is held across the model await: the merged texts are
-    /// prepared under the guard, checked outside it, and merged back in.
+    /// archived, and only when a spec's merged text changed since its last
+    /// completed check (the deltas and edits hash on the entry is the coarse
+    /// gate). The specs are checked concurrently, in the order the merged text
+    /// lists them, so the finding ids stay in capability order. A spec whose
+    /// merged text and change lines match its last completed check is skipped
+    /// entirely — no heuristic pass, no model call — and its findings stay as
+    /// they are. Every model call is bounded by [`DRIFT_CALL_TIMEOUT`]; a spec
+    /// whose check failed or timed out is checked again on the next attempt.
+    /// Findings already on the entry — resolved or open, matched by capability
+    /// and excerpt — are never re-added. No lock is held across the model
+    /// awaits: the merged texts are prepared under the guard, checked outside
+    /// it, and merged back in.
     async fn drift_gate(&self, id: &str) -> Result<Vec<String>, String> {
-        let (hash, inputs) = {
+        // The plan-wide hash, the specs to check, and every current spec's own
+        // hash (what the merged-back entry remembers once the checks are done).
+        let (hash, wanted, current) = {
             let _guard = self.guard();
             let board = self.load_board()?;
             let Some(entry) = board.plans.iter().find(|entry| entry.id == id) else {
@@ -563,23 +579,44 @@ impl PlanBoard {
                 &entry.sections,
                 &today(),
             )?;
-            let inputs = prepared
-                .merged
-                .iter()
-                .map(|(capability, before, after, lines)| DriftInput {
-                    capability: capability.trim().to_string(),
-                    before: before.clone(),
-                    after: after.clone(),
-                    plan_id: id.to_string(),
-                    plan_title: plan.title.clone(),
-                    changes: lines.clone(),
-                })
-                .collect::<Vec<_>>();
-            (hash, inputs)
+            let mut wanted: Vec<DriftInput> = Vec::new();
+            let mut current: Vec<(String, String)> = Vec::new();
+            for (capability, before, after, lines) in &prepared.merged {
+                let capability = capability.trim().to_string();
+                let check_hash = spec_check_hash(after, lines);
+                if entry.drift_checked.get(&capability) != Some(&check_hash) {
+                    wanted.push(DriftInput {
+                        capability: capability.clone(),
+                        before: before.clone(),
+                        after: after.clone(),
+                        plan_id: id.to_string(),
+                        plan_title: plan.title.clone(),
+                        changes: lines.clone(),
+                    });
+                }
+                current.push((capability, check_hash));
+            }
+            (hash, wanted, current)
         };
+        let checker = self.drift_checker.as_deref();
+        let results = futures::future::join_all(
+            wanted
+                .iter()
+                .map(|input| run_drift_with_timeout(checker, input, DRIFT_CALL_TIMEOUT)),
+        )
+        .await;
+        let mut checked: BTreeMap<String, String> = current.into_iter().collect();
+        let mut complete = true;
         let mut items = Vec::new();
-        for input in &inputs {
-            items.extend(run_drift(self.drift_checker.as_deref(), input).await);
+        // Results arrive in input order: finding ids keep the capability order.
+        // Every current spec's hash is already in `checked`; a spec whose check
+        // did not complete is dropped from it so the next attempt checks it.
+        for (input, (found, completed)) in wanted.into_iter().zip(results) {
+            if !completed {
+                checked.remove(&input.capability);
+                complete = false;
+            }
+            items.extend(found);
         }
         let _guard = self.guard();
         let mut board = self.load_board()?;
@@ -615,11 +652,15 @@ impl PlanBoard {
             });
             next += 1;
         }
-        entry.drift_hash = Some(hash);
+        entry.drift_checked = checked;
+        // The plan-wide hash is only remembered when every spec check
+        // completed: a failed or timed out check must run again next time.
+        entry.drift_hash = complete.then_some(hash);
         let reasons = open_finding_reasons(entry, id);
         self.save_board(&board)?;
         Ok(reasons)
     }
+
 
     /// The merged text of every capability this plan's close would write; for
     /// an already archived plan, the text already on disk.
@@ -962,6 +1003,7 @@ impl PlanBoard {
             spec_edits: draft.spec_edits,
             spec_findings: Vec::new(),
             drift_hash: None,
+            drift_checked: BTreeMap::new(),
             schema: resolved.schema.reference(),
             sections,
             no_spec_impact,
@@ -2949,9 +2991,24 @@ fn drift_hash(entry: &BoardEntry) -> String {
     let mut hasher = Sha256::new();
     let payload = serde_json::to_vec(&(&entry.spec_deltas, &entry.spec_edits)).unwrap_or_default();
     hasher.update(payload);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest.iter() {
+    hex_digest(&hasher.finalize())
+}
+
+/// A stable hash of one capability's merged text and change lines, so a retry
+/// after a fix re-checks only the specs whose merged text actually changed.
+fn spec_check_hash(after: &str, changes: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(after.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(changes.join("\n").as_bytes());
+    hex_digest(&hasher.finalize())
+}
+
+/// A lowercase hex rendering of a digest.
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
     }
     out
@@ -6071,6 +6128,208 @@ mod tests {
             assert_eq!(entry["spec_findings"][0]["status"], "open", "{raw}");
             assert_eq!(entry["spec_findings"][0]["capability"], "monsters", "{raw}");
             assert!(entry["drift_hash"].is_string(), "{raw}");
+        }
+
+        /// A checkout with two governed capabilities whose purposes carry no
+        /// stale phrase, so only the model half of the pass has anything to say.
+        fn two_specs(dir: &Path) {
+            for (capability, purpose) in [
+                ("monsters", "Monsters spawn in dens."),
+                ("roster", "The roster lists every monster."),
+            ] {
+                let folder = repo_openspec(dir).join("specs").join(capability);
+                std::fs::create_dir_all(&folder).unwrap();
+                let mut spec = Spec::new(capability);
+                spec.replace_section("Purpose", purpose)
+                    .expect("set the purpose");
+                std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+            }
+            declare_governed_for(dir, &["monsters", "roster"]);
+        }
+
+        /// A plan that touches both of those capabilities.
+        fn two_spec_plan(board: &PlanBoard) -> BoardPlan {
+            board
+                .create(PlanDraft {
+                    spec_deltas: vec![
+                        added_delta("monsters", "Dens spawn"),
+                        added_delta("roster", "Roster listing"),
+                    ],
+                    steps: vec!["**Spawn dens** — add dens.rs".to_string()],
+                    ..draft("Drift reuse")
+                })
+                .unwrap()
+        }
+
+        /// A drift checker that logs the capability of every call, fails the
+        /// capabilities listed in `failing` (each one once), and raises one
+        /// answered-question finding for every capability listed in `flagging`.
+        #[derive(Default)]
+        struct ScriptedDrift {
+            calls: Mutex<Vec<String>>,
+            failing: Mutex<Vec<String>>,
+            flagging: Vec<String>,
+        }
+
+        impl ScriptedDrift {
+            fn failing_once(capability: &str) -> Arc<Self> {
+                Arc::new(Self {
+                    failing: Mutex::new(vec![capability.to_string()]),
+                    ..Self::default()
+                })
+            }
+
+            fn flagging(capability: &str) -> Arc<Self> {
+                Arc::new(Self {
+                    flagging: vec![capability.to_string()],
+                    ..Self::default()
+                })
+            }
+
+            /// How many times `capability` was checked.
+            fn count(&self, capability: &str) -> usize {
+                self.calls
+                    .lock()
+                    .expect("call log lock")
+                    .iter()
+                    .filter(|called| called.as_str() == capability)
+                    .count()
+            }
+        }
+
+        #[async_trait]
+        impl SpecDriftChecker for ScriptedDrift {
+            async fn check(&self, input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+                self.calls
+                    .lock()
+                    .expect("call log lock")
+                    .push(input.capability.clone());
+                let fails = {
+                    let mut failing = self.failing.lock().expect("failure list lock");
+                    match failing
+                        .iter()
+                        .position(|capability| *capability == input.capability)
+                    {
+                        Some(at) => {
+                            failing.remove(at);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if fails {
+                    return Err("the cheap model is down".to_string());
+                }
+                if self.flagging.contains(&input.capability) {
+                    return Ok(vec![DriftItem {
+                        kind: DriftKind::AnsweredQuestion,
+                        capability: input.capability.clone(),
+                        excerpt: "Should monsters hunt in packs?".to_string(),
+                        explanation: "the plan answered it".to_string(),
+                    }]);
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        /// A drift checker that only answers once both of its callers are in
+        /// flight: a sequential pass deadlocks on the barrier.
+        struct BarrierDrift {
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+
+        #[async_trait]
+        impl SpecDriftChecker for BarrierDrift {
+            async fn check(&self, _input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+                self.barrier.wait().await;
+                Ok(Vec::new())
+            }
+        }
+
+        #[tokio::test]
+        async fn drift_checks_run_concurrently() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let board = repo_board(dir.path()).with_drift_checker(Arc::new(BarrierDrift {
+                barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            }));
+            let plan = two_spec_plan(&board);
+            let pass = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                board.drift_gate(&plan.id),
+            )
+            .await;
+            let reasons = pass
+                .expect("both specs are checked at the same time, not one after the other")
+                .expect("the pass runs");
+            assert!(reasons.is_empty(), "{reasons:?}");
+        }
+
+        #[tokio::test]
+        async fn a_retry_rechecks_only_changed_specs() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = ScriptedDrift::flagging("monsters");
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = two_spec_plan(&board);
+            let first = board.drift_gate(&plan.id).await.unwrap();
+            assert!(first.iter().any(|reason| reason.contains("d1")), "{first:?}");
+            assert_eq!(checker.count("monsters"), 1);
+            assert_eq!(checker.count("roster"), 1, "the first pass checks both");
+
+            // Fixing the finding edits monsters' Purpose, so the plan-wide hash
+            // changes and the pass runs again — for monsters only.
+            board
+                .update(
+                    &plan.id,
+                    PlanEdit {
+                        spec_edits: vec![SpecEdit {
+                            capability: "monsters".to_string(),
+                            section: "Purpose".to_string(),
+                            text: "Monsters hunt in packs.".to_string(),
+                            change: "answer the open question".to_string(),
+                        }],
+                        ..PlanEdit::default()
+                    },
+                )
+                .unwrap();
+            let second = board.drift_gate(&plan.id).await.unwrap();
+            assert_eq!(
+                checker.count("monsters"),
+                2,
+                "the changed spec is checked again"
+            );
+            assert_eq!(
+                checker.count("roster"),
+                1,
+                "the unchanged spec is not checked again"
+            );
+            assert!(
+                second.iter().any(|reason| reason.contains("d1")),
+                "the open finding still blocks: {second:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_drift_call_is_retried_next_time() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = ScriptedDrift::failing_once("roster");
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = two_spec_plan(&board);
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.count("roster"), 1);
+            assert_eq!(checker.count("monsters"), 1);
+
+            // Nothing about the plan changed, and yet the spec whose check failed
+            // is checked again while the completed one is reused.
+            assert!(board.drift_gate(&plan.id).await.unwrap().is_empty());
+            assert_eq!(checker.count("roster"), 2, "the failed check runs again");
+            assert_eq!(
+                checker.count("monsters"),
+                1,
+                "the completed check is reused"
+            );
         }
     }
 

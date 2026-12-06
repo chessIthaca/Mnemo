@@ -21,13 +21,19 @@
 //!   quote the merged text verbatim, so an invented one is dropped.
 //! - [`run_drift`] is the entry point the close calls: heuristic findings
 //!   first, then the model's (a model error is logged and ignored), deduplicated
-//!   by kind and excerpt.
+//!   by kind and excerpt. Each model call is bounded by [`DRIFT_CALL_TIMEOUT`],
+//!   so one slow spec cannot hold a close open.
+//! - [`run_drift_with_timeout`] is the same pass with the limit supplied by the
+//!   caller, and it reports whether the model pass completed — the close stores
+//!   a spec's check hash only for a completed one, so a failed or timed-out
+//!   check runs again on the next attempt.
 //!
 //! Requirement blocks, the spec-level `## History` and the
 //! `## Removed Requirements` ledger are never scanned: those texts belong to
 //! the requirement path, and History legitimately records old states.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -39,6 +45,14 @@ const EXCERPT_CAP: usize = 200;
 
 /// The longest change list echoed into a heuristic explanation, in characters.
 const CHANGES_CAP: usize = 200;
+
+/// The most time one capability's model drift check may take.
+///
+/// A close runs the checks of its touched specs concurrently, so this is also
+/// about the longest a close can wait on the model: past it the deterministic
+/// findings stand and the close goes on. A timeout is not a spec verdict — the
+/// spec is simply checked again on the next attempt.
+pub const DRIFT_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Status phrases that a merged requirement may have just made false.
 ///
@@ -188,17 +202,37 @@ pub fn heuristic_items(input: &DriftInput) -> Vec<DriftItem> {
 ///
 /// Heuristic findings come first and a model finding with the same kind and
 /// excerpt is dropped. A model error never blocks the close — it is reported on
-/// stderr and the heuristic findings stand alone.
+/// stderr and the heuristic findings stand alone. The model call is bounded by
+/// [`DRIFT_CALL_TIMEOUT`]; see [`run_drift_with_timeout`] for the caller-supplied
+/// limit and the completion flag.
 pub async fn run_drift(
     checker: Option<&dyn SpecDriftChecker>,
     input: &DriftInput,
 ) -> Vec<DriftItem> {
+    run_drift_with_timeout(checker, input, DRIFT_CALL_TIMEOUT)
+        .await
+        .0
+}
+
+/// Run the heuristic pass and the model pass under a time limit.
+///
+/// Returns the findings and whether the model pass completed. Heuristic findings
+/// come first and a model finding with the same kind and excerpt is dropped.
+/// Without a checker nothing is left to wait for, so the pass counts as
+/// completed. A model error or a timeout is reported on stderr, the heuristic
+/// findings stand alone, and the pass reports `false` — a caller that remembers
+/// what it checked must then check this capability again on its next attempt.
+pub async fn run_drift_with_timeout(
+    checker: Option<&dyn SpecDriftChecker>,
+    input: &DriftInput,
+    limit: Duration,
+) -> (Vec<DriftItem>, bool) {
     let mut items = heuristic_items(input);
     let Some(checker) = checker else {
-        return items;
+        return (items, true);
     };
-    match checker.check(input).await {
-        Ok(found) => {
+    match tokio::time::timeout(limit, checker.check(input)).await {
+        Ok(Ok(found)) => {
             for item in found {
                 if items
                     .iter()
@@ -208,13 +242,25 @@ pub async fn run_drift(
                 }
                 items.push(item);
             }
+            (items, true)
         }
-        Err(error) => eprintln!(
-            "spec drift check for capability '{}' skipped: {error}",
-            input.capability
-        ),
+        Ok(Err(error)) => {
+            eprintln!(
+                "spec drift check for capability '{}' skipped: {error}",
+                input.capability
+            );
+            (items, false)
+        }
+        Err(_) => {
+            eprintln!(
+                "spec drift check for capability '{}' timed out after {} s; the deterministic \
+                 check stands",
+                input.capability,
+                limit.as_secs()
+            );
+            (items, false)
+        }
     }
-    items
 }
 
 /// The sentences and table rows of every prose section of a spec.
@@ -597,6 +643,28 @@ Removed 2026-01-01: todo · [change](x)\n\n\
         let items = run_drift(Some(&checker), &input).await;
         assert_eq!(items, heuristic_items(&input));
         assert_eq!(items.len(), 1, "the heuristic still runs");
+    }
+
+    /// A checker that never answers quickly: the model is still thinking.
+    struct SlowDrift;
+
+    #[async_trait]
+    impl SpecDriftChecker for SlowDrift {
+        async fn check(&self, _input: &DriftInput) -> std::result::Result<Vec<DriftItem>, String> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_checker_times_out_and_the_heuristic_stands() {
+        let input = input(MONSTERS, &["added \"Turret aggro\""]);
+        let checker = SlowDrift;
+        let (items, completed) =
+            run_drift_with_timeout(Some(&checker), &input, Duration::from_millis(50)).await;
+        assert!(!completed, "a timed-out model pass is not a completed one");
+        assert_eq!(items, heuristic_items(&input));
+        assert_eq!(items.len(), 1, "the deterministic check still runs");
     }
 
     #[tokio::test]

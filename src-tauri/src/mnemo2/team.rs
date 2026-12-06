@@ -103,7 +103,8 @@ pub(crate) use record::{is_audit_subagent_type, AUDIT_SUBAGENT_TYPE};
 pub(crate) use nudge::tool_errors_text;
 pub(crate) use spawn::WorkerSessionSpec;
 pub use external_lead::{
-    ExternalWait, ExternalWaitStatus, EXTERNAL_LEAD_IDLE_MS, EXTERNAL_LEAD_MEMORY_REMINDER,
+    ExternalWait, ExternalWaitStatus, MissingRecall, EXTERNAL_LEAD_IDLE_MS,
+    EXTERNAL_LEAD_MEMORY_REMINDER,
 };
 pub use record::{
     ChangeSource, HandedBack, InboxEntry, InboxKind, MessageSender, RemoteCheckout, ToolErrorNote,

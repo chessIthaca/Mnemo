@@ -32,6 +32,31 @@ pub const EXTERNAL_LEAD_MEMORY_REMINDER: &str = "Record durable SPEC:/DECISION:/
 /// The most notices an unread external queue keeps; the oldest are dropped.
 const EXTERNAL_QUEUE_CAP: usize = 256;
 
+/// Which search an external lead still owes `plan_create`, per
+/// [`TeamRuntime::external_plan_create_missing_recall`]. The server runs the
+/// missed search itself and holds the plan as a draft (plan f189c640 D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingRecall {
+    /// No `memory_search` ran since the lead's previous plan.
+    MemorySearch,
+    /// A `bug_fixing` plan has not searched bug records.
+    BugSearch,
+}
+
+impl MissingRecall {
+    /// The plain refusal that names the missing search, used when running it
+    /// on the lead's behalf fails.
+    pub fn refusal(self) -> String {
+        match self {
+            MissingRecall::MemorySearch => {
+                "plan_create refused: call memory_search first, then retry plan_create.".to_string()
+            }
+            MissingRecall::BugSearch => "plan_create refused for kind bug_fixing: call memory_search with record_type \"bug\", then retry plan_create."
+                .to_string(),
+        }
+    }
+}
+
 /// The notice body for a Claude Code audit whose agent ended: the
 /// adjudication request a Mnemo audit's finish sends, with the agent's
 /// report, or on failure that it cannot be linked and how to replace it.
@@ -745,24 +770,29 @@ impl TeamRuntime {
         self.external_state().since_ms.is_some()
     }
 
-    /// Refuse an external-lead plan until its attachment searched memory.
-    /// Bug-fixing plans additionally require a search narrowed to bug records.
-    pub fn external_plan_create_refusal(&self, bug_fixing: bool) -> Option<String> {
+    /// Which recall an external-lead `plan_create` still owes: `None` when
+    /// nothing is missing or when no external lead is attached. A `bug_fixing`
+    /// plan additionally requires a search narrowed to bug records.
+    pub fn external_plan_create_missing_recall(
+        &self,
+        bug_fixing: bool,
+    ) -> Option<MissingRecall> {
         let state = self.external_state();
         state.since_ms?;
         if !state.memory_search_since_plan_create {
-            return Some(
-                "plan_create refused: call memory_search first, then retry plan_create."
-                    .to_string(),
-            );
+            return Some(MissingRecall::MemorySearch);
         }
         if bug_fixing && !state.bug_search_since_plan_create {
-            return Some(
-                "plan_create refused for kind bug_fixing: call memory_search with record_type \"bug\", then retry plan_create."
-                    .to_string(),
-            );
+            return Some(MissingRecall::BugSearch);
         }
         None
+    }
+
+    /// Refuse an external-lead plan until its attachment searched memory.
+    /// Bug-fixing plans additionally require a search narrowed to bug records.
+    pub fn external_plan_create_refusal(&self, bug_fixing: bool) -> Option<String> {
+        self.external_plan_create_missing_recall(bug_fixing)
+            .map(MissingRecall::refusal)
     }
 
     /// Record a successful external-lead memory search for the current

@@ -69,7 +69,7 @@ use crate::mnemo2::project;
 use crate::mnemo2::runtime::LeadRuntime;
 use crate::mnemo2::run_file;
 use crate::mnemo2::team::{
-    MessageSender, TeamRuntime, EXTERNAL_LEAD_IDLE_MS,
+    MessageSender, MissingRecall, TeamRuntime, EXTERNAL_LEAD_IDLE_MS,
     EXTERNAL_LEAD_MEMORY_REMINDER,
 };
 
@@ -644,6 +644,104 @@ struct Target {
     lead: Arc<LeadRuntime>,
     team: Arc<TeamRuntime>,
     root: PathBuf,
+}
+
+/// The `memory_search` arguments Mnemo runs for a missed recall: the plan's
+/// title and goal, and for a `bug_fixing` plan's bug search the symptom too
+/// (plan f189c640 D5).
+fn recall_search_args(
+    missing: MissingRecall,
+    title: &str,
+    goal: &str,
+    bug: Option<&str>,
+) -> Value {
+    let query = |extra: Option<&str>| {
+        [Some(title), Some(goal), extra]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match missing {
+        MissingRecall::MemorySearch => json!({ "query": query(None), "limit": 8 }),
+        MissingRecall::BugSearch => {
+            json!({ "query": query(bug), "record_type": "bug", "limit": 8 })
+        }
+    }
+}
+
+/// Answer a `plan_create` that missed its recall gate: run the missed search
+/// on the plan's title and goal, record it as the lead's own search, hold the
+/// plan as a draft and refuse with the results (plan f189c640 D5).
+///
+/// The gate keeps its purpose — the lead sees prior knowledge before the plan
+/// exists — without costing the whole plan again: the retry is the draft id
+/// alone. A missing search tool or a failed save or search falls back to the
+/// plain refusal text.
+async fn hold_refused_plan_create(
+    target: &Target,
+    knowledge_tools: &[Box<dyn mnemo::tool::Tool>],
+    args: &Value,
+    missing: MissingRecall,
+    bug_fixing: bool,
+) -> mnemo::tool::ToolResult {
+    let Some(search_tool) = knowledge_tools
+        .iter()
+        .find(|tool| tool.name() == "memory_search")
+    else {
+        return mnemo::tool::ToolResult::error(missing.refusal());
+    };
+    let field = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or("");
+    let (title, goal, bug) = (field("title"), field("goal"), field("bug"));
+    let bug = Some(bug).filter(|bug| !bug.trim().is_empty());
+    // Save before searching: even a failed search keeps the plan, so the
+    // retry is still the draft id alone.
+    let held = match mnemo::app::plan_drafts::save_draft(
+        &target.root,
+        args,
+        args.get("draft_id").and_then(Value::as_str),
+    ) {
+        Ok(id) => id,
+        // The gate's own refusal still stands; the lead resends the plan.
+        Err(_) => return mnemo::tool::ToolResult::error(missing.refusal()),
+    };
+    let mut outputs = Vec::new();
+    let mut next = Some(missing);
+    while let Some(missing) = next {
+        let result = search_tool
+            .execute(recall_search_args(missing, title, goal, bug))
+            .await;
+        if !result.success {
+            // The draft is held, so the lead's retry can still be the id
+            // alone; this refusal names the search that must run.
+            return mnemo::tool::ToolResult::error(format!(
+                "{}\n{}",
+                missing.refusal(),
+                mnemo::app::plan_drafts::retry_hint(&held)
+            ));
+        }
+        target
+            .team
+            .record_external_memory_search(missing == MissingRecall::BugSearch);
+        outputs.push(result.output);
+        // A bug_fixing plan whose general search had also not run still owes
+        // the bug search; one pass over each is enough.
+        next = if outputs.len() < 2 {
+            target.team.external_plan_create_missing_recall(bug_fixing)
+        } else {
+            None
+        };
+    }
+    let text = format!(
+        "plan_create held: no memory_search had run since your last plan, so Mnemo ran it on \
+         the plan's title and goal. Read the results below; if they change nothing, retry with \
+         the draft_id alone.\n{}\n\n{}",
+        mnemo::app::plan_drafts::retry_hint(&held),
+        outputs.join("\n\n")
+    );
+    mnemo::tool::ToolResult::error(text)
 }
 
 /// The canonical form of a path for comparing project roots.
@@ -1534,6 +1632,18 @@ impl Shared {
             Some(args) if !args.is_null() => args.clone(),
             _ => json!({}),
         };
+        // A `plan_create` retry may name a held draft; merge it before
+        // anything reads the plan, so the recall check and every board gate
+        // see the whole plan while the retry names only what changes (plan
+        // f189c640).
+        let (args, draft_error) = if name == "plan_create" {
+            match mnemo::app::plan_drafts::resolve_draft(&target.root, args) {
+                Ok(merged) => (merged, None),
+                Err(error) => (json!({}), Some(error)),
+            }
+        } else {
+            (args, None)
+        };
         let bug_fixing_plan = name == "plan_create"
             && args.get("kind").and_then(Value::as_str) == Some("bug_fixing");
         let defect_kind_reminder = name == "plan_create"
@@ -1552,8 +1662,10 @@ impl Shared {
         };
         let bug_search = name == "memory_search"
             && args.get("record_type").and_then(Value::as_str) == Some("bug");
-        let plan_create_refusal = if name == "plan_create" {
-            target.team.external_plan_create_refusal(bug_fixing_plan)
+        // A missed recall is answered here rather than by a plain refusal:
+        // Mnemo runs the search and holds the plan (plan f189c640 D5).
+        let missing_recall = if name == "plan_create" {
+            target.team.external_plan_create_missing_recall(bug_fixing_plan)
         } else {
             None
         };
@@ -1572,8 +1684,11 @@ impl Shared {
         } else {
             Vec::new()
         };
-        let mut result = if let Some(reason) = plan_create_refusal {
-            mnemo::tool::ToolResult::error(reason)
+        let mut result = if let Some(error) = draft_error {
+            mnemo::tool::ToolResult::error(error)
+        } else if let Some(missing) = missing_recall {
+            hold_refused_plan_create(target, &knowledge_tools, &args, missing, bug_fixing_plan)
+                .await
         } else if name == OPEN_MISSION_CONTROL {
             self.host.show_window();
             mnemo::tool::ToolResult::success("Mnemo2 is open on this project.")
@@ -3814,36 +3929,37 @@ mod tests {
     async fn external_plan_create_requires_a_successful_search_per_plan() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
 
+        // A missed search is run by Mnemo and the plan is held, so the retry
+        // is the draft id alone (plan f189c640 D5).
         let refused = fixture
             .call("plan_create", plan_args("External memory gate"))
             .await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
-        assert!(refused["result"]["content"][0]["text"]
+        let text = refused["result"]["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("memory_search")));
+            .expect("text")
+            .to_string();
+        assert!(text.contains("plan_create held"), "{text}");
+        assert!(text.contains("memory_search"), "{text}");
+        let created = ok_text(
+            &fixture
+                .call("plan_create", json!({"draft_id": held_draft_id(&text)}))
+                .await,
+        );
+        assert!(created.contains("Created plan"), "{created}");
 
+        // The gate is per plan: a failed search is not recorded, so the next
+        // plan_create is held again instead of creating.
         let failed_search = fixture
             .call("memory_search", json!({"limit": "not-a-number"}))
             .await;
         assert_eq!(failed_search["result"]["isError"], true, "{failed_search}");
         let still_refused = fixture
-            .call("plan_create", plan_args("External memory gate"))
+            .call("plan_create", plan_args("Fix external importer"))
             .await;
         assert_eq!(still_refused["result"]["isError"], true, "{still_refused}");
 
-        let searched = fixture
-            .call("memory_search", json!({"query": "external memory gate"}))
-            .await;
-        ok_text(&searched);
-        let created = fixture
-            .call("plan_create", plan_args("External memory gate"))
-            .await;
-        assert!(ok_text(&created).contains("Created plan"));
-
-        let next_refused = fixture
-            .call("plan_create", plan_args("Fix external importer"))
-            .await;
-        assert_eq!(next_refused["result"]["isError"], true, "{next_refused}");
+        // An explicit search still passes the gate without a draft.
         let searched = fixture
             .call("memory_search", json!({"query": "external importer"}))
             .await;
@@ -3872,12 +3988,6 @@ mod tests {
             .call("memory_search", json!({"query": "importer crash"}))
             .await;
         ok_text(&searched);
-        let refused = fixture.call("plan_create", bug_args.clone()).await;
-        assert_eq!(refused["result"]["isError"], true, "{refused}");
-        assert!(refused["result"]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("record_type \"bug\"")));
-
         let wrong_type = fixture
             .call(
                 "memory_search",
@@ -3885,9 +3995,29 @@ mod tests {
             )
             .await;
         ok_text(&wrong_type);
-        let still_refused = fixture.call("plan_create", bug_args.clone()).await;
-        assert_eq!(still_refused["result"]["isError"], true, "{still_refused}");
+        // Neither the general nor the spec search satisfies the bug gate: the
+        // plan is held while Mnemo runs the bug search, and the draft id
+        // alone retries it.
+        let refused = fixture.call("plan_create", bug_args.clone()).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(text.contains("plan_create held"), "{text}");
+        let created = ok_text(
+            &fixture
+                .call("plan_create", json!({"draft_id": held_draft_id(&text)}))
+                .await,
+        );
+        assert!(created.contains("Created plan"), "{created}");
 
+        // The explicit path still passes: general plus bug search, then
+        // create, with nothing held.
+        let searched = fixture
+            .call("memory_search", json!({"query": "importer crash again"}))
+            .await;
+        ok_text(&searched);
         let bug_search = fixture
             .call(
                 "memory_search",
@@ -3895,8 +4025,8 @@ mod tests {
             )
             .await;
         ok_text(&bug_search);
-        let created = fixture.call("plan_create", bug_args).await;
-        assert!(ok_text(&created).contains("Created plan"));
+        let created = ok_text(&fixture.call("plan_create", bug_args).await);
+        assert!(created.contains("Created plan"), "{created}");
 
         let team = fixture.team().await;
         let searched = fixture
@@ -3978,6 +4108,115 @@ mod tests {
         assert!(board.contains("no_spec_impact"), "{board}");
         assert!(board.contains("comment-only change"), "{board}");
 
+        fixture.shutdown().await;
+    }
+
+    /// The draft id a refusal's retry hint names.
+    fn held_draft_id(text: &str) -> String {
+        text.split("Held as draft ")
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .expect("the refusal names a held draft")
+            .to_string()
+    }
+
+    /// The recall gate answers itself: a missed memory_search is run by Mnemo,
+    /// the plan is held as a draft and the refusal carries the search
+    /// results, so the retry is the draft id alone (plan f189c640 D5).
+    #[tokio::test]
+    async fn a_plan_create_without_recall_is_held_and_the_search_is_run() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let written = fixture
+            .call(
+                "memory_write",
+                json!({
+                    "tier": "semantic",
+                    "title": "DECISION: held draft recall",
+                    "content": "A refused plan_create runs the missed recall search for the lead.",
+                }),
+            )
+            .await;
+        ok_text(&written);
+
+        let refused = fixture
+            .call("plan_create", plan_args("Held draft recall"))
+            .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(text.contains("plan_create held"), "{text}");
+        assert!(
+            text.contains("held draft recall"),
+            "the refusal carries the search results: {text}"
+        );
+        let id = held_draft_id(&text);
+
+        // The retry is the draft id alone.
+        let created = ok_text(&fixture.call("plan_create", json!({"draft_id": id})).await);
+        assert!(created.contains("Created plan"), "{created}");
+        assert!(
+            !fixture
+                .root
+                .join(".coding/tmp/plan-drafts")
+                .join(format!("{id}.json"))
+                .exists(),
+            "a successful create removes its draft"
+        );
+        fixture.shutdown().await;
+    }
+
+    /// A bug_fixing plan that missed both searches gets both run, and the
+    /// draft-only retry passes because the kind comes from the merged draft:
+    /// a retry that had lost `kind` could never satisfy the bug-search gate.
+    #[tokio::test]
+    async fn a_bug_fixing_draft_retry_still_needs_the_bug_search() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let mut bug_args = plan_args("Repair held importer crash");
+        bug_args["kind"] = json!("bug_fixing");
+        bug_args["bug"] = json!("The importer crashes on an empty file");
+        bug_args["context"] = json!(
+            "Repair the empty-input crash in src/lib.rs. Regression test: empty_importer_input in src/lib.rs tests panics before the fix and passes after it."
+        );
+        let refused = fixture.call("plan_create", bug_args).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(text.contains("plan_create held"), "{text}");
+        let id = held_draft_id(&text);
+
+        let team = fixture.team().await;
+        assert_eq!(
+            team.external_plan_create_missing_recall(true),
+            None,
+            "Mnemo ran and recorded both the general and the bug search"
+        );
+
+        let created = ok_text(&fixture.call("plan_create", json!({"draft_id": id})).await);
+        assert!(created.contains("Created plan"), "{created}");
+        fixture.shutdown().await;
+    }
+
+    /// A lead that searched memory first is not held: today's path is
+    /// unchanged.
+    #[tokio::test]
+    async fn a_plan_create_after_a_search_is_not_held() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let searched = fixture
+            .call("memory_search", json!({"query": "held draft recall"}))
+            .await;
+        ok_text(&searched);
+        let created = ok_text(&fixture.call("plan_create", plan_args("Searched plan")).await);
+        assert!(created.contains("Created plan"), "{created}");
+        assert!(!created.contains("Held as draft"), "{created}");
+        let drafts = fixture.root.join(".coding/tmp/plan-drafts");
+        assert!(
+            !drafts.exists() || std::fs::read_dir(&drafts).expect("drafts").next().is_none(),
+            "nothing was held"
+        );
         fixture.shutdown().await;
     }
 

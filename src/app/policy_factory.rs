@@ -22,7 +22,7 @@ use crate::app::tool::workflow::ask_user::AskUserTool;
 use crate::app::tool::workflow::backlog::{BacklogAddTool, BacklogListTool, BacklogStatusTool};
 use crate::app::tool::workflow::board::{
     PlanAbandonTool, PlanBackfillSpecTool, PlanCreateTool, PlanListTool, PlanShowTool,
-    PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool,
+    PlanSpecFindingTool, PlanStepDoneTool, PlanUpdateTool, SpecHygieneTool, SpecOwnersTool,
 };
 use crate::app::tool::workflow::plan::{
     AbandonPlanTool, CompleteStepTool, CreatePlanTool, CurrentPlanTool, FinishTool, UpdatePlanTool,
@@ -290,6 +290,7 @@ impl AgentPolicyFactory for WorkflowPolicyFactory {
         // unregistered for it in `finalize_tools`).
         if let Some(wiring) = &self.team_lead {
             let board = &wiring.board;
+            registry.register(Box::new(SpecOwnersTool::new(Arc::clone(board))));
             registry.register(Box::new(PlanCreateTool::new(Arc::clone(board))));
             registry.register(Box::new(PlanUpdateTool::new(Arc::clone(board))));
             registry.register(Box::new(PlanShowTool::new(Arc::clone(board))));

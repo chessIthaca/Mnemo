@@ -333,30 +333,33 @@ impl Tool for PlanCreateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "plan_create",
-            "Open a new plan on the board. Plan ALL real work first; any number of plans may \
+            "Before sending: (1) every step names the file paths it touches; (2) run spec_owners \
+             on those files and add a spec_deltas entry per governing capability, or spec_impact \
+             none with a reason; (3) as the external lead, run memory_search first. A refused \
+             plan is held as a draft: retry with draft_id plus only the changed fields. \
+             Open a new plan on the board. Plan ALL real work first; any number of plans may \
              run at once. The plan is the record of intent that every worker receives, so put \
              the substance in `context`: why the work exists, constraints, intent, decisions already \
              taken, file anchors, how to verify; code carries none of it. Context is stable \
              intent that every worker reads, so never put execution state in it (commits, \
              review status, what is next belongs in plan_update `progress`). When two steps \
              touch the same file or module boundary, record the contract in `interfaces` \
-             (or later with plan_update `interface`) before dispatching them. Every step must name the file path(s) it touches; a bug_fixing plan's context must name its regression test (which test, which file, how it fails without the fix). One step per independently deliverable unit; \
-             name the files each step touches. List the observable outcomes in \
-             `acceptance_scenarios` (or add them later with plan_update \
+             (or later with plan_update `interface`) before dispatching them. A bug_fixing \
+             plan's context must name its regression test (which test, which file, how it fails \
+             without the fix). One step per independently deliverable unit. List the observable \
+             outcomes in `acceptance_scenarios` (or add them later with plan_update \
              `add_acceptance_scenarios`): workers receive them, and a review_risk='high' \
               dispatch on this plan requires at least one. OpenSpec `spec_deltas` are checked \
-              against .coding/openspec/specs/ and REQUIRED when the steps touch a capability's \
-              governed files (.coding/openspec/config.yaml `governed_files`) — plan_create \
-             refuses without one; delta scenarios also count as acceptance scenarios. An added \
-             or modified requirement needs a `why` of at least 40 characters (the problem it \
-             solves and the alternatives rejected), may carry `decisions`, and takes a one-line \
-             `change` note for its History entry. A plan that changes no specified behavior \
-             declares that explicitly with `spec_impact`. \
+              against .coding/openspec/specs/; delta scenarios also count as acceptance \
+             scenarios. An added or modified requirement needs a `why` of at least 40 characters \
+             (the problem it solves and the alternatives rejected), may carry `decisions`, and \
+             takes a one-line `change` note for its History entry. A plan that changes no \
+             specified behavior declares that explicitly with `spec_impact`. \
              When the plan fulfils a backlog idea handed over with Plan this, pass its \
              `backlog_id` to mark the item done with this plan (an unknown id only warns). \
              A refused plan is held as a draft: title, goal, context and steps are required \
-             unless draft_id names one, and the retry sends the draft id plus only the fields \
-             to change. Delegate each step with team_dispatch(plan_id, step, ...). The plan stays on disk after it closes.",
+             unless draft_id names one. Delegate each step with team_dispatch(plan_id, step, \
+             ...). The plan stays on disk after it closes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1329,8 +1332,117 @@ impl Tool for SpecHygieneTool {
     }
 }
 
+// ── spec_owners ───────────────────────────────────────────────────────────
+
+/// How many paths one `spec_owners` call may look up.
+const SPEC_OWNERS_MAX_PATHS: usize = 50;
+
+/// The closing line of every `spec_owners` result: what a governing
+/// capability obliges the plan to carry.
+const SPEC_OWNERS_CLOSING: &str = "A plan whose steps touch a governed file needs a \
+    spec_deltas entry for each such capability, or spec_impact {\"none\": true, \"reason\": \
+    ...} when it changes none of their behaviour.";
+
+#[derive(Debug, Deserialize)]
+struct SpecOwnersArgs {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+/// `spec_owners` — the capabilities whose governed files cover given paths.
+pub struct SpecOwnersTool {
+    board: Arc<PlanBoard>,
+}
+
+impl SpecOwnersTool {
+    /// The tool over one board.
+    pub fn new(board: Arc<PlanBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait]
+impl Tool for SpecOwnersTool {
+    fn name(&self) -> &str {
+        "spec_owners"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Workflow
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "spec_owners",
+            "Which capabilities govern repo files (.coding/openspec/config.yaml `governed_files`), \
+             one line per path, with `data` carrying the same matches. Run it before plan_create \
+             on the files the plan's steps touch: a plan touching a governed file needs a \
+             spec_deltas entry for each capability named here, or spec_impact none with a \
+             reason. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": SPEC_OWNERS_MAX_PATHS,
+                        "description": "Repo-relative file paths as the plan's steps name them, 1 to 50."
+                    }
+                },
+                "required": ["paths"]
+            }),
+        )
+    }
+
+    fn safety(&self) -> SafetyLevel {
+        SafetyLevel::AutoRun
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        let args: SpecOwnersArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let paths: Vec<String> = args
+            .paths
+            .into_iter()
+            .map(|path| path.trim().replace('\\', "/"))
+            .filter(|path| !path.is_empty())
+            .collect();
+        if paths.is_empty() || paths.len() > SPEC_OWNERS_MAX_PATHS {
+            return ToolResult::error(format!(
+                "spec_owners needs 1 to {SPEC_OWNERS_MAX_PATHS} paths; got {}",
+                paths.len()
+            ));
+        }
+        let owners = match self.board.spec_owners(&paths) {
+            Ok(owners) => owners,
+            Err(error) => return ToolResult::error(format!("spec_owners failed: {error}")),
+        };
+        let mut lines = Vec::new();
+        let mut data = Vec::new();
+        for (path, capabilities) in owners {
+            lines.push(if capabilities.is_empty() {
+                format!("{path} — not governed")
+            } else {
+                format!("{path} — governed by {}", capabilities.join(", "))
+            });
+            data.push(json!({"path": path, "capabilities": capabilities}));
+        }
+        lines.push(SPEC_OWNERS_CLOSING.to_string());
+        ToolResult {
+            success: true,
+            output: lines.join("\n"),
+            data: Some(json!({"paths": data})),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::app::backlog::{BacklogStatus, BacklogStore};
     use crate::app::team_ledger::fake::FakeLedger;
@@ -1368,6 +1480,160 @@ mod tests {
              `load_rejects_empty` asserts the error. Done: `cargo test --lib config` is green. {}",
             rule.repeat(10)
         )
+    }
+
+    /// Write the OpenSpec config beside the plans folder a test board uses.
+    fn write_openspec_config(dir: &std::path::Path, text: &str) {
+        let openspec = dir.join("openspec");
+        std::fs::create_dir_all(&openspec).unwrap();
+        std::fs::write(openspec.join("config.yaml"), text).unwrap();
+    }
+
+    /// Two capabilities that both govern `src/app/plan_board.rs`, one of them
+    /// also through a directory glob.
+    const OWNERS_CONFIG: &str = "governed_files:\n  board:\n    - src/app/plan_board.rs\n  tools:\n    - src/app/plan_board.rs\n    - src/app/tool/**\n";
+
+    /// The capabilities named by a `spec_owners` result's "governed by" lines.
+    fn lookup_capabilities(output: &str) -> BTreeSet<String> {
+        let mut caps = BTreeSet::new();
+        for line in output.lines() {
+            if let Some((_, rest)) = line.split_once(" — governed by ") {
+                caps.extend(rest.split(", ").map(|cap| cap.trim().to_string()));
+            }
+        }
+        caps
+    }
+
+    /// The capabilities the spec-impact refusal names.
+    fn gate_capabilities(output: &str) -> BTreeSet<String> {
+        let mut caps = BTreeSet::new();
+        let mut rest = output;
+        while let Some((_, tail)) = rest.split_once("governed by the '") {
+            match tail.split_once('\'') {
+                Some((capability, after)) => {
+                    caps.insert(capability.to_string());
+                    rest = after;
+                }
+                None => break,
+            }
+        }
+        caps
+    }
+
+    #[tokio::test]
+    async fn spec_owners_names_every_governing_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        write_openspec_config(dir.path(), OWNERS_CONFIG);
+        let res = SpecOwnersTool::new(board(dir.path()))
+            .execute(json!({"paths": [
+                "src/app/plan_board.rs",
+                "src/app/tool/workflow/board.rs",
+                "src/app/plan_drafts.rs"
+            ]}))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output
+                .contains("src/app/plan_board.rs — governed by board, tools"),
+            "a file governed by two capabilities lists both: {}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("src/app/tool/workflow/board.rs — governed by tools"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("src/app/plan_drafts.rs — not governed"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.ends_with(SPEC_OWNERS_CLOSING), "{}", res.output);
+        let data = res.data.expect("the matches travel as data");
+        assert_eq!(data["paths"][0]["path"], "src/app/plan_board.rs");
+        assert_eq!(data["paths"][0]["capabilities"][0], "board");
+        assert_eq!(data["paths"][0]["capabilities"][1], "tools");
+        assert_eq!(data["paths"][2]["path"], "src/app/plan_drafts.rs");
+        assert!(data["paths"][2]["capabilities"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn spec_owners_agrees_with_the_spec_impact_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        write_openspec_config(dir.path(), OWNERS_CONFIG);
+        let board = board(dir.path());
+        let paths = [
+            "src/app/plan_board.rs",
+            "src/app/tool/workflow/board.rs",
+            "src/app/plan_drafts.rs",
+        ];
+        let lookup = SpecOwnersTool::new(board.clone())
+            .execute(json!({"paths": paths}))
+            .await;
+        assert!(lookup.success, "{}", lookup.output);
+        let named = lookup_capabilities(&lookup.output);
+        let expected: BTreeSet<String> = ["board", "tools"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(named, expected, "{}", lookup.output);
+
+        let refused = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Board lookups",
+                "goal": "Let a lead look up which capabilities govern its files",
+                "context": "Why: the spec-impact gate refuses a plan that touches a governed file without a delta, after the whole plan was written. Verify: cargo test --lib board.",
+                "steps": ["**Lookup** — add spec_owners over src/app/plan_board.rs and src/app/tool/workflow/board.rs, then run cargo test --lib board."]
+            }))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("spec impact not covered"),
+            "{}",
+            refused.output
+        );
+        assert_eq!(
+            gate_capabilities(&refused.output),
+            named,
+            "the refusal names exactly the capabilities the lookup named: {}",
+            refused.output
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_create_description_starts_with_the_checklist() {
+        let dir = tempfile::tempdir().unwrap();
+        let description = PlanCreateTool::new(board(dir.path())).schema().description;
+        assert!(
+            description
+                .starts_with("Before sending: (1) every step names the file paths it touches;"),
+            "{description}"
+        );
+        assert!(
+            description.contains("run spec_owners on those files"),
+            "{description}"
+        );
+        assert!(
+            description.contains("run memory_search first"),
+            "{description}"
+        );
+        assert!(
+            description.contains("A refused plan is held as a draft: retry with draft_id"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("REQUIRED when the steps touch"),
+            "the checklist replaced the spec-deltas-REQUIRED sentence: {description}"
+        );
+        assert!(
+            !description.contains("Every step must name the file path(s) it touches"),
+            "the checklist replaced the path rule: {description}"
+        );
     }
 
     #[tokio::test]

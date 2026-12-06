@@ -7604,6 +7604,236 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Throwaway verification plan; it is abandoned at once and changes nothing."
+    },
+    {
+      "id": "55ffe93e",
+      "status": "open",
+      "created_at_ms": 1796552858120,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "merge-gate",
+          "added": [
+            {
+              "requirement": "Mnemo commits the lead's bookkeeping before a merge",
+              "text": "Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted .coding/plans, .coding/reviews and .coding/knowledge paths as 'coding: bookkeeping', and MUST NOT stage or commit any other path; it SHALL never do so on main.",
+              "why": "The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Rejected: ignoring bookkeeping entirely (workers would miss plan updates).",
+              "change": "Mnemo commits .coding bookkeeping itself before merge and dispatch.",
+              "scenarios": [
+                {
+                  "name": "Only bookkeeping is dirty",
+                  "when": [
+                    "the lead checkout has a modified .coding/plans file and the lead calls team_merge"
+                  ],
+                  "then": [
+                    "a 'coding: bookkeeping' commit precedes the merge commit"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Source changes stay the lead's",
+                  "when": [
+                    "a src file is also dirty"
+                  ],
+                  "then": [
+                    "the merge is refused as before and the src file is not committed"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A merge waiting only on a running check run or proof is queued",
+              "text": "When team_merge would be refused only because the worker's regression proof or a Mnemo check run for its current tip is still running, Mnemo SHALL queue the merge, answer that it is queued, run it through the same merge gate when that run finishes, and report the result or the refusal as a notice; a tip change MUST drop the queued merge with a notice.",
+              "why": "The lead had to poll or wait and call team_merge again after every check run or proof, one round trip per merge for nothing; queuing keeps every gate (the queued merge runs the same validation) while removing the return trip. Rejected: merging without the checks (weakens the gate).",
+              "change": "team_merge queues behind a running check run or regression proof.",
+              "scenarios": [
+                {
+                  "name": "Merge during a check run",
+                  "when": [
+                    "team_merge is called while the worker's check run is running"
+                  ],
+                  "then": [
+                    "the answer says the merge is queued",
+                    "when the run passes, the worker is merged and the lead gets a notice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A failed check",
+                  "when": [
+                    "the queued merge's check run fails"
+                  ],
+                  "then": [
+                    "nothing is merged and the notice carries the refusal"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "The waiter can follow notices without exiting",
+              "text": "`mnemo2-mcp wait --follow` SHALL print every notice as one line and keep running, draining a notice only when it is printed, and SHALL exit with a final stopped line when no Mnemo2 instance answers for five minutes or the lead is released.",
+              "why": "The plain waiter exits after the first notice, so the lead restarted it about 850 times in FactoryGame. A line-per-notice follower works with Claude Code's Monitor tool, which wakes the lead per line, removing the restart round trip. Rejected: pushing notices only through the PostToolUse hook (it fires only when the lead is already calling tools).",
+              "change": "Added wait --follow.",
+              "scenarios": [
+                {
+                  "name": "Two notices",
+                  "when": [
+                    "two notices arrive while wait --follow runs"
+                  ],
+                  "then": [
+                    "two lines are printed and the process keeps running"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "agent-workers",
+          "added": [
+            {
+              "requirement": "Launched agents register themselves",
+              "text": "While a lead is attached, Mnemo SHALL find a launched Claude Code agent for every agent worker or audit waiting for its launch and register it without team_agent_started, notifying the lead; a worker still unfound three minutes after dispatch SHALL get one notice asking for team_agent_started, and registering an already registered agent again MUST be a no-op.",
+              "why": "The lead called team_agent_started (and team_agent_done) for every claude_agent dispatch and audit, about 300 calls in FactoryGame, although Mnemo can already find a launched agent's transcript and follow it to its end. Rejected: removing team_agent_started (needed when the search fails).",
+              "change": "Launched agents are found and registered automatically.",
+              "scenarios": [
+                {
+                  "name": "Agent launched",
+                  "when": [
+                    "the lead launches the Agent from a claude_agent block"
+                  ],
+                  "then": [
+                    "Mnemo registers it and sends a notice",
+                    "the lead makes no team_agent_started call"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "Lead tool replies are short by default",
+              "text": "The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and the stale-base report SHALL name the team_integrate call that brings the worker up to date.",
+              "why": "Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it).",
+              "change": "Short replies: prompt files, include on team_status, team_integrate named at stale base.",
+              "scenarios": [
+                {
+                  "name": "Audit dispatch",
+                  "when": [
+                    "the lead calls team_audit_dispatch"
+                  ],
+                  "then": [
+                    "the reply is under 4 kB",
+                    "the agent prompt names the prompt file"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Stale worker",
+                  "when": [
+                    "team_merge reports stale_base for a worker"
+                  ],
+                  "then": [
+                    "the line names team_integrate with that worker id and the lead branch"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Test-harness budget only; no product behaviour changes."
+    },
+    {
+      "id": "24891374",
+      "status": "open",
+      "created_at_ms": 1796559069241,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Both files are ungoverned (spec_owners); the change is input validation and layout on the Endpoints page, with the warning text recorded in the plan."
+    },
+    {
+      "id": "0f861a63",
+      "status": "open",
+      "created_at_ms": 1796561762501,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "team_resume keeps a Mnemo-run worker's runtime",
+              "text": "While Claude Code leads, team_resume of a non-audit Mnemo worker onto a tier that runs as a Claude Code agent SHALL resume the worker on that tier's Mnemo model unless the lead passes claude_agent: true; with claude_agent: true it SHALL hand the step to the lead's agent and answer with the claude_agent block. Escalation and the usage-limit resume SHALL hand off as before.",
+              "why": "A lead resuming an interrupted Mnemo worker (for example after a Mnemo rebuild) wants it to continue where it ran; turning it into an agent changed its runtime unasked and hit the 3-agent cap. Rejected: falling back only at the cap (still changes runtime silently).",
+              "decisions": [
+                "User decision 2026-12-06: keep its runtime; the agent hand-off on team_resume is opt-in."
+              ],
+              "scenarios": [
+                {
+                  "name": "plain resume stays on Mnemo",
+                  "when": [
+                    "the lead calls team_resume with tier high and no claude_agent for a Mnemo-run worker"
+                  ],
+                  "then": [
+                    "the worker resumes on the high tier's Mnemo model and the answer carries no claude_agent block"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "opt-in hand-off",
+                  "when": [
+                    "the lead calls team_resume with tier high and claude_agent true"
+                  ],
+                  "then": [
+                    "the answer carries the claude_agent block and the worker becomes an agent worker"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The behaviour change is team_resume's routing, covered by the external-lead delta. control.rs changes only that path, not the worker brief. agent_watch.rs changes only the wording of the hand-back recovery line to name claude_agent: true; agent-workers behaviour is unchanged."
     }
   ]
 }

@@ -7991,14 +7991,66 @@
     },
     {
       "id": "a54f7658",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796566309323,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796572466803,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a54f7658-20261206-155426.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "A version bump and changelog only; no behaviour changes."
+    },
+    {
+      "id": "2c211deb",
+      "status": "open",
+      "created_at_ms": 1796590916014,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "The close-time drift pass is bounded and incremental",
+              "text": "The drift pass SHALL check the touched specs concurrently, SHALL give each spec's model check at most 90 seconds before falling back to the deterministic check for that spec, and SHALL re-check on a later close attempt only the specs whose merged text or change lines differ from the last successful check. A spec whose model check failed or timed out SHALL be checked again on the next attempt.",
+              "why": "A sequential, unbounded pass made FactoryGame's 7-spec close take 8–10 minutes per attempt, and every retry after fixing one finding paid for all specs again. Rejected: dropping the model pass (it is what catches stale prose) and a plan-wide cache only (any plan_update invalidated it).",
+              "decisions": [
+                "Findings keep their ids in capability order although the checks run concurrently.",
+                "The checker runs at the trivial tier's low reasoning effort."
+              ],
+              "scenarios": [
+                {
+                  "name": "A slow model check",
+                  "when": [
+                    "one spec's drift model call takes longer than 90 seconds"
+                  ],
+                  "then": [
+                    "that spec's deterministic findings stand and the close continues"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A retry after a fix",
+                  "when": [
+                    "the lead fixes a finding in spec A and retries the close of a plan touching specs A and B"
+                  ],
+                  "then": [
+                    "only spec A is checked again"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "runtime.rs only changes the reasoning effort the drift checker requests; no lead-session behaviour changes. The plan-board change is covered by its delta; worker-brief is untouched."
     }
   ]
 }

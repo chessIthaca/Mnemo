@@ -156,6 +156,11 @@ pub(super) fn dispatch_lead_override_row(
     }
 }
 
+/// What a `claude_agent` block tells the lead to do with it: launch the
+/// agent; Mnemo registers it itself (the WorktreeCreate claim, or the launch
+/// sweep) and finishes the worker when the agent ends.
+pub(super) const CLAUDE_AGENT_INSTRUCTION: &str = "Launch the Agent with this block; Mnemo registers it by itself and follows it to its end. team_agent_done is only for marking a failed run or giving a fuller report.";
+
 /// The `claude_agent` block of a dispatch answer: everything the lead's own
 /// Claude Code agent needs to run the step — the model, the agent effort (or
 /// `null`), the prepared worktree and branch, and the full self-contained
@@ -178,6 +183,7 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
             "branch": worker.branch,
             "prompt": with_launch_token(audit_agent_prompt(worker), worker.launch_token.as_deref()),
             "effort": worker.claude_agent_effort,
+            "instruction": CLAUDE_AGENT_INSTRUCTION,
         }));
     }
     Some(json!({
@@ -189,6 +195,7 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
         "branch": worker.branch,
         "prompt": with_launch_token(agent_prompt(worker), worker.launch_token.as_deref()),
         "effort": worker.claude_agent_effort,
+        "instruction": CLAUDE_AGENT_INSTRUCTION,
     }))
 }
 

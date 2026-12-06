@@ -5,8 +5,9 @@
 //! Following a worker that runs as a Claude Code agent.
 //!
 //! The lead launches such an agent with its own Agent tool, so Mnemo has no
-//! session to watch. The lead registers the agent (`team_agent_started`) and
-//! Mnemo then reads the agent's transcript, the `agent-<id>.jsonl` file
+//! session to watch. The agent is registered by the WorktreeCreate claim, by
+//! the launch sweep that finds its transcript while a lead is attached, or by
+//! the lead (`team_agent_started`), and Mnemo then reads the agent's transcript, the `agent-<id>.jsonl` file
 //! Claude Code writes under `~/.claude/projects/<slug>/<session>/subagents/`,
 //! for the three facts a worker's session would give it: when it last did
 //! something, how many tool calls it made and how many tokens it used. The
@@ -70,6 +71,15 @@ pub(super) const BACKGROUND_CAP_MS: u128 = 2 * 60 * 60 * 1000;
 
 /// How often the watcher looks.
 const WATCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the watcher looks for the launched agent of an agent worker
+/// that waits for its launch while a lead is attached
+/// ([`TeamRuntime::sweep_launched_agents`]).
+const LAUNCH_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long after its dispatch an agent worker's agent may stay unfound
+/// before the lead gets one notice asking for `team_agent_started`.
+pub(super) const UNFOUND_AGENT_MS: u128 = 3 * 60 * 1000;
 
 /// What Mnemo knows about one registered agent, as `team_status` reports it.
 #[derive(Clone, Debug, PartialEq)]
@@ -276,6 +286,10 @@ struct Inner {
     /// round put its worker back to work, and keep the runs it found.
     #[cfg(test)]
     probe: Option<Vec<FinishedRun>>,
+    /// The agent workers whose unfound agent the lead was told about, with
+    /// the launch window (`agent_since_ms`) the notice was for: one notice
+    /// per worker and window.
+    unfound_noticed: HashMap<String, u128>,
     /// Where the transcripts live; `~/.claude/projects` unless a test says
     /// otherwise.
     projects_root: Option<PathBuf>,
@@ -315,6 +329,16 @@ impl AgentWatch {
     #[cfg(test)]
     pub(super) fn set_projects_root_for_test(&self, root: PathBuf) {
         self.lock().projects_root = Some(root);
+    }
+
+    /// Note that the lead was told `worker_id`'s agent was not found in the
+    /// launch window starting at `since_ms`. Returns `false` when it was
+    /// told already, so the notice goes out once.
+    pub(super) fn note_unfound(&self, worker_id: &str, since_ms: u128) -> bool {
+        self.lock()
+            .unfound_noticed
+            .insert(worker_id.to_string(), since_ms)
+            != Some(since_ms)
     }
 
     /// Forget a worker's reading state (a new registration, or the worker
@@ -1209,8 +1233,19 @@ impl TeamRuntime {
             // runtime holds its own Arc (`attach_board`).
             let limits = self.usage_limits.clone();
             inner.task = Some(tokio::spawn(async move {
+                let mut since_pass = Duration::ZERO;
                 loop {
-                    tokio::time::sleep(WATCH_INTERVAL).await;
+                    // The launch sweep runs every few seconds; the full pass
+                    // once a minute.
+                    tokio::time::sleep(LAUNCH_SWEEP_INTERVAL).await;
+                    if let Some(team) = limits.team() {
+                        team.sweep_launched_agents().await;
+                    }
+                    since_pass += LAUNCH_SWEEP_INTERVAL;
+                    if since_pass < WATCH_INTERVAL {
+                        continue;
+                    }
+                    since_pass = Duration::ZERO;
                     let (keep, finished, _stalled, resumed) =
                         tick(&records, &signals, &watch, &remote).await;
                     match limits.team() {
@@ -2489,8 +2524,12 @@ impl TeamRuntime {
                 }
             }
             // The launch is activity: an agent whose transcript never shows
-            // up stalls ten minutes from now, also across a restart.
-            record.touch(now);
+            // up stalls ten minutes from now, also across a restart. The
+            // agent registered again (by the WorktreeCreate claim or the
+            // launch sweep first) changes nothing.
+            if !same_agent || continued || restored {
+                record.touch(now);
+            }
             (record.claude_agent_transcript.clone(), same_agent)
         };
         if !same_agent {
@@ -2516,6 +2555,8 @@ impl TeamRuntime {
             )
         } else if continued {
             format!("Continued {worker_id} with agent {agent_id}")
+        } else if same_agent {
+            format!("Claude Code agent {agent_id} is already registered for {worker_id}")
         } else {
             format!("Registered Claude Code agent {agent_id} for {worker_id}")
         };

@@ -220,18 +220,22 @@ They reach you three ways:
 
 1. Appended to the result of a team or plan tool call, under "Since your last call:". The read tools (memory_search, search, search_read, graph_*) never carry them.
 2. By the PostToolUse hook after any other tool call, as extra context. Each notice is delivered once.
-3. While you are idle, by the background waiter.
+3. While you are idle, by the waiter (`wait --follow` under the Monitor tool).
 
 ### The waiter
 
-When any worker is active, keep one waiter running. Start it as a background command with your shell tool (Bash `run_in_background` true, or the PowerShell equivalent), using the exact command from the Mnemo MCP server instructions: `"<path>" wait` in Bash, `& "<path>" wait` in PowerShell, where `<path>` is the full path to `mnemo2-mcp`. Do not rely on PATH. It blocks until a notice is queued, prints it and exits. After 30 minutes it prints "no events after … s" and exits. When it finishes you are woken with its output:
+When any worker is active, keep one waiter running. Use the exact command the SessionStart hook gave you (it names your session with `--session <id>`), else the one in the Mnemo MCP server instructions; `<path>` is the full path to `mnemo2-mcp`. Do not rely on PATH.
 
-1. Handle the notices: status, review, merge, message.
-2. If any worker is still active, start the waiter again. Run only one at a time.
-   If it returned early saying Mnemo2 is not reachable or the lead was detached, do not restart it in a loop: call `team_status` first, and tell the user if Mnemo2 is down.
-3. When nothing is left to do now, end your turn with a short status line for the user.
+Start it once with Claude Code's Monitor tool: `"<path>" wait --follow --session <id>`. It never exits after a notice: it prints each notice as one line, starting with `[mnemo]` (line breaks inside a notice show as ` ¶ `), and keeps running, so the Monitor wakes you once per notice. Set the Monitor's `timeout_ms` to its maximum and re-arm it when it expires. Each time a line wakes you:
 
-Do not poll with sleep loops or repeated `team_status` calls. If you end your turn while workers are active and no waiter runs, the Stop hook blocks once and reminds you. Start the waiter and finish. It never blocks twice in a row.
+1. Handle the notice: status, review, merge, message. Leave the follow waiter running; do not start a second one.
+2. When nothing is left to do now, end your turn with a short status line for the user.
+
+It exits on its own with a last line `[mnemo] waiter stopped: <reason>` when no Mnemo2 answers for 5 minutes, or the lead was released or detached. Do not restart it in a loop then: call `team_status` first, and tell the user if Mnemo2 is down.
+
+Fallback without the Monitor tool: run `"<path>" wait --session <id>` (PowerShell: `& "<path>" wait --session <id>`) as a background command with your shell tool (Bash `run_in_background` true, or the PowerShell equivalent). It blocks until a notice is queued, prints it and exits; after 30 minutes it prints "no events after … s" and exits. Handle what it printed and, if any worker is still active, start it again. Run only one at a time. If it returned early saying Mnemo2 is not reachable or the lead was detached, call `team_status` instead of restarting it.
+
+Do not poll with sleep loops or repeated `team_status` calls. If you end your turn while workers are active and no waiter runs, the Stop hook blocks once and reminds you; a running follow waiter counts as running. Start the waiter and finish. It never blocks twice in a row.
 
 ## Project memory and code graph
 

@@ -36,6 +36,9 @@ use super::record::{validate_worker_id, WorkerRecord, WorkerStatus};
 use super::routing::{logs_label, logs_routing, outcome_row};
 use super::{now_key, project_relative, unix_ms, TeamRuntime};
 
+/// The refusal a merge of an audit worker gets, in any state.
+const AUDIT_NEVER_MERGED: &str = "an audit worker is a read-only reviewer and is never merged; adjudicate it on its implementation worker's review";
+
 /// Whether a record's branch is exactly the one its id names, so Git
 /// cleanup can never touch a branch the worker does not own.
 pub(super) fn owns_its_branch(record: &WorkerRecord) -> bool {
@@ -255,6 +258,21 @@ pub(super) fn validate_merge(
     lane: &phase3::ReviewLane,
     proof: &super::proving::MergeProof,
 ) -> Result<(), String> {
+    validate_merge_pending(worker, tip, records, lane, proof, &[])
+}
+
+/// [`validate_merge`] for a merge that would wait for a check run in
+/// progress: the checks named in `pending` are what that run records on
+/// `tip`, so their missing or failed state is not (yet) a refusal. With an
+/// empty `pending` this is exactly the merge gate.
+pub(super) fn validate_merge_pending(
+    worker: &WorkerRecord,
+    tip: &str,
+    records: &[WorkerRecord],
+    lane: &phase3::ReviewLane,
+    proof: &super::proving::MergeProof,
+    pending: &[String],
+) -> Result<(), String> {
     if proof.running {
         return Err(super::proving::proving_error(&worker.id));
     }
@@ -291,14 +309,12 @@ pub(super) fn validate_merge(
         return Err(format!("finding '{}' is still open", finding.id));
     }
     phase3::validate_findings(&worker.findings)?;
-    if worker.checks.is_empty() {
+    if worker.checks.is_empty() && pending.is_empty() {
         return Err("no checks have passed on the merge-time tip".to_string());
     }
-    if let Some(check) = worker
-        .checks
-        .iter()
-        .find(|check| check.status != "passed" || check.tip != tip)
-    {
+    if let Some(check) = worker.checks.iter().find(|check| {
+        (check.status != "passed" || check.tip != tip) && !pending.contains(&check.name)
+    }) {
         return Err(format!(
             "check '{}' has not passed on the merge-time tip",
             check.name
@@ -409,9 +425,7 @@ impl TeamRuntime {
             return Err(error);
         }
         if worker.kind == "audit" {
-            return Err(
-                "an audit worker is a read-only reviewer and is never merged; adjudicate it on its implementation worker's review".to_string(),
-            );
+            return Err(AUDIT_NEVER_MERGED.to_string());
         }
         if !by_lead && self.lead_busy.load(Ordering::SeqCst) {
             return Err("the lead must be idle before merge".to_string());
@@ -1311,6 +1325,407 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Queued lead calls (plan 55ffe93e step 4): a team_merge or team_route_fix
+// that would be refused only because the worker's regression proof or Mnemo's
+// check run for its tip is still running waits for that run instead, then
+// runs through the very same entry point and reports as a notice.
+// ---------------------------------------------------------------------------
+
+/// How often a queued call looks again even without a release signal: a
+/// safety net for a shutdown or a claim dropped without one.
+const QUEUE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a queued lead call waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueueWait {
+    /// The worker's regression proof (and any mutation run under its claim).
+    Proof,
+    /// Mnemo's check run for the worker's current tip.
+    CheckRun,
+}
+
+impl QueueWait {
+    /// What the answer and the notice call it.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            QueueWait::Proof => "the regression proof",
+            QueueWait::CheckRun => "the check run",
+        }
+    }
+}
+
+/// One queued lead call, with the arguments it runs with again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum QueuedCall {
+    /// `team_merge`, as the lead called it.
+    Merge {
+        spec_impact_reason: Option<String>,
+        by_lead: bool,
+    },
+    /// `team_route_fix`, as the lead called it.
+    RouteFix {
+        finding_id: String,
+        tier: Option<String>,
+    },
+}
+
+impl QueuedCall {
+    /// The tool name the lead called.
+    pub(super) fn tool(&self) -> &'static str {
+        match self {
+            QueuedCall::Merge { .. } => "team_merge",
+            QueuedCall::RouteFix { .. } => "team_route_fix",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QueuedEntry {
+    seq: u64,
+    call: QueuedCall,
+    tip: String,
+    wait: QueueWait,
+}
+
+/// The lead calls queued behind a running proof or check run, one per
+/// worker. In memory only: a restart forgets them without a notice, and the
+/// worker simply stays in review.
+#[derive(Clone, Debug, Default)]
+pub(super) struct QueuedCalls {
+    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, QueuedEntry>>>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl QueuedCalls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, QueuedEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue `call` for `worker_id`, replacing what was queued for it; the
+    /// new entry's number.
+    fn put(&self, worker_id: &str, call: QueuedCall, tip: String, wait: QueueWait) -> u64 {
+        let seq = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lock().insert(
+            worker_id.to_string(),
+            QueuedEntry {
+                seq,
+                call,
+                tip,
+                wait,
+            },
+        );
+        seq
+    }
+
+    /// Drop what is queued for `worker_id`: a new call replaces it.
+    pub(super) fn remove(&self, worker_id: &str) -> Option<QueuedCall> {
+        self.lock().remove(worker_id).map(|entry| entry.call)
+    }
+
+    /// The entry numbered `seq`, while it is still the one queued.
+    fn current(&self, worker_id: &str, seq: u64) -> Option<QueuedEntry> {
+        self.lock()
+            .get(worker_id)
+            .filter(|entry| entry.seq == seq)
+            .cloned()
+    }
+
+    /// Take the entry numbered `seq` out of the queue, when it is still there.
+    fn take(&self, worker_id: &str, seq: u64) -> Option<QueuedEntry> {
+        let mut entries = self.lock();
+        if entries.get(worker_id).is_some_and(|entry| entry.seq == seq) {
+            return entries.remove(worker_id);
+        }
+        None
+    }
+}
+
+/// The answer a queued call gives at once.
+pub(super) fn queued_answer(tool: &str, worker_id: &str, wait: QueueWait) -> String {
+    format!(
+        "queued: {tool} for {worker_id} runs when {} finishes; its result arrives as a notice.",
+        wait.label()
+    )
+}
+
+/// Wait until neither a proof nor a check run holds `worker_id` (or the team
+/// shuts down). A release signal wakes it; a short poll backs that up.
+async fn wait_until_free(
+    proving: &super::proving::Proving,
+    check_runs: &super::check_run::CheckRuns,
+    closed: &std::sync::atomic::AtomicBool,
+    worker_id: &str,
+) {
+    loop {
+        let proof_released = proving.released();
+        let check_released = check_runs.released();
+        let proof_wait = proof_released.notified();
+        let check_wait = check_released.notified();
+        tokio::pin!(proof_wait, check_wait);
+        // Registered before the state is read, so a release in between
+        // still wakes this.
+        proof_wait.as_mut().enable();
+        check_wait.as_mut().enable();
+        if closed.load(Ordering::SeqCst)
+            || (!proving.is_active(worker_id) && !check_runs.is_active(worker_id))
+        {
+            return;
+        }
+        tokio::select! {
+            () = proof_wait => {}
+            () = check_wait => {}
+            () = tokio::time::sleep(QUEUE_POLL) => {}
+        }
+    }
+}
+
+/// What settling a queued call found.
+enum Settled {
+    /// It ran, was refused or was dropped; nothing is left to do.
+    Done,
+    /// Another run took the worker meanwhile: wait again.
+    Waiting,
+}
+
+impl TeamRuntime {
+    /// The worker's tip as its branch names it: a proof moves the checkout
+    /// while it runs, the branch never.
+    pub(super) async fn queue_tip(&self, worker: &WorkerRecord) -> Result<String, String> {
+        let reference = format!("refs/heads/{}", worker.branch);
+        self.git
+            .resolve(&self.workspace_root, &reference)
+            .await?
+            .ok_or_else(|| format!("the worker branch {} cannot be read", worker.branch))
+    }
+
+    /// What a call on `worker` would wait for: `Ok(None)` when neither a
+    /// proof nor a check run holds it, else the run, the tip it waits on and
+    /// the checks that run records there. A check run for another tip (or
+    /// one whose tip is unknown) is no reason to wait: its results would not
+    /// be this tip's, so the run's own refusal stands.
+    pub(super) async fn queue_wait(
+        &self,
+        worker: &WorkerRecord,
+    ) -> Result<Option<(QueueWait, String, Vec<String>)>, String> {
+        let proving = self.proving.is_active(&worker.id);
+        let checking = self.check_runs.is_active(&worker.id);
+        if !proving && !checking {
+            return Ok(None);
+        }
+        let tip = self.queue_tip(worker).await?;
+        if proving {
+            return Ok(Some((QueueWait::Proof, tip, Vec::new())));
+        }
+        match self.check_runs.run_at(&worker.id) {
+            Some((run_tip, commands)) if run_tip == tip => {
+                Ok(Some((QueueWait::CheckRun, tip, commands)))
+            }
+            _ => Err(self.check_runs.busy_error(&worker.id)),
+        }
+    }
+
+    /// Whether `team_merge` on `worker_id` waits only for its running proof or
+    /// check run: `Ok(None)` when neither runs (the merge runs now), the run
+    /// and the tip when every other gate the merge applies passes, and the
+    /// refusal otherwise. Read-only: it never touches the checkout, which the
+    /// run owns.
+    pub(super) async fn merge_wait(
+        &self,
+        worker_id: &str,
+        by_lead: bool,
+        spec_impact_reason: Option<&str>,
+    ) -> Result<Option<(QueueWait, String)>, String> {
+        let _guard = self.merge_lock.lock().await;
+        let worker = self.worker(worker_id).await?;
+        let Some((wait, tip, pending)) = self.queue_wait(&worker).await? else {
+            return Ok(None);
+        };
+        if let Some(error) = self.unfinished_agent_refusal(&worker) {
+            return Err(error);
+        }
+        if worker.kind == "audit" {
+            return Err(AUDIT_NEVER_MERGED.to_string());
+        }
+        if !by_lead && self.lead_busy.load(Ordering::SeqCst) {
+            return Err("the lead must be idle before merge".to_string());
+        }
+        if self.worker_is_busy(worker_id).await {
+            return Err("the worker must be idle before merge".to_string());
+        }
+        let target = current_branch(&*self.git, &self.workspace_root)
+            .await
+            .map_err(|err| format!("could not resolve the lead branch: {err}"))?;
+        if target == "main" {
+            return Err("Mnemo2 never merges a worker directly into main".to_string());
+        }
+        phase3::require_clean_lead(&*self.git, &self.workspace_root, "lead").await?;
+        let lane = self.review_lane(&tip, &worker.review_risk).await?;
+        // A running proof decides the regression gate when it ends: the
+        // queued merge reads its outcome then.
+        let proof = super::proving::MergeProof::default();
+        let records = self.records.lock().await.clone();
+        validate_merge_pending(&worker, &tip, &records, &lane, &proof, &pending)?;
+        if wait != QueueWait::CheckRun {
+            let required = self.check_list_at(&worker.worktree, &tip).await;
+            if let Some(command) =
+                super::check_run::first_unpassed(&required, &worker.checks, &tip)
+            {
+                return Err(format!(
+                    "check '{command}' has not passed on the merge-time tip; run team_run_checks"
+                ));
+            }
+        }
+        spec_hygiene(
+            &*self.git,
+            &self.workspace_root,
+            self.board(),
+            &worker,
+            &tip,
+            spec_impact_reason,
+        )
+        .await?;
+        Ok(Some((wait, tip)))
+    }
+
+    /// Queue `call` for `worker_id` behind `wait` and start following it; the
+    /// answer to give at once. `None` when this runtime has no handle on
+    /// itself yet (no board was attached): the caller then refuses as before.
+    pub(super) fn queue_call(
+        &self,
+        worker_id: &str,
+        call: QueuedCall,
+        tip: String,
+        wait: QueueWait,
+    ) -> Option<String> {
+        let team = Arc::downgrade(&self.usage_limits.team()?);
+        let tool = call.tool();
+        let seq = self.queued_calls.put(worker_id, call, tip, wait);
+        let proving = self.proving.clone();
+        let check_runs = self.check_runs.clone();
+        let closed = self.persistence.closed.clone();
+        let id = worker_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                wait_until_free(&proving, &check_runs, &closed, &id).await;
+                if closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Some(team) = team.upgrade() else {
+                    return;
+                };
+                match Box::pin(team.settle_queued(&id, seq)).await {
+                    Settled::Done => return,
+                    Settled::Waiting => {}
+                }
+            }
+        });
+        Some(queued_answer(tool, worker_id, wait))
+    }
+
+    /// Run the queued call numbered `seq` now that its run ended, through the
+    /// same entry point the lead's call takes, and tell the lead the result.
+    async fn settle_queued(&self, worker_id: &str, seq: u64) -> Settled {
+        let Some(entry) = self.queued_calls.current(worker_id, seq) else {
+            return Settled::Done;
+        };
+        let tool = entry.call.tool();
+        let header = format!("worker_id={worker_id}");
+        let worker = match self.worker(worker_id).await {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.queued_calls.take(worker_id, seq);
+                self.queue_notice(
+                    worker_id,
+                    format!("{header}\nMnemo dropped the queued {tool} for {worker_id}: {error}"),
+                );
+                return Settled::Done;
+            }
+        };
+        let tip = self.queue_tip(&worker).await.unwrap_or_default();
+        if tip != entry.tip {
+            self.queued_calls.take(worker_id, seq);
+            self.queue_notice(
+                worker_id,
+                format!(
+                    "{header}\nMnemo dropped the queued {tool} for {worker_id}: its tip moved from {} to {} while {} ran. Nothing ran; review the new tip and call {tool} again.",
+                    super::short_sha(&entry.tip),
+                    super::short_sha(&tip),
+                    entry.wait.label()
+                ),
+            );
+            return Settled::Done;
+        }
+        let still = match &entry.call {
+            QueuedCall::Merge {
+                spec_impact_reason,
+                by_lead,
+            } => self
+                .merge_wait(worker_id, *by_lead, spec_impact_reason.as_deref())
+                .await
+                .map(|wait| wait.is_some()),
+            QueuedCall::RouteFix { finding_id, tier } => self
+                .route_fix_wait(worker_id, finding_id, tier.as_deref())
+                .await
+                .map(|wait| wait.is_some()),
+        };
+        match still {
+            // A new run took the worker meanwhile: keep waiting for it.
+            Ok(true) => return Settled::Waiting,
+            Ok(false) => {}
+            Err(error) => {
+                self.queued_calls.take(worker_id, seq);
+                self.queue_notice(worker_id, queued_refusal(worker_id, tool, entry.wait, &error));
+                return Settled::Done;
+            }
+        }
+        if self.queued_calls.take(worker_id, seq).is_none() {
+            return Settled::Done;
+        }
+        let result = match &entry.call {
+            QueuedCall::Merge {
+                spec_impact_reason,
+                by_lead,
+            } => {
+                Box::pin(self.merge_with_reason(worker_id, *by_lead, spec_impact_reason.as_deref()))
+                    .await
+            }
+            QueuedCall::RouteFix { finding_id, tier } => {
+                Box::pin(self.route_fix_with_tier(worker_id, finding_id, tier.as_deref())).await
+            }
+        };
+        let text = match result {
+            Ok(worker) => format!(
+                "{header}\nThe queued {tool} for {worker_id} ran after {} finished.\n{}",
+                entry.wait.label(),
+                self.queued_call_output(&entry.call, worker).await
+            ),
+            Err(error) => queued_refusal(worker_id, tool, entry.wait, &error),
+        };
+        self.queue_notice(worker_id, text);
+        Settled::Done
+    }
+
+    fn queue_notice(&self, worker_id: &str, text: String) {
+        let _ = self.signals.send(super::BoardSignal::Notice {
+            key: format!("queued:{worker_id}:{}", super::now_key()),
+            text,
+        });
+    }
+}
+
+/// The notice of a queued call its gate refused once its run ended.
+fn queued_refusal(worker_id: &str, tool: &str, wait: QueueWait, error: &str) -> String {
+    let next = match tool {
+        "team_merge" => "Nothing was merged. Fix what it names (team_route_fix for a failed check or an open proof finding), then call team_merge again.",
+        _ => "Nothing was routed. Fix what it names, then call team_route_fix again.",
+    };
+    format!(
+        "worker_id={worker_id}\nThe queued {tool} for {worker_id} was refused after {} finished: {error}\n{next}",
+        wait.label()
+    )
 }
 
 #[cfg(test)]

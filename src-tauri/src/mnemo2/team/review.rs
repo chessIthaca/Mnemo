@@ -724,18 +724,7 @@ impl TeamRuntime {
             "audit",
             "route_fix never targets an audit worker"
         );
-        if matches!(worker.status, WorkerStatus::Merged | WorkerStatus::Merging) {
-            return Err("a merged worker cannot receive a fixer".to_string());
-        }
-        let finding = worker
-            .findings
-            .iter()
-            .find(|finding| finding.id == finding_id && finding.status == "open")
-            .ok_or_else(|| format!("unknown open finding '{finding_id}'"))?
-            .clone();
-        if self.worker_is_busy(worker_id).await {
-            return Err("the worker must be idle before routing a review fix".to_string());
-        }
+        let finding = self.session_route_fix_refusal(&worker, finding_id).await?;
         if !self.live.lock().await.contains_key(worker_id) {
             self.resume_inner(worker_id).await?;
         }
@@ -793,15 +782,30 @@ impl TeamRuntime {
         self.worker(worker_id).await
     }
 
-    /// `team_route_fix` on a worker that runs as a Claude Code agent: the
-    /// same round bookkeeping as the Mnemo path (Fixing, the fixer finding,
-    /// one more fix round, checks and review cleared, the brief in the inbox
-    /// as a fix from Mnemo), and no session. The caller holds the merge lock.
-    async fn route_fix_to_agent_locked(
+    /// The refusals a routed fix to a Mnemo session worker gets before
+    /// anything moves; the open finding it routes otherwise.
+    async fn session_route_fix_refusal(
         &self,
         worker: &WorkerRecord,
         finding_id: &str,
-    ) -> Result<WorkerRecord, String> {
+    ) -> Result<Finding, String> {
+        if matches!(worker.status, WorkerStatus::Merged | WorkerStatus::Merging) {
+            return Err("a merged worker cannot receive a fixer".to_string());
+        }
+        let finding = open_finding(worker, finding_id)?;
+        if self.worker_is_busy(&worker.id).await {
+            return Err("the worker must be idle before routing a review fix".to_string());
+        }
+        Ok(finding)
+    }
+
+    /// The refusals a routed fix to a Claude Code agent worker gets; the
+    /// open finding it routes otherwise.
+    fn agent_route_fix_refusal(
+        &self,
+        worker: &WorkerRecord,
+        finding_id: &str,
+    ) -> Result<Finding, String> {
         if let Some(error) = self.unfinished_agent_refusal(worker) {
             return Err(error);
         }
@@ -815,12 +819,48 @@ impl TeamRuntime {
             }
             _ => return Err(agent_worker_refusal(worker).unwrap_or_default()),
         }
-        let finding = worker
-            .findings
-            .iter()
-            .find(|finding| finding.id == finding_id && finding.status == "open")
-            .ok_or_else(|| format!("unknown open finding '{finding_id}'"))?
-            .clone();
+        open_finding(worker, finding_id)
+    }
+
+    /// Whether `team_route_fix` on `worker_id` waits only for its running
+    /// proof or check run (plan 55ffe93e step 4): `Ok(None)` when neither
+    /// runs (the fix is routed now), the run and the tip when every other
+    /// refusal the route applies passes, and that refusal otherwise.
+    pub(super) async fn route_fix_wait(
+        &self,
+        worker_id: &str,
+        finding_id: &str,
+        tier: Option<&str>,
+    ) -> Result<Option<(super::merge::QueueWait, String)>, String> {
+        let _guard = self.merge_lock.lock().await;
+        let worker = self.worker(worker_id).await?;
+        let Some((wait, tip, _)) = self.queue_wait(&worker).await? else {
+            return Ok(None);
+        };
+        if worker.claude_agent.is_some() {
+            self.agent_route_fix_refusal(&worker, finding_id)?;
+        } else {
+            self.session_route_fix_refusal(&worker, finding_id).await?;
+            match tier.map(str::trim).filter(|tier| !tier.is_empty()) {
+                None | Some("auto") => {}
+                Some(tier) => {
+                    self.resolve_tier_choice(tier)?;
+                }
+            }
+        }
+        Ok(Some((wait, tip)))
+    }
+
+    /// `team_route_fix` on a worker that runs as a Claude Code agent: the
+    /// same round bookkeeping as the Mnemo path (Fixing, the fixer finding,
+    /// one more fix round, checks and review cleared, the brief in the inbox
+    /// as a fix from Mnemo), and no session. The caller holds the merge lock.
+    async fn route_fix_to_agent_locked(
+        &self,
+        worker: &WorkerRecord,
+        finding_id: &str,
+    ) -> Result<WorkerRecord, String> {
+        let finding = self.agent_route_fix_refusal(worker, finding_id)?;
         let brief = route_fix_brief(worker, &finding);
         // A new run, recorded before the worker is back at work: no watcher
         // pass may see it fixing without the new run's floor and take the
@@ -854,6 +894,17 @@ impl TeamRuntime {
         self.ensure_agent_watch().await;
         self.worker(&worker.id).await
     }
+}
+
+/// The open finding `finding_id` of `worker`, or the refusal a routed fix of
+/// an unknown or closed finding gets.
+fn open_finding(worker: &WorkerRecord, finding_id: &str) -> Result<Finding, String> {
+    worker
+        .findings
+        .iter()
+        .find(|finding| finding.id == finding_id && finding.status == "open")
+        .cloned()
+        .ok_or_else(|| format!("unknown open finding '{finding_id}'"))
 }
 
 /// Prepare a `review_fix` replacement with the worker edit tool's matcher

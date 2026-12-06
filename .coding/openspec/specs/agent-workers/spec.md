@@ -168,3 +168,20 @@ Placement SHALL run after the tier and model are settled and before anything is 
 #### Scenario: An agent worker without an SSH link
 - **WHEN** an agent-tier worker is unpinned and the only candidate hosts link no SSH connection
 - **THEN** the worker is placed locally
+
+### Requirement: Launched agents register themselves
+While a lead is attached, Mnemo SHALL find a launched Claude Code agent for every agent worker or audit waiting for its launch and register it without team_agent_started, notifying the lead; a worker still unfound three minutes after dispatch SHALL get one notice asking for team_agent_started, and registering an already registered agent again MUST be a no-op.
+
+**Why:** The lead called team_agent_started (and team_agent_done) for every claude_agent dispatch and audit, about 300 calls in FactoryGame, although Mnemo can already find a launched agent's transcript and follow it to its end. Rejected: removing team_agent_started (needed when the search fails).
+
+**History:**
+- 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Launched agents are found and registered automatically. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+
+#### Scenario: Agent launched
+- **WHEN** the lead launches the Agent from a claude_agent block
+- **THEN** Mnemo registers it and sends a notice
+- **AND** the lead makes no team_agent_started call
+
+## History
+
+- 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Launched agents register themselves" — Launched agents are found and registered automatically. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)

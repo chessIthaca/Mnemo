@@ -7361,6 +7361,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Dependency upgrades, CI pins and one test; no specified behaviour changes."
+    },
+    {
+      "id": "0888d69b",
+      "status": "open",
+      "created_at_ms": 1796540198416,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A launch-environment fix inside the browser manager; no specified behaviour changes."
     }
   ]
 }

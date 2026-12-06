@@ -868,40 +868,64 @@ impl PlanBoard {
         // The same resumability bar create_plan applies. A board plan's steps
         // are real work (no locked bug skeleton), so every kind gets the
         // step check.
-        let issues: Vec<String> = context_issue(&context, draft.kind, None)
+        let mut issues: Vec<String> = Vec::new();
+        let thin: Vec<String> = context_issue(&context, draft.kind, None)
             .into_iter()
             .chain(step_issue(&steps, false))
             .collect();
-        if !issues.is_empty() {
-            return Err(resumability_gate_error(
+        if !thin.is_empty() {
+            issues.push(resumability_gate_error(
                 "plan too thin to resume from",
-                &issues,
+                &thin,
             ));
         }
-        self.validate_spec_deltas(&draft.spec_deltas)?;
-        self.validate_spec_edits(&draft.spec_edits, &draft.spec_deltas)?;
+        // Every gate's issues land in ONE refusal: returning at the first
+        // failure made the lead pay a whole-plan rewrite per gate (plan
+        // f189c640). A gate whose input an earlier failure makes meaningless
+        // is skipped: the spec-impact check reads the applied spec deltas, so
+        // an invalid delta set skips it — the delta issue already names the
+        // fix, and re-reporting it as a missing impact would be noise.
+        let mut deltas_valid = true;
+        if let Err(error) = self.validate_spec_deltas(&draft.spec_deltas) {
+            issues.push(error);
+            deltas_valid = false;
+        }
+        if let Err(error) = self.validate_spec_edits(&draft.spec_edits, &draft.spec_deltas) {
+            issues.push(error);
+        }
         // The spec-impact gate (2026-11-05): a plan touching a
         // capability's governed files carries a delta for it or an
         // explicit no-impact declaration — and that declaration needs a
         // reason.
         let no_spec_impact = match draft.no_spec_impact.as_deref().map(str::trim) {
             Some("") => {
-                return Err("the no-spec-impact declaration needs a reason".to_string());
+                issues.push("the no-spec-impact declaration needs a reason".to_string());
+                None
             }
             declared => declared.map(str::to_string),
         };
-        let issues = self.spec_impact_issues(
-            &steps,
-            &draft.spec_deltas,
-            &draft.spec_deltas,
-            no_spec_impact.is_some(),
-        )?;
-        if !issues.is_empty() {
-            return Err(resumability_gate_error("spec impact not covered", &issues));
+        if deltas_valid {
+            match self.spec_impact_issues(
+                &steps,
+                &draft.spec_deltas,
+                &draft.spec_deltas,
+                no_spec_impact.is_some(),
+            ) {
+                Ok(impact) if !impact.is_empty() => {
+                    issues.push(resumability_gate_error("spec impact not covered", &impact))
+                }
+                Ok(_) => {}
+                Err(error) => issues.push(error),
+            }
         }
         // The ownership check (2026-12-04): a file under a source root that no
         // capability owns is a warning by default, a refusal in strict mode.
-        self.ownership_gate(&steps)?;
+        if let Err(error) = self.ownership_gate(&steps) {
+            issues.push(error);
+        }
+        if !issues.is_empty() {
+            return Err(issues.join("\n\n"));
+        }
         let resolved = Schema::resolve(&self.openspec_dir(), None)?;
         let _guard = self.guard();
         let mut board = self.load_board()?;
@@ -1817,6 +1841,21 @@ impl PlanBoard {
         )
         .map(|_| ())
         .map_err(|e| format!("could not write plan {id}: {e}"))
+    }
+
+    /// The project root the board's `.coding/` side-car lives under.
+    ///
+    /// The host builds the board with `<root>/.coding/plans`; tests use
+    /// `<dir>/plans`. Either way the root is the directory that holds
+    /// `.coding` (or, when there is no `.coding`, the directory holding
+    /// `plans`), which is where the held plan drafts hang off.
+    pub fn project_root(&self) -> &Path {
+        let parent = self.plans_dir.parent().unwrap_or(&self.plans_dir);
+        if parent.ends_with(".coding") {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        }
     }
 
     fn openspec_dir(&self) -> PathBuf {
@@ -3700,6 +3739,30 @@ mod tests {
         let mut bug = draft("T");
         bug.kind = PlanKind::BugFixing;
         assert!(board.create(bug).unwrap_err().contains("bug symptom"));
+        assert!(board.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_refusal_lists_thin_and_spec_impact_issues() {
+        let dir = tempfile::tempdir().unwrap();
+        let openspec = dir.path().join("openspec");
+        std::fs::create_dir_all(&openspec).unwrap();
+        std::fs::write(
+            openspec.join("config.yaml"),
+            "governed_files:\n  importer:\n    - src/import.rs\n",
+        )
+        .unwrap();
+        let board = board(dir.path());
+        let mut both = draft("T");
+        both.steps = vec![
+            "Fix src/import.rs".to_string(),
+            "Test the importer".to_string(),
+        ];
+        let error = board.create(both).unwrap_err();
+        assert!(error.contains("plan too thin to resume from"), "{error}");
+        assert!(error.contains("step 2 names no file path"), "{error}");
+        assert!(error.contains("spec impact not covered"), "{error}");
+        assert!(error.contains("'src/import.rs'"), "{error}");
         assert!(board.list().unwrap().is_empty());
     }
 

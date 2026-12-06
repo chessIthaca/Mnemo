@@ -19,6 +19,7 @@ pub mod workflow_policy;
 pub mod backlog;
 pub mod openspec;
 pub mod plan_board;
+pub mod plan_drafts;
 pub mod policy_factory;
 pub mod project;
 pub mod scaffold;

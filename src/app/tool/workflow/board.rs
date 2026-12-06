@@ -10,6 +10,7 @@
 //! project's own `.coding/plans/` and `.coding/reviews/` bookkeeping.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -264,6 +265,9 @@ struct CreateArgs {
     goal: String,
     context: String,
     steps: Vec<String>,
+    /// The id of a held draft this call resumes (resolved before parsing).
+    #[serde(default)]
+    draft_id: Option<String>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -282,6 +286,27 @@ struct CreateArgs {
     backlog_id: Option<String>,
     #[serde(default)]
     spec_impact: Option<SpecImpact>,
+}
+
+/// Turn a refused `plan_create` into one that holds its arguments as a draft.
+///
+/// The refusal gains the draft id and the retry hint, so the retry sends the
+/// id plus only the fields to change instead of the whole plan. A failed save
+/// returns the plain error: the refusal still names the issue, the lead just
+/// resends the whole plan.
+fn hold_refusal(
+    root: &Path,
+    args: &serde_json::Value,
+    draft_id: Option<&str>,
+    error: String,
+) -> ToolResult {
+    match crate::app::plan_drafts::save_draft(root, args, draft_id) {
+        Ok(id) => ToolResult::error(format!(
+            "{error}\n{}",
+            crate::app::plan_drafts::retry_hint(&id)
+        )),
+        Err(_) => ToolResult::error(error),
+    }
 }
 
 /// `plan_create` — open a new plan on the board.
@@ -329,7 +354,9 @@ impl Tool for PlanCreateTool {
              declares that explicitly with `spec_impact`. \
              When the plan fulfils a backlog idea handed over with Plan this, pass its \
              `backlog_id` to mark the item done with this plan (an unknown id only warns). \
-             Delegate each step with team_dispatch(plan_id, step, ...). The plan stays on disk after it closes.",
+             A refused plan is held as a draft: title, goal, context and steps are required \
+             unless draft_id names one, and the retry sends the draft id plus only the fields \
+             to change. Delegate each step with team_dispatch(plan_id, step, ...). The plan stays on disk after it closes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -345,9 +372,11 @@ impl Tool for PlanCreateTool {
                     "spec_edits": spec_edits_schema(),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id. The schema's refusal names any required section and supplies its template and rules."},
                     "backlog_id": {"type": "string", "description": "The id of the backlog item this plan fulfils (the id a Plan this notice named). The item is marked done with this plan's id and title; an unknown id is only a warning."},
+                    "draft_id": {"type": "string", "description": "The id of a plan held as a draft by an earlier refusal. Send it with only the fields to change; a retry of the held plan sends the draft id alone and it is created. A successful create removes the draft."},
+                    "step_edits": {"type": "array", "items": {"type": "object", "properties": {"step": {"type": "integer", "minimum": 1, "description": "1-based step number in the held draft."}, "text": {"type": "string", "description": "The step's new full text."}}, "required": ["step", "text"]}, "description": "Patch single steps of a draft named by draft_id. A step past the end is refused — send `steps` whole to add steps."},
                     "spec_impact": spec_impact_schema(),
                 },
-                "required": ["title", "goal", "context", "steps"]
+                "required": []
             }),
         )
     }
@@ -357,16 +386,44 @@ impl Tool for PlanCreateTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        // Resume a held draft before any parsing: the retry sends the draft id
+        // plus only the fields to change (plan f189c640).
+        let root = self.board.project_root();
+        let args = match crate::app::plan_drafts::resolve_draft(root, args) {
+            Ok(args) => args,
+            Err(error) => return ToolResult::error(format!("plan_create failed: {error}")),
+        };
+        if args
+            .get("draft_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            let missing: Vec<&str> = ["title", "goal", "context", "steps"]
+                .into_iter()
+                .filter(|field| args.get(field).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return ToolResult::error(format!(
+                    "plan_create needs title, goal, context and steps (or draft_id of a held \
+                     draft); missing: {}",
+                    missing.join(", ")
+                ));
+            }
+        }
+        // The merged arguments as a refusal holds them; `draft_id` names the
+        // draft to overwrite or delete.
+        let held = args.clone();
         let args: CreateArgs = match parse_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return e,
         };
+        let draft_id = args.draft_id.clone();
         let kind = match kind_from(args.kind.as_deref()) {
             Ok(k) => k,
             Err(e) => return ToolResult::error(e),
         };
         if let Some(missing) = missing_why(&args.spec_deltas) {
-            return ToolResult::error(missing);
+            return hold_refusal(root, &held, draft_id.as_deref(), missing);
         }
         let query = match &args.bug {
             Some(bug) => format!("{} {} {bug}", args.title, args.goal),
@@ -392,8 +449,18 @@ impl Tool for PlanCreateTool {
             .create_with_sections(draft, args.sections.unwrap_or_default())
         {
             Ok(plan) => plan,
-            Err(e) => return ToolResult::error(format!("plan_create failed: {e}")),
+            Err(error) => {
+                return hold_refusal(
+                    root,
+                    &held,
+                    draft_id.as_deref(),
+                    format!("plan_create failed: {error}"),
+                )
+            }
         };
+        if let Some(id) = draft_id.as_deref() {
+            crate::app::plan_drafts::discard_draft(root, id);
+        }
         let mut output = format!(
             "Created plan {} \"{}\" ({}) with {} steps:\n{}\nDelegate with team_dispatch(plan_id: \"{}\", step: N, ...).",
             plan.id,
@@ -1361,6 +1428,60 @@ mod tests {
             ),
             "{}",
             res.output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_plan_is_held_and_resumed_by_draft_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let tool = PlanCreateTool::new(board.clone());
+        let refused = tool
+            .execute(json!({
+                "title": "Importer",
+                "goal": "Fix the importer",
+                "context": "Rows vanish on empty cells; keep the CLI flags. Verify with cargo test --lib import.",
+                "steps": ["Fix src/import.rs", "Test the importer"]
+            }))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("names no file path"),
+            "{}",
+            refused.output
+        );
+        let id = refused
+            .output
+            .split("Held as draft ")
+            .nth(1)
+            .and_then(|tail| tail.split(':').next())
+            .expect("the refusal names the held draft")
+            .to_string();
+        assert_eq!(id.len(), 8, "{}", refused.output);
+        assert!(refused.output.contains("plus only the fields to change"));
+        let path = dir
+            .path()
+            .join(crate::app::plan_drafts::DRAFTS_DIR)
+            .join(format!("{id}.json"));
+        assert!(path.is_file(), "a refusal holds the draft");
+
+        // The retry patches the one step and sends nothing else.
+        let retried = tool
+            .execute(json!({
+                "draft_id": id,
+                "step_edits": [{"step": 2, "text": "Test tests/import.rs"}]
+            }))
+            .await;
+        assert!(retried.success, "{}", retried.output);
+        assert!(!path.exists(), "a successful create removes its draft");
+        let created = retried.data.as_ref().unwrap()["id"].as_str().unwrap();
+        let shown = PlanShowTool::new(board)
+            .execute(json!({"plan_id": created}))
+            .await;
+        assert!(
+            shown.output.contains("Test tests/import.rs"),
+            "{}",
+            shown.output
         );
     }
 

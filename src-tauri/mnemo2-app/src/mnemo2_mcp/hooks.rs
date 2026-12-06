@@ -129,11 +129,21 @@ fn quoted_helper(env: &Env) -> String {
 /// after an idle release. `None` when the input names no session: then a
 /// started waiter stays anonymous, as before.
 fn waiter_commands(env: &Env, input: &Value) -> Option<String> {
-    let session = hook_session(input)?;
+    Some(waiter_lines(env, Some(hook_session(input)?)))
+}
+
+/// The waiter lines: the follow form first, started once with Claude Code's
+/// Monitor tool (one line per notice, it keeps running), then the background
+/// command that returns after each notice as the fallback. `session` names
+/// the Claude Code session in both, when known.
+fn waiter_lines(env: &Env, session: Option<&str>) -> String {
     let helper = quoted_helper(env);
-    Some(format!(
-        "Bash: {helper} wait --session {session} \u{2014} PowerShell: & {helper} wait --session {session}"
-    ))
+    let named = session.map(|session| format!(" --session {session}")).unwrap_or_default();
+    format!(
+        "Start it once with Claude Code's Monitor tool (one line per notice, it keeps running): \
+         {helper} wait --follow{named}. Fallback without Monitor, as a background command \
+         restarted after each return: Bash: {helper} wait{named} \u{2014} PowerShell: & {helper} wait{named}"
+    )
 }
 
 fn notice_lines(notices: &[String]) -> String {
@@ -197,7 +207,13 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
         body["session"] = json!(session);
     }
     let reply = call(&instance, "/lead/notices", &body, HOOK_TIMEOUT)?;
-    let reply: NoticesReply = serde_json::from_value(reply).ok()?;
+    let mut reply: NoticesReply = serde_json::from_value(reply).ok()?;
+    // The server counts a waiter only while its long-poll is open; a follow
+    // waiter between two polls (printing a notice, riding out a restart) is
+    // still running, and its marker says so.
+    if !reply.waiter_alive && mode != NoticesMode::SessionStart {
+        reply.waiter_alive = follow_waiter_running(env, &instance.root, hook_session(&input));
+    }
     match mode {
         NoticesMode::Drain => {
             if reply.notices.is_empty() && reply.held == 0 {
@@ -217,7 +233,7 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
                 if let Some(commands) = waiter_commands(env, &input) {
                     context.push_str(&format!(
                         "\n\n{} Mnemo worker(s) are still running and no waiter is active. \
-                         Start this as a background command so you are woken when one reports. {commands}",
+                         Start one so you are woken when one reports. {commands}",
                         reply.active_workers,
                     ));
                 }
@@ -249,7 +265,7 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
                     context.push_str("\n\n");
                 }
                 context.push_str(
-                    "Whenever you start a Mnemo waiter, use this command (it names your Claude Code session, so your own hooks can re-attach you after an idle release). ",
+                    "Whenever you start a Mnemo waiter, use these commands (they name your Claude Code session, so your own hooks can re-attach you after an idle release). ",
                 );
                 context.push_str(&commands);
             }
@@ -265,16 +281,13 @@ pub fn notices(env: &Env, mode: NoticesMode, stdin_text: &str) -> Option<String>
             // Name this session in the command (the Stop hook knows it; the
             // session itself does not): staking the lead with its session is
             // what lets its own hooks re-attach it after an idle release.
-            let commands = waiter_commands(env, &input).unwrap_or_else(|| {
-                let helper = quoted_helper(env);
-                format!("Bash: {helper} wait \u{2014} PowerShell: & {helper} wait")
-            });
+            let commands = waiter_lines(env, hook_session(&input));
             Some(
                 json!({
                     "decision": "block",
                     "reason": format!(
                         "{} Mnemo worker(s) are still running and no waiter is active. \
-                         Start this as a background command so you are woken when one reports. {commands}",
+                         Start one so you are woken when one reports. {commands}",
                         reply.active_workers,
                     ),
                 })
@@ -1434,56 +1447,274 @@ fn describe_wait_reply(reply: &Value, timeout_s: u64) -> String {
 /// itself, with no model involved, and returns at once with what changed that
 /// no notice announced ([`recover_changes`]). The overall `timeout_s` holds.
 pub fn wait(env: &Env, timeout_s: u64, session: Option<&str>) -> String {
-    let session = session.map(str::trim).filter(|session| !session.is_empty());
-    let deadline = Instant::now() + Duration::from_secs(timeout_s);
-    let mut baseline = fetch_reconcile(env, &[]).and_then(|reply| Baseline::parse(&reply));
-    let mut unreachable_since: Option<Instant> = None;
+    let mut waiter = WaitLoop::new(env, session);
+    match waiter.until(Instant::now() + Duration::from_secs(timeout_s), env.wait_reach_timeout) {
+        WaitEnd::Reply(reply) => describe_wait_reply(&reply, timeout_s),
+        WaitEnd::Recovered(text) => text,
+        WaitEnd::Unreachable => NOT_REACHABLE.to_string(),
+    }
+}
+
+/// How one round of waiting ended.
+enum WaitEnd {
+    /// A `/lead/wait` reply with notices, a status other than a timeout, or
+    /// the timeout at the round's deadline.
+    Reply(Value),
+    /// The five-minute check found changes no notice announced: the text.
+    Recovered(String),
+    /// No instance answered for the reach timeout.
+    Unreachable,
+}
+
+/// The state `wait` keeps across its long-polls: the session it names, the
+/// last read of the workers for the five-minute check, and the root of the
+/// instance it last reached.
+struct WaitLoop<'a> {
+    env: &'a Env,
+    session: Option<&'a str>,
+    baseline: Option<Baseline>,
+    root: Option<String>,
+}
+
+impl<'a> WaitLoop<'a> {
+    fn new(env: &'a Env, session: Option<&'a str>) -> Self {
+        Self {
+            env,
+            session: session.map(str::trim).filter(|session| !session.is_empty()),
+            baseline: fetch_reconcile(env, &[]).and_then(|reply| Baseline::parse(&reply)),
+            root: None,
+        }
+    }
+
+    /// Long-poll the instance until a reply ends the wait, the five-minute
+    /// check recovers a change, `deadline` passes (the timeout reply), or no
+    /// instance answers for `reach_timeout`.
+    ///
+    /// When no instance is found, or it stops answering, this keeps looking
+    /// every `wait_poll` (the instance may be restarting).
+    fn until(&mut self, deadline: Instant, reach_timeout: Duration) -> WaitEnd {
+        let env = self.env;
+        let mut unreachable_since: Option<Instant> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(env.reconcile_every);
+            let slice_s = (slice.as_secs() + u64::from(slice.subsec_nanos() > 0)).max(1);
+            let slice_started = Instant::now();
+            let reply = wait_instance(env).and_then(|instance| {
+                self.root = Some(instance.root.clone());
+                let mut body = root_body(&instance);
+                body["timeout_s"] = json!(slice_s);
+                if let Some(session) = self.session {
+                    body["session"] = json!(session);
+                }
+                let read_timeout = Duration::from_secs(slice_s).saturating_add(WAIT_SLACK);
+                call(&instance, "/lead/wait", &body, read_timeout)
+            });
+            if let Some(reply) = reply {
+                unreachable_since = None;
+                let timed_out = reply_notices(&reply).is_empty()
+                    && reply.get("status").and_then(Value::as_str) == Some("timeout");
+                if !timed_out || remaining <= slice {
+                    return WaitEnd::Reply(reply);
+                }
+                // A server that answered early still leaves one period between
+                // two checks.
+                if let Some(rest) = env.reconcile_every.checked_sub(slice_started.elapsed()) {
+                    std::thread::sleep(rest);
+                }
+                if let Some(now) = fetch_reconcile(env, &[]).and_then(|reply| Baseline::parse(&reply)) {
+                    if let Some(before) = &self.baseline {
+                        let changes = recover_changes(before, &now);
+                        if !changes.is_empty() {
+                            let keys: Vec<String> =
+                                changes.iter().map(|change| change.key.clone()).collect();
+                            // Mark them announced, so no waiter shows them twice.
+                            let _ = fetch_reconcile(env, &keys);
+                            self.baseline = Some(now);
+                            return WaitEnd::Recovered(recovered_text(&changes));
+                        }
+                    }
+                    self.baseline = Some(now);
+                }
+                continue;
+            }
+            let since = *unreachable_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= reach_timeout {
+                return WaitEnd::Unreachable;
+            }
+            std::thread::sleep(env.wait_poll);
+        }
+    }
+}
+
+// ---- wait --follow ----------------------------------------------------------
+
+/// How long `wait --follow` keeps looking for an instance that is gone or
+/// silent before it stops.
+pub const FOLLOW_REACH_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What starts every line `wait --follow` prints.
+pub const FOLLOW_PREFIX: &str = "[mnemo]";
+
+/// The one stdout line a notice becomes under `wait --follow`: each line
+/// break turns into " ¶ ", so Claude Code's Monitor tool wakes the lead once
+/// per notice.
+pub fn follow_line(notice: &str) -> String {
+    let flat = notice.replace("\r\n", "\n").replace('\r', "\n").replace('\n', " \u{b6} ");
+    format!("{FOLLOW_PREFIX} {flat}")
+}
+
+/// The last line `wait --follow` prints before it exits.
+pub fn follow_stopped_line(reason: &str) -> String {
+    format!("{FOLLOW_PREFIX} waiter stopped: {reason}")
+}
+
+/// The run-folder file name of a follow waiter's marker.
+fn follow_marker_name(pid: u32) -> String {
+    format!("waiter-{pid}.json")
+}
+
+/// The marker a running `wait --follow` keeps in `<config>/run`: its pid, the
+/// project root it waits on and the session it names. The server counts a
+/// waiter only while a long-poll is open; the hooks read this marker so a
+/// follow waiter between two polls still counts as running. It is removed
+/// when the waiter ends; one a killed waiter leaves behind names a dead pid
+/// and is ignored (and cleared) by the next reader.
+pub struct FollowMarker {
+    path: PathBuf,
+    pid: u32,
+    session: Option<String>,
+    root: Option<String>,
+}
+
+impl FollowMarker {
+    pub fn new(env: &Env, pid: u32, session: Option<&str>) -> Self {
+        Self {
+            path: env.run_dir.join(follow_marker_name(pid)),
+            pid,
+            session: session.map(str::to_string),
+            root: None,
+        }
+    }
+
+    /// Record that the waiter waits on `root` (written when it changes).
+    pub fn point_at(&mut self, root: &str) {
+        if self.root.as_deref() == Some(root) {
+            return;
+        }
+        let body = json!({ "pid": self.pid, "root": root, "session": self.session });
+        if std::fs::write(&self.path, body.to_string()).is_ok() {
+            self.root = Some(root.to_string());
+        }
+    }
+}
+
+impl Drop for FollowMarker {
+    fn drop(&mut self) {
+        if self.root.is_some() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// True when a live `wait --follow` waits on `root`. A waiter named for
+/// another Claude Code session does not count for `session`.
+fn follow_waiter_running(env: &Env, root: &str, session: Option<&str>) -> bool {
+    let Ok(entries) = std::fs::read_dir(&env.run_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("waiter-") && name.ends_with(".json")) {
+            return false;
+        }
+        let Some(marker) = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        else {
+            return false;
+        };
+        let Some(pid) = marker.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()) else {
+            return false;
+        };
+        if !mnemo_app::instance_marker::pid_alive(pid) {
+            let _ = std::fs::remove_file(entry.path());
+            return false;
+        }
+        let same_root = marker
+            .get("root")
+            .and_then(Value::as_str)
+            .is_some_and(|marked| {
+                crate::instance::same_path(std::path::Path::new(marked), std::path::Path::new(root))
+            });
+        let marked_session = marker.get("session").and_then(Value::as_str);
+        let same_session = match (marked_session, session) {
+            (Some(marked), Some(session)) => marked == session,
+            _ => true,
+        };
+        same_root && same_session
+    })
+}
+
+/// `wait --follow [--timeout <s>] [--session <id>]`: print every notice as
+/// one line through `emit` and keep running. Each round is the plain wait's
+/// long-poll (`--timeout` bounds one round), so a notice is drained only when
+/// it is about to be printed. Returns why it stopped: no instance answered
+/// for `env.follow_reach_timeout`, the server reported the lead released or
+/// detached (or the project closed), or `emit` failed (stdout is closed).
+/// The caller prints [`follow_stopped_line`] with it.
+pub fn follow(
+    env: &Env,
+    timeout_s: u64,
+    session: Option<&str>,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> String {
+    const STDOUT_CLOSED: &str = "stdout is closed.";
+    let mut marker = FollowMarker::new(env, std::process::id(), session);
+    let mut waiter = WaitLoop::new(env, session);
+    // Mark the waiter before its first long-poll, which may block for long.
+    if let Some(instance) = wait_instance(env) {
+        marker.point_at(&instance.root);
+    }
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let slice = remaining.min(env.reconcile_every);
-        let slice_s = (slice.as_secs() + u64::from(slice.subsec_nanos() > 0)).max(1);
-        let slice_started = Instant::now();
-        let reply = wait_instance(env).and_then(|instance| {
-            let mut body = root_body(&instance);
-            body["timeout_s"] = json!(slice_s);
-            if let Some(session) = session {
-                body["session"] = json!(session);
-            }
-            let read_timeout = Duration::from_secs(slice_s).saturating_add(WAIT_SLACK);
-            call(&instance, "/lead/wait", &body, read_timeout)
-        });
-        if let Some(reply) = reply {
-            unreachable_since = None;
-            let timed_out = reply_notices(&reply).is_empty()
-                && reply.get("status").and_then(Value::as_str) == Some("timeout");
-            if !timed_out || remaining <= slice {
-                return describe_wait_reply(&reply, timeout_s);
-            }
-            // A server that answered early still leaves one period between
-            // two checks.
-            if let Some(rest) = env.reconcile_every.checked_sub(slice_started.elapsed()) {
-                std::thread::sleep(rest);
-            }
-            if let Some(now) = fetch_reconcile(env, &[]).and_then(|reply| Baseline::parse(&reply)) {
-                if let Some(before) = &baseline {
-                    let changes = recover_changes(before, &now);
-                    if !changes.is_empty() {
-                        let keys: Vec<String> =
-                            changes.iter().map(|change| change.key.clone()).collect();
-                        // Mark them announced, so no waiter shows them twice.
-                        let _ = fetch_reconcile(env, &keys);
-                        return recovered_text(&changes);
+        let deadline = Instant::now() + Duration::from_secs(timeout_s.max(1));
+        let end = waiter.until(deadline, env.follow_reach_timeout);
+        if let Some(root) = waiter.root.clone() {
+            marker.point_at(&root);
+        }
+        match end {
+            WaitEnd::Reply(reply) => {
+                let notices = reply_notices(&reply);
+                for notice in &notices {
+                    if !emit(&follow_line(notice)) {
+                        return STDOUT_CLOSED.to_string();
                     }
                 }
-                baseline = Some(now);
+                if !notices.is_empty() {
+                    continue;
+                }
+                match reply.get("status").and_then(Value::as_str) {
+                    Some("timeout") => {}
+                    Some("detached") => return DETACHED.to_string(),
+                    Some("no_project") => return NO_PROJECT.to_string(),
+                    // An empty reply of an unknown kind: pause before the
+                    // next round, so a server that answers at once is not
+                    // asked in a tight loop.
+                    _ => std::thread::sleep(env.wait_poll),
+                }
             }
-            continue;
+            WaitEnd::Recovered(text) => {
+                if !emit(&follow_line(&text)) {
+                    return STDOUT_CLOSED.to_string();
+                }
+            }
+            WaitEnd::Unreachable => {
+                return format!(
+                    "no Mnemo2 instance answered for {} s. {NOT_REACHABLE}",
+                    env.follow_reach_timeout.as_secs()
+                )
+            }
         }
-        let since = *unreachable_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= env.wait_reach_timeout {
-            return NOT_REACHABLE.to_string();
-        }
-        std::thread::sleep(env.wait_poll);
     }
 }
 #[cfg(test)]

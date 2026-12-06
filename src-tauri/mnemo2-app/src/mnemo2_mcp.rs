@@ -13,7 +13,8 @@
 //! - `notices --drain | --session-start | --stop-check` and `gate-agent` are
 //!   Claude Code hooks (JSON on stdin, JSON on stdout, always exit 0);
 //! - `wait [--timeout <s>]` is the background command that wakes an idle lead
-//!   when a worker reports;
+//!   when a worker reports; `wait --follow` prints each notice as one line and
+//!   keeps running (Claude Code's Monitor tool wakes the lead per line);
 //! - `quit [--force] [--timeout <s>]` asks every running Mnemo2 to leave (the
 //!   rebuild script needs it) and waits until it has.
 //!
@@ -51,7 +52,7 @@ use instance::Env;
 
 const USAGE: &str = "usage: mnemo2-mcp serve\n       \
     mnemo2-mcp notices --drain | --session-start | --stop-check\n       \
-    mnemo2-mcp wait [--timeout <seconds>] [--session <id>]\n       \
+    mnemo2-mcp wait [--follow] [--timeout <seconds>] [--session <id>]\n       \
     mnemo2-mcp hint --pre-search\n       \
     mnemo2-mcp gate-agent\n       \
     mnemo2-mcp team-summary [--json] [--cwd <dir>]\n       \
@@ -259,9 +260,15 @@ fn main() -> ExitCode {
         // `wait` always runs in place: a delegated waiter is a second process
         // that outlives a kill of the first and would drain notices nobody reads.
         "wait" => match parse_wait_args(rest) {
-            Some((timeout_s, session)) => {
+            Some(WaitArgs { timeout_s, session, follow: false }) => {
                 let env = Env::from_process();
                 print_line(&hooks::wait(&env, timeout_s, session.as_deref()));
+                ExitCode::SUCCESS
+            }
+            Some(WaitArgs { timeout_s, session, follow: true }) => {
+                let env = Env::from_process();
+                let reason = hooks::follow(&env, timeout_s, session.as_deref(), &mut try_print_line);
+                let _ = try_print_line(&hooks::follow_stopped_line(&reason));
                 ExitCode::SUCCESS
             }
             None => usage(),
@@ -320,14 +327,31 @@ fn parse_notices_mode(args: &[String]) -> Option<NoticesMode> {
     }
 }
 
+/// What the `wait` command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct WaitArgs {
+    /// The whole wait, or with `follow` one long-poll round.
+    timeout_s: u64,
+    /// The Claude Code session the hooks named.
+    session: Option<String>,
+    /// `--follow`: print each notice as one line and keep running.
+    follow: bool,
+}
+
 /// The `wait` command line: `--timeout <s>` or `--timeout=<s>` (the default
-/// otherwise), plus `--session <id>` or `--session=<id>` (the Claude Code
-/// session the Stop hook named), in any order.
-fn parse_wait_args(args: &[String]) -> Option<(u64, Option<String>)> {
+/// otherwise), `--session <id>` or `--session=<id>` (the Claude Code session
+/// the Stop hook named), and `--follow`, in any order.
+fn parse_wait_args(args: &[String]) -> Option<WaitArgs> {
     let mut timeout_s = DEFAULT_WAIT_S;
     let mut session = None;
+    let mut follow = false;
     let mut index = 0;
     while index < args.len() {
+        if args[index] == "--follow" {
+            follow = true;
+            index += 1;
+            continue;
+        }
         let (flag, inline) = match args[index].split_once('=') {
             Some((flag, value)) => (flag.to_string(), Some(value.to_string())),
             None => (args[index].clone(), None),
@@ -344,7 +368,7 @@ fn parse_wait_args(args: &[String]) -> Option<(u64, Option<String>)> {
         }
         index += if has_inline { 1 } else { 2 };
     }
-    Some((timeout_s, session))
+    Some(WaitArgs { timeout_s, session, follow })
 }
 
 /// Run a hook: read its JSON from stdin, print what it answers. A hook never
@@ -442,6 +466,13 @@ fn print_line(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{text}");
     let _ = stdout.flush();
+}
+
+/// Print one line and flush it at once; false when stdout is closed. The lock
+/// is held only for this line, never across a wait.
+fn try_print_line(text: &str) -> bool {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{text}").and_then(|()| stdout.flush()).is_ok()
 }
 
 fn print_raw(text: &str) {
@@ -639,30 +670,57 @@ mod tests {
         assert_eq!(run_delegated_hook(&nowhere, &strings(&["notices", "--drain"]), "{}"), None);
     }
 
+    fn wait_args(timeout_s: u64, session: Option<&str>, follow: bool) -> Option<WaitArgs> {
+        Some(WaitArgs { timeout_s, session: session.map(str::to_string), follow })
+    }
+
     #[test]
     fn wait_args_parse_both_spellings_and_the_session() {
-        assert_eq!(parse_wait_args(&strings(&[])), Some((DEFAULT_WAIT_S, None)));
-        assert_eq!(parse_wait_args(&strings(&["--timeout", "90"])), Some((90, None)));
-        assert_eq!(parse_wait_args(&strings(&["--timeout=15"])), Some((15, None)));
+        assert_eq!(parse_wait_args(&strings(&[])), wait_args(DEFAULT_WAIT_S, None, false));
+        assert_eq!(parse_wait_args(&strings(&["--timeout", "90"])), wait_args(90, None, false));
+        assert_eq!(parse_wait_args(&strings(&["--timeout=15"])), wait_args(15, None, false));
         assert_eq!(
             parse_wait_args(&strings(&["--session", "sess-9"])),
-            Some((DEFAULT_WAIT_S, Some("sess-9".to_string())))
+            wait_args(DEFAULT_WAIT_S, Some("sess-9"), false)
         );
         assert_eq!(
             parse_wait_args(&strings(&["--session=sess-8"])),
-            Some((DEFAULT_WAIT_S, Some("sess-8".to_string())))
+            wait_args(DEFAULT_WAIT_S, Some("sess-8"), false)
         );
         assert_eq!(
             parse_wait_args(&strings(&["--timeout", "60", "--session", "sess-7"])),
-            Some((60, Some("sess-7".to_string())))
+            wait_args(60, Some("sess-7"), false)
         );
         assert_eq!(
             parse_wait_args(&strings(&["--session", "sess-7", "--timeout=60"])),
-            Some((60, Some("sess-7".to_string())))
+            wait_args(60, Some("sess-7"), false)
         );
         assert_eq!(parse_wait_args(&strings(&["--timeout", "soon"])), None);
         assert_eq!(parse_wait_args(&strings(&["--timeout"])), None);
         assert_eq!(parse_wait_args(&strings(&["--session"])), None);
         assert_eq!(parse_wait_args(&strings(&["90"])), None);
+    }
+
+    #[test]
+    fn parse_wait_args_accepts_follow() {
+        assert_eq!(parse_wait_args(&strings(&["--follow"])), wait_args(DEFAULT_WAIT_S, None, true));
+        assert_eq!(
+            parse_wait_args(&strings(&["--follow", "--session", "sess-5"])),
+            wait_args(DEFAULT_WAIT_S, Some("sess-5"), true)
+        );
+        assert_eq!(
+            parse_wait_args(&strings(&["--session=sess-5", "--follow"])),
+            wait_args(DEFAULT_WAIT_S, Some("sess-5"), true)
+        );
+        assert_eq!(
+            parse_wait_args(&strings(&["--timeout", "120", "--follow", "--session", "sess-4"])),
+            wait_args(120, Some("sess-4"), true)
+        );
+        assert_eq!(
+            parse_wait_args(&strings(&["--follow", "--timeout=30"])),
+            wait_args(30, None, true)
+        );
+        // --follow takes no value.
+        assert_eq!(parse_wait_args(&strings(&["--follow=yes"])), None);
     }
 }

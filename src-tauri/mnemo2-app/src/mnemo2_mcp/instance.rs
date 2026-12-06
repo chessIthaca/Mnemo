@@ -83,7 +83,14 @@ pub struct Env {
     /// How often a waiting `wait` re-reads the workers' state itself
     /// ([`RECONCILE_EVERY`]); tests shorten it.
     pub reconcile_every: Duration,
+    /// How long `wait --follow` keeps looking for an instance that is gone or
+    /// silent before it stops ([`crate::hooks::FOLLOW_REACH_TIMEOUT`]).
+    pub follow_reach_timeout: Duration,
 }
+
+/// Test-only override of [`Env::follow_reach_timeout`], in seconds, so the
+/// process-level tests need not wait five minutes for a stopped instance.
+pub const FOLLOW_REACH_ENV: &str = "MNEMO2_MCP_FOLLOW_REACH_S";
 
 /// How often a running waiter re-checks the workers (no model involved), in
 /// case a notice was lost on the way.
@@ -126,6 +133,11 @@ impl Env {
             wait_reach_timeout: Duration::from_secs(60),
             wait_poll: Duration::from_secs(2),
             reconcile_every: RECONCILE_EVERY,
+            follow_reach_timeout: std::env::var(FOLLOW_REACH_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(crate::hooks::FOLLOW_REACH_TIMEOUT),
         }
     }
 }

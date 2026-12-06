@@ -17,11 +17,12 @@
 //! runs it only for a change that can reach the `mnemo2-mcp` CLI or the MCP
 //! protocol. The lead, the merge train and CI run it always.
 
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -51,10 +52,24 @@ struct Seen {
 struct FakeInstance {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// Set by [`FakeInstance::stop`]: every connection is dropped unanswered.
+    stopped: Arc<AtomicBool>,
 }
+
+/// Replies a path hands out one per request, in order. Once they run out, a
+/// request to that path is held open until the instance stops.
+type Script = Arc<Mutex<HashMap<String, VecDeque<Value>>>>;
 
 impl FakeInstance {
     fn start(replies: &[(&str, Value)], health: Value) -> FakeInstance {
+        FakeInstance::start_scripted(replies, &[], health)
+    }
+
+    fn start_scripted(
+        replies: &[(&str, Value)],
+        scripted: &[(&str, Vec<Value>)],
+        health: Value,
+    ) -> FakeInstance {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind fake instance");
         let port = listener.local_addr().expect("addr").port();
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
@@ -63,16 +78,31 @@ impl FakeInstance {
             .map(|(path, reply)| (path.to_string(), reply.clone()))
             .collect();
         table.insert("/health".into(), health);
+        let script: Script = Arc::new(Mutex::new(
+            scripted
+                .iter()
+                .map(|(path, replies)| (path.to_string(), replies.iter().cloned().collect()))
+                .collect(),
+        ));
+        let stopped = Arc::new(AtomicBool::new(false));
         let log = Arc::clone(&seen);
+        let halt = Arc::clone(&stopped);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let table = table.clone();
                 let log = Arc::clone(&log);
-                std::thread::spawn(move || serve(stream, &table, &log));
+                let script = Arc::clone(&script);
+                let halt = Arc::clone(&halt);
+                std::thread::spawn(move || serve(stream, &table, &script, &halt, &log));
             }
         });
-        FakeInstance { port, seen }
+        FakeInstance { port, seen, stopped }
+    }
+
+    /// Stop answering: held requests and every later one are dropped.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
     }
 
     fn requests_to(&self, path: &str) -> Vec<Value> {
@@ -86,7 +116,13 @@ impl FakeInstance {
     }
 }
 
-fn serve(mut stream: TcpStream, table: &HashMap<String, Value>, log: &Mutex<Vec<Seen>>) {
+fn serve(
+    mut stream: TcpStream,
+    table: &HashMap<String, Value>,
+    script: &Script,
+    stopped: &AtomicBool,
+    log: &Mutex<Vec<Seen>>,
+) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head, body) = loop {
@@ -114,13 +150,29 @@ fn serve(mut stream: TcpStream, table: &HashMap<String, Value>, log: &Mutex<Vec<
         .unwrap_or("")
         .to_string();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if stopped.load(Ordering::SeqCst) {
+        return;
+    }
     log.lock().expect("seen").push(Seen {
         path: path.clone(),
         body,
     });
-    let (status, text) = match table.get(&path) {
-        Some(reply) => ("200 OK", reply.to_string()),
-        None => ("404 Not Found", "{}".to_string()),
+    let scripted = {
+        let mut script = script.lock().expect("script");
+        script.get_mut(&path).map(VecDeque::pop_front)
+    };
+    let (status, text) = match (scripted, table.get(&path)) {
+        (Some(Some(reply)), _) => ("200 OK", reply.to_string()),
+        // The script ran out: hold the request, as a long-poll with nothing
+        // to say does, until the instance stops.
+        (Some(None), _) => {
+            while !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return;
+        }
+        (None, Some(reply)) => ("200 OK", reply.to_string()),
+        (None, None) => ("404 Not Found", "{}".to_string()),
     };
     let reply = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
@@ -460,6 +512,90 @@ fn mcp_wait_prints_the_notices_a_live_instance_reports() {
     let run = sandbox.run(&["wait", "--timeout", "7"], "");
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(run.stdout.trim(), "no events after 7 s");
+}
+
+/// `wait --follow` prints one line per notice and keeps running; a stopped
+/// instance ends it with the stopped line (its five-minute patience is cut to
+/// one second through the helper's test-only override).
+#[test]
+fn wait_follow_prints_each_notice_as_one_line_and_keeps_running() {
+    let sandbox = Sandbox::new();
+    let fake = FakeInstance::start_scripted(
+        &[],
+        &[(
+            "/lead/wait",
+            vec![
+                json!({"notices": ["w1 finished\nits turn"], "status": "notices"}),
+                json!({"notices": ["w2 failed"], "status": "notices"}),
+            ],
+        )],
+        sandbox.health(),
+    );
+    sandbox.run_file(&fake);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mnemo2-mcp"))
+        .args(["wait", "--follow", "--session", "sess-5"])
+        .current_dir(&sandbox.project)
+        .env("MNEMO_HOME", &sandbox.config)
+        .env("MNEMO2_MCP_NO_DELEGATE", "1")
+        .env("MNEMO2_MCP_FOLLOW_REACH_S", "1")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("MNEMO2_EXE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mnemo2-mcp");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || rx.recv_timeout(HANG_GUARD).expect("a line from wait --follow");
+    assert_eq!(next(), "[mnemo] w1 finished \u{b6} its turn");
+    assert_eq!(next(), "[mnemo] w2 failed");
+    // The third long-poll is open: the waiter is still running.
+    let started = std::time::Instant::now();
+    while fake.requests_to("/lead/wait").len() < 3 {
+        assert!(started.elapsed() < HANG_GUARD, "no third long-poll");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(child.try_wait().expect("try_wait").is_none(), "wait --follow exited early");
+    for asked in fake.requests_to("/lead/wait") {
+        assert_eq!(asked["session"], "sess-5");
+    }
+
+    // Mnemo2 stops: its run file goes and it answers nothing more.
+    fake.stop();
+    std::fs::remove_file(
+        sandbox
+            .config
+            .join("run")
+            .join(format!("mnemo2-{}.json", std::process::id())),
+    )
+    .expect("remove run file");
+    let last = next();
+    assert!(last.starts_with("[mnemo] waiter stopped: "), "{last}");
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(child.wait());
+    });
+    let status = done_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("wait --follow hung")
+        .expect("exit status");
+    assert_eq!(status.code(), Some(0));
+    // No marker is left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(sandbox.config.join("run"))
+        .expect("run dir")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("waiter-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 /// The wait loop retries for the helper's real 60 s reach timeout, so this one

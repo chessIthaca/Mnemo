@@ -445,6 +445,77 @@ describe("SettingsDialog", () => {
     expect((screen.getByLabelText("Max output tokens for fresh") as HTMLInputElement).value).toBe("8000");
   });
 
+  it("endpoints page warns about a model without a context size", async () => {
+    // m1 sets its own window; m2 has none, and the endpoint sets none either, so
+    // Mnemo would quietly assume the provider kind's default — almost always wrong.
+    const transport = makeTransport();
+    render(EndpointsPage, { transport, endpoints: [endpoint("alpha")], tiers: emptyTiers(), onendpoints: vi.fn() });
+
+    const note = await screen.findByRole("note");
+    expect(note.textContent).toContain("No context size for m2");
+    expect(note.textContent).toContain("128,000");
+    expect(note.textContent).toContain("openai default");
+    expect(screen.getAllByRole("note")).toHaveLength(1);
+    expect(screen.queryByText(/No context size for m1/)).toBeNull();
+    expect((screen.getByLabelText("Context for m2") as HTMLInputElement).placeholder).toBe("not set");
+
+    // Entering the real window silences the note.
+    await fireEvent.input(screen.getByLabelText("Context for m2"), { target: { value: "1000000" } });
+    await waitFor(() => expect(screen.queryByRole("note")).toBeNull());
+    // Clearing it brings the note back.
+    await fireEvent.input(screen.getByLabelText("Context for m2"), { target: { value: "" } });
+    expect(await screen.findByRole("note")).toBeTruthy();
+    // An endpoint-level max context covers the model too.
+    await fireEvent.input(screen.getByLabelText("Endpoint max context"), { target: { value: "200000" } });
+    await waitFor(() => expect(screen.queryByRole("note")).toBeNull());
+  });
+
+  it("endpoints page refuses a context size of 0", async () => {
+    const transport = makeTransport();
+    const onendpoints = vi.fn();
+    render(EndpointsPage, { transport, endpoints: [endpoint("alpha")], tiers: emptyTiers(), onendpoints });
+
+    await fireEvent.input(await screen.findByLabelText("Context for m2"), { target: { value: "0" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Context size must be greater than 0 (model m2)");
+    expect(transport.upsertEndpoint).not.toHaveBeenCalled();
+    expect(onendpoints).not.toHaveBeenCalled();
+
+    // The endpoint-level context is refused the same way, and still nothing is written.
+    await fireEvent.input(screen.getByLabelText("Context for m2"), { target: { value: "1000000" } });
+    await fireEvent.input(screen.getByLabelText("Endpoint max context"), { target: { value: "0" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Endpoint max context must be greater than 0"));
+    expect(transport.upsertEndpoint).not.toHaveBeenCalled();
+  });
+
+  it("endpoints page edits the cached price in the model row", async () => {
+    const transport = makeTransport();
+    render(EndpointsPage, { transport, endpoints: [endpoint("alpha")], tiers: emptyTiers(), onendpoints: vi.fn() });
+
+    // The cached-read price is a row column beside $ in and $ out, not a field
+    // hidden behind the model's details toggle.
+    const cached = (await screen.findByLabelText("Cached price for m1")) as HTMLInputElement;
+    expect(cached.value).toBe("0");
+    expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual([
+      "",
+      "Model id",
+      "Tier",
+      "$ in",
+      "$ out",
+      "$ cached",
+      "Context",
+      "Output",
+    ]);
+
+    await fireEvent.change(cached, { target: { value: "0.3" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(transport.upsertEndpoint).toHaveBeenCalled());
+    const [saved] = transport.upsertEndpoint.mock.calls[0] as unknown as [EndpointDetailDto, string | null];
+    expect(saved.models[0].price?.cached_per_1m).toBe(0.3);
+    expect(saved.models[0].price?.input_per_1m).toBe(3);
+  });
+
   it("shows usage before deleting and needs a second click", async () => {
     const transport = makeTransport({ endpointUsage: vi.fn(async () => ["tier high: alpha/m1"]) });
     await openDialog();

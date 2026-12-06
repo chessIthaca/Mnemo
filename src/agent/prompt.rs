@@ -566,7 +566,13 @@ file_edit / file_write are the sanctioned writers (diff preview, line-ending \
 safety, stale-read gate). Shell one-liners (Set-Content, sed -i, python \
 scripts) are a last resort for paths the file tools refuse (the knowledge \
 records — memory_amend to amend, memory_update's find/replace_with to repair \
-stray text) or a verified tool freeze, with the justification stated.
+stray text) or a verified tool freeze, with the justification stated. \
+BATCH — one round trip per batch, not per change: several edits to one file go \
+in ONE file_edit call with `ops` (applied in order, one write); edits across \
+files go in ONE multi_edit; several files or windows to read go in ONE \
+read_files call (up to 10 entries); independent calls (reads, searches) go in \
+the same response. After an edit, the returned diff shows the new text — do \
+not re-read the file just to see it.
 ";
 
 /// One kernel prompt block, selected by name (§5.9.1 :624, serde
@@ -2488,6 +2494,37 @@ when it is the exact command from the checkout root.",
         assert_eq!(
             base(ConstitutionMode::Both),
             "I\n\n# HARD RULES — GLOBAL (agent.md)\n\nGLOBAL TEXT\n\n# HARD RULES — PROJECT (agent.md)\n\nPROJECT TEXT\n\n"
+        );
+    }
+
+    /// Plan 892de584: the file-tool block carries the BATCH paragraph — one
+    /// round trip per batch (several edits to one file in one `ops` call,
+    /// cross-file edits in one multi_edit, several reads in one read_files
+    /// call, independent calls in one response) and no re-read after an edit.
+    /// A worker's head must carry it: `FileToolRules` is the only block the
+    /// Mnemo2 executor spec lists (src-tauri/src/mnemo2/team/guardrails.rs).
+    #[test]
+    fn file_tool_rules_ask_for_batched_edits_and_reads() {
+        let rules = prompt_block_text(&PromptBlock::FileToolRules);
+        assert!(
+            rules.contains("ONE file_edit call with `ops`"),
+            "the block must point several edits to one file at one ops call: {rules}"
+        );
+        assert!(
+            rules.contains("ONE multi_edit"),
+            "the block must point cross-file edits at one multi_edit: {rules}"
+        );
+        assert!(
+            rules.contains("ONE read_files call"),
+            "the block must point several reads at one read_files call: {rules}"
+        );
+        // The block rides a worker's stable head, so the head must carry it.
+        let mut spec = PromptSpec::coding_default();
+        spec.blocks = vec![PromptBlock::FileToolRules];
+        let head = assemble_spec_head(&spec, &Constitution::default());
+        assert!(
+            head.contains("ONE file_edit call with `ops`") && head.contains("ONE multi_edit"),
+            "the composed head must carry the BATCH paragraph: {head}"
         );
     }
 }

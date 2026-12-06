@@ -346,7 +346,13 @@ impl Setup {
         if new_name.contains('/') {
             return Err(err("endpoint names must not contain '/'"));
         }
-        // Model list: unique ids, price sanity.
+        // Endpoint context window: a zero would silently degenerate.
+        if dto.max_context == Some(0) {
+            return Err(err(format!(
+                "endpoint '{new_name}': max context must be greater than 0; leave it empty to use the provider default"
+            )));
+        }
+        // Model list: unique ids, price sanity, context sanity.
         let mut seen = HashSet::new();
         for m in &dto.models {
             let id = m.id.trim();
@@ -366,6 +372,11 @@ impl Setup {
                         )));
                     }
                 }
+            }
+            if m.max_context == Some(0) {
+                return Err(err(format!(
+                    "model '{id}': context size must be greater than 0; leave it empty only to use the endpoint's value"
+                )));
             }
         }
         // Per-model specs, based on the previous spec so unknown fields stay.
@@ -949,6 +960,48 @@ simple = ["a/m2"]
             std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
             before
         );
+    }
+
+    #[tokio::test]
+    async fn upsert_endpoint_detail_refuses_a_zero_model_context() {
+        let (dir, setup) = setup_with(BASE);
+        setup.endpoints_detail().unwrap();
+        let path = dir.path().join("endpoints.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut dto = setup.endpoints_detail().unwrap().remove(0);
+        dto.models[0].max_context = Some(0);
+
+        let error = setup
+            .upsert_endpoint_detail(dto, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("model 'm1': context size must be greater than 0"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn upsert_endpoint_detail_refuses_a_zero_endpoint_context() {
+        let (dir, setup) = setup_with(BASE);
+        setup.endpoints_detail().unwrap();
+        let path = dir.path().join("endpoints.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut dto = setup.endpoints_detail().unwrap().remove(0);
+        dto.max_context = Some(0);
+
+        let error = setup
+            .upsert_endpoint_detail(dto, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("endpoint 'a': max context must be greater than 0"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
     }
 }
 

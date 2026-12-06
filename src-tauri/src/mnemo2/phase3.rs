@@ -646,6 +646,43 @@ pub async fn require_clean_lead(git: &dyn Git, root: &Path, label: &str) -> Resu
     Ok(())
 }
 
+/// The message of the commit [`commit_lead_bookkeeping`] makes of the lead's
+/// own bookkeeping.
+const LEAD_BOOKKEEPING_COMMIT: &str = "coding: bookkeeping";
+
+/// Commit the lead checkout's uncommitted bookkeeping paths
+/// ([`is_lead_bookkeeping`]) as `coding: bookkeeping` and return the new
+/// commit, or `None` when no bookkeeping path is dirty. Only bookkeeping
+/// paths are staged and committed: a dirty source file stays dirty and
+/// unstaged (a rename counts only when both sides are bookkeeping), and a
+/// checkout on `main` is never committed to.
+pub async fn commit_lead_bookkeeping(
+    git: &dyn Git,
+    root: &Path,
+) -> Result<Option<String>, String> {
+    // Git cannot name the lead branch (a folder that is no repository) or
+    // names it `main`: there is no bookkeeping to commit, and the caller's own
+    // project check reports a non-repository.
+    let Ok(branch) = git.current_branch(root).await else {
+        return Ok(None);
+    };
+    if branch.as_deref() == Some("main") {
+        return Ok(None);
+    }
+    let mut paths = Vec::new();
+    for (path, source) in status_entries(git, root).await? {
+        if is_lead_bookkeeping(&path) && source.as_deref().is_none_or(is_lead_bookkeeping) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    git.stage(root, &refs).await?;
+    Ok(Some(git.commit(root, LEAD_BOOKKEEPING_COMMIT).await?))
+}
+
 /// Every entry of `git status --porcelain -z -uall` as `(path, rename or copy
 /// source)`; the source is `None` for any other change.
 async fn status_entries(
@@ -1480,6 +1517,78 @@ mod tests {
                 .await
                 .expect_err("any other change still refuses");
         })
+        .await;
+    }
+
+    /// Mnemo commits the lead's own bookkeeping before a merge or a dispatch,
+    /// and only that: a dirty source file stays dirty and unstaged.
+    #[tokio::test]
+    async fn commit_lead_bookkeeping_commits_only_bookkeeping() {
+        crate::mnemo2::test_budget::within_budget(
+            "commit_lead_bookkeeping_commits_only_bookkeeping",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[("README.md", "seed\n"), (".coding/plans/p.md", "# plan\n")],
+                );
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger line\n",
+                )
+                .expect("dirty the plan");
+                std::fs::write(root.path().join("README.md"), "changed by the lead\n")
+                    .expect("dirty a source file");
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the bookkeeping commits")
+                    .expect("a commit was made");
+                assert_eq!(
+                    git.as_git().subject(root.path(), &sha).await.expect("subject"),
+                    LEAD_BOOKKEEPING_COMMIT
+                );
+                let status = git.status_text(root.path());
+                assert!(
+                    !status.contains(".coding/plans/p.md"),
+                    "the plan is committed: {status}"
+                );
+                assert!(
+                    status.contains("README.md"),
+                    "the source file stays dirty: {status}"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// A clean lead checkout gets no commit, and nothing else either.
+    #[tokio::test]
+    async fn commit_lead_bookkeeping_is_a_no_op_when_clean() {
+        crate::mnemo2::test_budget::within_budget(
+            "commit_lead_bookkeeping_is_a_no_op_when_clean",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[("README.md", "seed\n"), (".coding/plans/p.md", "# plan\n")],
+                );
+                let before = git.tip(root.path());
+                assert!(
+                    commit_lead_bookkeeping(git.as_git(), root.path())
+                        .await
+                        .expect("a clean checkout")
+                        .is_none(),
+                    "nothing is committed when nothing is dirty"
+                );
+                assert_eq!(git.tip(root.path()), before);
+                assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
         .await;
     }
 }

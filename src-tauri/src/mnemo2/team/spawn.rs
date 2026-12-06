@@ -420,6 +420,14 @@ impl TeamRuntime {
                 "cannot dispatch a tracked worker: the selected project is not a usable Git checkout. Open the repository root (the folder containing .git), then retry. Git reported: {err}"
             )
         })?;
+        // A worker's checkout must see the current plan, and the lead must
+        // never commit its own bookkeeping by hand: commit it before the
+        // checkout is created or reset. Never on main.
+        if base_ref != "main" {
+            phase3::commit_lead_bookkeeping(&*self.git, &self.workspace_root)
+                .await
+                .map_err(|err| format!("could not commit the lead's bookkeeping: {err}"))?;
+        }
         // The lead names its workers (`ghostai0001`): that id is the name. A
         // generated id is opaque, so it shows as "Worker <short id>".
         let (id, name) = match worker_id {

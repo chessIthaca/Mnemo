@@ -1358,6 +1358,11 @@ async fn worker_with_commits_is_flagged_stale_not_rewritten() {
             .await;
         let status: Value = serde_json::from_str(&status.output).expect("status json");
         assert_eq!(status["result"][0]["stale_base"], 1, "{status}");
+        assert_eq!(
+            status["result"][0]["hint"],
+            "team_integrate {\"worker_id\":\"routingworker\",\"branch\":\"main\"}",
+            "the stale count names the call that fixes it: {status}"
+        );
 
         let check = fixture
             .team
@@ -1369,11 +1374,60 @@ async fn worker_with_commits_is_flagged_stale_not_rewritten() {
         assert!(check.success, "{}", check.output);
         assert!(
             check.output.contains(
-                "stale base: the lead branch has 1 commit(s) this branch does not; the checks ran without them. Rebase or merge deliberately if they matter."
+                "stale base: the lead branch has 1 commit(s) this branch does not; the checks ran without them. If they matter, run team_integrate {\"worker_id\":\"routingworker\",\"branch\":\"main\"}; checks and review then start over."
             ),
             "{}",
             check.output
         );
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_base_note_names_team_integrate() {
+    crate::mnemo2::test_budget::within_budget("stale_base_note_names_team_integrate", async move {
+        // Every place a stale base is reported names the call that fixes it,
+        // with this worker's id and the current lead branch: team_status as a
+        // `hint` next to the count, and team_check in the line it appends.
+        let (fixture, _notices) = nudge_fixture(Vec::new()).await;
+        let root = fixture._root.path();
+        let result = fixture.dispatch(Some("routine"), None).await;
+        assert!(result.success, "{}", result.output);
+        let settled = wait_worker_settled(&fixture.team, "routingworker").await;
+        std::fs::write(settled.worktree.join("work.txt"), "work\n").expect("worker file");
+        fixture
+            .git
+            .commit_paths(&settled.worktree, "worker commit", &["work.txt"]);
+        lead_commit(&fixture.git, root, "lead.txt", "lead moves on");
+        let lead = fixture
+            .git
+            .as_git()
+            .current_branch(root)
+            .await
+            .expect("the lead branch reads")
+            .expect("a named lead branch");
+        let call = format!(
+            "team_integrate {{\"worker_id\":\"routingworker\",\"branch\":\"{lead}\"}}"
+        );
+
+        let status = fixture
+            .team
+            .handle_lead_host_tool("team_status", json!({"worker_id": "routingworker"}))
+            .await;
+        let status: Value = serde_json::from_str(&status.output).expect("status json");
+        assert_eq!(status["result"][0]["stale_base"], 1, "{status}");
+        assert_eq!(status["result"][0]["hint"], call, "{status}");
+
+        let check = fixture
+            .team
+            .handle_lead_host_tool(
+                "team_check",
+                json!({"worker_id": "routingworker", "name": "cargo test", "status": "passed"}),
+            )
+            .await;
+        assert!(check.success, "{}", check.output);
+        assert!(check.output.contains(&call), "{}", check.output);
         fixture.team.shutdown().await;
     })
     .await;

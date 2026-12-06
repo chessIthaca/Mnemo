@@ -1251,11 +1251,14 @@ impl TeamRuntime {
         })
     }
 
-    /// How many lead-branch commits the worker's branch lacks, when that is
-    /// worth reporting: an implementation worker with a branch that is not
-    /// Merged, Merging or Cancelled, and more than 0 missing. One git call;
-    /// a git error is logged and reports nothing.
-    pub(super) async fn stale_base(&self, worker: &WorkerRecord) -> Option<u64> {
+    /// How far a worker's branch is behind the lead branch: the lead commits
+    /// it lacks and the lead branch's name, so a report can name the
+    /// `team_integrate` call that brings it up to date.
+    ///
+    /// `None` unless that is worth reporting: an implementation worker with a
+    /// branch that is not Merged, Merging or Cancelled, and more than 0
+    /// missing. One git call; a git error is logged and reports nothing.
+    pub(super) async fn stale_base(&self, worker: &WorkerRecord) -> Option<StaleBase> {
         if worker.kind != "implementation"
             || worker.branch.is_empty()
             || matches!(
@@ -1266,9 +1269,19 @@ impl TeamRuntime {
             return None;
         }
         let lead = current_branch(&*self.git, &self.workspace_root).await.ok()?;
-        match commits_missing(&*self.git, self.workspace_root.clone(), worker.branch.clone(), lead).await {
+        match commits_missing(
+            &*self.git,
+            self.workspace_root.clone(),
+            worker.branch.clone(),
+            lead.clone(),
+        )
+        .await
+        {
             Ok(0) => None,
-            Ok(missing) => Some(missing),
+            Ok(missing) => Some(StaleBase {
+                missing,
+                lead_branch: lead,
+            }),
             Err(err) => {
                 eprintln!("team: stale base of {} not counted: {err}", worker.id);
                 None
@@ -1359,9 +1372,26 @@ fn with_base_line(prompt: &str, line: &str) -> String {
     format!("{body}\n\n{line}")
 }
 
-/// The line `team_check` and `team_merge` append for a stale worker branch.
-pub(super) fn stale_base_line(missing: u64) -> String {
+/// How far a worker's branch is behind the lead branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StaleBase {
+    /// The lead-branch commits the worker's branch does not have.
+    pub(super) missing: u64,
+    /// The lead checkout's current branch.
+    pub(super) lead_branch: String,
+}
+
+/// The `team_integrate` call that brings `worker_id`'s branch up to date with
+/// `lead_branch`, quoted in the stale-base report and its `hint`.
+pub(super) fn integrate_call(worker_id: &str, lead_branch: &str) -> String {
+    format!("team_integrate {{\"worker_id\":\"{worker_id}\",\"branch\":\"{lead_branch}\"}}")
+}
+
+/// The line `team_check` and `team_merge` append for a stale worker branch,
+/// naming the `team_integrate` call that brings it up to date.
+pub(super) fn stale_base_line(missing: u64, worker_id: &str, lead_branch: &str) -> String {
     format!(
-        "stale base: the lead branch has {missing} commit(s) this branch does not; the checks ran without them. Rebase or merge deliberately if they matter."
+        "stale base: the lead branch has {missing} commit(s) this branch does not; the checks ran without them. If they matter, run {}; checks and review then start over.",
+        integrate_call(worker_id, lead_branch)
     )
 }

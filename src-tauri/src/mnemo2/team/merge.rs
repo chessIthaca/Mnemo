@@ -425,6 +425,12 @@ impl TeamRuntime {
             return Err("Mnemo2 never merges a worker directly into main".to_string());
         }
         phase3::require_clean_lead(&*self.git, &self.workspace_root, "lead").await?;
+        // The lead's own bookkeeping (plans, reviews, knowledge) never blocks
+        // a merge: commit it before the merge commit so the merge carries it.
+        // Never on main, which was refused above.
+        phase3::commit_lead_bookkeeping(&*self.git, &self.workspace_root)
+            .await
+            .map_err(|err| format!("could not commit the lead's bookkeeping: {err}"))?;
         let pool = matches!(
             worker_checkout(&self.workspace_root, &worker),
             Some(CheckoutKind::Pool(_))

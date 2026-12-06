@@ -15,7 +15,7 @@ You (Claude Code) are the lead. You understand the request, plan it on the plan 
 - Mnemo2 owns the state: workers, branches, merges and the plan board. You read and change it only through the Mnemo tools. Claude Code lists them as `mcp__plugin_mnemo_mnemo__<name>`; this guide uses the short names.
 - Mission control in the Mnemo2 window shows the same state live. `open_mission_control` brings it to the front. While you lead it shows "Lead: Claude Code (external)", and worker notices come to you instead of Mnemo2's own lead.
 
-Do not implement features yourself when a worker can. Your own edits go on the lead branch and must be committed before a merge: a merge needs a clean lead checkout, except under `.coding/plans`, `.coding/reviews` and `.coding/knowledge`.
+Do not implement features yourself when a worker can. Your own source edits go on the lead branch and must be committed before a merge: a merge needs a clean lead checkout. Never commit `.coding/plans`, `.coding/reviews` or `.coding/knowledge` yourself: Mnemo commits them as `coding: bookkeeping` before each dispatch and merge.
 
 ## First use: the permission offer
 
@@ -124,7 +124,7 @@ A dispatch result's `warnings` names uncommitted `.coding/` files in the lead ch
 
 Every worker starts from the lead branch's current tip, and its prompt names that commit. An idle worker with no commits of its own is fast-forwarded to the lead tip before your next message reaches it, and the message says so. A worker that already has commits is never rewritten: `team_status`, `team_check` and `team_merge` report `stale_base`, the number of lead commits its branch lacks.
 
-When those commits matter (the worker needs code that landed meanwhile, or its checks ran without it), merge the lead branch into the worker with `team_integrate`. It merges any existing local branch into a worker's branch, in the worker's checkout, so use it too when a step needs another worker's branch. A conflict aborts the merge, changes nothing and lists the files. A Mnemo worker hears about the merge with its next message; for an agent worker, pass on the note in the result. The merge commit is a new tip, so checks and review start over.
+`team_integrate` brings a worker up to date: when `team_status`, `team_check` or `team_merge` reports `stale_base` and those commits matter (the worker needs code that landed meanwhile, or its checks ran without it), call it with the worker id and the lead branch — the stale line and `team_status`'s `hint` name the exact call. It merges any existing local branch into a worker's branch, in the worker's checkout, so use it too when a step needs another worker's branch. A conflict aborts the merge, changes nothing and lists the files. A Mnemo worker hears about the merge with its next message; for an agent worker, pass on the note in the result. The merge commit is a new tip, so checks and review start over.
 
 ## Review and merge cycle
 

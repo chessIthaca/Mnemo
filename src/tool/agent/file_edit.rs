@@ -32,8 +32,15 @@
 //! is the explicit last-resort opt-out (verify with `cargo check` first).
 //! Large payloads (~700+ chars) carry an advisory
 //! emission-fragility NOTE on success.
+//!
+//! Batching (plan 892de584): a SECOND consecutive successful single-mode
+//! edit to the same file carries one advisory NOTE pointing at one `ops`
+//! batch for that file and one `multi_edit` across files. It fires once per
+//! streak; an `ops` edit (already batched) or an edit to another path resets
+//! the streak, and a failed edit neither counts nor resets it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -158,14 +165,76 @@ fn artifact_checks_enabled(args: &FileEditArgs) -> bool {
     args.artifact_check != Some(false)
 }
 
+/// Plan 892de584 step 2: prefix of the advisory note that the SECOND
+/// consecutive single-mode edit to the same file carries. Kept as a name so
+/// tests — and any future display filter — can match it without the rest of
+/// the sentence.
+pub(crate) const SAME_FILE_STREAK_NOTE_PREFIX: &str = "NOTE: second single edit to ";
+
+/// Consecutive successful single-mode edits to one path (plan 892de584 step
+/// 2, D3): the batching nudge fires on the second edit of a streak and then
+/// stays quiet until the streak breaks. An `ops`-mode edit (already batched)
+/// or an edit to another path resets it; a failed edit leaves it untouched.
+/// Per [`FileEditTool`] instance, never persisted.
+#[derive(Default)]
+struct EditStreak {
+    /// The path of the current single-edit streak, if any.
+    path: Option<PathBuf>,
+    /// Consecutive successful single-mode edits to `path`.
+    count: u32,
+}
+
 /// The `file_edit` tool.
 pub struct FileEditTool {
     sandbox: Sandbox,
+    /// The same-file single-edit streak for the batching nudge (plan 892de584
+    /// step 2) — advisory state, per instance.
+    edit_streak: Mutex<EditStreak>,
 }
 
 impl FileEditTool {
+    /// Build the tool over a sandbox; the batching-nudge streak starts empty.
     pub fn new(sandbox: Sandbox) -> Self {
-        Self { sandbox }
+        Self {
+            sandbox,
+            edit_streak: Mutex::new(EditStreak::default()),
+        }
+    }
+
+    /// Record one successful edit and return the batching note when this was
+    /// the second consecutive single-mode edit to the same path (plan
+    /// 892de584 step 2). Advisory only: the caller appends the note to the
+    /// success output — the edit itself is never changed. `ops_mode` resets
+    /// the streak (that call is already batched); `path` is the
+    /// sandbox-validated path of the edit.
+    fn note_same_file_streak(&self, path: Option<&Path>, ops_mode: bool) -> Option<String> {
+        let mut streak = self
+            .edit_streak
+            .lock()
+            .expect("file edit streak lock poisoned");
+        if ops_mode {
+            streak.path = None;
+            streak.count = 0;
+            return None;
+        }
+        // Only successful edits reach here and a success always has a
+        // validated path; stay silent rather than guess if that ever changes.
+        let path = path?;
+        if streak.path.as_deref() == Some(path) {
+            streak.count += 1;
+        } else {
+            streak.path = Some(path.to_path_buf());
+            streak.count = 1;
+        }
+        (streak.count == 2).then(|| {
+            format!(
+                "{SAME_FILE_STREAK_NOTE_PREFIX}{} in a row — batch the remaining \
+                 edits to this file into ONE file_edit call with `ops` (applied \
+                 in order, one write), and edits across files into ONE \
+                 multi_edit.",
+                path.display()
+            )
+        })
     }
 }
 
@@ -1023,7 +1092,13 @@ impl Tool for FileEditTool {
         // path produced there — keeping the exact error ordering (validate →
         // protected → read → prepare → write) identical to the pre-wrap path.
         let sandbox = self.sandbox.clone();
-        tokio::task::spawn_blocking(move || {
+        // Batching-nudge streak key (plan 892de584 step 2): the
+        // sandbox-validated path, computed before `args` moves into the
+        // closure. A failed validation is `None` — the call fails too, so no
+        // success is ever recorded against it.
+        let streak_path = self.sandbox.validate(Path::new(&args.path)).ok();
+        let ops_mode = ops_present(&args);
+        let mut result = tokio::task::spawn_blocking(move || {
             let validated = match sandbox.validate(Path::new(&args.path)) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::error(format!("path validation failed: {e}")),
@@ -1099,7 +1174,18 @@ impl Tool for FileEditTool {
             }
         })
         .await
-        .unwrap_or_else(|e| ToolResult::error(format!("file edit task failed: {e}")))
+        .unwrap_or_else(|e| ToolResult::error(format!("file edit task failed: {e}")));
+        // The batching nudge (plan 892de584 step 2, D2): advice on the success
+        // result at the moment of tool choice — advisory only, it never
+        // changes the edit or the diff and never turns a success into an
+        // error. A failed edit leaves the streak untouched.
+        if result.success {
+            if let Some(note) = self.note_same_file_streak(streak_path.as_deref(), ops_mode) {
+                result.output.push('\n');
+                result.output.push_str(&note);
+            }
+        }
+        result
     }
 }
 
@@ -1151,6 +1237,167 @@ mod tests {
 
     fn make_tool(dir: &Path) -> FileEditTool {
         FileEditTool::new(Sandbox::new(dir).unwrap())
+    }
+
+    /// Plan 892de584 step 2: the SECOND consecutive single-mode edit to the
+    /// same file carries one advisory note to batch; the first does not, and
+    /// the note never changes the edit itself.
+    #[tokio::test]
+    async fn a_second_single_edit_to_the_same_file_notes_batching() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let tool = make_tool(dir.path());
+
+        let first = tool
+            .execute(json!({"path": "a.txt", "old_string": "one", "new_string": "two"}))
+            .await;
+        assert!(first.success, "{}", first.output);
+        assert!(
+            !first.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+            "the first edit must stay silent: {}",
+            first.output
+        );
+
+        let second = tool
+            .execute(json!({"path": "a.txt", "old_string": "two", "new_string": "three"}))
+            .await;
+        assert!(second.success, "{}", second.output);
+        assert!(
+            second.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+            "the second edit must carry the batching note: {}",
+            second.output
+        );
+        // The note names both batch routes, and the edit still applied as sent.
+        assert!(
+            second.output.contains("multi_edit"),
+            "the note names multi_edit: {}",
+            second.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "three\n"
+        );
+    }
+
+    /// Plan 892de584 step 2 (D4): the note fires once per streak — a third
+    /// consecutive single edit to the same file stays silent.
+    #[tokio::test]
+    async fn the_batching_note_fires_once_per_streak() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let tool = make_tool(dir.path());
+
+        for (step, (from, to)) in [("one", "two"), ("two", "three"), ("three", "four")]
+            .into_iter()
+            .enumerate()
+        {
+            let result = tool
+                .execute(json!({"path": "a.txt", "old_string": from, "new_string": to}))
+                .await;
+            assert!(result.success, "{}", result.output);
+            assert_eq!(
+                result.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+                step == 1,
+                "edit #{} of the streak: {}",
+                step + 1,
+                result.output
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "four\n"
+        );
+    }
+
+    /// Plan 892de584 step 2 (D3/D4): an edit to another file, and an
+    /// ops-mode edit (already batched), both end the streak — the next single
+    /// edit to the first file starts a fresh one and stays silent.
+    #[tokio::test]
+    async fn an_edit_to_another_file_or_an_ops_edit_resets_the_streak() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a1\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b1\n").unwrap();
+        let tool = make_tool(dir.path());
+
+        // a.txt, b.txt, a.txt — the b.txt edit broke the streak.
+        for (path, from, to) in [
+            ("a.txt", "a1", "a2"),
+            ("b.txt", "b1", "b2"),
+            ("a.txt", "a2", "a3"),
+        ] {
+            let result = tool
+                .execute(json!({"path": path, "old_string": from, "new_string": to}))
+                .await;
+            assert!(result.success, "{}", result.output);
+            assert!(
+                !result.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+                "{path} edit after a streak break must stay silent: {}",
+                result.output
+            );
+        }
+
+        // a.txt single (streak 1), a.txt via ops (already batched → resets),
+        // a.txt single (streak 1 again, so silent).
+        let ops = tool
+            .execute(json!({"path": "a.txt", "ops": ["r1:a4"]}))
+            .await;
+        assert!(ops.success, "{}", ops.output);
+        assert!(
+            !ops.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+            "an ops edit is already batched: {}",
+            ops.output
+        );
+        let again = tool
+            .execute(json!({"path": "a.txt", "old_string": "a4", "new_string": "a5"}))
+            .await;
+        assert!(again.success, "{}", again.output);
+        assert!(
+            !again.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+            "the ops edit reset the streak: {}",
+            again.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "a5\n"
+        );
+    }
+
+    /// Plan 892de584 step 2: a failed edit neither counts nor ends the streak
+    /// — the next successful edit is still the SECOND of the streak.
+    #[tokio::test]
+    async fn a_failed_edit_does_not_count_toward_the_streak() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let tool = make_tool(dir.path());
+
+        let first = tool
+            .execute(json!({"path": "a.txt", "old_string": "one", "new_string": "two"}))
+            .await;
+        assert!(first.success, "{}", first.output);
+
+        let failed = tool
+            .execute(json!({"path": "a.txt", "old_string": "no such line", "new_string": "x"}))
+            .await;
+        assert!(!failed.success, "{}", failed.output);
+        assert!(
+            !failed.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+            "a failure never carries the note: {}",
+            failed.output
+        );
+
+        let after = tool
+            .execute(json!({"path": "a.txt", "old_string": "two", "new_string": "three"}))
+            .await;
+        assert!(after.success, "{}", after.output);
+        assert!(
+            after.output.contains(SAME_FILE_STREAK_NOTE_PREFIX),
+            "the failure neither counted nor reset the streak: {}",
+            after.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "three\n"
+        );
     }
 
     #[test]

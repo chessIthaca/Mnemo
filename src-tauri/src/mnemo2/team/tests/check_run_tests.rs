@@ -777,6 +777,262 @@ async fn a_proof_cannot_claim_during_a_check_run() {
     team.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------
+// Queued lead calls (plan 55ffe93e step 4): team_merge and team_route_fix wait
+// behind a running check run or regression proof instead of refusing.
+// ---------------------------------------------------------------------------
+
+/// A check run fixture whose worker is reviewed at its tip with no checks
+/// yet, and whose runtime holds its own handle (as an attached board gives
+/// it), so a queued call can run later. Returns the fixture and the tip.
+async fn queued_merge_fixture(id: &str) -> (CheckRunFixture, String) {
+    let fixture = check_run_fixture(id, &[LEAD_A]).await;
+    let team = &fixture.3;
+    let worker_id = &fixture.4;
+    let _ = team.usage_limits.team.set(Arc::downgrade(team));
+    let worker = team.worker(worker_id).await.expect("worker");
+    let tip = team.queue_tip(&worker).await.expect("tip");
+    team.update_worker(worker_id, |current| {
+        current.status = WorkerStatus::InReview;
+        current.review = Some(ReviewRecord {
+            summary: "reviewed".into(),
+            tip: tip.clone(),
+            reviewed_at_ms: 1,
+            evidence: Some(evidence()),
+            lane: None,
+        });
+    })
+    .await;
+    (fixture, tip)
+}
+
+/// What Mnemo's check run records when it ends: `LEAD_A` at `tip`.
+async fn record_lead_a(team: &TeamRuntime, worker_id: &str, tip: &str, status: &str) {
+    team.update_worker(worker_id, |current| {
+        current.checks = vec![WorkerCheck {
+            name: LEAD_A.to_string(),
+            status: status.to_string(),
+            detail: Some("run by Mnemo".into()),
+            tip: tip.to_string(),
+        }];
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_merge_during_a_check_run_is_queued_and_runs_after_it() {
+    crate::mnemo2::test_budget::within_budget("a_merge_during_a_check_run_is_queued_and_runs_after_it", async move {
+        let ((_root, _state, _config, team, worker_id, _git), tip) =
+            queued_merge_fixture("queueMerge01").await;
+        let run = team.check_runs.claim(&worker_id).expect("the run claims the worker");
+        team.check_runs.note_run(&worker_id, &tip, &[LEAD_A.to_string()]);
+        let mut notices = team.subscribe_board();
+        let answer = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(answer.success, "{answer:?}");
+        assert!(
+            answer.output.starts_with(&format!(
+                "queued: team_merge for {worker_id} runs when the check run finishes; its result arrives as a notice."
+            )),
+            "{}",
+            answer.output
+        );
+        assert_eq!(team.worker(&worker_id).await.expect("worker").status, WorkerStatus::InReview);
+        // The run passes and records its check, then releases the worker.
+        record_lead_a(&team, &worker_id, &tip, "passed").await;
+        drop(run);
+        let notice = next_notice(&mut notices, "The queued team_merge").await;
+        assert!(notice.starts_with(&format!("worker_id={worker_id}\n")), "{notice}");
+        assert!(
+            notice.contains(&format!("The queued team_merge for {worker_id} ran after the check run finished.")),
+            "{notice}"
+        );
+        assert_eq!(team.worker(&worker_id).await.expect("worker").status, WorkerStatus::Merged);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_queued_merge_reports_a_failed_check_instead_of_merging() {
+    crate::mnemo2::test_budget::within_budget("a_queued_merge_reports_a_failed_check_instead_of_merging", async move {
+        let ((_root, _state, _config, team, worker_id, _git), tip) =
+            queued_merge_fixture("queueMerge02").await;
+        let run = team.check_runs.claim(&worker_id).expect("the run claims the worker");
+        team.check_runs.note_run(&worker_id, &tip, &[LEAD_A.to_string()]);
+        let mut notices = team.subscribe_board();
+        let answer = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(answer.success, "{answer:?}");
+        assert!(answer.output.starts_with("queued: team_merge"), "{}", answer.output);
+        record_lead_a(&team, &worker_id, &tip, "failed").await;
+        drop(run);
+        let notice = next_notice(&mut notices, "The queued team_merge").await;
+        assert!(
+            notice.contains(&format!(
+                "The queued team_merge for {worker_id} was refused after the check run finished: check '{LEAD_A}' has not passed on the merge-time tip"
+            )),
+            "{notice}"
+        );
+        assert!(notice.contains("Nothing was merged."), "{notice}");
+        assert_eq!(team.worker(&worker_id).await.expect("worker").status, WorkerStatus::InReview);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_queued_merge_is_dropped_when_the_tip_moves() {
+    crate::mnemo2::test_budget::within_budget("a_queued_merge_is_dropped_when_the_tip_moves", async move {
+        let ((_root, _state, _config, team, worker_id, git), tip) =
+            queued_merge_fixture("queueMerge03").await;
+        let run = team.check_runs.claim(&worker_id).expect("the run claims the worker");
+        team.check_runs.note_run(&worker_id, &tip, &[LEAD_A.to_string()]);
+        let mut notices = team.subscribe_board();
+        let answer = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(answer.success, "{answer:?}");
+        assert!(answer.output.starts_with("queued: team_merge"), "{}", answer.output);
+        let worker = team.worker(&worker_id).await.expect("worker");
+        let moved = git.commit_files(&worker.worktree, "the tip moves", &[("moved.txt", "moved\n")]);
+        record_lead_a(&team, &worker_id, &tip, "passed").await;
+        drop(run);
+        let notice = next_notice(&mut notices, "dropped the queued team_merge").await;
+        assert!(
+            notice.contains(&format!(
+                "Mnemo dropped the queued team_merge for {worker_id}: its tip moved from {} to {}",
+                &tip[..7],
+                &moved[..7]
+            )),
+            "{notice}"
+        );
+        assert_eq!(team.worker(&worker_id).await.expect("worker").status, WorkerStatus::InReview);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_merge_during_the_regression_proof_is_queued() {
+    crate::mnemo2::test_budget::within_budget("a_merge_during_the_regression_proof_is_queued", async move {
+        let ((_root, _state, _config, team, worker_id, _git), tip) =
+            queued_merge_fixture("queueMerge04").await;
+        record_lead_a(&team, &worker_id, &tip, "passed").await;
+        assert!(team.proving.hold_for_test(&worker_id));
+        let mut notices = team.subscribe_board();
+        let answer = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(answer.success, "{answer:?}");
+        assert!(
+            answer.output.starts_with(&format!(
+                "queued: team_merge for {worker_id} runs when the regression proof finishes; its result arrives as a notice."
+            )),
+            "{}",
+            answer.output
+        );
+        // Every other refusal stays immediate: a missing check is not queued.
+        team.update_worker(&worker_id, |current| current.checks.clear()).await;
+        let refused = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(!refused.success, "{refused:?}");
+        assert!(refused.output.contains("no checks have passed"), "{}", refused.output);
+        assert!(
+            refused.output.contains(&format!(
+                "The queued team_merge for {worker_id} is dropped: this call replaces it."
+            )),
+            "{}",
+            refused.output
+        );
+        record_lead_a(&team, &worker_id, &tip, "passed").await;
+        let again = team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": worker_id}))
+            .await;
+        assert!(again.success, "{again:?}");
+        assert!(again.output.starts_with("queued: team_merge"), "{}", again.output);
+        team.proving.release_for_test(&worker_id);
+        let notice = next_notice(&mut notices, "The queued team_merge").await;
+        assert!(
+            notice.contains(&format!(
+                "The queued team_merge for {worker_id} ran after the regression proof finished."
+            )),
+            "{notice}"
+        );
+        assert_eq!(team.worker(&worker_id).await.expect("worker").status, WorkerStatus::Merged);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_route_fix_during_a_check_run_is_delivered_after_it() {
+    crate::mnemo2::test_budget::within_budget("a_route_fix_during_a_check_run_is_delivered_after_it", async move {
+        let ((_root, _state, _config, team, worker_id, _git), tip) =
+            queued_merge_fixture("queueFix01").await;
+        // A worker that runs as a Claude Code agent: its fix round is recorded
+        // without a session, and the lead passes the brief on.
+        team.update_worker(&worker_id, |current| {
+            current.claude_agent = Some("opus".into());
+            current.findings = vec![open_finding("finding1")];
+        })
+        .await;
+        let run = team.check_runs.claim(&worker_id).expect("the run claims the worker");
+        team.check_runs.note_run(&worker_id, &tip, &[LEAD_A.to_string()]);
+        let mut notices = team.subscribe_board();
+        let answer = team
+            .handle_lead_host_tool(
+                "team_route_fix",
+                json!({"worker_id": worker_id, "finding_id": "finding1"}),
+            )
+            .await;
+        assert!(answer.success, "{answer:?}");
+        assert!(
+            answer.output.starts_with(&format!(
+                "queued: team_route_fix for {worker_id} runs when the check run finishes; its result arrives as a notice."
+            )),
+            "{}",
+            answer.output
+        );
+        let waiting = team.worker(&worker_id).await.expect("worker");
+        assert_eq!(waiting.status, WorkerStatus::InReview);
+        assert_eq!(waiting.fix_rounds, 0);
+        // An unknown finding is refused at once, not queued.
+        let refused = team
+            .handle_lead_host_tool(
+                "team_route_fix",
+                json!({"worker_id": worker_id, "finding_id": "nope"}),
+            )
+            .await;
+        assert!(!refused.success, "{refused:?}");
+        assert!(refused.output.contains("unknown open finding 'nope'"), "{}", refused.output);
+        let answer = team
+            .handle_lead_host_tool(
+                "team_route_fix",
+                json!({"worker_id": worker_id, "finding_id": "finding1"}),
+            )
+            .await;
+        assert!(answer.output.starts_with("queued: team_route_fix"), "{}", answer.output);
+        drop(run);
+        let notice = next_notice(&mut notices, "The queued team_route_fix").await;
+        assert!(
+            notice.contains(&format!(
+                "The queued team_route_fix for {worker_id} ran after the check run finished."
+            )),
+            "{notice}"
+        );
+        assert!(notice.contains("start a new Agent"), "{notice}");
+        let fixing = team.worker(&worker_id).await.expect("worker");
+        assert_eq!(fixing.status, WorkerStatus::Fixing);
+        assert_eq!(fixing.fix_rounds, 1);
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// The run uses the configured core-operation list, like a worker session's
 /// tool: a check command that is one of them is refused, not run.
 // Real-git tier: the check run spawns its commands and hashes the tree with git_ops::content_tree, real git outside the seam.

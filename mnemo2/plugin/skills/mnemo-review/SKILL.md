@@ -59,7 +59,7 @@ A change is light when it is not high risk and either it changes at most 60 line
 ## 5. Close findings
 
 - Tiny and exact: `review_fix`. Then re-run the checks and re-review, since it moves the tip.
-- Larger: `team_route_fix`. Wait for the worker's next "finished its turn" notice, review the delta, and `team_review` again; with no finding left open, the review starts the full checks itself, so merge after their notice.
+- Larger: `team_route_fix`. Wait for the worker's next "finished its turn" notice, review the delta, and `team_review` again; with no finding left open, the review starts the full checks itself. You may call `team_merge` at once: it queues behind that check run and its result arrives as a notice. A `team_route_fix` called while a check run or proof holds the worker queues the same way.
 - Verified fixed without moving the tip, or deliberately not changed: `team_resolve_finding` with `fixed` plus evidence, or `wontfix` plus a written justification.
 
 ## 6. Independent audit when the risk is high
@@ -68,7 +68,7 @@ Do this when the step was dispatched with `review_risk` "high", or when the chan
 
 ## 7. Merge
 
-When the review is current, no finding is open and all checks passed on the current tip, call `team_merge`. The lead checkout must be clean and on a non-main branch. Afterwards:
+When the review is current, no finding is open and all checks passed on the current tip, call `team_merge`. The lead checkout must be clean and on a non-main branch. If Mnemo's check run for this tip or the regression proof is still running, the call answers `queued: ...` instead of refusing; the same gates run when that run ends, and the merge or the refusal arrives as a notice, so do not call it again. Afterwards:
 
 - Read the board notice about the step (done, plan closed, or cannot close yet) and `plan_show` if it needs attention. A "cannot close yet" can be the knowledge gate: record the durable learning (next section), then tick the last step again with `plan_step_done`.
 - Spec gates in `team_merge`. A diff that edits `.coding/openspec/specs/**/*.md` is refused unless its plan step carries a line `Spec edit: <capability> — <note>`; prefer `plan_update` `spec_edits` in the first place. A plan with no spec impact whose diff adds public types or fields, a save-format version line or keys to a configured data file is refused until the call carries `spec_impact_reason` (at least 20 characters), which is recorded as a plan decision — read the signal list in the refusal and give a real reason. Files owned by no capability come back as warnings; name them to the user and fix the ownership map when the work belongs to a capability. After a clean merge, the close notice prints the spec changes in plain words, the close's `Spec commit <sha>`, and any drift finding that still blocks the close — resolve those with `plan_spec_finding` (`status` `fixed` once the quoted text is gone from the merged spec, or `waived` with a reason of at least 10 characters) before ticking the last step again.

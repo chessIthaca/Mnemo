@@ -7440,10 +7440,10 @@
     },
     {
       "id": "f189c640",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796545539162,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796548332042,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-f189c640-20261206-091212.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -7568,9 +7568,42 @@
           "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "plan-board",
+          "excerpt": "A refusal writes nothing",
+          "explanation": "The new draft requirement makes a refusal persist the submitted arguments under .coding/tmp/plan-drafts, so a refusal is no longer side-effect-free even though it writes no plan file or board row.",
+          "status": "waived",
+          "reason": "The scenario's THEN still holds exactly: a refusal writes no plan file and no board row. The held draft is a git-ignored temp file under .coding/tmp/plan-drafts, and the draft requirement records it as such ('not board rows, so a refusal still writes no plan')."
+        }
+      ],
+      "drift_hash": "f7790f78cfcc31f92cd0e69c94c13ee5477383f743f2b29d36658202f14f2357",
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "mcp_server.rs (tool-suite) and plan_board.rs (worker-brief) are shared anchor files; no tool-suite or worker-brief behaviour changes. The changed behaviour is specified by this plan's plan-board and external-lead deltas."
+    },
+    {
+      "id": "0929f47d",
+      "status": "abandoned",
+      "created_at_ms": 1796548216715,
+      "closed_at_ms": 1796548231816,
+      "report_path": null,
+      "abandon_reason": "Throwaway plan for the live verification of plan f189c640 (held recall draft resumed by draft_id alone). Verified, never meant to run.",
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "aa5c94e1",
+      "status": "abandoned",
+      "created_at_ms": 1796548229319,
+      "closed_at_ms": 1796548232866,
+      "report_path": null,
+      "abandon_reason": "Throwaway plan for the live verification of plan f189c640 (one combined refusal, fixed by a draft_id + step_edits + spec_impact retry). Verified, never meant to run.",
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Throwaway verification plan; it is abandoned at once and changes nothing."
     }
   ]
 }

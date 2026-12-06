@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 
 use super::agent_watch;
 use super::deletion::{CheckoutKind, validated_checkout, worker_checkout};
-use super::dispatch::{claude_agent_block, claude_session_block};
+use super::dispatch::{
+    claude_agent_block, claude_agent_full_prompt, claude_session_block, point_block_at_prompt_file,
+};
 use super::{
     LiveWorker, RECOVERED_WORKTREE_CLEANUP_ERROR, TeamRuntime, WorkerSessionSpec,
     cleanup_agent_worktree, merge_conflicts_only, merge_record_from_git, now_key, status_name,
@@ -36,7 +38,7 @@ use super::record::{
     ChangeSource, InboxEntry, InboxKind, MessageSender, WorkerRecord, WorkerStatus, append_inbox,
     agent_continue_prompt, agent_resume_refusal, agent_worker_refusal, audit_finished, audit_finished_error,
     agent_prompt, fresh_launch_token, kickoff_message, note_model, remote_agent_prompt,
-    session_model_spec, with_launch_token,
+    session_model_spec,
 };
 use super::routing::{
     NUDGE_LADDER, final_tier, logs_label, logs_routing, outcome_row, reroute_destination,
@@ -871,13 +873,14 @@ impl TeamRuntime {
         let mut block = claude_agent_block(&worker)
             .ok_or_else(|| format!("worker '{worker_id}' has no Claude Code agent"))?;
         // An audit starts its read-only audit afresh: the block's own audit
-        // prompt, with nothing to continue.
-        if worker.kind != "audit" {
-            block["prompt"] = json!(with_launch_token(
-                agent_continue_prompt(&worker, &previous),
-                worker.launch_token.as_deref(),
-            ));
-        }
+        // prompt, with nothing to continue. The full prompt goes to the
+        // worker's prompt file; the block points at it.
+        let full = if worker.kind == "audit" {
+            claude_agent_full_prompt(&worker)
+        } else {
+            agent_continue_prompt(&worker, &previous)
+        };
+        point_block_at_prompt_file(&self.workspace_root, &worker, &full, &mut block);
         Ok(Some(TierResume {
             worker,
             claude_agent: Some(block),
@@ -925,8 +928,14 @@ impl TeamRuntime {
         self.agent_watch.forget(worker_id);
         self.issue_launch_token(worker_id).await?;
         let worker = self.worker(worker_id).await?;
-        let block = claude_agent_block(&worker)
+        let mut block = claude_agent_block(&worker)
             .ok_or_else(|| format!("worker '{worker_id}' has no Claude Code agent"))?;
+        point_block_at_prompt_file(
+            &self.workspace_root,
+            &worker,
+            &claude_agent_full_prompt(&worker),
+            &mut block,
+        );
         let _ = self.signals.send(super::BoardSignal::Changed);
         Ok(TierResume {
             worker,

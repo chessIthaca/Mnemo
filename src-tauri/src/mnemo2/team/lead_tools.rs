@@ -158,11 +158,12 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_status".to_string(),
-                description: "Read authoritative TeamManager state for every worker or one exact returned worker_id. This is the only worker lifecycle/ID authority; never infer status from Git, worktrees, timestamps, or files. Pass plan_id to see one plan's workers. Each worker is a compact entry by default (id, name, status, kind, tier, model, plan, branch, worktree, error, pending, open findings, checks, review summary, merge commit, cost, last activity); pass detail true for the full record with all review evidence. The answer also carries `lead`: whether Claude Code leads the team (kind external, attached true), idled out after a silent spell (attached false, idle_since_ms set), or the in-app lead leads (kind in_app). Ask when you need it; status is not pushed.".to_string(),
+                description: "Read authoritative TeamManager state for every worker or one exact returned worker_id. This is the only worker lifecycle/ID authority; never infer status from Git, worktrees, timestamps, or files. Pass plan_id to see one plan's workers. Each worker is a compact entry by default (id, name, status, kind, tier, model, plan, branch, worktree, error, pending, open findings, checks, review summary, merge commit, cost, last activity); pass detail true for the full record with all review evidence (its opening prompt and brief only when include names them). The answer also carries `lead`: whether Claude Code leads the team (kind external, attached true), idled out after a silent spell (attached false, idle_since_ms set), or the in-app lead leads (kind in_app). Ask when you need it; status is not pushed.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string"},
                     "plan_id":{"type":"string","description":"Only the workers dispatched on this board plan."},
-                    "detail":{"type":"boolean","description":"Return each worker's full record instead of the compact entry."}
+                    "detail":{"type":"boolean","description":"Return each worker's full record instead of the compact entry (without its opening prompt and brief)."},
+                    "include":{"type":"array","items":{"type":"string","enum":["opening_prompt","brief"]},"description":"With detail: also return these long fields of the record."}
                 }}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -743,7 +744,14 @@ impl TeamRuntime {
                 .as_mut()
                 .ok()
                 .and_then(|(worker, _)| self.withhold_unlinked_session(worker));
-            let mut answer = dispatch_result(result, "team_dispatch", mode, explicit_model, warnings);
+            let mut answer = dispatch_result(
+                result,
+                "team_dispatch",
+                mode,
+                Some(&self.workspace_root),
+                explicit_model,
+                warnings,
+            );
             if let Some(text) = unlinked {
                 answer.output = format!("{}\n{text}", answer.output);
             }
@@ -780,7 +788,14 @@ impl TeamRuntime {
                 sender,
             }))
             .await;
-            return dispatch_result(result, "team_audit_dispatch", RoutingMode::Off, explicit_model, Vec::new());
+            return dispatch_result(
+                result,
+                "team_audit_dispatch",
+                RoutingMode::Off,
+                Some(&self.workspace_root),
+                explicit_model,
+                Vec::new(),
+            );
         }
         if name == "team_prove_regression" || name == "team_mutation_check" {
             let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
@@ -929,6 +944,7 @@ impl TeamRuntime {
             // The compact entry is the default because the answer lands in the
             // lead's own context; `detail` asks for the whole record.
             let detail = args.get("detail").and_then(Value::as_bool).unwrap_or(false);
+            let include = status_include(&args);
             let result = match result {
                 Ok(workers) => Ok(self.status_views(&workers, detail).await),
                 Err(err) => Err(err),
@@ -938,6 +954,7 @@ impl TeamRuntime {
                 self.lead_status(),
                 self.check_runs.activity.compact(),
                 self.spec_hygiene_line().await,
+                &include,
             );
         }
         if name == "session_search" {
@@ -1562,6 +1579,41 @@ fn without_transcripts(value: &mut Value) {
     }
 }
 
+/// The long record fields `team_status` with `detail` leaves out unless its
+/// `include` names them (plan 55ffe93e step 5): a worker's opening prompt and
+/// brief repeat the plan, and the lead already has both.
+pub(super) const STATUS_LONG_FIELDS: [&str; 2] = ["opening_prompt", "brief"];
+
+/// The `include` names of a `team_status` call that are [`STATUS_LONG_FIELDS`].
+fn status_include(args: &Value) -> Vec<String> {
+    args.get("include")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| STATUS_LONG_FIELDS.contains(name))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Drop each worker entry's [`STATUS_LONG_FIELDS`] that `include` does not
+/// name. The compact entry carries none of them, so only `detail` changes.
+fn without_long_fields(entries: &mut Value, include: &[String]) {
+    let Value::Array(entries) = entries else {
+        return;
+    };
+    for object in entries.iter_mut().filter_map(Value::as_object_mut) {
+        for field in STATUS_LONG_FIELDS {
+            if !include.iter().any(|name| name == field) {
+                object.remove(field);
+            }
+        }
+    }
+}
+
 /// Who leads the team in a `team_status` answer: an external Claude Code
 /// session that leads or idled out, or the in-app lead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1720,6 +1772,7 @@ fn team_status_result(
     lead: TeamLeadStatus,
     check_activity: Value,
     spec_hygiene: Option<String>,
+    include: &[String],
 ) -> ToolResult {
     let entries = match result {
         Ok(entries) => entries,
@@ -1728,6 +1781,7 @@ fn team_status_result(
     let data = Value::Array(entries);
     let mut reported = data.clone();
     without_transcripts(&mut reported);
+    without_long_fields(&mut reported, include);
     let mut payload = json!({
         "action": "team_status",
         "result": reported,

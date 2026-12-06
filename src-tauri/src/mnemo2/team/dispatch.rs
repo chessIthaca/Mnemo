@@ -181,7 +181,7 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
             "model": worker.claude_agent,
             "worktree": worker.worktree,
             "branch": worker.branch,
-            "prompt": with_launch_token(audit_agent_prompt(worker), worker.launch_token.as_deref()),
+            "prompt": with_launch_token(claude_agent_full_prompt(worker), worker.launch_token.as_deref()),
             "effort": worker.claude_agent_effort,
             "instruction": CLAUDE_AGENT_INSTRUCTION,
         }));
@@ -193,10 +193,90 @@ pub(super) fn claude_agent_block(worker: &WorkerRecord) -> Option<Value> {
         "model": worker.claude_agent,
         "worktree": worker.worktree,
         "branch": worker.branch,
-        "prompt": with_launch_token(agent_prompt(worker), worker.launch_token.as_deref()),
+        "prompt": with_launch_token(claude_agent_full_prompt(worker), worker.launch_token.as_deref()),
         "effort": worker.claude_agent_effort,
         "instruction": CLAUDE_AGENT_INSTRUCTION,
     }))
+}
+
+/// Where a `claude_agent` block's full prompt is written, under the project
+/// root (plan 55ffe93e step 5): `.coding/tmp` is git-ignored.
+pub(super) const AGENT_PROMPT_DIR: [&str; 3] = [".coding", "tmp", "agent-prompts"];
+
+/// The file a worker's full agent prompt is written to, with the platform's
+/// own separators so the path the agent is told reads as one.
+pub(super) fn agent_prompt_file(root: &Path, worker_id: &str) -> std::path::PathBuf {
+    let mut file = root.to_path_buf();
+    file.extend(AGENT_PROMPT_DIR);
+    file.push(format!("{worker_id}.md"));
+    file
+}
+
+/// The short prompt a `claude_agent` block carries in place of the full one:
+/// the launch token line, the worker, its checkout and branch, the rules the
+/// full prompt opens with, and the file holding the full prompt.
+pub(super) fn agent_pointer_prompt(worker: &WorkerRecord, file: &Path) -> String {
+    let read_tools = format!(
+        "Use Mnemo's read tools (memory_search with worker_id \"{id}\", search, search_read, graph_context, graph_impact) before Grep and wide reads; use no team_*, plan_*, memory_write or other writing Mnemo tool.",
+        id = worker.id
+    );
+    let rules = if worker.kind == "audit" {
+        format!(
+            "You are Mnemo's read-only audit {id}. Your checkout is {checkout}, on branch {branch} at the audited tip. Change no file, create no file, commit nothing, never switch branches.",
+            id = worker.id,
+            checkout = worker.worktree.display(),
+            branch = worker.branch,
+        )
+    } else {
+        format!(
+            "You are Mnemo worker {id}. Your shell starts in your checkout {checkout}, on branch {branch}; commit your work there. Never push, never use git stash, never merge, never switch branches.",
+            id = worker.id,
+            checkout = worker.worktree.display(),
+            branch = worker.branch,
+        )
+    };
+    with_launch_token(
+        format!(
+            "{rules}\n{read_tools}\n\nRead {file} with the Read tool before anything else: it is your complete brief.",
+            file = file.display(),
+        ),
+        worker.launch_token.as_deref(),
+    )
+}
+
+/// Write `full` (a `claude_agent` prompt without its launch token line) to
+/// the worker's prompt file under `root`, replacing an earlier one, and point
+/// `block`'s prompt at it. A failed write keeps the full prompt in the block,
+/// so the agent still gets its brief.
+pub(super) fn point_block_at_prompt_file(
+    root: &Path,
+    worker: &WorkerRecord,
+    full: &str,
+    block: &mut Value,
+) {
+    let file = agent_prompt_file(root, &worker.id);
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&file, full));
+    match written {
+        Ok(()) => block["prompt"] = json!(agent_pointer_prompt(worker, &file)),
+        Err(error) => eprintln!(
+            "team: could not write {}'s agent prompt to {}: {error}",
+            worker.id,
+            file.display()
+        ),
+    }
+}
+
+/// The full prompt of a worker's `claude_agent` block, without its launch
+/// token line.
+pub(super) fn claude_agent_full_prompt(worker: &WorkerRecord) -> String {
+    if worker.kind == "audit" {
+        audit_agent_prompt(worker)
+    } else {
+        agent_prompt(worker)
+    }
 }
 
 /// What the lead tells the desktop app its remote Claude Code session is.
@@ -238,11 +318,14 @@ pub(super) fn claude_session_block(worker: &WorkerRecord) -> Option<Value> {
 
 /// A dispatch answer: the compact worker entry next to the idempotent-reuse
 /// flag. `data` keeps the whole record, as the single-worker answers do.
+/// With `prompt_root`, the `claude_agent` block's full prompt is written to
+/// the worker's prompt file there and the block carries the short pointer
+/// prompt ([`point_block_at_prompt_file`]).
 pub(super) fn dispatch_result(
     result: Result<(WorkerRecord, bool), String>,
     action: &str,
     mode: RoutingMode,
-
+    prompt_root: Option<&Path>,
     explicit_model: bool,
     warnings: Vec<String>,
 ) -> ToolResult {
@@ -271,7 +354,10 @@ pub(super) fn dispatch_result(
                 }
                 _ => None,
             };
-            let claude_agent = claude_agent_block(&worker);
+            let mut claude_agent = claude_agent_block(&worker);
+            if let (Some(root), Some(block)) = (prompt_root, claude_agent.as_mut()) {
+                point_block_at_prompt_file(root, &worker, &claude_agent_full_prompt(&worker), block);
+            }
             let claude_session = claude_session_block(&worker);
             let mut result = json!({
                 "worker": worker_status_view(&worker, false),

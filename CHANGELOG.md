@@ -9,6 +9,24 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.12.0] — 2026-12-06
+
+lead round trips, held plan drafts and Endpoints context warnings, plus leaner lead tool replies.
+
+### Added
+
+- **Lead round trips.** `mnemo2-mcp wait --follow` streams notices under Claude Code's Monitor tool, so the lead sees worker notices as they arrive. `team_merge` and `team_route_fix` queue behind a running check run or regression proof instead of refusing. A launched Claude Code agent registers itself, so `team_agent_started` is no longer needed. A stale base reports `team_integrate` by name, and workers are told to ask for it.
+- **plan_create.** A refused plan is held as a draft, and the retry takes its `draft_id`. All gates refuse in one answer, recall runs on the refusal, and `spec_owners` lists the specs that govern a plan's files.
+- **Endpoints settings.** A warning shows when a model has no context size set, a context size of 0 is refused, and a cached-read price column sits beside the input and output prices.
+
+### Changed
+
+- Lead tool replies are short: agent prompts go to files, and `team_status` has an `include` option. The lead instructions and skills carry the lean lead habits.
+- Mnemo commits `.coding` bookkeeping itself at dispatch and merge.
+- `team_resume` keeps a Mnemo-run worker on its Mnemo model; handing it to a Claude Code agent takes `claude_agent: true`.
+- Workers batch their edits and reads: the worker prompt says so, and a same-file edit nudge points it out.
+- Tests: the load-timing race tests and the real-git review-gate merge tests run only on request.
+
 ## [2.11.0] — 2026-12-05
 
 ergo support: ergo on Ollama now reuses its prompt cache, plus OpenSpec specs that carry their history, faster and safer check runs, and Claude Code agent workers that are easier to follow.

@@ -405,6 +405,7 @@ async fn merge_gate_accepts_a_light_review() {
 /// The lead's own bookkeeping is never a commit to make by hand: before the
 /// merge commit, Mnemo commits it itself.
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_commits_dirty_bookkeeping_first() {
     crate::mnemo2::test_budget::within_budget("merge_commits_dirty_bookkeeping_first", async move {
         // Real git: the merge's commit order is what this test reads.
@@ -1935,6 +1936,7 @@ async fn spec_hygiene_fixture(
 const MONSTERS_SPEC: &str = "# monsters\n\n## Purpose\n\nMonsters exist.\n\n## Requirements\n\n### Requirement: Monsters spawn\n\nThe system SHALL spawn monsters.\n";
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_refuses_undeclared_spec_file_edit() {
     crate::mnemo2::test_budget::within_budget("merge_refuses_undeclared_spec_file_edit", async move {
         let (_root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1967,6 +1969,7 @@ async fn merge_refuses_undeclared_spec_file_edit() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_accepts_declared_spec_edit_and_records_it() {
     crate::mnemo2::test_budget::within_budget("merge_accepts_declared_spec_edit_and_records_it", async move {
             let (root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -1999,6 +2002,7 @@ async fn merge_accepts_declared_spec_edit_and_records_it() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_under_no_spec_impact_with_signals_needs_reason() {
     crate::mnemo2::test_budget::within_budget("merge_under_no_spec_impact_with_signals_needs_reason", async move {
             let (_root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -2026,6 +2030,7 @@ async fn merge_under_no_spec_impact_with_signals_needs_reason() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_with_reason_records_decision_and_merges() {
     crate::mnemo2::test_budget::within_budget("merge_with_reason_records_decision_and_merges", async move {
             let (root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -2066,6 +2071,7 @@ async fn merge_with_reason_records_decision_and_merges() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_without_signals_needs_no_reason() {
     crate::mnemo2::test_budget::within_budget("merge_without_signals_needs_no_reason", async move {
         let (_root, _state, team, record, _board) = spec_hygiene_fixture(
@@ -2089,6 +2095,7 @@ async fn merge_without_signals_needs_no_reason() {
 }
 
 #[tokio::test]
+#[ignore = "real-git tier"]
 async fn merge_warns_on_unowned_files() {
     crate::mnemo2::test_budget::within_budget("merge_warns_on_unowned_files", async move {
         let (_root, _state, team, record, _board) = spec_hygiene_fixture(

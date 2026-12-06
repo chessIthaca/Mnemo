@@ -368,8 +368,8 @@ impl Tool for MultiEditTool {
                 "{} Apply ops to SEVERAL files ATOMICALLY: nothing is written \
                  until every file applies cleanly, so a failing op leaves ALL \
                  files untouched. Entries are {{path, ops}}, using file_edit's \
-                 ops forms. Returns one combined diff. Use file_edit for a \
-                 single file.",
+                 ops forms. Returns one combined diff. For several edits to \
+                 ONE file, use file_edit with `ops` (same forms, one call).",
                 tool_contract::contract(
                     "`files`",
                     "{\"files\":[{\"path\":\"a.rs\",\"ops\":[\"d202-205\"]}]}"
@@ -1073,6 +1073,15 @@ mod tests {
         );
         assert!(
             schema.description.contains("file_edit"),
+            "{}",
+            schema.description
+        );
+        // Plan 892de584: the description points several edits to ONE file at
+        // file_edit's `ops` batch instead of reading as "one file per call".
+        assert!(
+            schema
+                .description
+                .contains("For several edits to ONE file, use file_edit with `ops`"),
             "{}",
             schema.description
         );

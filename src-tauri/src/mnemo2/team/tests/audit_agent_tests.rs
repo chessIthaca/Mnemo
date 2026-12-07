@@ -1415,3 +1415,98 @@ async fn the_continued_audit_checks_its_new_checkout() {
     .await;
 }
 
+
+// --- plan 194c2961: a continued audit's cost counts only its own run ---
+
+/// One assistant message carrying `usage`, as Claude Code writes it: a distinct
+/// `id` so the watcher counts it once, on a priced model.
+fn costed_agent_line(id: &str, input: u64, output: u64) -> String {
+    serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "id": id,
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "checking the earlier findings"}],
+            "usage": {"input_tokens": input, "output_tokens": output},
+        },
+    })
+    .to_string()
+        + "\n"
+}
+
+#[tokio::test]
+async fn a_continued_audit_counts_only_its_own_cost() {
+    crate::mnemo2::test_budget::within_budget("a_continued_audit_counts_only_its_own_cost", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (first, transcript, _projects) =
+            first_agent_audit_then_fix(&fixture, "costtgt0031", "costone31").await;
+        // The earlier audit's run reported usage of its own: it lies before the
+        // continuation point, so it belongs to the earlier record alone.
+        append_agent_jsonl(&transcript, &costed_agent_line("msg_earlier", 1_000, 2_000));
+        let earlier_before = fixture.team.worker("costone31").await.expect("the earlier audit");
+        second_audit_answer(&fixture, &first, "costtwo32").await;
+        let second = fixture.team.worker("costtwo32").await.expect("the follow-up");
+        assert_eq!(
+            second.claude_agent_run_floor,
+            Some(std::fs::metadata(&transcript).expect("the transcript").len()),
+            "{second:?}"
+        );
+        assert_eq!(
+            second.claude_agent_cost_floor,
+            Some(std::fs::metadata(&transcript).expect("the transcript").len()),
+            "{second:?}"
+        );
+
+        // What the continued agent spent on the follow-up: written past the
+        // continuation point.
+        append_agent_jsonl(&transcript, &costed_agent_line("msg_follow_up", 100, 200));
+        fixture.team.agent_watch_tick().await;
+
+        let second = fixture.team.worker("costtwo32").await.expect("the follow-up");
+        // 100 x 4 + 200 x 20 micro-USD: the appended message alone, never the
+        // earlier audit's 1000 x 4 + 2000 x 20 on top of it.
+        assert_eq!(second.agent_cost_micros, Some(4_400), "{second:?}");
+        let agent = status_agent(&fixture.team, "costtwo32").await;
+        assert_eq!(agent["tokens"], serde_json::json!(300), "{agent}");
+        assert_eq!(agent["tool_calls"], serde_json::json!(0), "{agent}");
+        assert_eq!(agent["cost_micros"], serde_json::json!(4_400), "{agent}");
+
+        // The earlier audit's figures are unchanged.
+        let earlier = fixture.team.worker("costone31").await.expect("the earlier audit");
+        assert_eq!(earlier.status, WorkerStatus::Stopped, "{earlier:?}");
+        assert_eq!(earlier.agent_cost_micros, earlier_before.agent_cost_micros, "{earlier:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[test]
+fn an_old_record_loads_without_a_cost_floor() {
+    crate::mnemo2::test_budget::within_budget_sync("an_old_record_loads_without_a_cost_floor", move || {
+        // A record written before plan 194c2961 carries no cost floor: it loads
+        // with the whole transcript counted, as a fix round or a resume needs.
+        let mut record = cleanup_worker(
+            "olditem29",
+            "wt/agent-olditem2",
+            std::path::Path::new("worktree"),
+            WorkerStatus::Stopped,
+        );
+        record.claude_agent_run_floor = Some(4_096);
+        let mut json = serde_json::to_value(&record).expect("a record");
+        assert!(json.get("claude_agent_cost_floor").is_none(), "absent while None: {json}");
+        let old: WorkerRecord = serde_json::from_value(json.clone()).expect("an old record loads");
+        assert!(old.claude_agent_cost_floor.is_none(), "{old:?}");
+        assert_eq!(old.claude_agent_run_floor, Some(4_096), "the run floor is untouched");
+
+        // A continued audit's floor round-trips.
+        record.claude_agent_cost_floor = Some(4_096);
+        json = serde_json::to_value(&record).expect("a record");
+        assert_eq!(json["claude_agent_cost_floor"], serde_json::json!(4_096), "{json}");
+        let continued: WorkerRecord =
+            serde_json::from_value(json).expect("the continued record loads");
+        assert_eq!(continued.claude_agent_cost_floor, Some(4_096), "{continued:?}");
+    });
+}

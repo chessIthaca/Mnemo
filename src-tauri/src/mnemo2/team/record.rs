@@ -482,6 +482,15 @@ pub struct WorkerRecord {
     /// counting the whole transcript (plan 3a8c46ab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_run_floor: Option<u64>,
+    /// The transcript offset before which the agent's usage belongs to an
+    /// earlier record: a follow-up audit that continues the earlier audit's
+    /// agent counts only what that agent spent after the continuation point
+    /// (plan 194c2961). [`Self::claude_agent_run_floor`] cannot carry it, since
+    /// a fix round or a resume of the same worker sets that floor while the
+    /// worker's cost stays its agent's whole cost. `None` counts the whole
+    /// transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent_cost_floor: Option<u64>,
     /// The transcript's length in bytes when Mnemo closed the agent's last run
     /// (an auto-finish or `team_agent_done`): an assistant record ending past
     /// it means the lead continued the same agent (SendMessage), so a

@@ -154,6 +154,8 @@ impl ContinuedAgent {
         record.claude_agent_id = Some(self.agent_id.clone());
         record.claude_agent_transcript = Some(self.transcript.clone());
         record.claude_agent_run_floor = Some(self.floor);
+        // What the agent spent before this point is the earlier audit's cost.
+        record.claude_agent_cost_floor = Some(self.floor);
         record.claude_agent_closed_at = None;
     }
 }
@@ -1019,6 +1021,7 @@ impl TeamRuntime {
             claude_agent_id: None,
             claude_agent_transcript: None,
             claude_agent_run_floor: None,
+            claude_agent_cost_floor: None,
             claude_agent_closed_at: None,
             handed_back: None,
             launch_token: None,

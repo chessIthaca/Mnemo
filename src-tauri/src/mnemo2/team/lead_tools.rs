@@ -7,9 +7,10 @@
 //! (`team_status`, worker answers) they return.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use mnemo::app::history_db::HistoryDb;
 use mnemo::headless::HostToolSpec;
 use mnemo::memory::transcript_index::{
     SyncReport, TranscriptHit, TranscriptIndex, TranscriptSource,
@@ -337,6 +338,15 @@ impl TeamRuntime {
                 }}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(60_000),
+            },
+            HostToolSpec {
+                name: "history_query".to_string(),
+                description: "Read-only SQL over Mnemo's own history in this project: llm_requests (every model call, from the trace index), routing_events (dispatch routing and outcomes), findings (review findings), workers and checks (the live team ledger), plans (the board) and backlog. Every table has a raw JSON column for json_extract. Call it without sql first to see the columns. At most 200 rows, 5 s.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "sql":{"type":"string","description":"One read-only SELECT or WITH statement over the history tables. Omit it to list the tables, their columns and sample rows."}
+                }}),
+                safety: SafetyLevel::AutoRun,
+                timeout_ms: Some(15_000),
             },
             HostToolSpec {
                 name: "team_hosts".to_string(),
@@ -998,6 +1008,9 @@ impl TeamRuntime {
         if name == "session_search" {
             return self.session_search(args).await;
         }
+        if name == "history_query" {
+            return self.history_query(args).await;
+        }
         let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
             return ToolResult::error(format!("{name} requires a 'worker_id' string"));
         };
@@ -1509,6 +1522,132 @@ impl TeamRuntime {
             Err(error) => ToolResult::error(format!("session_search task failed: {error}")),
         }
     }
+
+    /// `history_query`: answer one read-only SELECT or WITH statement over the
+    /// project's own history files, or describe the tables when no statement is
+    /// given. SQLite is synchronous and a cache miss reads about 6 MB, so the
+    /// work runs on a blocking thread.
+    async fn history_query(&self, args: Value) -> ToolResult {
+        let sql = args
+            .get("sql")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|sql| !sql.is_empty())
+            .map(str::to_string);
+        let root = self.workspace_root.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let db = history_db_for(&root)?;
+            match sql {
+                Some(sql) => db.query(&sql),
+                None => Ok(db.describe()),
+            }
+        })
+        .await;
+        match task {
+            Ok(Ok(output)) => ToolResult::success(output),
+            Ok(Err(error)) => ToolResult::error(error),
+            Err(error) => ToolResult::error(format!("history_query task failed: {error}")),
+        }
+    }
+}
+
+/// How long one built history database is reused while its source files stay
+/// unchanged: a second `history_query` within this window skips the reload.
+const HISTORY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// The project files the history database is built from, relative to the
+/// project root: the three JSONL logs, the team ledger, the plan board and the
+/// backlog (the six files `HistoryDb::load` reads).
+const HISTORY_SOURCES: &[&[&str]] = &[
+    &[".coding", "logs", "trace-index.jsonl"],
+    &[".coding", "laya", "dispatch_routing.jsonl"],
+    &[".coding", "reviews", "findings.jsonl"],
+    &[".coding", "mnemo2", "team.json"],
+    &[".coding", "plans", "board.json"],
+    &[".coding", "backlog.jsonl"],
+];
+
+/// One source file's fingerprint: its path plus its length and modification
+/// time, or `None` when the file is absent (an absent file is a stable
+/// fingerprint too).
+type FileStamp = (std::path::PathBuf, Option<(u64, Option<std::time::SystemTime>)>);
+
+/// One built history database and the source-file fingerprints it came from.
+struct CachedHistory {
+    /// The six source files' fingerprints, in [`HISTORY_SOURCES`] order.
+    fingerprint: Vec<FileStamp>,
+    /// When the database was built.
+    built_at: Instant,
+    /// The in-memory database itself.
+    db: Arc<HistoryDb>,
+}
+
+/// The most recently built history database, reused while the source files are
+/// unchanged and it is younger than [`HISTORY_CACHE_TTL`].
+static HISTORY_CACHE: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
+
+/// How many history databases were built, so a test can prove a call reused the
+/// cache instead of reloading the files.
+#[cfg(test)]
+static HISTORY_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The project's history database: the cached one while `root`'s source files
+/// are unchanged and it is younger than [`HISTORY_CACHE_TTL`], otherwise a
+/// fresh in-memory database. Blocking: a miss reads the project's files, so the
+/// caller runs it off the async runtime.
+fn history_db_for(root: &Path) -> Result<Arc<HistoryDb>, String> {
+    let fingerprint = history_fingerprint(root);
+    let cache = HISTORY_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.fingerprint == fingerprint && entry.built_at.elapsed() < HISTORY_CACHE_TTL {
+                return Ok(Arc::clone(&entry.db));
+            }
+        }
+    }
+    let db = Arc::new(HistoryDb::load(root)?);
+    #[cfg(test)]
+    HISTORY_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    *guard = Some(CachedHistory {
+        fingerprint,
+        built_at: Instant::now(),
+        db: Arc::clone(&db),
+    });
+    Ok(db)
+}
+
+/// Each source file's [`FileStamp`], in [`HISTORY_SOURCES`] order.
+fn history_fingerprint(root: &Path) -> Vec<FileStamp> {
+    HISTORY_SOURCES
+        .iter()
+        .map(|segments| {
+            let mut path = root.to_path_buf();
+            for segment in *segments {
+                path.push(segment);
+            }
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            (path, stamp)
+        })
+        .collect()
+}
+
+/// How many history databases were built in this process. Tests only.
+#[cfg(test)]
+pub(super) fn history_builds() -> usize {
+    HISTORY_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Serializes the `history_query` tests: the cache is one process-wide entry,
+/// so two tests building at once would evict each other's.
+#[cfg(test)]
+pub(super) async fn history_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
 }
 
 /// How many characters of hit lines one `session_search` answer carries; the

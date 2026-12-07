@@ -8297,10 +8297,10 @@
     },
     {
       "id": "909d1e63",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796658772572,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796660814871,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-909d1e63-20261207-162654.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -8344,6 +8344,116 @@
                   ],
                   "then": [
                     "200 rows are shown and the total is named"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "756e35e2c3d6df83795a50799d937532c13146b3d08de5bc42928566287eff88",
+      "drift_checked": {
+        "external-lead": "bf5a701f55a31b86452698417b3a894bec29878115d6e73a2aa4d5b3c3a0e70a"
+      },
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "466cf90e",
+      "status": "open",
+      "created_at_ms": 1796660902901,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "memory-store",
+          "added": [
+            {
+              "requirement": "A knowledge record names its sources and the commit it was written against",
+              "text": "memory_write, memory_supersede and memory_update SHALL accept an optional list of sources, each one of commit:<sha>, test:<name>, file:<path>[:line], plan:<id>, review:<path> or transcript:<worker>#<seq>, SHALL refuse any other form, and SHALL store them in the knowledge file's front matter together with the project's HEAD commit at write time. Sources SHALL NOT make a record plan-scoped.",
+              "why": "A curated record is a lossy summary written once; without pointers back to what it came from, a reader cannot check it and nothing can tell when it went stale. Linking records to commits, tests and files turns them into an index into the lossless history. Rejected: free-text evidence only (not checkable by a machine) and storing whole transcripts in records (too large, and the history already has them).",
+              "decisions": [
+                "Six fixed source prefixes, validated at write time.",
+                "The write-time HEAD commit is stamped automatically."
+              ],
+              "change": "Records carry sources and their writing commit.",
+              "scenarios": [
+                {
+                  "name": "Write with sources",
+                  "when": [
+                    "the lead writes a record with sources test:foo and file:src/a.rs"
+                  ],
+                  "then": [
+                    "the knowledge file's front matter lists both sources and the HEAD commit"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unknown source form",
+                  "when": [
+                    "the lead passes the source http://example.com"
+                  ],
+                  "then": [
+                    "the write is refused and the accepted forms are named"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "The memory check pass flags records whose sources are gone or changed",
+              "text": "The memory check pass SHALL report a live record whose commit, test, file, plan or review source no longer exists, and a record whose cited files changed in one or more commits since the commit it was written against, SHALL stamp both on the record, SHALL list them in HEALTH.md, and SHALL NOT report a source as gone when git itself fails.",
+              "why": "Stale records were only caught when a path moved; a record can be wrong long before that, when the code it describes changes. Counting commits to its cited files since it was written is a cheap, honest staleness signal that prompts the reader to check the source instead of trusting the summary.",
+              "change": "The check pass flags gone sources and changes since writing.",
+              "scenarios": [
+                {
+                  "name": "A removed test",
+                  "when": [
+                    "a record's source test:foo no longer appears in the code"
+                  ],
+                  "then": [
+                    "the record is stamped with sources_gone test:foo and listed in HEALTH.md"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A git failure",
+                  "when": [
+                    "git cannot run during the pass"
+                  ],
+                  "then": [
+                    "no source is reported gone"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "memory-search",
+          "added": [
+            {
+              "requirement": "memory_search marks records whose sources are gone or whose cited code changed",
+              "text": "memory_search SHALL append `[sources gone: ...]` to a hit whose record has gone sources and `[changed since written: N commits to <paths>]` to a hit whose cited files changed since it was written, naming at most five paths, next to the existing moved-paths mark.",
+              "why": "The reader of a search hit decides whether to trust it; the staleness signal has to be visible where the record is read, not only in HEALTH.md, or nobody acts on it.",
+              "change": "Search hits show gone sources and changes since writing.",
+              "scenarios": [
+                {
+                  "name": "Cited code changed",
+                  "when": [
+                    "a record's cited file src/a.rs changed in 3 commits since the record was written"
+                  ],
+                  "then": [
+                    "its search hit ends with [changed since written: 3 commits to src/a.rs]"
                   ],
                   "and": []
                 }

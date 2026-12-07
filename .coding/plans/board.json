@@ -8364,10 +8364,10 @@
     },
     {
       "id": "466cf90e",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796660902901,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796664444714,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-466cf90e-20261207-172724.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -8463,8 +8463,124 @@
           "modified": [],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "memory-search",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A hit says how far it can be trusted",
+              "text": "Each hit SHALL render as `[tier] title (id: …, score: …, strength: …)` followed by the content capped at 200 characters, and SHALL carry, after that fixed group and in that order, whichever labels apply: `[machine]` for a record indexed from the machine-wide corpus, `[superseded]` for opted-in history, `[quarantined]` for a record the integrity sweep set aside, `[unconfirmed]` for a claim that records no evidence, `[cites moved paths: …]` naming citations the repository has moved past, `[sources gone: …]` naming sources the repository no longer has, and `[changed since written: N commits to …]` naming the cited files that changed since the record was written (at most five entries each, then `+N more`); a label SHALL NOT alter the fixed group or its frontend-parsed shape.",
+              "why": "A hit is a claim a model may act on, and each label answers a different way the claim could be wrong: the machine corpus holds facts from every project rather than this one, a superseded or quarantined row is history, a claim without evidence is a recollection, a moved path makes the citation stale, a gone source leaves the claim without its proof, and code changed since writing means the claim may describe an older state. The labels sit after the pinned group because the frontend's memory parser matches that group, so adding one must cost the parser nothing. The unconfirmed rule itself is memory-store's; this capability only renders its verdict in the result list.",
+              "decisions": [
+                "Every label is appended after the pinned `(id/score/strength)` group and never inside it, so the frontend's memory parser and the trace reader keep matching.",
+                "A hit's content is cut at 200 characters in the same line, keeping a page of several hits readable.",
+                "The provenance labels name at most five entries, so a record with many dead sources cannot blow the page cap."
+              ],
+              "change": "Hits also carry [sources gone: …] and [changed since written: …].",
+              "scenarios": [
+                {
+                  "name": "A machine record",
+                  "when": [
+                    "a hit comes from the machine-wide knowledge corpus"
+                  ],
+                  "then": [
+                    "its line carries `[machine]`"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Opted-in history",
+                  "when": [
+                    "the caller opts into superseded records"
+                  ],
+                  "then": [
+                    "those hits carry `[superseded]`"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A stale citation",
+                  "when": [
+                    "a knowledge record cites a path the repository has moved"
+                  ],
+                  "then": [
+                    "its line names the moved path before the content"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A claim without evidence",
+                  "when": [
+                    "a semantic record records no evidence"
+                  ],
+                  "then": [
+                    "its line carries `[unconfirmed]`"
+                  ],
+                  "and": [
+                    "the rule that decides this stays memory-store's"
+                  ]
+                },
+                {
+                  "name": "Provenance labels",
+                  "when": [
+                    "a record's test: source is gone and its cited file changed in 3 commits"
+                  ],
+                  "then": [
+                    "its line carries `[sources gone: test:foo]` then `[changed since written: 3 commits to src/a.rs]` after the moved-path label"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "memory-search",
+          "excerpt": "Each hit SHALL render as `[tier] title (id: …, score: …, strength: …)` followed by the content capped at 200 characters, and SHALL carry, after that fixed group and in that order, whichever labels app",
+          "explanation": "This requirement defines a closed ordered label set ending at `[cites moved paths: …]`, so the new requirement that hits also append `[sources gone: ...]` and `[changed since written: ...]` cannot both hold with it as written.",
+          "status": "waived",
+          "reason": "This is resolved by the plan's modified delta for \"A hit says how far it can be trusted\", which adds both labels to the ordered set. The quoted opening words are deliberately unchanged, so the excerpt check still finds them."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "memory-search",
+          "excerpt": "A hit is a claim a model may act on, and each label answers a different way the claim could be wrong: the machine corpus holds facts from every project rather than this one, a superseded or quarantine",
+          "explanation": "The sentence's enumeration of what each label means is made incomplete by the new `[sources gone]` and `[changed since written]` labels, which are additional ways a hit can be wrong that it does not mention.",
+          "status": "waived",
+          "reason": "This is resolved by the same modified delta: its Why now covers gone sources and code changed since writing. The quoted opening sentence is unchanged."
+        },
+        {
+          "id": "d3",
+          "kind": "conflicting_requirements",
+          "capability": "memory-store",
+          "excerpt": "It SHALL report cited repository paths that no longer exist — with a rename's new home when git can follow it, `gone` otherwise — unresolved `[[wiki-links]]`, duplicate live titles and the constitutio",
+          "explanation": "The new check requirement forbids reporting any source as gone when git itself fails, while this sentence mandates `gone` whenever git cannot follow a rename.",
+          "status": "waived",
+          "reason": "These are different subjects. The existing sentence is about body citations of missing paths: a path git answered has no rename for is `gone`. The new rule is about sources, and is only that a git failure is never reported as gone. The resolver already ends its lookups on a git failure rather than marking paths gone, so both hold."
+        },
+        {
+          "id": "d4",
+          "kind": "conflicting_requirements",
+          "capability": "memory-store",
+          "excerpt": "The memory check pass SHALL compare knowledge records against the repository without editing any record.",
+          "explanation": "The new source-check requirement says the pass SHALL stamp findings on the record, which contradicts the no-edit rule.",
+          "status": "waived",
+          "reason": "The stamps land on the derived index row's data, as moved_paths always has. The authored knowledge file (the record) is never edited, so the no-edit rule still holds. \"Stamp on the record\" in the new requirement means the derived row."
+        }
+      ],
+      "drift_hash": "c9c79b01290002fbd0ee33ccc6fabc7237c1de89c51d52940ce37d42ad561ed5",
+      "drift_checked": {
+        "memory-search": "2add0ed9a3c6154db12bf4cf5f57cfc8e0953d18f29a9fe6b656c963ba9ce1a4",
+        "memory-store": "d157d6211803d82599454293a88a1644ea4fb6d88ff265e01f362ba57cc49376"
+      },
       "schema": "spec-driven@1",
       "sections": {}
     },

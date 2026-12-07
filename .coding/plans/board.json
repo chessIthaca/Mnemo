@@ -8467,6 +8467,69 @@
       ],
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "5d3e19ac",
+      "status": "open",
+      "created_at_ms": 1796663561311,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "worker-brief",
+          "added": [
+            {
+              "requirement": "Routine-tier workers can search past sessions",
+              "text": "The system SHALL offer session_search to implementation workers on the tiers listed in WORKER_SESSION_SEARCH_TIERS (initially routine only), SHALL NOT offer it to audit workers or other tiers, SHALL cap a worker's search at 10 hits, and SHALL count each worker's session_search calls on its worker record.",
+              "why": "A worker that hits an error an earlier worker already solved has no way to see that history; session_search over the lossless transcripts answers it. A cheap model that searches too much can cost more than it saves, so the rollout is limited to one tier and every call is counted, so cost per merge can be compared before widening. Rejected: offering it to every tier at once (unmeasured cost) and injecting search results into briefs automatically (noise for steps that need none).",
+              "decisions": [
+                "Routine tier first; the list is a constant so widening it is a one-line change after measurement.",
+                "Worker hits are capped at 10, default 5; the lead keeps 30/10."
+              ],
+              "change": "Routine workers get session_search with a per-worker call count.",
+              "scenarios": [
+                {
+                  "name": "Routine worker",
+                  "when": [
+                    "a routine-tier implementation worker is spawned"
+                  ],
+                  "then": [
+                    "its tools include session_search"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Other tiers and audits",
+                  "when": [
+                    "a high-tier worker or an audit worker is spawned"
+                  ],
+                  "then": [
+                    "its tools do not include session_search"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Counted",
+                  "when": [
+                    "a worker calls session_search twice"
+                  ],
+                  "then": [
+                    "its worker record shows session_searches 2"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The only behaviour change is worker-facing and is specified in the worker-brief delta. The lead's session_search (external-lead) is unchanged. fix_round_tests.rs is only a test file for dispatch-routing, and routing does not change. record.rs gains a counter field and no lifecycle rule changes (worker-lifecycle)."
     }
   ]
 }

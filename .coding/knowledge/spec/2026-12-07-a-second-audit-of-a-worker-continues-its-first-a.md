@@ -1,0 +1,7 @@
++++
+title = "a second audit of a worker continues its first audit (fresh: true opts out)"
+created = "2026-12-07"
+evidence = "tests a_second_audit_continues_the_first_with_a_delta_brief, a_second_agent_audit_continues_the_same_agent, a_continued_audit_agent_finishes_the_new_record_only"
++++
+
+team_audit_dispatch at a new tip continues the worker's newest usable earlier audit by default (reported, read-only check passed, different tip). It is a new record with audit_previous, so tip-exact linkage is unchanged. The brief holds only that audit's own report plus the git delta old_tip..tip (whole change if old_tip is not an ancestor), never the implementer's report or findings or the lead's review. Mnemo-model audits resume the earlier transcript with the follow-up brief as the pinned task. A Mnemo audit's report lives in team messages (per-run, not on record.report); after a restart the seeded transcript holds it. Claude Code agent audits: the answer has claude_agent null plus continue_agent {agent id, new checkout, message} — the lead must SendMessage that agent, not launch one. The new record binds the agent with a persisted claude_agent_run_floor (transcript bytes at dispatch), so the earlier report cannot finish it. Mixed Mnemo/agent pairs, a remote host, or a missing transcript or report give a fresh audit with the reason in `continuation`. Known gap: a continued agent audit's cost includes the earlier run. Code: src-tauri/src/mnemo2/team/audit.rs (previous_usable_audit, follow_up_audit_brief_text, ContinuedAgent), lead_tools.rs.

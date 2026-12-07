@@ -68,6 +68,84 @@ fn moved_paths_note(data: &serde_json::Value) -> String {
     format!(" [cites moved paths: {}]", parts.join("; "))
 }
 
+/// How many entries a provenance suffix names before it says `+N more`.
+const PROVENANCE_MAX_ENTRIES: usize = 5;
+
+/// The `[sources gone: test:foo, plan:abc]` suffix for a hit whose knowledge
+/// record names sources the repo no longer has — the memory check pass stamps
+/// `data.sources_gone` (plan 466cf90e). Empty for an unaffected row.
+///
+/// At most [`PROVENANCE_MAX_ENTRIES`] entries render, then `+N more`, so a
+/// record naming dozens of dead sources cannot blow `SEARCH_CAP_CHARS`.
+fn sources_gone_note(data: &serde_json::Value) -> String {
+    let Some(entries) = data
+        .get(health::SOURCES_GONE_KEY)
+        .and_then(|value| value.as_array())
+    else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = entries
+        .iter()
+        .take(PROVENANCE_MAX_ENTRIES)
+        .filter_map(|entry| entry.as_str().map(str::to_string))
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    if entries.len() > PROVENANCE_MAX_ENTRIES {
+        parts.push(format!(
+            "+{} more",
+            entries.len() - PROVENANCE_MAX_ENTRIES
+        ));
+    }
+    format!(" [sources gone: {}]", parts.join(", "))
+}
+
+/// The `[changed since written: 3 commits to src/a.rs]` suffix for a hit whose
+/// cited files moved on since the commit it was written against — the memory
+/// check pass stamps `data.changed_since` (plan 466cf90e). Empty for an
+/// unaffected row.
+///
+/// At most [`PROVENANCE_MAX_ENTRIES`] paths render, then `+N more`.
+fn changed_since_note(data: &serde_json::Value) -> String {
+    let Some(changed) = data.get(health::CHANGED_SINCE_KEY) else {
+        return String::new();
+    };
+    let commits = changed
+        .get("commits")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    if commits == 0 {
+        return String::new();
+    }
+    let noun = if commits == 1 { "commit" } else { "commits" };
+    let paths: Vec<String> = changed
+        .get("paths")
+        .and_then(|value| value.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut named: Vec<String> = paths
+        .iter()
+        .take(PROVENANCE_MAX_ENTRIES)
+        .cloned()
+        .collect();
+    if paths.len() > PROVENANCE_MAX_ENTRIES {
+        named.push(format!("+{} more", paths.len() - PROVENANCE_MAX_ENTRIES));
+    }
+    if named.is_empty() {
+        return format!(" [changed since written: {commits} {noun}]");
+    }
+    format!(
+        " [changed since written: {commits} {noun} to {}]",
+        named.join(", ")
+    )
+}
+
 /// Format one scored memory as a recall-style line — the same
 /// `[tier] title (id: …, score: …)` shape as `memory_recall` (the frontend
 /// parser's regexes match it), with the content capped at 200 chars.
@@ -112,8 +190,13 @@ fn format_hit(sm: &crate::memory::ScoredMemory) -> String {
         ""
     };
     let moved = moved_paths_note(&sm.memory.data);
+    // A record naming sources the repo no longer has, or whose cited code has
+    // moved on since it was written (plan 466cf90e): say so where the reader
+    // decides whether to trust it, after the moved-path mark.
+    let sources_gone = sources_gone_note(&sm.memory.data);
+    let changed_since = changed_since_note(&sm.memory.data);
     format!(
-        "[{}] {} (id: {}, score: {:.2}, strength: {:.2}){}{}{}{}{}\n  {}\n\n",
+        "[{}] {} (id: {}, score: {:.2}, strength: {:.2}){}{}{}{}{}{}{}\n  {}\n\n",
         sm.memory.tier,
         sm.memory.title,
         sm.memory.id,
@@ -124,6 +207,8 @@ fn format_hit(sm: &crate::memory::ScoredMemory) -> String {
         quarantined,
         unconfirmed,
         moved,
+        sources_gone,
+        changed_since,
         sm.memory.content.chars().take(200).collect::<String>(),
     )
 }
@@ -292,6 +377,10 @@ impl Tool for MemorySearchTool {
                                 ""
                             };
                             let moved = moved_paths_note(&m.data);
+                            // The same provenance marks as a search hit, in the
+                            // same order (plan 466cf90e).
+                            let sources_gone = sources_gone_note(&m.data);
+                            let changed_since = changed_since_note(&m.data);
                             // A machine-corpus record (plan d3336a8a step 8)
                             // leads the tags in browse too — same tag, same
                             // place, whether searched or listed.
@@ -301,7 +390,7 @@ impl Tool for MemorySearchTool {
                                 ""
                             };
                             out.push_str(&format!(
-                                "{}  {}  {}  {}  {}{}{}{}{}{}\n",
+                                "{}  {}  {}  {}  {}{}{}{}{}{}{}{}\n",
                                 m.id,
                                 m.tier,
                                 m.record_type,
@@ -312,6 +401,8 @@ impl Tool for MemorySearchTool {
                                 quarantined,
                                 unconfirmed,
                                 moved,
+                                sources_gone,
+                                changed_since,
                             ));
                         }
                         ToolResult::success(out)

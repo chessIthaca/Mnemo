@@ -130,3 +130,19 @@ Deleting a worker SHALL run the per-worker Git checks first, then remove the rec
 - **WHEN** another worker still holds the checkout
 - **THEN** the deletion is refused
 - **AND** the message names the holder
+
+### Requirement: A follow-up audit record names the audit it continues
+An audit worker record SHALL carry `audit_previous`, the id of the audit it continues, when it is a follow-up audit, and SHALL omit it otherwise; records written before this field existed SHALL load with no previous audit.
+
+**Why:** Mission Control, the watcher and later reviews need to tell a continued audit from a blank one and find the earlier report; inferring it from timestamps or ids would be guesswork. An optional field keeps old team.json files loading unchanged.
+
+**History:**
+- 2026-12-07 · added · plan cda8cd3c "A second audit of a task continues the first audit's agent" · Audit records gain audit_previous. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+
+#### Scenario: Old ledger loads
+- **WHEN** team.json was written before audit_previous existed
+- **THEN** every audit record loads with no previous audit
+
+## History
+
+- 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "A follow-up audit record names the audit it continues" — Audit records gain audit_previous. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)

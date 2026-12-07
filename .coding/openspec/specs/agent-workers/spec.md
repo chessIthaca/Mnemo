@@ -182,6 +182,20 @@ While a lead is attached, Mnemo SHALL find a launched Claude Code agent for ever
 - **THEN** Mnemo registers it and sends a notice
 - **AND** the lead makes no team_agent_started call
 
+### Requirement: A continued audit agent finishes the new audit record
+When the lead continues an earlier audit agent for a follow-up audit, Mnemo SHALL follow that agent's transcript from the point of continuation and SHALL finish the follow-up audit record with the new report, leaving the earlier audit record unchanged, and SHALL run the read-only checkout check on the follow-up audit's own checkout.
+
+**Why:** Without binding the continued run to the new record, the watcher would revive or re-finish the closed earlier audit and the new one would wait forever; checking the old checkout would pass an audit that changed files in the new one.
+
+**History:**
+- 2026-12-07 · added · plan cda8cd3c "A second audit of a task continues the first audit's agent" · Continued audit agents bind to the follow-up record. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+
+#### Scenario: Continued run reports
+- **WHEN** the continued agent writes its report after the continuation
+- **THEN** the follow-up audit is finished with that report
+- **AND** the earlier audit keeps its old report and stays closed
+
 ## History
 
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Launched agents register themselves" — Launched agents are found and registered automatically. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "A continued audit agent finishes the new audit record" — Continued audit agents bind to the follow-up record. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)

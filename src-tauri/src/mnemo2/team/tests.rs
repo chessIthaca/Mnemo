@@ -173,6 +173,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         kind: "implementation".to_string(),
         audit_target: None,
         audit_tip: None,
+        audit_previous: None,
         report_delivered: false,
         findings: Vec::new(),
         review: None,
@@ -2311,6 +2312,10 @@ mod remote_tests;
 #[cfg(test)]
 #[path = "tests/audit_agent_tests.rs"]
 mod audit_agent_tests;
+
+#[cfg(test)]
+#[path = "tests/audit_followup_tests.rs"]
+mod audit_followup_tests;
 
 #[cfg(test)]
 #[path = "tests/finish_tests.rs"]

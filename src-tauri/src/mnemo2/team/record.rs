@@ -376,6 +376,14 @@ pub struct WorkerRecord {
     /// commit moves the tip and makes this audit stale for the new tip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_tip: Option<String>,
+    /// The audit this one continues: for a follow-up audit of the same
+    /// implementation worker at a newer tip (plan cda8cd3c), the earlier
+    /// audit's id; `None` for a blank audit. Kept so Mission Control, the
+    /// watcher and later reviews can find the earlier report instead of
+    /// guessing it from timestamps. Ledgers written before this field load
+    /// with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_previous: Option<String>,
     /// An audit worker delivered its read-only report; its job is over.
     #[serde(default)]
     pub report_delivered: bool,

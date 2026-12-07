@@ -1,0 +1,20 @@
+Every durable knowledge record carries pointers to what it came from (commits, tests, files, plans, reviews, transcript messages) plus the commit it was written against, and the memory check pass flags a record whose sources are gone or whose cited files changed since it was written, so a reader checks it instead of trusting it.
+
+Why: the 2026-12-07 review of "The bitter lesson for agent memory" (hatchery.build) and this session's own searches showed curated records going stale silently: many records are [unconfirmed], cite moved paths, or rest on plan ids. The article's lesson is to treat summaries as an index into the lossless history, not as the truth. Mnemo already has the pieces: knowledge files with TOML front matter (src/memory/knowledge.rs, KnowledgeRecord with `evidence: Option<String>` ~166, writer functions ~363/491/728/822/1137), the memory tools (src/tool/memory/mod.rs: memory_write / memory_supersede / memory_update args ~36), the health pass that stamps `data.moved_paths` and writes .coding/knowledge/HEALTH.md (src/memory/health.rs: scan ~283, extract_citations ~459, resolve_missing_paths ~496, merge_moved_paths ~994, keep_moved_paths ~1024, the GitProbe trait ~203), and the memory_search suffix renderer (src/tool/memory/retrieval.rs ~36-68, `[cites moved paths: ...]`).
+
+Design (decided):
+1. Front matter gains two optional fields: `sources = ["commit:<sha>", "test:<name>", "file:<path>[:<line>]", "plan:<id>", "review:<path>", "transcript:<worker>#<seq>"]` (a TOML array of strings, omitted when empty) and `commit = "<40-hex sha>"`, the lead branch HEAD of the project root at write time (omitted when git is unavailable). Old files without them parse unchanged.
+2. memory_write, memory_supersede and memory_update accept an optional `sources` array of strings. Each must match one of the six prefixes, with a non-empty value after the colon; anything else is refused with the list of accepted forms. Duplicates are dropped and the order is kept. memory_update with `sources` replaces the list, and without it keeps the existing one. Writing stamps `commit` automatically (`git rev-parse HEAD` in the project root; a failure leaves it out silently). memory_update keeps the original commit, and memory_supersede stamps a new one on the new record.
+3. A bare plan id, branch or commit hash in a record's BODY still makes it a plan-scoped note (unchanged). Sources live in the front matter and do not count as plan references for that rule. The plan-scope detector (src/memory/plan_scope.rs) must ignore the front matter, so check that it does.
+4. Health pass (step 2) per live record with sources or a commit:
+   - commit:<sha> gone: `git cat-file -e <sha>^{commit}` fails.
+   - test:<name> gone: `git grep -q -w -F <name>` over tracked files finds nothing.
+   - file:<path> gone: the path is missing; use the existing rename resolution to report `a -> b`.
+   - plan:<id> gone: .coding/plans/<id>.md is missing.
+   - review:<path> gone: the file is missing.
+   - transcript:<worker>#<seq>: not checked (the index may be pruned), only shown.
+   - Changed since written: when `commit` is set, count `git rev-list --count <commit>..HEAD -- <cited paths>`. The cited paths are file: sources plus the body citations extract_citations already finds. If the count is above 0, flag the record with that number and the changed paths (at most 5).
+   - Results are stamped on the row's data as `sources_gone: [..]` and `changed_since: {commits, paths}`, carried through reconcile like moved_paths, listed in HEALTH.md under two new headings, and cached in .health-state.json by (commit, HEAD) so an unchanged HEAD does no git work.
+5. memory_search suffixes (step 2): `[sources gone: test:foo, plan:abc]` and `[changed since written: 3 commits to src/a.rs, src/b.rs]`, next to the existing `[cites moved paths: ...]`.
+
+Verification: `cargo test -p mnemo --lib memory::knowledge`, `cargo test -p mnemo --lib tool::memory`, `cargo test -p mnemo --lib memory::health`, `cargo clippy --workspace --all-targets`.

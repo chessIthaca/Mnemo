@@ -95,7 +95,7 @@ mnemo = { path = "..", features = ["test-support"] }
 # Win32_System_RestartManager backs the best-effort lock-holder diagnostics
 # (mnemo2/lock_holders.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",

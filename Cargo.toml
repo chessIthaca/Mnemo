@@ -85,8 +85,10 @@ notify = "9"
 # Token counting
 tiktoken-rs = "0.12"
 
-# Memory store
-rusqlite = { version = "0.43", features = ["bundled"] }
+# Memory store. `hooks` brings `Connection::progress_handler`, which
+# `src/app/history_db.rs` uses to stop a runaway read-only history query.
+# It pulls in no extra crate.
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 
 # Bundled in-process embeddings (ONNX Runtime, no Python/Ollama/cloud).
 # Curated small models (MiniLM, BGE, nomic) download on first use + cache.

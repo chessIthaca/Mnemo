@@ -1164,6 +1164,7 @@ impl TeamRuntime {
                 worktree: record.worktree.clone(),
                 resume: Some((*record.transcript).clone()),
                 kind: record.kind.clone(),
+                tier: record.tier.clone(),
                 trace_identity: Self::worker_trace_identity(&record),
                 pinned_task: Some(
                     record

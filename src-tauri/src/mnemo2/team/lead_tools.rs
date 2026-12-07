@@ -6,7 +6,7 @@
 //! is offered, the executor for lead tool calls, and the answer builders
 //! (`team_status`, worker answers) they return.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,34 @@ use super::dispatch::{
     stale_base_line,
 };
 use super::TeamRuntime;
+
+/// The worker tiers offered `session_search` (plan 5d3e19ac). The rollout
+/// starts on the routine tier so the per-worker call count can show whether
+/// the searches pay for themselves before the tool widens to other tiers.
+pub(crate) const WORKER_SESSION_SEARCH_TIERS: &[&str] = &["routine"];
+
+/// The most hits one lead `session_search` call returns.
+pub(crate) const SESSION_SEARCH_LEAD_MAX_LIMIT: usize = 30;
+
+/// The most hits one worker `session_search` call returns (plan 5d3e19ac).
+pub(crate) const SESSION_SEARCH_WORKER_MAX_LIMIT: usize = 10;
+
+/// The tier a worker's offered tools are chosen from: an audit worker never
+/// gets `session_search`, whatever its tier (plan 5d3e19ac). Callers pass the
+/// result to [`TeamRuntime::worker_host_tools_for_tier`], so an audit gets the
+/// base tool set.
+pub(super) fn worker_tool_tier<'a>(kind: &str, tier: Option<&'a str>) -> Option<&'a str> {
+    if kind == "audit" {
+        None
+    } else {
+        tier
+    }
+}
+
+/// Whether the workers of one tier are offered `session_search`.
+pub(super) fn tier_offers_session_search(tier: Option<&str>) -> bool {
+    tier.is_some_and(|tier| WORKER_SESSION_SEARCH_TIERS.contains(&tier))
+}
 
 impl TeamRuntime {
     /// The lead's team delegation, review, and repair host tools.
@@ -644,6 +672,29 @@ impl TeamRuntime {
                 timeout_ms: Some(10_000),
             },
         ]
+    }
+
+    /// The worker's host tools for its tier (plan 5d3e19ac): the base set from
+    /// [`Self::worker_host_tools`], plus `session_search` on the tiers in
+    /// [`WORKER_SESSION_SEARCH_TIERS`]. Pass the result of [`worker_tool_tier`]
+    /// so an audit worker gets the base set whatever its tier.
+    pub fn worker_host_tools_for_tier(&self, tier: Option<&str>) -> Vec<HostToolSpec> {
+        let mut tools = self.worker_host_tools();
+        if tier_offers_session_search(tier) {
+            tools.push(HostToolSpec {
+                name: "session_search".to_string(),
+                description: "Search past worker and lead conversations in this project: how an earlier step hit and solved the same error, test failure or file quirk. Use it when you are stuck or before a risky change, not for every step; your plan and the code come first. With query it returns matching messages; with worker and seq and no query it returns that one message.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "query":{"type":"string","description":"Words to find in past messages. Optional when worker and seq name one message."},
+                    "worker":{"type":"string","description":"A worker id, or 'lead', to narrow the search or to read one message from that transcript."},
+                    "seq":{"type":"integer","description":"The message's zero-based index in the transcript, with worker and no query."},
+                    "limit":{"type":"integer","description":"Maximum matches (1-10, default 5)."}
+                }}),
+                safety: SafetyLevel::AutoRun,
+                timeout_ms: Some(60_000),
+            });
+        }
+        tools
     }
 
     /// Execute a built-in lead host-tool call.
@@ -1472,55 +1523,10 @@ impl TeamRuntime {
     /// `session_search`: search the past worker and lead transcripts, or read
     /// one message by its source and zero-based sequence number.
     async fn session_search(&self, args: Value) -> ToolResult {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
-            .map(str::to_string);
-        let worker = args
-            .get("worker")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|worker| !worker.is_empty())
-            .map(str::to_string);
-        let seq = args
-            .get("seq")
-            .and_then(Value::as_u64)
-            .and_then(|seq| usize::try_from(seq).ok());
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|limit| usize::try_from(limit).ok())
-            .unwrap_or(10);
-        let Some(state_dir) = self.persistence.path.parent().map(std::path::Path::to_path_buf)
-        else {
+        let Some(state_dir) = self.persistence.path.parent().map(Path::to_path_buf) else {
             return ToolResult::error("session_search cannot find the team's state directory");
         };
-        let index_path = state_dir.join("transcript_index.db");
-        let sources = transcript_sources(&state_dir);
-        let task = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let mut index = TranscriptIndex::open(&index_path)?;
-            let report = index.sync(&sources);
-            if let Some(query) = query {
-                // A worker with a query narrows the search; seq is ignored.
-                let hits = index.search(&query, worker.as_deref(), limit)?;
-                Ok(format_search_hits(&hits, &report))
-            } else if let (Some(worker), Some(seq)) = (worker, seq) {
-                match index.message(&worker, seq)? {
-                    Some(hit) => Ok(format_one_message(&index, &hit)),
-                    None => Ok(format!("No message #{seq} in {worker}.")),
-                }
-            } else {
-                Err(session_search_usage())
-            }
-        })
-        .await;
-        match task {
-            Ok(Ok(output)) => ToolResult::success(output),
-            Ok(Err(error)) => ToolResult::error(error),
-            Err(error) => ToolResult::error(format!("session_search task failed: {error}")),
-        }
+        session_search_answer(state_dir, args, SESSION_SEARCH_LEAD_MAX_LIMIT).await
     }
 
     /// `history_query`: answer one read-only SELECT or WITH statement over the
@@ -1653,6 +1659,69 @@ pub(super) async fn history_test_lock() -> tokio::sync::MutexGuard<'static, ()> 
 /// How many characters of hit lines one `session_search` answer carries; the
 /// header and the cut notice always show.
 const SESSION_SEARCH_OUTPUT_CHARS: usize = 6_144;
+
+/// Answer one `session_search` call against `state_dir`'s transcript index.
+///
+/// The lead's method and the worker host tool share this one implementation
+/// (plan 5d3e19ac); only the hit cap differs. `max_limit` caps the hit count:
+/// a `limit` argument is clamped to `1..=max_limit`, and defaults to half the
+/// cap clamped to `1..=10` — 10 for the lead's 30 and 5 for a worker's 10.
+/// With `query` the answer is the matching messages; with `worker` and `seq`
+/// and no query, that one message; otherwise the usage line. The index work
+/// runs on a blocking thread.
+pub(super) async fn session_search_answer(
+    state_dir: PathBuf,
+    args: Value,
+    max_limit: usize,
+) -> ToolResult {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(str::to_string);
+    let worker = args
+        .get("worker")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|worker| !worker.is_empty())
+        .map(str::to_string);
+    let seq = args
+        .get("seq")
+        .and_then(Value::as_u64)
+        .and_then(|seq| usize::try_from(seq).ok());
+    let default_limit = (max_limit / 2).clamp(1, 10);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(default_limit)
+        .clamp(1, max_limit.max(1));
+    let index_path = state_dir.join("transcript_index.db");
+    let sources = transcript_sources(&state_dir);
+    let task = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut index = TranscriptIndex::open(&index_path)?;
+        let report = index.sync(&sources);
+        if let Some(query) = query {
+            // A worker with a query narrows the search; seq is ignored.
+            let hits = index.search(&query, worker.as_deref(), limit)?;
+            Ok(format_search_hits(&hits, &report))
+        } else if let (Some(worker), Some(seq)) = (worker, seq) {
+            match index.message(&worker, seq)? {
+                Some(hit) => Ok(format_one_message(&index, &hit)),
+                None => Ok(format!("No message #{seq} in {worker}.")),
+            }
+        } else {
+            Err(session_search_usage())
+        }
+    })
+    .await;
+    match task {
+        Ok(Ok(output)) => ToolResult::success(output),
+        Ok(Err(error)) => ToolResult::error(error),
+        Err(error) => ToolResult::error(format!("session_search task failed: {error}")),
+    }
+}
 
 /// The transcript files a team's state directory holds: every
 /// `transcripts/<worker id>.json`, plus `lead.json` as the `lead` source.

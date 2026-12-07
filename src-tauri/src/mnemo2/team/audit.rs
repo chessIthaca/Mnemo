@@ -1032,6 +1032,7 @@ impl TeamRuntime {
             review_turns: None,
             fix_rounds: 0,
             audits: 0,
+            session_searches: 0,
             models_used: Vec::new(),
             findings: Vec::new(),
             review: None,

@@ -1040,6 +1040,7 @@ async fn plan_read_returns_the_current_plan() {
             &json!({}),
             Some(&board),
             stamp.as_ref(),
+            None,
         )
         .await;
         assert!(result.success, "{}", result.output);
@@ -1061,6 +1062,7 @@ async fn plan_read_returns_the_current_plan() {
             "plan_read",
             &json!({}),
             Some(&board),
+            None,
             None,
         )
         .await;
@@ -1093,6 +1095,7 @@ async fn plan_read_reads_a_capability_spec() {
             &json!({"capability": "tier-ladder"}),
             Some(&board),
             None,
+            None,
         )
         .await;
         assert!(current.success, "{}", current.output);
@@ -1106,6 +1109,7 @@ async fn plan_read_reads_a_capability_spec() {
             "plan_read",
             &json!({"capability": "not-a-capability"}),
             Some(&board),
+            None,
             None,
         )
         .await;
@@ -1121,6 +1125,7 @@ async fn plan_read_reads_a_capability_spec() {
             "plan_read",
             &json!({"capability": "../x"}),
             Some(&board),
+            None,
             None,
         )
         .await;
@@ -1166,6 +1171,7 @@ async fn plan_read_with_an_unknown_capability_names_the_real_ones() {
             "plan_read",
             &json!({"capability": "worker-checks-current-plan"}),
             Some(&board),
+            None,
             None,
         )
         .await;
@@ -1213,6 +1219,7 @@ async fn plan_read_known_capability_without_a_spec_points_back_at_the_plan() {
             &json!({"capability": "empty-capability"}),
             Some(&board),
             None,
+            None,
         )
         .await;
         assert!(current.success, "{}", current.output);
@@ -1235,6 +1242,7 @@ async fn plan_read_known_capability_without_a_spec_points_back_at_the_plan() {
             "plan_read",
             &json!({"capability": "invented"}),
             Some(&bare_board),
+            None,
             None,
         )
         .await;
@@ -1409,7 +1417,32 @@ async fn session_search_is_a_lead_tool_and_answers() {
                 .worker_host_tools()
                 .iter()
                 .any(|tool| tool.name == "session_search"),
-            "a worker is not offered session_search"
+            "the base worker tool set does not offer session_search"
+        );
+        // The rollout is the routine tier only (plan 5d3e19ac).
+        assert!(
+            team.worker_host_tools_for_tier(Some("routine"))
+                .iter()
+                .any(|tool| tool.name == "session_search"),
+            "a routine worker is offered session_search"
+        );
+        for tier in [Some("high"), Some("trivial"), None] {
+            assert!(
+                !team
+                    .worker_host_tools_for_tier(tier)
+                    .iter()
+                    .any(|tool| tool.name == "session_search"),
+                "tier {tier:?} is not offered session_search"
+            );
+        }
+        // An audit never gets a searching tier, whatever its record says.
+        assert_eq!(worker_tool_tier("audit", Some("routine")), None);
+        assert!(
+            !team
+                .worker_host_tools_for_tier(worker_tool_tier("audit", Some("routine")))
+                .iter()
+                .any(|tool| tool.name == "session_search"),
+            "an audit worker is not offered session_search"
         );
 
         std::fs::create_dir_all(state.path().join("transcripts")).expect("transcripts dir");
@@ -1443,6 +1476,147 @@ async fn session_search_is_a_lead_tool_and_answers() {
         team.shutdown().await;
     })
     .await;
+}
+
+/// A routine worker answers `session_search` from the state directory it is
+/// handed, over the same real transcript files the lead searches
+/// (plan 5d3e19ac).
+#[tokio::test]
+async fn a_routine_worker_searches_past_sessions() {
+    crate::mnemo2::test_budget::within_budget("a_routine_worker_searches_past_sessions", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+
+        std::fs::create_dir_all(state.path().join("transcripts")).expect("transcripts dir");
+        std::fs::write(
+            state.path().join("transcripts").join("agent-abc.json"),
+            json!({
+                "messages": [
+                    {"role": "system", "content": "You are a coding agent."},
+                    {"role": "user", "content": "the flux capacitor test flaked twice"},
+                    {"role": "assistant", "content": "I reran it with --test-threads=1"}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write the transcript");
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let found = worker_host_tool_result(
+            &messages,
+            "searcher01",
+            "session_search",
+            &json!({"query": "flux capacitor"}),
+            None,
+            None,
+            Some(state.path()),
+        )
+        .await;
+        assert!(found.success, "{}", found.output);
+        assert!(found.output.starts_with("1 matches"), "{}", found.output);
+        assert!(found.output.contains("agent-abc #1 user:"), "{}", found.output);
+        assert!(found.output.contains("flaked"), "{}", found.output);
+
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A worker's hit count stops at ten even when it asks for thirty
+/// (plan 5d3e19ac).
+#[tokio::test]
+async fn a_worker_search_limit_is_capped_at_ten() {
+    crate::mnemo2::test_budget::within_budget("a_worker_search_limit_is_capped_at_ten", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let team = open_test_team(&git, root.path(), state.path(), Vec::new()).await;
+
+        let mut messages = vec![json!({"role": "system", "content": "You are a coding agent."})];
+        for number in 0..12 {
+            messages.push(json!({
+                "role": "user",
+                "content": format!("the flaky test failed again ({number})")
+            }));
+        }
+        std::fs::create_dir_all(state.path().join("transcripts")).expect("transcripts dir");
+        std::fs::write(
+            state.path().join("transcripts").join("agent-abc.json"),
+            json!({"messages": messages}).to_string(),
+        )
+        .expect("write the transcript");
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let found = worker_host_tool_result(
+            &messages,
+            "searcher02",
+            "session_search",
+            &json!({"query": "flaky test", "limit": 30}),
+            None,
+            None,
+            Some(state.path()),
+        )
+        .await;
+        assert!(found.success, "{}", found.output);
+        assert!(found.output.starts_with("10 matches"), "{}", found.output);
+
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// Every worker `session_search` call is counted on its saved record, so the
+/// lead can measure the tool with `history_query` (plan 5d3e19ac).
+#[tokio::test]
+async fn worker_session_searches_are_counted() {
+    crate::mnemo2::test_budget::within_budget("worker_session_searches_are_counted", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let record = worker(root.path(), "counter001");
+        let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+
+        count_session_search(&team.records, &record.id, record.generation).await;
+        count_session_search(&team.records, &record.id, record.generation).await;
+        assert_eq!(
+            team.worker(&record.id).await.expect("worker").session_searches,
+            2
+        );
+
+        save_workers_now(&team.records, &team.usage, &team.save_lock, &team.persistence, None)
+            .await
+            .expect("save the ledger");
+        let ledger: Value = serde_json::from_str(
+            &std::fs::read_to_string(state.path().join(TEAM_STATE_FILE)).expect("team.json"),
+        )
+        .expect("read the ledger");
+        assert_eq!(ledger["workers"][0]["session_searches"], 2);
+
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A ledger written before the counter existed loads with 0, and a worker that
+/// never searched keeps the old shape when saved (plan 5d3e19ac).
+#[test]
+fn an_old_worker_record_loads_with_no_searches() {
+    crate::mnemo2::test_budget::within_budget_sync("an_old_worker_record_loads_with_no_searches", move || {
+        let root = tempfile::tempdir().expect("workspace");
+        let record = worker(root.path(), "oldledger1");
+        let value = serde_json::to_value(&record).expect("serialize");
+        assert!(
+            value.get("session_searches").is_none(),
+            "a zero count is omitted: {value}"
+        );
+        let loaded: WorkerRecord = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(loaded.session_searches, 0);
+    });
 }
 
 /// An open high finding on the file the test worker checkout seeds, so a

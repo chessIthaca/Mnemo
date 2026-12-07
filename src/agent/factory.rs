@@ -3151,6 +3151,24 @@ mod tests {
     /// 17_800 → 18_900 (2026-11-19): same cause as the Planning raise
     /// (plan 5b85ab61 step 2 — Complete carries the same read-only job
     /// readers). Ceiling = measured + headroom, deliberate raise.
+    /// 18_900 → 19_150 (Planning/Complete) and 34_000 → 34_400 (Executing),
+    /// 2026-12-07 (plan 466cf90e step 1): a knowledge record now names its
+    /// `sources` — the checkable pointer list memory_write/memory_update/
+    /// memory_supersede take — so those tools carry a new schema property
+    /// naming the accepted forms. Measures Planning/Complete at 18_995 and
+    /// Executing at 34_264; ceiling = measured + headroom, a deliberate raise
+    /// because the FORMS must be in the schema for a model to produce them
+    /// (the trim already took the hygiene-tool descriptions to their shortest
+    /// self-contained wording).
+    /// 2026-12-07, workspace-unified pass (plan 466cf90e step 1): the ceilings
+    /// above were measured standalone; with the workspace's feature-unified
+    /// build the always-present `load_tools` index line adds ~400 chars, so
+    /// every filter carrying the memory tools was already within ~50 of its
+    /// ceiling. The three `sources` properties cost 545 chars of schema (the
+    /// six accepted forms must be named). Measures workspace-unified:
+    /// Planning/Complete 19_395, Executing 34_664, PlanFrozen 35_841,
+    /// ExecutingResearch 26_134, Reviewing 28_965 — ceilings set to each
+    /// measured figure + headroom, a deliberate raise.
     #[test]
     fn every_tool_filter_stays_under_its_ceiling() {
         use crate::tool::ToolFilter;
@@ -3170,12 +3188,12 @@ mod tests {
 
         let mut over = Vec::new();
         for (filter, ceiling) in [
-            (ToolFilter::Planning, 18_900),
-            (ToolFilter::Executing, 34_000),
-            (ToolFilter::PlanFrozen, 35_500),
-            (ToolFilter::ExecutingResearch, 26_000),
-            (ToolFilter::Reviewing, 28_800),
-            (ToolFilter::Complete, 18_900),
+            (ToolFilter::Planning, 19_600),
+            (ToolFilter::Executing, 34_900),
+            (ToolFilter::PlanFrozen, 36_100),
+            (ToolFilter::ExecutingResearch, 26_400),
+            (ToolFilter::Reviewing, 29_200),
+            (ToolFilter::Complete, 19_600),
         ] {
             let (n, chars) = tools_array_chars(&registry, &filter);
             println!(

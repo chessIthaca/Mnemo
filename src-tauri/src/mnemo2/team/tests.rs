@@ -27,7 +27,7 @@ use super::dispatch::{
     require_acceptance_scenarios, DispatchRequest, DispatchSource, PlanRef,
 };
 use super::guardrails::{audit_guardrails, executor_guardrails};
-use super::lead_tools::worker_status_view;
+use super::lead_tools::{worker_status_view, worker_tool_tier};
 use super::merge::{
     delete_merged_branch, merge_outcome_line, merge_tip, validate_merge, WORKTREE_CLEANUP_ERROR,
 };
@@ -38,8 +38,8 @@ use super::persistence::{
     PersistedTeam, TEAM_PRE_TIERS_BACKUP, TEAM_STATE_FILE, TRANSCRIPTS_DIR,
 };
 use super::pump::{
-    counted_check, counted_checks, cost_notice_due, usage_cost_micros, worker_host_tool_result,
-    pump_worker,
+    counted_check, counted_checks, cost_notice_due, count_session_search, usage_cost_micros,
+    worker_host_tool_result, pump_worker,
 };
 use super::review::CheckRecorder;
 use super::record::{append_inbox, audit_finished, MessageSender, WORKER_INBOX_LIMIT};
@@ -181,6 +181,7 @@ pub(super) fn worker(root: &std::path::Path, id: &str) -> WorkerRecord {
         review_turns: None,
         fix_rounds: 0,
         audits: 0,
+        session_searches: 0,
         models_used: Vec::new(),
         fixer_finding_id: None,
         merge: None,
@@ -290,6 +291,7 @@ async fn spawn_live_worker(team: &TeamRuntime, worker: &WorkerRecord) {
             worktree: worker.worktree.clone(),
             resume: None,
             kind: "implementation".to_string(),
+            tier: worker.tier.clone(),
             trace_identity: TeamRuntime::worker_trace_identity(worker),
             pinned_task: None,
             check_commands: std::sync::Arc::new(Vec::new()),

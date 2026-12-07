@@ -422,6 +422,12 @@ pub struct WorkerRecord {
     /// Independent audits dispatched against this worker.
     #[serde(default)]
     pub audits: u32,
+    /// `session_search` calls this worker made, successes and errors alike
+    /// (plan 5d3e19ac), kept so the lead can measure with `history_query`
+    /// whether the searches pay for themselves before other tiers get the
+    /// tool. Ledgers written before this field load with 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub session_searches: u32,
     /// The model specs this worker's sessions ran on, in order, with no
     /// consecutive duplicates.
     #[serde(default)]
@@ -1022,6 +1028,12 @@ pub(super) const WORKER_INBOX_LIMIT: usize = 200;
 /// Serde helper: `saved_messages` is omitted from the ledger at 0, which is
 /// every in-memory record and every worker that never saved a conversation.
 fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Serde helper: a counter that is omitted from the ledger at 0, so a worker
+/// that never searched keeps its old shape.
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 

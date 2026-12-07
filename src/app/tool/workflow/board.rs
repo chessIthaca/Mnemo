@@ -508,13 +508,20 @@ impl Tool for PlanCreateTool {
                 ));
             }
         }
-        // Passive recall rides the result, like create_plan: prior knowledge
-        // arrives with the plan. Best-effort; never blocks creation.
-        if let Some(rider) = crate::tool::steering::recalled_context_block(
+        // Passive recall rides the result, like create_plan, but narrowed
+        // (plan fb2770b8): the rider carries only DECISION/HOW/BUG hits this
+        // plan does not already cite, so the plan's own text is passed with
+        // the query. Best-effort; never blocks creation.
+        let plan_text = std::iter::once(plan.context.as_str())
+            .chain(plan.steps.iter().map(|step| step.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(rider) = crate::tool::steering::plan_recall_block(
             self.board.memory(),
-            Some(&args.title),
+            &args.title,
             &query,
             args.bug.as_deref(),
+            &plan_text,
         )
         .await
         {

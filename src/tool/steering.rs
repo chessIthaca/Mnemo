@@ -11,6 +11,10 @@
 //! Both riders are best-effort: no store, no hits, or any store error yields
 //! `None` — the steering must never block or fail the host tool.
 //!
+//! [`plan_recall_block`] is the narrow variant the Mnemo2 board uses for its
+//! `plan_create`: the same fetch and header, but only DECISION/HOW/BUG hits
+//! the new plan does not already cite, capped at three.
+//!
 //! Recency gate: the riders surface CURRENT project context, so broad-query
 //! hits older than [`STEERING_MAX_AGE_DAYS`] are silently dropped — a
 //! month-old plan/review digest matched by keyword overlap would otherwise
@@ -270,6 +274,206 @@ async fn recalled_context_block_at(
         lines.len(),
         lines.join("\n")
     ))
+}
+
+/// The narrow `plan_create` rider the Mnemo2 board appends — the same
+/// candidate fetch as [`recalled_context_block`], filtered down to knowledge
+/// the new plan does not already carry.
+///
+/// The curated-memory measurement (2026-12-07, plan fb2770b8) found the broad
+/// rider changed a decision in 1 of 20 recalls, arrived after the plan was
+/// already written, and spent 48% of its lines on PLAN records (often the
+/// plan's own predecessor). So this variant keeps the fetch — one broad
+/// `recall_peek` of `RIDER_CANDIDATES`, the [`STEERING_MAX_AGE_DAYS`] gate,
+/// the title-term boost, and the bug-plan pass exempt from the age gate — and
+/// then keeps only DECISION/HOW/BUG hits: a hit is dropped when `plan_text`
+/// names its id (or the first eight characters of it), its knowledge file
+/// path, or a plan id its own title/content also names. At most three lines
+/// survive; `None` when nothing does.
+///
+/// `plan_text` is the plan's own text (its context joined with its steps).
+/// The `RECALLED CONTEXT` header prefix is load-bearing: the steering marker
+/// counts it ([`crate::agent::steering_stats`]).
+pub(crate) async fn plan_recall_block(
+    store: Option<&Arc<dyn MemoryStoreTrait>>,
+    title: &str,
+    query: &str,
+    bug_query: Option<&str>,
+    plan_text: &str,
+) -> Option<String> {
+    plan_recall_block_at(store, title, query, bug_query, plan_text, now_secs()).await
+}
+
+/// [`plan_recall_block`] with an injected clock — the internal shape, kept
+/// separate so tests can pin the age boundary deterministically (`now` = the
+/// unix-seconds reference for the [`STEERING_MAX_AGE_DAYS`] gate; production
+/// goes through [`plan_recall_block`]).
+async fn plan_recall_block_at(
+    store: Option<&Arc<dyn MemoryStoreTrait>>,
+    title: &str,
+    query: &str,
+    bug_query: Option<&str>,
+    plan_text: &str,
+    now: i64,
+) -> Option<String> {
+    /// Narrow-rider rows cap: the measurement's useful hits were few.
+    const RIDER_HITS: usize = 3;
+    /// Max chars of a hit's gist line (the broad rider's budget).
+    const GIST_CHARS: usize = 140;
+    /// The broad pass fetches more candidates than it shows, so the
+    /// title-term boost and the type filter still find an on-point hit.
+    const RIDER_CANDIDATES: usize = 8;
+    /// How many broad candidates survive into the rider (as in the broad
+    /// rider; the bug pass appends its hits after this cap).
+    const BROAD_HITS: usize = 3;
+
+    let store = store?;
+    // Same candidate fetch as `recalled_context_block_at`, deliberately kept
+    // in step with it; only the filter and the header below differ.
+    let mut hits = store
+        .recall_peek(
+            query,
+            &MemoryFilter {
+                limit: Some(RIDER_CANDIDATES),
+                ..MemoryFilter::default()
+            },
+        )
+        .await
+        .ok()?;
+    // Recency gate: broad hits older than STEERING_MAX_AGE_DAYS are dropped
+    // (>= semantics). Applied BEFORE the bug pass appends its hits, so the
+    // bug exemption is structural.
+    let min_created = now - (STEERING_MAX_AGE_DAYS as i64) * SECS_PER_DAY;
+    hits.retain(|h| h.memory.created_at >= min_created);
+    // The title-term boost the broad rider applies (F8).
+    let terms = title_terms(title);
+    if !terms.is_empty() {
+        hits.sort_by_key(|h| {
+            let hit_title = h.memory.title.to_lowercase();
+            !terms.iter().any(|t| hit_title.contains(t))
+        });
+    }
+    hits.truncate(BROAD_HITS);
+    // A bug plan's targeted root-cause pass — exempt from the age gate
+    // because it runs after it (see the broad rider).
+    if let Some(bug_query) = bug_query {
+        if let Ok(mut bug_hits) = store
+            .recall_peek(
+                bug_query,
+                &MemoryFilter {
+                    limit: Some(2),
+                    record_type: Some(MemoryRecordType::Bug),
+                    ..MemoryFilter::default()
+                },
+            )
+            .await
+        {
+            hits.append(&mut bug_hits);
+        }
+    }
+    // Typed hits only: DECISION/HOW/BUG are the classes the measurement found
+    // useful. PLAN and REVIEW digests are mostly the plan's own neighbours,
+    // SPEC records are the spec the plan already reads, and untyped rows are
+    // not curated knowledge at all.
+    hits.retain(|h| {
+        matches!(
+            MemoryRecordType::from_title(&h.memory.title),
+            MemoryRecordType::Decision | MemoryRecordType::How | MemoryRecordType::Bug
+        )
+    });
+    // Drop what the plan already carries, dedupe by id, cap.
+    let plan_ids = plan_ids_in(plan_text);
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|h| {
+        seen.insert(h.memory.id.clone())
+            && !plan_text.contains(&h.memory.id)
+            && !id_prefix8(&h.memory.id).is_some_and(|p| plan_text.contains(p))
+            && !cites_knowledge_path(plan_text, &h.memory)
+            && !names_a_shared_plan(&h.memory, &plan_ids)
+    });
+    hits.truncate(RIDER_HITS);
+    if hits.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = hits
+        .iter()
+        .map(|h| {
+            let gist: String = h
+                .memory
+                .content
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(GIST_CHARS)
+                .collect();
+            format!(
+                "- [{}] {} (id: {}) — {gist}",
+                h.memory.tier.as_str(),
+                h.memory.title,
+                h.memory.id
+            )
+        })
+        .collect();
+    Some(format!(
+        "\n\nRECALLED CONTEXT ({} hit(s)) — decisions, how-tos and bugs this plan does not \
+         cite yet (memory_search for more):\n{}\n",
+        lines.len(),
+        lines.join("\n")
+    ))
+}
+
+/// The first eight characters of a memory id — the shape a plan cites a
+/// record by. `None` for an id shorter than eight bytes.
+fn id_prefix8(id: &str) -> Option<&str> {
+    id.get(..8)
+}
+
+/// Whether `plan_text` already names the hit's knowledge file. Knowledge rows
+/// carry the file under `data.rel_path` (`decision/<slug>.md` — the relative
+/// path `memory_search` renders under `.coding/knowledge/`); other rows carry
+/// no path field, so nothing matches. Both the bare relative path and the
+/// project-shaped form count.
+fn cites_knowledge_path(plan_text: &str, memory: &crate::memory::Memory) -> bool {
+    let Some(rel) = memory.data.get("rel_path").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    plan_text.contains(rel) || plan_text.contains(&format!(".coding/knowledge/{rel}"))
+}
+
+/// Whether the hit's own title/content names a plan id `plan_text` also names
+/// — a record about a plan this one already refers to.
+fn names_a_shared_plan(
+    memory: &crate::memory::Memory,
+    plan_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if plan_ids.is_empty() {
+        return false;
+    }
+    let mut text = String::with_capacity(memory.title.len() + memory.content.len() + 1);
+    text.push_str(&memory.title);
+    text.push('\n');
+    text.push_str(&memory.content);
+    plan_ids_in(&text).iter().any(|id| plan_ids.contains(id))
+}
+
+/// The eight-hex plan ids a text names. Only a standalone run of exactly
+/// eight hex digits counts: a longer hex run (a 40-char commit sha, say) is
+/// not a plan id, so a record citing a commit never looks like a cited plan.
+fn plan_ids_in(text: &str) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let mut run = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            if run.len() == 8 {
+                ids.insert(run.clone());
+            }
+            run.clear();
+        }
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -582,6 +786,176 @@ mod tests {
         assert!(
             !block.contains("expandable memory-search matches"),
             "without a title, rank order is untouched: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rider_drops_plan_and_spec_records() {
+        // The narrow board rider (plan fb2770b8) carries the three classes the
+        // measurement found useful: DECISION/HOW/BUG. PLAN digests are mostly
+        // the plan's own neighbours and SPEC records are the spec the plan
+        // already reads, so neither rides — even when the query matches.
+        let store = make_store();
+        write(
+            &store,
+            "PLAN: predecessor plan digest",
+            "query match needle plan body",
+            FRESH,
+        )
+        .await;
+        write(
+            &store,
+            "SPEC: the spec this plan reads",
+            "query match needle spec body",
+            FRESH,
+        )
+        .await;
+        let decision = write(
+            &store,
+            "DECISION: steering layer over grep habits",
+            "query match needle decision body",
+            FRESH,
+        )
+        .await;
+
+        let block = plan_recall_block_at(
+            harness(store).as_ref(),
+            "plan title needs nothing",
+            "query match needle",
+            None,
+            "a plan context that cites no record",
+            NOW,
+        )
+        .await
+        .expect("the DECISION hit rides");
+        assert!(
+            block.contains("DECISION: steering layer over grep habits"),
+            "a DECISION record rides: {block}"
+        );
+        assert!(block.contains(&decision), "the hit names its id: {block}");
+        assert!(
+            !block.contains("predecessor plan digest"),
+            "a PLAN record never rides: {block}"
+        );
+        assert!(!block.contains("SPEC:"), "a SPEC record never rides: {block}");
+        assert!(
+            block.contains(
+                "RECALLED CONTEXT (1 hit(s)) — decisions, how-tos and bugs this plan does \
+                 not cite yet (memory_search for more):"
+            ),
+            "the narrow header keeps the RECALLED CONTEXT prefix: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rider_drops_records_the_plan_cites() {
+        // A record the plan's own text already names (by id prefix, here) adds
+        // nothing the plan does not already carry; an uncited sibling rides.
+        let store = make_store();
+        let cited = write(
+            &store,
+            "HOW: already known how-to",
+            "query match needle cited body",
+            FRESH,
+        )
+        .await;
+        write(
+            &store,
+            "HOW: brand new how-to",
+            "query match needle uncited body",
+            FRESH,
+        )
+        .await;
+        let plan_text = format!(
+            "The context cites the prefix {} of a record it already read.",
+            &cited[..8]
+        );
+
+        let block = plan_recall_block_at(
+            harness(store).as_ref(),
+            "plan title needs nothing",
+            "query match needle",
+            None,
+            &plan_text,
+            NOW,
+        )
+        .await
+        .expect("the uncited HOW hit rides");
+        assert!(
+            !block.contains("already known how-to"),
+            "a cited record is dropped: {block}"
+        );
+        assert!(
+            block.contains("brand new how-to"),
+            "an uncited record still rides: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rider_caps_at_three() {
+        let store = make_store();
+        for i in 0..5 {
+            write(
+                &store,
+                &format!("DECISION: rider cap case {i}"),
+                &format!("query match needle decision body {i}"),
+                FRESH - i,
+            )
+            .await;
+        }
+
+        let block = plan_recall_block_at(
+            harness(store).as_ref(),
+            "plan title needs nothing",
+            "query match needle",
+            None,
+            "a plan context that cites no record",
+            NOW,
+        )
+        .await
+        .expect("hits ride");
+        assert_eq!(
+            block.matches("- [").count(),
+            3,
+            "at most three hit lines: {block}"
+        );
+        assert!(
+            block.contains("RECALLED CONTEXT (3 hit(s))"),
+            "the header counts the capped hits: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rider_keeps_old_bug_records_for_bug_plans() {
+        // A recorded root cause is durable knowledge: the bug pass is exempt
+        // from the age gate, so a month-old BUG record still rides the rider.
+        let store = make_store();
+        write(
+            &store,
+            "BUG: kettle crashes when water is empty",
+            "SYMPTOM: kettle crash on empty water → ROOT CAUSE: divide-by-zero in boil()",
+            STALE,
+        )
+        .await;
+
+        let block = plan_recall_block_at(
+            harness(store).as_ref(),
+            "kettle bug plan title",
+            "empty water",
+            Some("kettle crash root cause"),
+            "a plan context that cites no record",
+            NOW,
+        )
+        .await
+        .expect("the stale BUG hit rides via the bug pass");
+        assert!(
+            block.contains("BUG: kettle crashes when water is empty"),
+            "the stale bug record rides: {block}"
+        );
+        assert_eq!(
+            block.matches("- [").count(),
+            1,
+            "one deduped hit line: {block}"
         );
     }
 }

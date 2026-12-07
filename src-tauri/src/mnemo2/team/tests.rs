@@ -2320,3 +2320,7 @@ mod audit_followup_tests;
 #[cfg(test)]
 #[path = "tests/finish_tests.rs"]
 mod finish_tests;
+
+#[cfg(test)]
+#[path = "tests/history_query_tests.rs"]
+mod history_query_tests;

@@ -103,12 +103,17 @@ build, not in another review.
 
 The lead marks shared contracts, persistence, concurrency, security, and large
 or cross-cutting changes `review_risk: "high"`. A high-risk worker cannot merge
-on lead review alone. `team_audit_dispatch { worker_id, reviewer_id, tier?,
-model?, reasoning_effort?, brief? }` creates a fresh read-only audit worker
-against the implementation worker's branch/tip and plan context, with no plan
-step and **without** the implementation worker's summary or conclusions. The
-audit runs on the `high` tier unless `tier` names another. The audit worker
-cannot edit files, commit, merge, spawn, ask the user, or tick a plan step; its
+on lead review alone. `team_audit_dispatch { worker_id, reviewer_id, fresh?,
+tier?, model?, reasoning_effort?, brief? }` creates a fresh read-only audit
+worker against the implementation worker's branch/tip and plan context, with no
+plan step and **without** the implementation worker's summary or conclusions. A
+worker already audited at an earlier tip is audited again as a **follow-up** by
+default: the new audit carries only the earlier audit's own report and the
+change since the tip it inspected, and names the audit it continues in
+`audit_previous`; `fresh: true` starts a blank audit with the whole plan and
+diff instead. The audit runs on the `high` tier unless `tier` names another. The
+audit worker cannot edit files, commit, merge, spawn, ask the user, or tick a
+plan step; its
 completion notice asks the lead to adjudicate the target review, not merge the
 reviewer. Fresh context is required for independence; a different model is
 preferred when available but not required. The lead links the completed audit
@@ -120,10 +125,12 @@ non-failed state at review and merge.
 
 A fix commit (`review_fix`, a worker fix, or a routed fixer) invalidates the
 prior lead review and makes the previous audit tip stale; evidence and any
-audit must be repeated at the new tip. Worker records carry `kind`
+audit must be repeated at the new tip — continuing the earlier audit by default,
+with `fresh: true` for a blank one. Worker records carry `kind`
 (`"implementation"`/`"audit"`, default implementation), `review_risk`, and
-optional `audit_target`/`audit_tip`. Legacy ledger records deserialize as
-implementation/standard with no evidence, so they need a fresh review — and an
+optional `audit_target`/`audit_tip`/`audit_previous`. Legacy ledger records
+deserialize as implementation/standard with no evidence, so they need a fresh
+review — and an
 audit where high risk — before merge.
 
 ## Merge eligibility

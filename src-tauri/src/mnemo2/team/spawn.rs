@@ -499,6 +499,7 @@ impl TeamRuntime {
             kind: "implementation".to_string(),
             audit_target: None,
             audit_tip: None,
+            audit_previous: None,
             report_delivered: false,
             report: None,
             findings: Vec::new(),

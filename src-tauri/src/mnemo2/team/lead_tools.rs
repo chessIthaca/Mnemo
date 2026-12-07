@@ -120,7 +120,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_audit_dispatch".to_string(),
-                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. By default the new audit continues this worker's newest usable earlier audit: it carries only that audit's own report and the change since the tip it inspected, and the answer says \"continues audit <id>\"; pass fresh: true for a blank audit. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. On a tier that runs as a Claude Code agent, while Claude Code leads and no model is passed, the answer carries a claude_agent block instead of a Mnemo session: launch it with the Agent tool using the block's subagent_type (the read-only mnemo:mnemo-audit agent), model, isolation and prompt unchanged; Mnemo finishes the audit when the agent ends and fails it if its checkout changed or its HEAD moved. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
+                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. By default the new audit continues this worker's newest usable earlier audit: it carries only that audit's own report and the change since the tip it inspected, and the answer says \"continues audit <id>\" (or \"fresh audit (<reason>)\"); pass fresh: true for a blank audit. When that earlier audit ran as your Claude Code agent and this one would too, the answer carries a continue_agent block instead of claude_agent: SendMessage its message to the agent it names and do not launch a new agent; Mnemo finishes the new audit from that agent's next report. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. On a tier that runs as a Claude Code agent, while Claude Code leads and no model is passed, the answer carries a claude_agent block instead of a Mnemo session: launch it with the Agent tool using the block's subagent_type (the read-only mnemo:mnemo-audit agent), model, isolation and prompt unchanged; Mnemo finishes the audit when the agent ends and fails it if its checkout changed or its HEAD moved. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"reviewer_id":{"type":"string","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9]+$"},"tier":audit_tier,"model":{"type":"string"},"reasoning_effort":{"type":"string","enum":["max","high","medium","low","minimal","none"]},"brief":{"type":"string"},"fresh":{"type":"boolean","description":"Start a blank audit instead of continuing this worker's previous audit. Default false: a worker already audited at an earlier tip has that audit continued with only its own earlier report and the changes since."}},"required":["worker_id","reviewer_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -799,6 +799,18 @@ impl TeamRuntime {
                 ),
                 Err(error) => (Err(error), None),
             };
+            // A follow-up whose earlier audit's agent is continued: the lead
+            // messages that agent instead of launching one (plan cda8cd3c).
+            if let (Ok((record, reused)), Some(continuation)) = (&result, &continuation) {
+                if continues_audit_agent(record) {
+                    return continue_audit_agent_answer(
+                        &self.workspace_root,
+                        record,
+                        *reused,
+                        continuation,
+                    );
+                }
+            }
             let mut answer = dispatch_result(
                 result,
                 "team_audit_dispatch",
@@ -1968,6 +1980,79 @@ fn continue_agent_answer(worker: &WorkerRecord, action: &str, token: Option<&str
     let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(format!("{output}\n{how}\n\n{message}"))
         .with_data(json!({"worker": data, "continue_agent": block}))
+}
+
+/// Whether `audit` is a follow-up audit bound to its earlier audit's Claude
+/// Code agent that has not reported yet (plan cda8cd3c decision 5): the lead
+/// continues that agent instead of launching one.
+fn continues_audit_agent(audit: &WorkerRecord) -> bool {
+    audit.kind == "audit"
+        && audit.audit_previous.is_some()
+        && audit.claude_agent.is_some()
+        && audit.claude_agent_id.is_some()
+        && audit.remote.is_none()
+        && audit.status == WorkerStatus::Working
+}
+
+/// The `team_audit_dispatch` answer for a follow-up audit that continues the
+/// earlier audit's Claude Code agent: no `claude_agent` launch block, but a
+/// `continue_agent` block `{continue_agent, worktree, message, instruction}`
+/// whose message points at the follow-up brief written to the audit's prompt
+/// file (the full text stays in the block when that write fails), never with a
+/// launch token. The text after the JSON receipt says how to continue.
+fn continue_audit_agent_answer(
+    root: &Path,
+    audit: &WorkerRecord,
+    reused: bool,
+    continuation: &str,
+) -> ToolResult {
+    let agent_id = audit.claude_agent_id.clone().unwrap_or_default();
+    let full = super::record::continued_audit_agent_prompt(audit);
+    let file = super::dispatch::agent_prompt_file(root, &audit.id);
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&file, &full));
+    let message = match written {
+        Ok(()) => super::record::continued_audit_agent_pointer(audit, &file),
+        Err(error) => {
+            eprintln!(
+                "team: could not write {}'s follow-up audit prompt to {}: {error}",
+                audit.id,
+                file.display()
+            );
+            full
+        }
+    };
+    let instruction =
+        format!("SendMessage to {agent_id} with this message; do not launch a new agent. Mnemo finishes audit {} when that agent ends.", audit.id);
+    let block = json!({
+        "continue_agent": agent_id,
+        "worktree": audit.worktree,
+        "message": message,
+        "instruction": instruction,
+    });
+    let mut reported = worker_status_view(audit, false);
+    without_transcripts(&mut reported);
+    let output = serde_json::to_string(&json!({
+        "action": "team_audit_dispatch",
+        "result": {
+            "worker": reported,
+            "reused": reused,
+            "claude_agent": Value::Null,
+            "continue_agent": block,
+            "continuation": continuation,
+        },
+    }))
+    .unwrap_or_else(|_| "team_audit_dispatch".to_string());
+    let data = serde_json::to_value(audit).unwrap_or(Value::Null);
+    ToolResult::success(format!("{output}\n{instruction}\n\n{message}")).with_data(json!({
+        "worker": data,
+        "reused": reused,
+        "claude_agent": Value::Null,
+        "continue_agent": block,
+        "continuation": continuation,
+    }))
 }
 
 /// The line a call adds when it replaced a call queued for the same worker.

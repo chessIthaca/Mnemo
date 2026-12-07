@@ -208,7 +208,9 @@ Dispatch with `review_risk` "high" for shared contracts, persistence, concurrenc
    - It takes an optional `tier`, default `high`. An empty tier folds down like a dispatch, and `escalate` is allowed when the work keeps failing. The audit's tier and model show in `team_status` and mission control from the moment it is dispatched.
    - Until it reports, `team_resume` with its `worker_id` and a `tier` or `model` switches it. Once it has reported it is locked; dispatch a new audit instead. Audits are never routed by the routing hint, and their switches are not training data.
 2. Its notice says "finished its read-only audit". Read its reports, then `team_review` the implementation worker with `evidence.independent_reviewer_id` and a written `evidence.audit_adjudication` that answers each audit finding.
-3. Any fix commit moves the tip and makes the audit stale. Dispatch a fresh audit with a new `reviewer_id`. Never merge the audit worker itself.
+3. Any fix commit moves the tip and makes the audit stale. Dispatch a new audit with a new `reviewer_id`. Never merge the audit worker itself.
+   - A second audit of the same worker continues the first one by default: it gets only that audit's own report and the change since the tip it inspected, and the answer says "continues audit <id>" or "fresh audit (<reason>)". Pass `fresh: true` for a blank audit.
+   - When the first audit ran as your Claude Code agent and the new one would too, the answer has a `continue_agent` block instead of `claude_agent`: send its `message` with SendMessage to the agent it names, and do not launch a new agent. Mnemo finishes the new audit from that agent's next report and checks the new audit's own checkout.
 
 High-risk dispatch needs observable acceptance scenarios on the plan you dispatch under. Pass them as `acceptance_scenarios` to `plan_create`, or add them later with `plan_update` `add_acceptance_scenarios`. The board keeps them in the plan's `## Acceptance scenarios` section, through later updates and step ticks. The audit reads the implementation worker's own plan.
 

@@ -189,8 +189,11 @@ pub struct PlanEdit {
 
 /// The close nudge shown when an attached external lead closed an
 /// implementation or research plan without recording durable knowledge: a
-/// prompt to record what the repository cannot show, never a refusal.
-pub const NO_DURABLE_RECORD_NUDGE: &str = "This plan closed without a new durable record. If it established something the repository cannot show (why a choice was made, a trap, a root cause), record it now with memory_write.";
+/// prompt to record what the spec, the plan and the code cannot show, never a
+/// refusal. A plan whose spec changes already describe the behaviour, and that
+/// recorded no decision, settled nothing beyond the spec, so it is not nudged
+/// at all.
+pub const NO_DURABLE_RECORD_NUDGE: &str = "This plan closed without a new durable record. Record one only if the plan settled something the spec, the plan and the code cannot show: a DECISION: (why this choice over the alternatives), a HOW: (a workflow that will recur) or a BUG: root cause. Otherwise skip it; a SPEC: record is not needed when the plan's spec changes already describe the behaviour.";
 
 /// The result of [`PlanBoard::try_close`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +203,9 @@ pub enum CloseOutcome {
     /// retired into the report (`memory::plan_scope`). `knowledge_nudge` is
     /// set when the attached external lead closed an implementation or
     /// research plan with no new durable record, so the close result can
-    /// prompt for one without blocking the close.
+    /// prompt for one without blocking the close — except for a plan whose
+    /// spec changes already describe the behaviour and that recorded no
+    /// decision, which settled nothing the spec does not show.
     Closed {
         report_path: String,
         retired_notes: usize,
@@ -1601,9 +1606,19 @@ impl PlanBoard {
         }
         // An attached external lead is nudged, never blocked, when a plan
         // established nothing durable: the write belongs to the plan only when
-        // the plan taught something the repository cannot show.
+        // the plan taught something the spec, the plan and the code cannot
+        // show. A plan whose spec changes already describe the behaviour, and
+        // that recorded no decision, settled nothing beyond the spec: it closes
+        // silently instead of asking for a record that would only restate it.
+        let has_spec_changes = !entry.spec_deltas.is_empty() || !entry.spec_edits.is_empty();
+        let spec_carries_the_behaviour = has_spec_changes
+            && plan
+                .decisions
+                .as_deref()
+                .is_none_or(|decisions| decisions.trim().is_empty());
         let knowledge_nudge = self.external_lead_attached.load(Ordering::Acquire)
             && matches!(plan.kind, PlanKind::Implementation | PlanKind::Research)
+            && !spec_carries_the_behaviour
             && !matches!(self.has_durable_knowledge_since(entry.created_at_ms).await, Ok(true));
         if self.reviews_dir.as_os_str().is_empty() {
             return CloseOutcome::Blocked {
@@ -4420,6 +4435,81 @@ mod tests {
         assert!(
             !knowledge_nudge,
             "a fresh durable record must clear the nudge"
+        );
+    }
+
+    /// A plan whose spec changes already describe the behaviour, and that
+    /// recorded no decision, settled nothing beyond the spec: the close must
+    /// not ask for a record that would only restate it (plan fb2770b8).
+    #[tokio::test]
+    async fn a_specced_plan_without_decisions_closes_without_a_nudge() {
+        use crate::memory::{HashEmbedder, MemoryStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed(dir.path());
+        let store = Arc::new(MemoryStore::open_in_memory(Arc::new(HashEmbedder::new())).unwrap());
+        let board = board(dir.path()).with_memory(store);
+        board.set_external_lead_attached(true);
+        let plan = board
+            .create(PlanDraft {
+                spec_deltas: vec![added_delta("importer", "Preserve source rows")],
+                ..draft("Specced importer")
+            })
+            .unwrap();
+        complete_steps(&board, &plan.id);
+
+        let CloseOutcome::Closed {
+            knowledge_nudge, ..
+        } = board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("a specced plan closes without a record");
+        };
+        assert!(
+            !knowledge_nudge,
+            "the spec changes already carry the behaviour"
+        );
+    }
+
+    /// The same specced plan that DID settle a decision still asks for a
+    /// record: a decision is exactly what the spec cannot show (plan
+    /// fb2770b8).
+    #[tokio::test]
+    async fn a_specced_plan_with_a_decision_is_still_nudged() {
+        use crate::memory::{HashEmbedder, MemoryStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed(dir.path());
+        let store = Arc::new(MemoryStore::open_in_memory(Arc::new(HashEmbedder::new())).unwrap());
+        let board = board(dir.path()).with_memory(store);
+        board.set_external_lead_attached(true);
+        let plan = board
+            .create(PlanDraft {
+                spec_deltas: vec![added_delta("importer", "Preserve source rows")],
+                ..draft("Specced importer")
+            })
+            .unwrap();
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    decision: Some(
+                        "Reuse the existing parser instead of writing a second one.".to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        complete_steps(&board, &plan.id);
+
+        let CloseOutcome::Closed {
+            knowledge_nudge, ..
+        } = board.try_close(&plan.id, &FakeLedger::passing()).await
+        else {
+            panic!("a specced plan closes without a record");
+        };
+        assert!(
+            knowledge_nudge,
+            "a recorded decision is what the spec cannot show"
         );
     }
 

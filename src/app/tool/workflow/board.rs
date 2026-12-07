@@ -2457,6 +2457,85 @@ mod tests {
         );
     }
 
+    /// A fresh epoch-seconds stamp — the narrow rider gates broad hits on
+    /// recency, so a test record must look recent to production code.
+    fn fresh_created_at() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[tokio::test]
+    async fn plan_create_rides_only_the_typed_uncited_hits() {
+        // Acceptance scenario of plan fb2770b8: a board plan_create whose
+        // query matches a fresh PLAN: record and a DECISION: record returns a
+        // RECALLED CONTEXT block listing the DECISION: only, at most three
+        // lines (the board's rider is the narrow `plan_recall_block`).
+        use crate::memory::{HashEmbedder, Memory, MemoryStore, MemoryStoreTrait, MemoryTier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::open_in_memory(Arc::new(HashEmbedder::new())).unwrap());
+        let created = fresh_created_at();
+        store
+            .write(Memory::new(
+                MemoryTier::Semantic,
+                "PLAN: kettle importer predecessor",
+                "kettle importer rows vanish — a digest of the earlier plan",
+                created,
+            ))
+            .await
+            .unwrap();
+        store
+            .write(Memory::new(
+                MemoryTier::Semantic,
+                "DECISION: kettle importer keeps the CLI flags",
+                "kettle importer rows vanish on empty cells; keep the CLI flags",
+                created,
+            ))
+            .await
+            .unwrap();
+        let board = Arc::new(
+            PlanBoard::new(dir.path().join("plans"), dir.path().join("reviews"))
+                .with_memory(store),
+        );
+
+        let res = PlanCreateTool::new(board)
+            .execute(json!({
+                "title": "Kettle importer",
+                "goal": "Fix the kettle importer rows",
+                "context": "Rows vanish on empty cells; keep the CLI flags for the kettle importer.",
+                "steps": ["Fix src/import.rs", "Test tests/import.rs"]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output.contains("RECALLED CONTEXT (1 hit(s))"),
+            "only the DECISION rides: {}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("DECISION: kettle importer keeps the CLI flags"),
+            "{}",
+            res.output
+        );
+        assert!(
+            !res.output.contains("predecessor"),
+            "a PLAN record never rides: {}",
+            res.output
+        );
+        assert!(
+            res.output
+                .lines()
+                .filter(|line| line.starts_with("- ["))
+                .count()
+                <= 3,
+            "at most three hit lines: {}",
+            res.output
+        );
+    }
+
     #[tokio::test]
     async fn plan_step_done_reports_a_blocked_close_and_abandon_records_why() {
         let dir = tempfile::tempdir().unwrap();

@@ -398,6 +398,31 @@ team_audit_dispatch SHALL accept a `fresh` boolean and its answer SHALL state ei
 - **WHEN** the earlier audit ran as the lead's Claude Code agent and the new one would too
 - **THEN** the answer carries continue_agent with that agent's id and no launch token
 
+### Requirement: The lead can query Mnemo's history with read-only SQL
+Mnemo SHALL offer the lead a `history_query` tool that answers one read-only SELECT or WITH statement over an in-memory database built from the project's own history files (model calls, routing events, review findings, the live workers and their checks, the plan board and the backlog), SHALL describe the tables when called without a statement, SHALL refuse any statement that writes, attaches, sets a pragma or is a second statement, SHALL stop a query after 5 seconds, and SHALL return at most 200 rows with cells cut to 300 characters, saying when it cut.
+
+**Why:** Questions about Mnemo's own behaviour (slow model calls, failing tests, tier outcomes) meant reading multi-megabyte JSON logs by hand. A query surface over the lossless logs answers them in one call, and research on agent memory found agentic SQL over raw logs beats curated summaries. Rejected: a fixed set of reports (cannot anticipate questions) and writing a persistent database (a second source of truth that drifts from the logs).
+
+**Decisions:**
+- The database is rebuilt in memory from the files, never stored.
+- Every table keeps the source JSON in a raw column for json_extract.
+- Lead-only for now; workers do not get it.
+
+**History:**
+- 2026-12-07 · added · plan 909d1e63 "history_query: read-only SQL over Mnemo's own event history" · history_query gives the lead read-only SQL over Mnemo's history. · [change](../../changes/archive/2026-12-07-909d1e63-history-query-read-only-sql-over-mnemo-s/)
+
+#### Scenario: Describe the history
+- **WHEN** the lead calls history_query without sql
+- **THEN** the answer lists every table with its columns, row count and sample rows
+
+#### Scenario: A write is refused
+- **WHEN** the lead sends DELETE FROM findings
+- **THEN** the call fails with a read-only message and the files are unchanged
+
+#### Scenario: A large result is capped
+- **WHEN** a query returns more than 200 rows
+- **THEN** 200 rows are shown and the total is named
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -405,3 +430,4 @@ team_audit_dispatch SHALL accept a `fresh` boolean and its answer SHALL state ei
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Lead tool replies are short by default" — Short replies: prompt files, include on team_status, team_integrate named at stale base. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-06 · plan 0f861a63 "team_resume keeps a Mnemo-run worker on Mnemo unless the lead asks for an agent" · added "team_resume keeps a Mnemo-run worker's runtime" · [change](../../changes/archive/2026-12-06-0f861a63-team-resume-keeps-a-mnemo-run-worker-on-m/)
 - 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "team_audit_dispatch says whether it continued an audit" — team_audit_dispatch gains fresh and reports continuation. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+- 2026-12-07 · plan 909d1e63 "history_query: read-only SQL over Mnemo's own event history" · added "The lead can query Mnemo's history with read-only SQL" — history_query gives the lead read-only SQL over Mnemo's history. · [change](../../changes/archive/2026-12-07-909d1e63-history-query-read-only-sql-over-mnemo-s/)

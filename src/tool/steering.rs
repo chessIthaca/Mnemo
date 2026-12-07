@@ -353,6 +353,11 @@ async fn plan_recall_block_at(
             !terms.iter().any(|t| hit_title.contains(t))
         });
     }
+    // Typed hits only — applied BEFORE the broad cap so a PLAN/SPEC/REVIEW
+    // candidate never consumes one of the three broad slots and crowds out a
+    // typed hit ranked lower among the RIDER_CANDIDATES (review finding,
+    // plan fb2770b8 step 1).
+    hits.retain(|h| rides_the_plan_rider(&h.memory.title));
     hits.truncate(BROAD_HITS);
     // A bug plan's targeted root-cause pass — exempt from the age gate
     // because it runs after it (see the broad rider).
@@ -371,16 +376,10 @@ async fn plan_recall_block_at(
             hits.append(&mut bug_hits);
         }
     }
-    // Typed hits only: DECISION/HOW/BUG are the classes the measurement found
-    // useful. PLAN and REVIEW digests are mostly the plan's own neighbours,
-    // SPEC records are the spec the plan already reads, and untyped rows are
-    // not curated knowledge at all.
-    hits.retain(|h| {
-        matches!(
-            MemoryRecordType::from_title(&h.memory.title),
-            MemoryRecordType::Decision | MemoryRecordType::How | MemoryRecordType::Bug
-        )
-    });
+    // The bug pass queries `record_type: Bug`, but a legacy bug row may carry
+    // no "BUG:" title prefix, so the class filter still applies to the
+    // appended hits.
+    hits.retain(|h| rides_the_plan_rider(&h.memory.title));
     // Drop what the plan already carries, dedupe by id, cap.
     let plan_ids = plan_ids_in(plan_text);
     let mut seen = std::collections::HashSet::new();
@@ -421,6 +420,17 @@ async fn plan_recall_block_at(
         lines.len(),
         lines.join("\n")
     ))
+}
+
+/// Whether a hit belongs to the three record classes the narrow rider keeps:
+/// DECISION/HOW/BUG are what the measurement found useful. PLAN and REVIEW
+/// digests are mostly the plan's own neighbours, SPEC records are the spec the
+/// plan already reads, and untyped rows are not curated knowledge at all.
+fn rides_the_plan_rider(title: &str) -> bool {
+    matches!(
+        MemoryRecordType::from_title(title),
+        MemoryRecordType::Decision | MemoryRecordType::How | MemoryRecordType::Bug
+    )
 }
 
 /// The first eight characters of a memory id — the shape a plan cites a
@@ -956,6 +966,60 @@ mod tests {
             block.matches("- [").count(),
             1,
             "one deduped hit line: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rider_filters_types_before_the_broad_cap() {
+        // The three broad slots belong to hits the rider can actually show: a
+        // PLAN/SPEC/REVIEW candidate must not eat one of them and push a
+        // DECISION ranked lower among the eight candidates out of the block
+        // (review finding "type-filter-after-truncate", plan fb2770b8 step 1).
+        let store = make_store();
+        for (title, body) in [
+            (
+                "PLAN: needle alpha beta gamma delta plan",
+                "needle alpha beta gamma delta plan body",
+            ),
+            (
+                "SPEC: needle alpha beta gamma delta spec",
+                "needle alpha beta gamma delta spec body",
+            ),
+            (
+                "REVIEW: needle alpha beta gamma delta review",
+                "needle alpha beta gamma delta review body",
+            ),
+        ] {
+            write(&store, title, body, FRESH).await;
+        }
+        // Weak overlap with the query, so it ranks below all three typed-out
+        // candidates — but inside the eight-candidate pool.
+        let decision = write(
+            &store,
+            "DECISION: needle only",
+            "needle only body",
+            FRESH,
+        )
+        .await;
+
+        let block = plan_recall_block_at(
+            harness(store).as_ref(),
+            "",
+            "needle alpha beta gamma delta",
+            None,
+            "a plan context that cites no record",
+            NOW,
+        )
+        .await
+        .expect("the lower-ranked DECISION still rides");
+        assert!(
+            block.contains("DECISION: needle only"),
+            "the DECISION rides past the typed-out candidates: {block}"
+        );
+        assert!(block.contains(&decision), "the hit names its id: {block}");
+        assert!(
+            block.contains("RECALLED CONTEXT (1 hit(s))"),
+            "only the DECISION survives: {block}"
         );
     }
 }

@@ -4441,209 +4441,214 @@ mod tests {
     async fn plan_dispatch_and_the_finished_notice_reach_the_external_lead() {
         use crate::mnemo2::team::BoardSignal;
 
-        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
-        let team = fixture.team().await;
-        let root = fixture.root.to_string_lossy().into_owned();
-        fixture.rpc(initialize()).await;
-        let mut board = team.subscribe_board();
+        // A large debug-build future: boxed so its state lives on the heap, not
+        // on the test thread's 2 MiB stack (the `test_budget.rs` pattern).
+        Box::pin(async move {
+            let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+            let team = fixture.team().await;
+            let root = fixture.root.to_string_lossy().into_owned();
+            fixture.rpc(initialize()).await;
+            let mut board = team.subscribe_board();
 
-        let searched = fixture
-            .call("memory_search", json!({"query": "external lead planning"}))
-            .await;
-        ok_text(&searched);
-        let (_, reply) = fixture
-            .rpc(json!({
-                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
-                "params": { "name": "plan_create", "arguments": {
-                    "title": "External plan",
-                    "goal": "Prove the external lead can plan and dispatch",
-                    "context": "The external lead creates this plan over MCP; src/lib.rs is the anchor file for the change.",
-                    "steps": ["**One** - edit src/lib.rs"]
-                } }
-            }))
-            .await;
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-        let created = reply["result"]["content"][0]["text"].as_str().expect("text");
-        let plan_id = created
-            .strip_prefix("Created plan ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .expect("a plan id")
-            .to_string();
-        // The UI is told the board changed.
-        let signal = tokio::time::timeout(Duration::from_secs(5), board.recv())
-            .await
-            .expect("a board signal")
-            .expect("signal");
-        assert!(matches!(signal, BoardSignal::Changed));
+            let searched = fixture
+                .call("memory_search", json!({"query": "external lead planning"}))
+                .await;
+            ok_text(&searched);
+            let (_, reply) = fixture
+                .rpc(json!({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": { "name": "plan_create", "arguments": {
+                        "title": "External plan",
+                        "goal": "Prove the external lead can plan and dispatch",
+                        "context": "The external lead creates this plan over MCP; src/lib.rs is the anchor file for the change.",
+                        "steps": ["**One** - edit src/lib.rs"]
+                    } }
+                }))
+                .await;
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let created = reply["result"]["content"][0]["text"].as_str().expect("text");
+            let plan_id = created
+                .strip_prefix("Created plan ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .expect("a plan id")
+                .to_string();
+            // The UI is told the board changed.
+            let signal = tokio::time::timeout(Duration::from_secs(5), board.recv())
+                .await
+                .expect("a board signal")
+                .expect("signal");
+            assert!(matches!(signal, BoardSignal::Changed));
 
-        let (_, shown) = fixture
-            .rpc(json!({
-                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
-                "params": { "name": "plan_show", "arguments": { "plan_id": plan_id } }
-            }))
-            .await;
-        assert_eq!(shown["result"]["isError"], false, "{shown}");
-        assert!(
-            shown["result"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("External plan")),
-            "{shown}"
-        );
+            let (_, shown) = fixture
+                .rpc(json!({
+                    "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                    "params": { "name": "plan_show", "arguments": { "plan_id": plan_id } }
+                }))
+                .await;
+            assert_eq!(shown["result"]["isError"], false, "{shown}");
+            assert!(
+                shown["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("External plan")),
+                "{shown}"
+            );
 
-        let (_, dispatched) = fixture
-            .rpc(json!({
-                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
-                "params": { "name": "team_dispatch", "arguments": {
-                    "worker_id": "extlead001", "plan_id": plan_id, "step": 1,
-                    "brief": "write src/lib.rs"
-                } }
-            }))
-            .await;
-        assert_eq!(dispatched["result"]["isError"], false, "{dispatched}");
+            let (_, dispatched) = fixture
+                .rpc(json!({
+                    "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                    "params": { "name": "team_dispatch", "arguments": {
+                        "worker_id": "extlead001", "plan_id": plan_id, "step": 1,
+                        "brief": "write src/lib.rs"
+                    } }
+                }))
+                .await;
+            assert_eq!(dispatched["result"]["isError"], false, "{dispatched}");
 
-        let notices = fixture
-            .lead_post("/lead/wait", json!({ "root": root, "timeout_s": 30 }))
-            .await;
-        let notices = notices["notices"].as_array().expect("notices");
-        assert!(
-            notices.iter().any(|notice| {
-                let text = notice.as_str().unwrap_or_default();
-                text.contains("finished its turn") && text.contains("worker_id=extlead001")
-            }),
-            "{notices:?}"
-        );
+            let notices = fixture
+                .lead_post("/lead/wait", json!({ "root": root, "timeout_s": 30 }))
+                .await;
+            let notices = notices["notices"].as_array().expect("notices");
+            assert!(
+                notices.iter().any(|notice| {
+                    let text = notice.as_str().unwrap_or_default();
+                    text.contains("finished its turn") && text.contains("worker_id=extlead001")
+                }),
+                "{notices:?}"
+            );
 
-        // The in-app lead was never prompted with it.
-        let snapshot = fixture.lead.snapshot().await.expect("lead snapshot");
-        assert!(
-            !snapshot.transcript.messages.iter().any(|message| message
-                .content
-                .as_text()
-                .starts_with(crate::mnemo2::runtime::TEAM_NOTICE_PREFIX)),
-            "the in-app lead must not receive team notices while an external lead leads"
-        );
+            // The in-app lead was never prompted with it.
+            let snapshot = fixture.lead.snapshot().await.expect("lead snapshot");
+            assert!(
+                !snapshot.transcript.messages.iter().any(|message| message
+                    .content
+                    .as_text()
+                    .starts_with(crate::mnemo2::runtime::TEAM_NOTICE_PREFIX)),
+                "the in-app lead must not receive team notices while an external lead leads"
+            );
 
-        let (_, status) = fixture
-            .rpc(json!({
-                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
-                "params": { "name": "team_status", "arguments": {} }
-            }))
-            .await;
-        assert!(
-            status["result"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("extlead001")),
-            "{status}"
-        );
+            let (_, status) = fixture
+                .rpc(json!({
+                    "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                    "params": { "name": "team_status", "arguments": {} }
+                }))
+                .await;
+            assert!(
+                status["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("extlead001")),
+                "{status}"
+            );
 
-        let (_, message) = fixture
-            .rpc(json!({
-                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
-                "params": { "name": "team_message", "arguments": {
-                    "worker_id": "extlead001", "text": "continue from Claude Code"
-                } }
-            }))
-            .await;
-        assert_eq!(message["result"]["isError"], false, "{message}");
-        let worker = fixture
-            .team()
-            .await
-            .worker("extlead001")
-            .await
-            .expect("messaged worker");
-        let entry = worker.inbox.last().expect("external lead inbox entry");
-        assert_eq!(entry.sender, MessageSender::ExternalLead);
-        assert_eq!(entry.kind, crate::mnemo2::team::InboxKind::Prompt);
-        assert_eq!(entry.text, "continue from Claude Code");
-        let delivered = "[From the lead (Claude Code)]\ncontinue from Claude Code";
-        // `team_message` queues the prompt; the worker runner is what puts it
-        // into the transcript, and on a loaded machine that beat lands well
-        // after a fixed two-second poll budget. Wait on the transcript itself
-        // under the long guard, then assert what was waited for.
-        wait_until("the team message to reach the worker's transcript", || async {
-            fixture
+            let (_, message) = fixture
+                .rpc(json!({
+                    "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                    "params": { "name": "team_message", "arguments": {
+                        "worker_id": "extlead001", "text": "continue from Claude Code"
+                    } }
+                }))
+                .await;
+            assert_eq!(message["result"]["isError"], false, "{message}");
+            let worker = fixture
                 .team()
                 .await
                 .worker("extlead001")
                 .await
-                .expect("worker transcript")
+                .expect("messaged worker");
+            let entry = worker.inbox.last().expect("external lead inbox entry");
+            assert_eq!(entry.sender, MessageSender::ExternalLead);
+            assert_eq!(entry.kind, crate::mnemo2::team::InboxKind::Prompt);
+            assert_eq!(entry.text, "continue from Claude Code");
+            let delivered = "[From the lead (Claude Code)]\ncontinue from Claude Code";
+            // `team_message` queues the prompt; the worker runner is what puts it
+            // into the transcript, and on a loaded machine that beat lands well
+            // after a fixed two-second poll budget. Wait on the transcript itself
+            // under the long guard, then assert what was waited for.
+            wait_until("the team message to reach the worker's transcript", || async {
+                fixture
+                    .team()
+                    .await
+                    .worker("extlead001")
+                    .await
+                    .expect("worker transcript")
+                    .transcript
+                    .messages
+                    .iter()
+                    .any(|message| message.content.as_text() == delivered)
+            })
+            .await;
+            let worker = fixture
+                .team()
+                .await
+                .worker("extlead001")
+                .await
+                .expect("final worker transcript");
+            assert!(worker
                 .transcript
                 .messages
                 .iter()
-                .any(|message| message.content.as_text() == delivered)
+                .any(|message| message.content.as_text() == delivered));
+
+            let worker = team.worker("extlead001").await.expect("dispatched worker");
+            std::fs::create_dir_all(worker.worktree.join("src")).expect("worker src");
+            std::fs::write(worker.worktree.join("src/lib.rs"), "pub fn external() {}\n")
+                .expect("worker change");
+            git(&worker.worktree, &["add", "src/lib.rs"]);
+            git(&worker.worktree, &["commit", "-m", "worker change"]);
+
+            let learning = fixture
+                .call(
+                    "memory_write",
+                    json!({
+                        "tier": "semantic",
+                        "title": "DECISION: External leads preserve memory workflow",
+                        "content": "The MCP server enforces recall before planning and durable learnings before close."
+                    }),
+                )
+                .await;
+            ok_text(&learning);
+            let checked = fixture
+                .call(
+                    "team_check",
+                    json!({"worker_id": "extlead001", "name": "cargo test", "status": "passed"}),
+                )
+                .await;
+            ok_text(&checked);
+            let reviewed = fixture
+                .call(
+                    "team_review",
+                    json!({
+                        "worker_id": "extlead001",
+                        "summary": "Reviewed the complete worker diff and found no findings.",
+                        "findings": [],
+                        "evidence": {
+                            "unanchored_pass": true,
+                            "intent": "The worker diff matches the plan step.",
+                            "execution": "The implementation follows the requested path.",
+                            "integration": "No surrounding contracts changed.",
+                            "test_quality": "The recorded check covers the worker change.",
+                            "residual_risk": "No residual risk beyond this small fixture."
+                        }
+                    }),
+                )
+                .await;
+            ok_text(&reviewed);
+            let merged = fixture
+                .call("team_merge", json!({"worker_id": "extlead001"}))
+                .await;
+            let merged_text = ok_text(&merged);
+            assert!(merged_text.contains(EXTERNAL_LEAD_MEMORY_REMINDER), "{merged_text}");
+            let notices = fixture
+                .lead_post("/lead/notices", json!({"root": root, "mode": "drain"}))
+                .await;
+            let combined = format!("{merged_text}\n{notices}");
+            assert!(combined.contains("is closed"), "{combined}");
+            assert!(
+                combined.matches(EXTERNAL_LEAD_MEMORY_REMINDER).count() >= 2,
+                "merge result and closed notice both need the reminder: {combined}"
+            );
+            fixture.shutdown().await;
         })
         .await;
-        let worker = fixture
-            .team()
-            .await
-            .worker("extlead001")
-            .await
-            .expect("final worker transcript");
-        assert!(worker
-            .transcript
-            .messages
-            .iter()
-            .any(|message| message.content.as_text() == delivered));
-
-        let worker = team.worker("extlead001").await.expect("dispatched worker");
-        std::fs::create_dir_all(worker.worktree.join("src")).expect("worker src");
-        std::fs::write(worker.worktree.join("src/lib.rs"), "pub fn external() {}\n")
-            .expect("worker change");
-        git(&worker.worktree, &["add", "src/lib.rs"]);
-        git(&worker.worktree, &["commit", "-m", "worker change"]);
-
-        let learning = fixture
-            .call(
-                "memory_write",
-                json!({
-                    "tier": "semantic",
-                    "title": "DECISION: External leads preserve memory workflow",
-                    "content": "The MCP server enforces recall before planning and durable learnings before close."
-                }),
-            )
-            .await;
-        ok_text(&learning);
-        let checked = fixture
-            .call(
-                "team_check",
-                json!({"worker_id": "extlead001", "name": "cargo test", "status": "passed"}),
-            )
-            .await;
-        ok_text(&checked);
-        let reviewed = fixture
-            .call(
-                "team_review",
-                json!({
-                    "worker_id": "extlead001",
-                    "summary": "Reviewed the complete worker diff and found no findings.",
-                    "findings": [],
-                    "evidence": {
-                        "unanchored_pass": true,
-                        "intent": "The worker diff matches the plan step.",
-                        "execution": "The implementation follows the requested path.",
-                        "integration": "No surrounding contracts changed.",
-                        "test_quality": "The recorded check covers the worker change.",
-                        "residual_risk": "No residual risk beyond this small fixture."
-                    }
-                }),
-            )
-            .await;
-        ok_text(&reviewed);
-        let merged = fixture
-            .call("team_merge", json!({"worker_id": "extlead001"}))
-            .await;
-        let merged_text = ok_text(&merged);
-        assert!(merged_text.contains(EXTERNAL_LEAD_MEMORY_REMINDER), "{merged_text}");
-        let notices = fixture
-            .lead_post("/lead/notices", json!({"root": root, "mode": "drain"}))
-            .await;
-        let combined = format!("{merged_text}\n{notices}");
-        assert!(combined.contains("is closed"), "{combined}");
-        assert!(
-            combined.matches(EXTERNAL_LEAD_MEMORY_REMINDER).count() >= 2,
-            "merge result and closed notice both need the reminder: {combined}"
-        );
-        fixture.shutdown().await;
     }
     #[tokio::test]
     async fn ping_unknown_methods_and_notifications() {

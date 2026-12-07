@@ -42,6 +42,12 @@ struct MemoryWriteArgs {
     /// What shows this is true — optional; nothing is refused without it.
     #[serde(default)]
     evidence: Option<String>,
+    /// Where this record came from — optional (plan 466cf90e). Each entry
+    /// must be one of `commit:<sha>`, `test:<name>`, `file:<path>[:line]`,
+    /// `plan:<id>`, `review:<path>`, `transcript:<worker>#<seq>`: pointers a
+    /// reader can CHECK later, not free text.
+    #[serde(default)]
+    sources: Option<Vec<String>>,
     /// Where the record lives: `project` (default) or `machine` (the corpus
     /// shared by every project on this machine — HOW/DECISION only).
     #[serde(default)]
@@ -171,6 +177,7 @@ impl Tool for MemoryWriteTool {
                     "title": {"type": "string", "description": "Short label, used in recall listings; carries the typed prefix."},
                     "content": {"type": "string", "description": "The memory body."},
                     "evidence": {"type": "string", "description": "What shows this is true: a test name, a file and line, a run, the user said so."},
+                    "sources": {"type": "array", "items": {"type": "string"}, "description": "Where this came from, as pointers a reader can check: commit:<sha>, test:<name>, file:<path>[:line], plan:<id>, review:<path>, transcript:<worker>#<seq>."},
                     "scope": {"type": "string", "enum": ["project", "machine"], "description": "'machine' = ~/.mnemo/knowledge, shared by all projects."}
                 },
                 "required": ["tier", "title", "content"]
@@ -204,6 +211,15 @@ impl Tool for MemoryWriteTool {
         };
         let title = args.title;
         let record_type = MemoryRecordType::from_title(&title);
+        // Sources are the pointers back to what the record came from (plan
+        // 466cf90e): each must be a known form with a non-empty value, or the
+        // write is refused BEFORE anything lands. Order kept, duplicates
+        // dropped.
+        let sources = match args.sources.as_deref().map(knowledge::validate_sources) {
+            None => Vec::new(),
+            Some(Ok(list)) => list,
+            Some(Err(e)) => return ToolResult::error(e),
+        };
         // `scope: "machine"` targets the machine-wide corpus (plan d3336a8a
         // step 8): the HOW/DECISION records that hold for every project on
         // this machine. Only those two types qualify — a spec, bug, plan or
@@ -267,7 +283,13 @@ impl Tool for MemoryWriteTool {
                 return ToolResult::error(NO_MACHINE_CORPUS);
             };
             let corpus = corpus.clone();
-            match corpus.write_with_evidence(record_type, &title, &body, args.evidence.as_deref()) {
+            match corpus.write_with_sources(
+                record_type,
+                &title,
+                &body,
+                args.evidence.as_deref(),
+                &sources,
+            ) {
                 Ok(rel) => match support.reindex(std::slice::from_ref(&rel), machine_scope).await {
                     Ok(()) => {
                         // Count the knowledge-file write (the run-all
@@ -355,6 +377,15 @@ impl Tool for MemoryWriteTool {
                     memory.data = json!({});
                 }
                 memory.data["evidence"] = json!(evidence);
+            }
+            // A row with no knowledge file keeps its sources in `data` the
+            // same way, so provenance is never silently dropped (plan
+            // 466cf90e). Search surfaces them only for file-backed records.
+            if !sources.is_empty() {
+                if !memory.data.is_object() {
+                    memory.data = json!({});
+                }
+                memory.data["sources"] = json!(sources);
             }
             match self.store.write(memory).await {
                 Ok(id) => {
@@ -878,6 +909,12 @@ struct MemoryUpdateArgs {
     /// with no title/content change needed (plan 373dec00).
     #[serde(default)]
     evidence: Option<String>,
+    /// REPLACES the record's sources when given (an empty array clears them);
+    /// omitted keeps the ones on file (plan 466cf90e). Each entry must be one
+    /// of `commit:<sha>`, `test:<name>`, `file:<path>[:line]`, `plan:<id>`,
+    /// `review:<path>`, `transcript:<worker>#<seq>`.
+    #[serde(default)]
+    sources: Option<Vec<String>>,
     /// Targeted-repair mode (backlog 488248ce): the exact text to replace. It
     /// must occur exactly once in the record body.
     #[serde(default)]
@@ -1062,7 +1099,8 @@ impl Tool for MemoryUpdateTool {
                         replace_with, and nothing else."},
                     "replace_with": {"type": "string", "description": "What find is replaced with; empty deletes it. The \
                         result must not leave the body empty."},
-                    "evidence": {"type": "string", "description": "What shows this is true: a test name, a file and line, a run, the user said so."}
+                    "evidence": {"type": "string", "description": "What shows this is true: a test name, a file and line, a run, the user said so."},
+                    "sources": {"type": "array", "items": {"type": "string"}, "description": "Replaces the record's sources — where it came from: commit:<sha>, test:<name>, file:<path>[:line], plan:<id>, review:<path>, transcript:<worker>#<seq>. Omit to keep them."}
                 },
                 "required": ["id"]
             }),
@@ -1090,26 +1128,40 @@ impl Tool for MemoryUpdateTool {
                 )
             }
         };
-        if repair.is_some() && (args.title.is_some() || args.content.is_some() || args.evidence.is_some())
+        if repair.is_some()
+            && (args.title.is_some()
+                || args.content.is_some()
+                || args.evidence.is_some()
+                || args.sources.is_some())
         {
             return ToolResult::error(
                 "find/replace_with is a targeted repair — pass it alone, with no title, \
-                 content or evidence: one call, one intent",
+                 content, evidence or sources: one call, one intent",
             );
         }
         if repair.is_none()
             && args.title.is_none()
             && args.content.is_none()
             && args.evidence.is_none()
+            && args.sources.is_none()
         {
             return ToolResult::error(
-                "nothing to update: pass title, content and/or evidence, or find + replace_with",
+                "nothing to update: pass title, content, evidence and/or sources, or find + \
+                 replace_with",
             );
         }
+        // Sources, when given, must be known forms before anything is written
+        // (plan 466cf90e) — a bad pointer is refused, never stored.
+        let sources = match args.sources.as_deref().map(knowledge::validate_sources) {
+            None => None,
+            Some(Ok(list)) => Some(list),
+            Some(Err(e)) => return ToolResult::error(e),
+        };
         let changed: Vec<&str> = [
             args.title.as_ref().map(|_| "title"),
             args.content.as_ref().map(|_| "content"),
             args.evidence.as_ref().map(|_| "evidence"),
+            args.sources.as_ref().map(|_| "sources"),
             repair.map(|_| "find + replace_with"),
         ]
         .into_iter()
@@ -1138,11 +1190,12 @@ impl Tool for MemoryUpdateTool {
                 return ToolResult::error(NO_MACHINE_CORPUS);
             };
             let rel = kref.rel;
-            match corpus.update(
+            match corpus.update_with_sources(
                 &rel,
                 args.title.as_deref(),
                 args.content.as_deref(),
                 args.evidence.as_deref(),
+                sources.as_deref(),
             ) {
                 Ok(_) => {
                     let path = support.shown_path(kref.machine, &rel);
@@ -1193,6 +1246,15 @@ impl Tool for MemoryUpdateTool {
                 return ToolResult::error(format!(
                     "memory {id} has no knowledge file, so its evidence would live in the row's \
                      data and memory_update cannot rewrite that — pass evidence to memory_write \
+                     instead (title and/or content here still work)"
+                ));
+            }
+            // Sources live in a knowledge file's front matter too (plan
+            // 466cf90e) — the same limit applies to a database-only row.
+            if sources.is_some() {
+                return ToolResult::error(format!(
+                    "memory {id} has no knowledge file, so its sources would live in the row's \
+                     data and memory_update cannot rewrite that — pass sources to memory_write \
                      instead (title and/or content here still work)"
                 ));
             }
@@ -1367,6 +1429,13 @@ struct MemorySupersedeArgs {
     /// not inherit the old record's evidence (plan 373dec00).
     #[serde(default)]
     evidence: Option<String>,
+    /// Where the SUCCESSOR came from (plan 466cf90e) — a successor is a new
+    /// claim, so it carries the sources it was given, never the old record's.
+    /// Each entry must be one of `commit:<sha>`, `test:<name>`,
+    /// `file:<path>[:line]`, `plan:<id>`, `review:<path>`,
+    /// `transcript:<worker>#<seq>`.
+    #[serde(default)]
+    sources: Option<Vec<String>>,
 }
 
 /// The `memory_supersede` tool — replace a memory with its successor,
@@ -1488,7 +1557,8 @@ impl Tool for MemorySupersedeTool {
                     "tier": {"type": "string", "enum": ["working", "episodic", "semantic", "procedural"], "description": "The successor's tier. A file-backed record's successor is always stored as semantic."},
                     "title": {"type": "string", "description": "The successor's title — keep the same typed prefix when the topic is unchanged."},
                     "content": {"type": "string", "description": "The successor's content."},
-                    "evidence": {"type": "string", "description": "What shows this is true: a test name, a file and line, a run, the user said so."}
+                    "evidence": {"type": "string", "description": "What shows this is true: a test name, a file and line, a run, the user said so."},
+                    "sources": {"type": "array", "items": {"type": "string"}, "description": "The successor's sources — where it came from: commit:<sha>, test:<name>, file:<path>[:line], plan:<id>, review:<path>, transcript:<worker>#<seq>."}
                 },
                 "required": ["id", "tier", "title", "content"]
             }),
@@ -1513,6 +1583,13 @@ impl Tool for MemorySupersedeTool {
         let requested_tier = tier;
         let old_id = args.id;
         let title = args.title;
+        // The successor's sources must be known forms before any file is
+        // written (plan 466cf90e) — a bad pointer is refused, never stored.
+        let sources = match args.sources.as_deref().map(knowledge::validate_sources) {
+            None => Vec::new(),
+            Some(Ok(list)) => list,
+            Some(Err(e)) => return ToolResult::error(e),
+        };
         // Knowledge-backed supersede: the record's FILE is the truth, and a
         // file-backed record's successor is ALWAYS a distilled (semantic)
         // row — working/episodic/procedural rows have no file home. A
@@ -1546,11 +1623,12 @@ impl Tool for MemorySupersedeTool {
             let old_rel = kref.rel;
             let old_path = support.shown_path(kref.machine, &old_rel);
             let prefix = support.pointer_prefix(kref.machine);
-            match corpus.supersede_with_evidence(
+            match corpus.supersede_with_sources(
                 &old_rel,
                 &title,
                 &args.content,
                 args.evidence.as_deref(),
+                &sources,
             ) {
                 Ok(new_rel) => {
                     // F12: rewrite hand-written `File:` pointer lines that
@@ -1613,6 +1691,14 @@ impl Tool for MemorySupersedeTool {
                 .filter(|e| !e.is_empty())
             {
                 memory.data = json!({ "evidence": evidence });
+            }
+            // Provenance a file-backed record would carry in front matter is
+            // kept in `data` for a row with no file (plan 466cf90e).
+            if !sources.is_empty() {
+                if !memory.data.is_object() {
+                    memory.data = json!({});
+                }
+                memory.data["sources"] = json!(sources);
             }
             match self.store.supersede_memory(&old_id, memory).await {
                 Ok(new_id) => {
@@ -1975,6 +2061,151 @@ mod tests {
             MemorySupersedeTool::with_knowledge(store.clone(), knowledge.clone(), &plans_dir);
         let delete = MemoryDeleteTool::with_knowledge(store.clone(), knowledge.clone(), &plans_dir);
         (knowledge, write, update, supersede, delete)
+    }
+
+    /// A temp project that IS a git repository with one commit, plus that
+    /// commit's sha: the write stamp must come from git itself.
+    fn git_project() -> (tempfile::TempDir, String) {
+        let dir = tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("f.txt"), "x\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout;
+        (dir, String::from_utf8(head).unwrap().trim().to_string())
+    }
+
+    /// The one knowledge file under `<type>/` — its whole text (the file is
+    /// the truth).
+    fn only_knowledge_file(knowledge: &KnowledgeStore, sub: &str) -> String {
+        let files: Vec<_> = std::fs::read_dir(knowledge.dir().join(sub))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::read_to_string(&files[0]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn memory_write_with_sources_stores_them_and_stays_durable() {
+        // Acceptance (plan 466cf90e): `sources` land in the knowledge file's
+        // front matter together with the write-time HEAD, and a `plan:`
+        // SOURCE is provenance — not a plan reference — so the record stays a
+        // durable semantic FILE instead of becoming a plan note.
+        let (dir, head) = git_project();
+        let store = make_store();
+        let (knowledge, write, _u, _s, _d) = make_knowledge_tools(&dir, store.clone());
+        let result = write
+            .execute(json!({
+                "tier": "semantic",
+                "title": "DECISION: a record names its sources",
+                "content": "The record carries pointers back to what it came from.",
+                "sources": [
+                    "test:memory_write_with_sources_stores_them_and_stays_durable",
+                    "file:src/tool/memory/mod.rs",
+                    "test:memory_write_with_sources_stores_them_and_stays_durable"
+                ]
+            }))
+            .await;
+        assert!(result.success, "{}", result.output);
+        let data = result.data.as_ref().expect("structured data");
+        assert_eq!(data["tier"], "semantic", "sources must not demote it");
+        assert_eq!(data["record_type"], "decision");
+        let text = only_knowledge_file(&knowledge, "decision");
+        // Deduped, order kept, in the front matter.
+        assert!(
+            text.contains(
+                "sources = [\"test:memory_write_with_sources_stores_them_and_stays_durable\", \
+                 \"file:src/tool/memory/mod.rs\"]\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(&format!("commit = \"{head}\"\n")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn memory_write_refuses_an_unknown_source_form() {
+        let dir = tempdir().unwrap();
+        let store = make_store();
+        let (knowledge, write, _u, _s, _d) = make_knowledge_tools(&dir, store.clone());
+        for bad in ["http://example.com", "test:"] {
+            let result = write
+                .execute(json!({
+                    "tier": "semantic",
+                    "title": "SPEC: bad provenance",
+                    "content": "body",
+                    "sources": [bad]
+                }))
+                .await;
+            assert!(!result.success, "{bad} must be refused: {}", result.output);
+            assert!(
+                result.output.contains("commit:<sha>")
+                    && result.output.contains("transcript:<worker>#<seq>"),
+                "the refusal names the accepted forms: {}",
+                result.output
+            );
+        }
+        // Refused before anything was written.
+        let landed: Vec<_> = std::fs::read_dir(knowledge.dir())
+            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(landed.is_empty(), "{landed:?}");
+    }
+
+    #[tokio::test]
+    async fn memory_update_keeps_or_replaces_sources() {
+        let dir = tempdir().unwrap();
+        let store = make_store();
+        let (knowledge, write, update, _s, _d) = make_knowledge_tools(&dir, store.clone());
+        let result = write
+            .execute(json!({
+                "tier": "semantic",
+                "title": "SPEC: provenance survives an edit",
+                "content": "body",
+                "sources": ["test:foo"]
+            }))
+            .await;
+        assert!(result.success, "{}", result.output);
+        let id = result.data.as_ref().unwrap()["id"].as_str().unwrap().to_string();
+        // No `sources` argument: the list on file is kept.
+        let kept = update
+            .execute(json!({ "id": id, "content": "new body" }))
+            .await;
+        assert!(kept.success, "{}", kept.output);
+        assert!(
+            only_knowledge_file(&knowledge, "spec").contains("sources = [\"test:foo\"]"),
+            "{id}"
+        );
+        // `sources` given: REPLACED, not merged.
+        let replaced = update
+            .execute(json!({ "id": id, "sources": ["plan:abcd1234"] }))
+            .await;
+        assert!(replaced.success, "{}", replaced.output);
+        assert!(
+            only_knowledge_file(&knowledge, "spec").contains("sources = [\"plan:abcd1234\"]"),
+            "{id}"
+        );
     }
 
     #[tokio::test]

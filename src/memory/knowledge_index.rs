@@ -285,6 +285,8 @@ mod tests {
             supersedes: None,
             created: Some("2026-01-01".to_string()),
             evidence: None,
+            sources: Vec::new(),
+            commit: None,
             body: body.to_string(),
             links: Vec::new(),
         }

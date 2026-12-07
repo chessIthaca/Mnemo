@@ -2,6 +2,7 @@
 title = "session_search searches past worker and lead conversations"
 created = "2026-11-08"
 evidence = "src/memory/transcript_index.rs tests; session_search_is_a_lead_tool_and_answers; called through the real MCP server after the rebuild: 8.3 MB index, 0.9 s first search on the release build"
+status = "superseded"
 +++
 
 `session_search` is a lead host tool (in-app and external leads; workers do not get it), in src-tauri/src/mnemo2/team/lead_tools.rs over src/memory/transcript_index.rs. With `query` (plus optional `worker`) it returns matching messages as `<source> #<seq> <role>: <snippet>`; with `worker` and `seq` and no query it returns one message, seq being the zero-based index in the file. Sources are `<state dir>/transcripts/<id>.json` and lead.json as `lead`.

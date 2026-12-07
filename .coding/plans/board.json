@@ -8586,10 +8586,10 @@
     },
     {
       "id": "5d3e19ac",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796663561311,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796665658268,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-5d3e19ac-20261207-174738.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -8643,9 +8643,35 @@
           "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "worker-brief",
+          "excerpt": "The prompt of an agent worker SHALL tell the agent to commit on its branch in its own checkout, SHALL name Mnemo's read tools (memory_search with the worker's id, search, search_read, graph_context, g",
+          "explanation": "The new requirement offers session_search to routine-tier implementation workers, but this requirement requires agent-worker prompts to forbid every Mnemo tool not in its enumerated read-tool list, which excludes session_search.",
+          "status": "waived",
+          "reason": "That requirement governs Claude Code agent workers (the high tier). This plan only offers session_search to Mnemo-session workers on the routine tier, as a host tool, and agent workers do not get it. The two apply to different worker kinds and do not conflict."
+        }
+      ],
+      "drift_hash": "96b65309f16d9b24f6541c8fb98387fc571a74507959c847a4fc38e8c74913f9",
+      "drift_checked": {
+        "worker-brief": "b38c7c242e6926244694430c5bbf80f05f5ae903389f1abcfe829466f5d17295"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "The only behaviour change is worker-facing and is specified in the worker-brief delta. The lead's session_search (external-lead) is unchanged. fix_round_tests.rs is only a test file for dispatch-routing, and routing does not change. record.rs gains a counter field and no lifecycle rule changes (worker-lifecycle)."
+    },
+    {
+      "id": "6e81be98",
+      "status": "open",
+      "created_at_ms": 1796665755610,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "This is research only. It adds an offline analysis script and report files and changes no product behaviour."
     }
   ]
 }

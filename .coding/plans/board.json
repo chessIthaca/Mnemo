@@ -8664,14 +8664,47 @@
     },
     {
       "id": "6e81be98",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796665755610,
+      "closed_at_ms": 1796666850647,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-6e81be98-20261207-180730.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "This is research only. It adds an offline analysis script and report files and changes no product behaviour."
+    },
+    {
+      "id": "fb2770b8",
+      "status": "open",
+      "created_at_ms": 1796674662078,
       "closed_at_ms": null,
       "report_path": null,
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "This is research only. It adds an offline analysis script and report files and changes no product behaviour."
+      "no_spec_impact": "No OpenSpec requirement covers the plan_create recall rider or the close nudge's wording; the governed files change only these advisory texts."
+    },
+    {
+      "id": "194c2961",
+      "status": "open",
+      "created_at_ms": 1796674689506,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the intended per-record cost of a continued audit; no OpenSpec requirement states how an agent worker's cost is summed, and the persisted field is additive with a serde default."
+    },
+    {
+      "id": "39074a3f",
+      "status": "open",
+      "created_at_ms": 1796674713750,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds tests only; no behaviour changes."
     }
   ]
 }

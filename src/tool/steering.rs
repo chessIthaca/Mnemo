@@ -294,6 +294,8 @@ async fn recalled_context_block_at(
 /// `plan_text` is the plan's own text (its context joined with its steps).
 /// The `RECALLED CONTEXT` header prefix is load-bearing: the steering marker
 /// counts it ([`crate::agent::steering_stats`]).
+// Only the app slice calls it (the plan_create rider in src/app/tool/workflow/board.rs); a kernel,headless build (the second-consumer example) compiles this module without it.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 pub(crate) async fn plan_recall_block(
     store: Option<&Arc<dyn MemoryStoreTrait>>,
     title: &str,
@@ -308,6 +310,7 @@ pub(crate) async fn plan_recall_block(
 /// separate so tests can pin the age boundary deterministically (`now` = the
 /// unix-seconds reference for the [`STEERING_MAX_AGE_DAYS`] gate; production
 /// goes through [`plan_recall_block`]).
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 async fn plan_recall_block_at(
     store: Option<&Arc<dyn MemoryStoreTrait>>,
     title: &str,
@@ -426,6 +429,7 @@ async fn plan_recall_block_at(
 /// DECISION/HOW/BUG are what the measurement found useful. PLAN and REVIEW
 /// digests are mostly the plan's own neighbours, SPEC records are the spec the
 /// plan already reads, and untyped rows are not curated knowledge at all.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn rides_the_plan_rider(title: &str) -> bool {
     matches!(
         MemoryRecordType::from_title(title),
@@ -435,6 +439,7 @@ fn rides_the_plan_rider(title: &str) -> bool {
 
 /// The first eight characters of a memory id — the shape a plan cites a
 /// record by. `None` for an id shorter than eight bytes.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn id_prefix8(id: &str) -> Option<&str> {
     id.get(..8)
 }
@@ -444,6 +449,7 @@ fn id_prefix8(id: &str) -> Option<&str> {
 /// path `memory_search` renders under `.coding/knowledge/`); other rows carry
 /// no path field, so nothing matches. Both the bare relative path and the
 /// project-shaped form count.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn cites_knowledge_path(plan_text: &str, memory: &crate::memory::Memory) -> bool {
     let Some(rel) = memory.data.get("rel_path").and_then(|v| v.as_str()) else {
         return false;
@@ -453,6 +459,7 @@ fn cites_knowledge_path(plan_text: &str, memory: &crate::memory::Memory) -> bool
 
 /// Whether the hit's own title/content names a plan id `plan_text` also names
 /// — a record about a plan this one already refers to.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn names_a_shared_plan(
     memory: &crate::memory::Memory,
     plan_ids: &std::collections::HashSet<String>,
@@ -470,6 +477,7 @@ fn names_a_shared_plan(
 /// The eight-hex plan ids a text names. Only a standalone run of exactly
 /// eight hex digits counts: a longer hex run (a 40-char commit sha, say) is
 /// not a plan id, so a record citing a commit never looks like a cited plan.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn plan_ids_in(text: &str) -> std::collections::HashSet<String> {
     let mut ids = std::collections::HashSet::new();
     let mut run = String::new();

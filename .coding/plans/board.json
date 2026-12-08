@@ -8819,10 +8819,10 @@
     },
     {
       "id": "79652711",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796717687037,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796727136017,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-79652711-20261208-105216.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -8830,10 +8830,10 @@
     },
     {
       "id": "0e0f44ec",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796718369102,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796729720049,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0e0f44ec-20261208-113520.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -8934,9 +8934,44 @@
           "renamed": []
         }
       ],
+      "spec_edits": [
+        {
+          "capability": "command-safety",
+          "section": "Purpose",
+          "text": "When a tool call may run without asking the operator: the decision order (the safety mode, the project's auto-approve rules, and the operations no rule may ever silence), the rule shapes and the file they live in, the Safety page that edits mode, rules, the always-ask git list and where endpoint API keys are stored, and the limits that bound a shell call and a background job. What a worker's own permissions do with these is the worker lifecycle's subject, and how keys.toml and the OS keychain hold the keys is config-files' subject; this capability is about the lead's gate, the Safety page's controls and the two long-running tools' bounds.",
+          "change": "The Safety page also switches where endpoint API keys are stored; key storage itself lives in config-files."
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "command-safety",
+          "excerpt": "What a worker's own permissions do with these is the worker lifecycle's subject; this capability is about the lead's gate and the two long-running tools' bounds.",
+          "explanation": "The added requirement makes endpoint API-key storage part of this capability, so the purpose's scoping sentence no longer accurately describes what the capability covers.",
+          "status": "fixed",
+          "reason": "The Purpose edit replaces the scoping sentence. It names the Safety page's key-storage control and points key storage itself to config-files."
+        }
+      ],
+      "drift_hash": "9ee31bd557799ab717d6c5437f0a107ec7a303b61e4751b87ec3830057e7a8b2",
+      "drift_checked": {
+        "command-safety": "8ca357344d893285f478327ecd6e3ef7f35eb852b153d435459237499cdf9525",
+        "config-files": "34346a6ab9693f582df45ab89a58e52eca3ef000b5d7379bdbcc0101855142ee"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Restores existing remote-team behaviour (the worker's closing answer reaches the hub record) that the keychain merge broke; no requirement changes."
+    },
+    {
+      "id": "d008753f",
+      "status": "open",
+      "created_at_ms": 1796734209537,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Both changes leave specified behavior unchanged. memory_watcher.rs (governed by memory-search) changes only in its test module, and steering.rs and checks.toml are build hygiene."
     }
   ]
 }

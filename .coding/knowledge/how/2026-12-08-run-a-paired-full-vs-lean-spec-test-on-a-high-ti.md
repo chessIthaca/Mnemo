@@ -4,6 +4,7 @@ created = "2026-12-08"
 evidence = "The user chose paired runs on 2026-12-08. scripts/spec_ab.py was merged with 10 passing tests. The first pair was dispatched on the keychain plan."
 sources = ["file:scripts/spec_ab.py", "plan:79652711", "plan:0e0f44ec"]
 commit = "b6f5bd91663b728ce9ae6600c32891a82cf74627"
+status = "superseded"
 +++
 
 While the lean-vs-full spec experiment is open, a fresh high-tier (Opus agent) step can be run twice:

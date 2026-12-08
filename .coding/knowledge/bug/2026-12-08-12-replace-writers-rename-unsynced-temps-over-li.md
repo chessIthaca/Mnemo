@@ -1,0 +1,9 @@
++++
+title = "~12 replace writers rename unsynced temps over live files (hard-reset zeroing hazard)"
+created = "2026-12-08"
+evidence = "Literal searches over **/*.rs on 2026-12-08 cross-referencing temp-write and temp-rename pairs per file; findings checked against the merged lead tree at 60211ad0."
+sources = ["file:src/config/mod.rs:804", "file:src/memory/knowledge.rs:821", "file:src/memory/knowledge_index.rs:148", "file:src-tauri/src/mnemo2/workbench.rs:846"]
+commit = "60211ad0168704c1697053ac2e3b6b7af0e319c0"
++++
+
+Symptom: any of these state files can come back as a right-length file of zero bytes after a hard reset, because their writer renames an unsynced temp over the live file — NTFS journals the rename, not the still-cached data. Sites (lead tree, 2026-12-08): src/config/mod.rs (several writers, incl. its own documented .bak.commit recovery protocol to preserve), src/memory/knowledge.rs, src/memory/knowledge_index.rs, src/remote/pairing.rs, src/host/shared_service.rs, src/project/scaffold.rs, src/provider/trace.rs, src-tauri/src/mnemo2/workbench.rs, src-tauri/src/mnemo2/team/remote.rs, src-tauri/src/mnemo2/run_file.rs, src-tauri/src/mnemo2/window_geometry.rs, src-tauri/src/mnemo2/laya_learnings.rs, plus trace_view.rs renaming a tmp_path. Find them by literal search: "fs::write(&temp" / "fs::write(&tmp" cross-referenced with "rename(&temp" / "rename(&tmp". Fix: swap each temp write for crate::durable::write_synced (mnemo crate) or mnemo::durable::write_synced (src-tauri) and call sync_parent_dir after each rename, keeping every backup rule and error message byte-identical; both helpers are always-compiled in mnemo::durable (src/durable.rs). Already synced (2026-12-08): team/persistence.rs, write_transcripts, project.rs write_json, team/check_queue.rs, team/mutation_sweep.rs, app/plan_board.rs, app/backlog.rs.

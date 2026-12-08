@@ -852,7 +852,22 @@ impl TeamRuntime {
     }
 
     /// Execute a lead host-tool call with its caller's identity attached.
+    ///
+    /// Boxed so every caller — tests with several calls included — holds only
+    /// a pointer and not the whole tool table on its stack.
     pub async fn handle_lead_host_tool_from(
+        &self,
+        name: &str,
+        args: Value,
+        sender: MessageSender,
+    ) -> ToolResult {
+        Box::pin(self.lead_host_tool_body(name, args, sender)).await
+    }
+
+    /// The lead host-tool table itself, boxed by
+    /// [`Self::handle_lead_host_tool_from`] so that a caller's stack holds a
+    /// pointer instead of this whole body.
+    async fn lead_host_tool_body(
         &self,
         name: &str,
         args: Value,

@@ -135,8 +135,29 @@ impl TeamPersistence {
         Some(self.transcripts_dir()?.join(format!("{worker_id}.json")))
     }
 
+    /// The previous ledger, kept by every save that replaces `team.json`.
+    fn backup_path(&self) -> PathBuf {
+        self.path.with_extension("json.bak")
+    }
+
+    /// A temp name unique per write beside `file`: `<file>.<pid>.<seq>.tmp`.
+    /// Two `TeamPersistence` instances can share one state dir ("Open anyway"
+    /// attaches a second instance to one project), and a shared temp name
+    /// would let one saver consume the other's temp and fail its rename.
+    fn unique_temp(file: &std::path::Path) -> PathBuf {
+        let mut name = file.as_os_str().to_owned();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        PathBuf::from(name)
+    }
+
     fn decode(path: &std::path::Path) -> Result<Option<PersistedTeam>, String> {
-        let bytes = match std::fs::read(path) {
+        // Retried like every other ledger file operation: a load keeps a ledger
+        // it cannot read aside as damaged, so a transient denial must not count.
+        let bytes = match retry_io(|| std::fs::read(path)) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
@@ -148,11 +169,12 @@ impl TeamPersistence {
             .map_err(|err| format!("could not decode {}: {err}", path.display()))
     }
 
-    /// Remove temp files a crashed save left behind (`team.json.<pid>.<seq>.tmp`).
-    /// The name is unique per save, so only a crash leaves one; a young one may
-    /// belong to a save running right now in another [`TeamPersistence`] over
-    /// the same state dir ("Open anyway" lets two instances share a project),
-    /// so it is left alone.
+    /// Remove temp files a crashed save left behind: the ledger's
+    /// (`team.json.<pid>.<seq>.tmp`) and the backup's
+    /// (`team.json.bak.<pid>.<seq>.tmp`). The name is unique per save, so only
+    /// a crash leaves one; a young one may belong to a save running right now
+    /// in another [`TeamPersistence`] over the same state dir ("Open anyway"
+    /// lets two instances share a project), so it is left alone.
     fn sweep_stale_temps(&self) {
         let Some(parent) = self.path.parent() else {
             return;
@@ -165,6 +187,7 @@ impl TeamPersistence {
             let Some(name) = name.to_str() else {
                 continue;
             };
+            // `team.json.` covers the backup's `team.json.bak.` temps too.
             if name.starts_with("team.json.") && name.ends_with(".tmp") && !is_young(&entry) {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -256,14 +279,36 @@ impl TeamPersistence {
         Ok(())
     }
 
+    /// Load the ledger. A `team.json` that does not decode while `team.json.bak`
+    /// does - a hard reset can leave it full of zero bytes - is kept aside as
+    /// `team.json.corrupt` (its bytes are never destroyed, and a rename that
+    /// cannot do that fails the load) and the team loads from the backup; the
+    /// next save writes a fresh `team.json`. When neither decodes the load
+    /// fails and no file is touched: corruption never becomes an empty team.
     pub(super) fn load(&self) -> Result<Option<PersistedTeam>, String> {
         self.sweep_stale_temps();
-        let backup = self.path.with_extension("json.bak");
+        let backup = self.backup_path();
         let loaded = match Self::decode(&self.path) {
             Ok(Some(team)) => Some((team, self.path.clone())),
             Ok(None) => Self::decode(&backup)?.map(|team| (team, backup.clone())),
             Err(primary_error) => match Self::decode(&backup) {
-                Ok(Some(team)) => Some((team, backup.clone())),
+                Ok(Some(team)) => {
+                    // Before any save below: a save would keep the damaged
+                    // ledger as the backup, replacing the good one.
+                    let kept = corrupt_path(&self.path);
+                    retry_io(|| std::fs::rename(&self.path, &kept)).map_err(|err| {
+                        format!(
+                            "{primary_error}; could not keep it aside as {}: {err}",
+                            kept.display()
+                        )
+                    })?;
+                    eprintln!(
+                        "team: {primary_error}; kept it as {} and loaded the previous ledger from {}",
+                        kept.display(),
+                        backup.display()
+                    );
+                    Some((team, backup.clone()))
+                }
                 Ok(None) => return Err(primary_error),
                 Err(backup_error) => {
                     return Err(format!(
@@ -308,22 +353,19 @@ impl TeamPersistence {
         let ledger = self.ledger_without_transcripts(team);
         let bytes = serde_json::to_vec(&ledger)
             .map_err(|err| format!("could not encode the team ledger: {err}"))?;
-        let temp = self.path.with_extension(format!(
-            "json.{}.{}.tmp",
-            std::process::id(),
-            SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        retry_io(|| std::fs::write(&temp, &bytes))
+        // The temp's data reaches the disk before the rename below: a rename
+        // of unsynced data can survive a hard reset without it, leaving
+        // `team.json` full of zero bytes.
+        let temp = Self::unique_temp(&self.path);
+        retry_io(|| mnemo::durable::write_synced(&temp, &bytes))
             .map_err(|err| format!("could not write the team ledger: {err}"))?;
+        self.keep_backup();
         // Replace the ledger, never move it aside first: `rename` swaps the
         // target atomically, so a reader (a concurrent `decode`) can never find
         // `team.json` missing and read that as "no ledger".
-        let backup = self.path.with_extension("json.bak");
         let result = match retry_io(|| std::fs::rename(&temp, &self.path)) {
             Ok(()) => {
-                // A backup only survives an older build's crash or a failed
-                // save of ours; the replaced ledger makes it redundant.
-                let _ = std::fs::remove_file(&backup);
+                mnemo::durable::sync_parent_dir(&self.path);
                 Ok(())
             }
             Err(err) => {
@@ -339,6 +381,39 @@ impl TeamPersistence {
             self.sweep_orphan_transcripts(team);
         }
         result
+    }
+
+    /// Keep the ledger a save is about to replace as `team.json.bak`, so the
+    /// backup is always the previous good ledger. It is a hard link to a
+    /// unique temp name (a link to an existing name fails), renamed over the
+    /// old backup; where the filesystem has no links, a synced copy takes the
+    /// link's place. With no `team.json` yet there is nothing to keep, and the
+    /// backup stays. Every failure only logs: losing the backup is better than
+    /// losing the save.
+    fn keep_backup(&self) {
+        let backup = self.backup_path();
+        let temp = Self::unique_temp(&backup);
+        match retry_io(|| std::fs::hard_link(&self.path, &temp)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(link_error) => {
+                if let Err(copy_error) = retry_io(|| copy_synced(&self.path, &temp)) {
+                    let _ = std::fs::remove_file(&temp);
+                    eprintln!(
+                        "team: could not keep the replaced ledger as {} (link: {link_error}; copy: {copy_error})",
+                        backup.display()
+                    );
+                    return;
+                }
+            }
+        }
+        if let Err(err) = retry_io(|| std::fs::rename(&temp, &backup)) {
+            let _ = std::fs::remove_file(&temp);
+            eprintln!(
+                "team: could not keep the replaced ledger as {}: {err}",
+                backup.display()
+            );
+        }
     }
 
     /// Write the transcript files of the workers whose transcript `Arc` changed
@@ -384,17 +459,12 @@ impl TeamPersistence {
         for (id, file, transcript) in pending {
             let bytes = serde_json::to_vec(&*transcript)
                 .map_err(|err| format!("could not encode the transcript for {id}: {err}"))?;
-            // A temp name unique per write, as for `team.json`: two
-            // `TeamPersistence` instances can share one state dir ("Open
-            // anyway" attaches a second instance to one project), and between
-            // them `team.json` stays last-writer-wins; a shared temp name would
-            // let one saver consume the other's temp and fail its rename.
-            let temp = file.with_extension(format!(
-                "json.{}.{}.tmp",
-                std::process::id(),
-                SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            retry_io(|| std::fs::write(&temp, &bytes))
+            // A temp name unique per write, as for `team.json`: between two
+            // instances on one state dir `team.json` stays last-writer-wins.
+            // Synced before the rename, as the ledger is: a hard reset must
+            // not leave the conversation as zero bytes.
+            let temp = Self::unique_temp(&file);
+            retry_io(|| mnemo::durable::write_synced(&temp, &bytes))
                 .map_err(|err| format!("could not write the transcript for {id}: {err}"))?;
             retry_io(|| std::fs::rename(&temp, &file))
                 .map_err(|err| format!("could not replace the transcript for {id}: {err}"))?;
@@ -502,10 +572,18 @@ fn is_young(entry: &std::fs::DirEntry) -> bool {
         .unwrap_or(true)
 }
 
-/// Where a transcript that failed to decode is kept: its bytes are never
-/// destroyed, and an earlier copy is replaced.
+/// Where a transcript or ledger that failed to decode is kept: its bytes are
+/// never destroyed, and an earlier copy is replaced.
 fn corrupt_path(file: &std::path::Path) -> PathBuf {
     file.with_extension("json.corrupt")
+}
+
+/// Copy `from` to `to` and sync the copy's data: the backup's fallback on a
+/// filesystem without hard links.
+fn copy_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    // A write handle: Windows refuses to flush a read-only one.
+    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
 }
 
 /// Record a lost or damaged conversation on the worker, keeping any earlier

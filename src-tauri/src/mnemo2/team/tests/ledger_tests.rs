@@ -538,13 +538,156 @@ fn interrupted_ledger_replacement_recovers_the_backup() {
             .save(&PersistedTeam::default())
             .expect("replacement save");
         assert!(path.exists());
-        assert!(!backup.exists());
+        // A save never deletes the backup: it holds the previous ledger.
+        let kept: PersistedTeam =
+            serde_json::from_slice(&std::fs::read(&backup).expect("the backup stays"))
+                .expect("the backup decodes");
+        assert!(kept.workers.is_empty());
         assert!(persistence.load().expect("valid replacement").is_some());
+        // With no backup, corruption still fails the load and touches nothing.
+        std::fs::remove_file(&backup).expect("remove the backup");
         std::fs::write(&path, "not json").expect("corrupt replacement");
         assert!(
             persistence.load().is_err(),
             "corruption must not become an empty team"
         );
+        assert_eq!(std::fs::read(&path).expect("the ledger stays"), b"not json");
+    });
+}
+
+#[test]
+fn a_save_keeps_the_previous_ledger_as_backup() {
+    crate::mnemo2::test_budget::within_budget_sync("a_save_keeps_the_previous_ledger_as_backup", move || {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["0000000c0000000000c1"]);
+        let team_b = team_of(root.path(), &["0000000d0000000000d1", "0000000d0000000000d2"]);
+        let backup = dir.path().join("team.json.bak");
+        let backup_ids = || {
+            let kept: PersistedTeam =
+                serde_json::from_slice(&std::fs::read(&backup).expect("the backup"))
+                    .expect("the backup decodes");
+            kept.workers.into_iter().map(|worker| worker.id).collect::<Vec<_>>()
+        };
+
+        persistence.save(&team_a).expect("save team A");
+        assert!(!backup.exists(), "the first save has no ledger to keep");
+        persistence.save(&team_b).expect("save team B");
+        assert_eq!(backup_ids(), worker_ids(&team_a));
+        // The next save replaces the backup with the ledger it replaces.
+        persistence.save(&team_a).expect("save team A again");
+        assert_eq!(backup_ids(), worker_ids(&team_b));
+        let current = persistence.load().expect("load").expect("some ledger");
+        assert_eq!(worker_ids(&current), worker_ids(&team_a));
+
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list the state dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "saves left temps behind: {leftovers:?}");
+    });
+}
+
+#[test]
+fn a_failed_backup_step_does_not_fail_the_save() {
+    crate::mnemo2::test_budget::within_budget_sync("a_failed_backup_step_does_not_fail_the_save", move || {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["0000000e0000000000e1"]);
+        let team_b = team_of(root.path(), &["0000000f0000000000f1", "0000000f0000000000f2"]);
+        persistence.save(&team_a).expect("save team A");
+        // A non-empty directory where the backup goes: no rename can replace it.
+        let backup = dir.path().join("team.json.bak");
+        std::fs::create_dir(&backup).expect("block the backup");
+        std::fs::write(backup.join("keep"), b"x").expect("fill the blocking dir");
+
+        persistence
+            .save(&team_b)
+            .expect("a failed backup step must not fail the save");
+        let loaded = persistence.load().expect("load").expect("some ledger");
+        assert_eq!(worker_ids(&loaded), worker_ids(&team_b));
+        assert!(backup.is_dir(), "the blocking directory is left alone");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list the state dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "the failed backup left temps behind: {leftovers:?}");
+    });
+}
+
+#[test]
+fn no_decodable_backup_refuses_the_load_and_touches_nothing() {
+    crate::mnemo2::test_budget::within_budget_sync("no_decodable_backup_refuses_the_load_and_touches_nothing", move || {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let backup = dir.path().join("team.json.bak");
+        let zeros = vec![0_u8; 64];
+        std::fs::write(&path, &zeros).expect("a zeroed ledger");
+        std::fs::write(&backup, b"not json").expect("a damaged backup");
+
+        let error = TeamPersistence::new(dir.path())
+            .load()
+            .expect_err("neither ledger decodes");
+        assert!(error.contains("could not decode"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("the ledger stays"), zeros);
+        assert_eq!(std::fs::read(&backup).expect("the backup stays"), b"not json");
+        assert!(!dir.path().join("team.json.corrupt").exists());
+    });
+}
+
+/// A ledger holding exactly these workers, for the backup tests.
+fn team_of(root: &Path, ids: &[&str]) -> PersistedTeam {
+    PersistedTeam {
+        workers: ids.iter().map(|id| worker(root, id)).collect(),
+        slots: Some(4),
+        finished_kept: None,
+        usage: ProjectUsage::default(),
+    }
+}
+
+/// The worker ids of a ledger, in order.
+fn worker_ids(team: &PersistedTeam) -> Vec<&str> {
+    team.workers.iter().map(|worker| worker.id.as_str()).collect()
+}
+
+#[test]
+fn a_zeroed_ledger_loads_from_the_backup() {
+    crate::mnemo2::test_budget::within_budget_sync("a_zeroed_ledger_loads_from_the_backup", move || {
+        // Regression (plan 54aef4be): after a hard reset team.json was all zero
+        // bytes - the rename of an unsynced temp survived, its data did not -
+        // and the save before had deleted team.json.bak, so nothing loaded.
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["0000000a0000000000a1"]);
+        let team_b = team_of(root.path(), &["0000000b0000000000b1", "0000000b0000000000b2"]);
+        persistence.save(&team_a).expect("save team A");
+        persistence.save(&team_b).expect("save team B");
+
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let length = std::fs::metadata(&path).expect("team.json").len();
+        let zeros = vec![0_u8; usize::try_from(length).expect("ledger length")];
+        std::fs::write(&path, &zeros).expect("zero the ledger");
+
+        let loaded = persistence
+            .load()
+            .expect("the backup loads")
+            .expect("some ledger");
+        assert_eq!(worker_ids(&loaded), worker_ids(&team_a));
+        assert_eq!(
+            std::fs::read(dir.path().join("team.json.corrupt")).expect("the damaged ledger is kept"),
+            zeros
+        );
+
+        persistence.save(&team_b).expect("save team B again");
+        let reloaded = persistence.load().expect("reload").expect("some ledger");
+        assert_eq!(worker_ids(&reloaded), worker_ids(&team_b));
     });
 }
 
@@ -643,8 +786,13 @@ fn a_crash_leftover_temp_is_swept_on_load() {
         let stale = dir.path().join("team.json.123.0.tmp");
         std::fs::write(&stale, b"{\"workers\":[]}").expect("stale temp");
         age_file(&stale, std::time::Duration::from_secs(120));
+        // A crash between the backup's link and its rename leaves one too.
+        let stale_backup = dir.path().join("team.json.bak.123.1.tmp");
+        std::fs::write(&stale_backup, b"{\"workers\":[]}").expect("stale backup temp");
+        age_file(&stale_backup, std::time::Duration::from_secs(120));
         let loaded = persistence.load().expect("load").expect("some ledger");
         assert!(!stale.exists(), "the crash-leftover temp is swept on load");
+        assert!(!stale_backup.exists(), "the backup's crash-leftover temp is swept on load");
         assert_eq!(loaded.workers.len(), 1);
         assert_eq!(loaded.workers[0].id, "00000005000000000005");
     });

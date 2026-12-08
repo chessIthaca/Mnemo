@@ -5986,6 +5986,23 @@ async fn merge_ticks_and_closes_the_plan_then_a_revert_reopens_it() {
         "{}",
         notices[0]
     );
+    // The board outcome leads the notice and the review summary comes last, so
+    // a cut by Claude Code's Monitor tool cannot hide whether the plan closed
+    // (plan 9d256baa).
+    let notice = &notices[0];
+    assert!(
+        notice.starts_with(&format!("Plan {plan} step 1 is done:")),
+        "{notice}"
+    );
+    let close_at = notice.find("is closed").expect("the close line");
+    let review_at = notice
+        .find("Review: reviewed and fine")
+        .expect("the review line");
+    assert!(close_at < review_at, "{notice}");
+    assert!(
+        notice.ends_with("Use plan_show for the plan's current state."),
+        "{notice}"
+    );
     let markdown = board.read_markdown(&plan).expect("plan file");
     assert!(
         markdown.contains("step 1 merged") && markdown.contains("reviewed and fine"),
@@ -6052,6 +6069,12 @@ async fn a_step_with_two_tasks_ticks_only_after_both_close() {
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(
         notices[0].contains("step 1 is done") && !notices[0].contains("is closed"),
+        "{}",
+        notices[0]
+    );
+    assert!(
+        notices[0].contains("Review: reviewed and fine")
+            && notices[0].ends_with("Use plan_show for the plan's current state."),
         "{}",
         notices[0]
     );
@@ -6125,9 +6148,93 @@ async fn the_board_notice_reaches_the_actual_lead() {
         })
         .await;
         assert_eq!(seen, 1, "the lead received exactly one board notice");
+        // The board outcome leads the notice and the review summary is its
+        // bounded last content line (plan 9d256baa).
+        let notice = lead
+            .snapshot()
+            .await
+            .expect("snapshot")
+            .transcript
+            .messages
+            .iter()
+            .map(|message| message.content.as_text())
+            .find(|text| text.starts_with(TEAM_NOTICE_PREFIX) && text.contains("step 1 is done"))
+            .expect("the board notice");
+        assert!(
+            notice.contains("Review: reviewed and fine")
+                && notice.contains("Use plan_show for the plan's current state."),
+            "{notice}"
+        );
 
         lead.shutdown().await;
     })
+    .await;
+}
+
+/// The merge notice leads with the board outcome: the step and close lines
+/// come first and the review summary is bounded, so a cut by Claude Code's
+/// Monitor tool cannot hide whether the plan closed (plan 9d256baa).
+#[tokio::test]
+async fn a_merge_notice_states_the_close_before_the_review() {
+    crate::mnemo2::test_budget::within_budget("a_merge_notice_states_the_close_before_the_review", async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let config = tempfile::tempdir().expect("config");
+            let state = tempfile::tempdir().expect("state");
+            let llm = Arc::new(ScriptedLlm::new(vec![
+                text_turn(&["worker done"]),
+                text_turn(&["lead ack"]),
+            ]));
+            let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
+            let board = lead.board_handle().expect("board");
+            let plan = new_plan(&lead, &["**One** - edit src/lib.rs"]);
+            let worker =
+                mergeable_worker(&git, &team, "longrevw01", &plan, 1, "feature.rs").await;
+            let summary: String =
+                "the review checked the merge, the tests and the board; ".repeat(12);
+            team.review(
+                &worker.id,
+                summary.clone(),
+                Vec::new(),
+                review_evidence(),
+            )
+            .await
+            .expect("re-review with a long summary");
+            let mut signals = team.subscribe_board();
+
+            team.merge(&worker.id).await.expect("merge");
+            let notices = drain_notices(&mut signals);
+            let notice = notices
+                .iter()
+                .find(|notice| notice.contains("is done"))
+                .unwrap_or_else(|| panic!("no board notice: {notices:?}"));
+            let head: String = notice.chars().take(500).collect();
+            assert!(head.contains("is done"), "{notice}");
+            assert!(head.contains("is closed"), "{notice}");
+            let review = notice
+                .lines()
+                .find(|line| line.starts_with("Review: "))
+                .unwrap_or_else(|| panic!("no review line: {notice}"));
+            assert!(
+                review.chars().count() <= 168,
+                "the review line is bounded: {review}"
+            );
+            assert!(
+                review.ends_with('…'),
+                "a cut summary ends in an ellipsis: {review}"
+            );
+            assert!(
+                notice.ends_with("Use plan_show for the plan's current state."),
+                "{notice}"
+            );
+            // The plan's Progress line keeps the full merge outcome.
+            let markdown = board.read_markdown(&plan).expect("plan file");
+            assert!(markdown.contains(summary.trim()), "{markdown}");
+
+            team.shutdown().await;
+            lead.shutdown().await;
+        },
+    )
     .await;
 }
 

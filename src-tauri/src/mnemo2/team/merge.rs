@@ -223,9 +223,20 @@ pub(super) async fn merge_conflicts_only(git: &dyn Git, root: &Path) -> Result<b
 }
 
 /// One `## Progress` line for a merged task: step, worker, model, merge
-/// commit, and the review summary when one was recorded. The model is the
-/// observed session model or, for a Claude Code agent worker, its agent model.
+/// commit, and the review summary when one was recorded. The full summary
+/// stays here; the lead notice shortens it (see [`notice_review_line`]).
 pub(super) fn merge_outcome_line(number: usize, worker: &WorkerRecord) -> String {
+    let mut line = merge_done_line(number, worker);
+    if let Some(summary) = recorded_review_summary(worker) {
+        line.push_str(&format!("; review: {summary}"));
+    }
+    line
+}
+
+/// The step, worker, model and merge commit of a merged task — the part the
+/// plan's `## Progress` line and the lead notice share. The model is the
+/// observed session model or, for a Claude Code agent worker, its agent model.
+fn merge_done_line(number: usize, worker: &WorkerRecord) -> String {
     let merge = worker.merge.as_ref();
     let model = merge
         .and_then(|m| m.worker_model.clone())
@@ -233,17 +244,41 @@ pub(super) fn merge_outcome_line(number: usize, worker: &WorkerRecord) -> String
         .unwrap_or_else(|| "default model".to_string());
     let commit = merge.map_or("", |m| m.commit.as_str());
     let short: String = commit.chars().take(8).collect();
-    let mut line = format!(
+    format!(
         "step {number} merged: {} ({}) on {model}, merge commit {short}",
         worker.name, worker.id
-    );
-    if let Some(summary) = merge
-        .map(|m| m.review_summary.trim())
+    )
+}
+
+/// The review summary the merge recorded, trimmed, when one was written.
+fn recorded_review_summary(worker: &WorkerRecord) -> Option<&str> {
+    worker
+        .merge
+        .as_ref()
+        .map(|merge| merge.review_summary.trim())
         .filter(|summary| !summary.is_empty())
-    {
-        line.push_str(&format!("; review: {summary}"));
-    }
-    line
+}
+
+/// How many characters of a review summary the lead notice shows. Claude
+/// Code's Monitor tool cuts an event line at about 500 characters, so the
+/// board outcome ahead of the review has to fit inside that.
+const NOTICE_REVIEW_CHARS: usize = 160;
+
+/// The lead notice's review line: the summary flattened onto one line and cut
+/// to [`NOTICE_REVIEW_CHARS`] characters, ending in `…` when it was cut, so
+/// the step and close lines ahead of it stay inside the ~500 characters a
+/// Monitor event line shows. The plan's `## Progress` line keeps the full
+/// summary through [`merge_outcome_line`].
+fn notice_review_line(summary: &str) -> String {
+    let flat = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = if flat.chars().count() > NOTICE_REVIEW_CHARS {
+        let mut cut: String = flat.chars().take(NOTICE_REVIEW_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        flat
+    };
+    format!("Review: {shown}")
 }
 
 /// Enforce every source/evidence precondition while the merge lock is held.
@@ -973,7 +1008,10 @@ impl TeamRuntime {
         let mut notice = None;
         match board.tick(plan_id, step, &outcome) {
             Ok(true) => {
-                lines.push(format!("Plan {plan_id} step {number} is done: {outcome}"));
+                lines.push(format!(
+                    "Plan {plan_id} step {number} is done: {}.",
+                    merge_done_line(number, worker)
+                ));
                 notice = Some(format!(
                     "tick:{}:{}",
                     worker.id,
@@ -1034,15 +1072,17 @@ impl TeamRuntime {
             }
             CloseOutcome::NotReady { .. } => {}
         }
-        if let Some(key) = notice {
-            self.notify_lead(
-                format!("board:{key}"),
-                format!(
-                    "{}\nUse plan_show for the plan's current state.",
-                    lines.join("\n")
-                ),
-            );
+        let Some(key) = notice else {
+            return;
+        };
+        // The review summary comes last: it is the one line the notice bounds,
+        // so the step and close lines ahead of it stay inside the ~500
+        // characters a Monitor event line shows.
+        if let Some(summary) = recorded_review_summary(worker) {
+            lines.push(notice_review_line(summary));
         }
+        lines.push("Use plan_show for the plan's current state.".to_string());
+        self.notify_lead(format!("board:{key}"), lines.join("\n"));
     }
 
     /// After a revert: reopen the step when no other merged task remains.

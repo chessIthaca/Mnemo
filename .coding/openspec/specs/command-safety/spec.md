@@ -1,7 +1,7 @@
 # Command safety
 
 ## Purpose
-When a tool call may run without asking the operator: the decision order (the safety mode, the project's auto-approve rules, and the operations no rule may ever silence), the rule shapes and the file they live in, the Safety page that edits mode and rules and the always-ask git list, and the limits that bound a shell call and a background job. What a worker's own permissions do with these is the worker lifecycle's subject; this capability is about the lead's gate and the two long-running tools' bounds.
+When a tool call may run without asking the operator: the decision order (the safety mode, the project's auto-approve rules, and the operations no rule may ever silence), the rule shapes and the file they live in, the Safety page that edits mode, rules, the always-ask git list and where endpoint API keys are stored, and the limits that bound a shell call and a background job. What a worker's own permissions do with these is the worker lifecycle's subject, and how keys.toml and the OS keychain hold the keys is config-files' subject; this capability is about the lead's gate, the Safety page's controls and the two long-running tools' bounds.
 
 ## Requirements
 
@@ -196,3 +196,23 @@ A background job SHALL run under a total cap of three hours with no silence limi
 #### Scenario: A session check command as a job
 - **WHEN** the lead starts its session's configured check command as a job
 - **THEN** the job says it is not a recorded check
+
+### Requirement: The Safety page switches where API keys are stored
+The Safety page SHALL show where endpoint API keys are stored, in keys.toml or in the OS keychain, and SHALL let the user switch between the two with its own Save button. The keychain option MUST be disabled with a note on platforms other than Windows and macOS, and the page SHALL list any keychain references that cannot be read.
+
+**Why:** Key storage is a security choice, and the Safety page is where the user already makes them; the user asked for it as an option in the Settings dialog. A separate Save button keeps a key move from riding along with an unrelated approval-mode save.
+
+**History:**
+- 2026-12-08 · added · plan 0e0f44ec "Optional OS keychain for endpoint API keys (Windows + macOS), switched on the Safety page" · API key storage switch on the Safety page · [change](../../changes/archive/2026-12-08-0e0f44ec-optional-os-keychain-for-endpoint-api-key/)
+
+#### Scenario: Turn the keychain on
+- **WHEN** the user selects the OS keychain and saves on Windows or macOS
+- **THEN** the keys move and the page shows the keychain as the saved choice
+
+#### Scenario: Unsupported platform
+- **WHEN** the page opens on a platform other than Windows or macOS
+- **THEN** the keychain option is disabled with a note
+
+## History
+
+- 2026-12-08 · plan 0e0f44ec "Optional OS keychain for endpoint API keys (Windows + macOS), switched on the Safety page" · added "The Safety page switches where API keys are stored" — API key storage switch on the Safety page; Purpose: The Safety page also switches where endpoint API keys are stored; key storage itself lives in config-files. · [change](../../changes/archive/2026-12-08-0e0f44ec-optional-os-keychain-for-endpoint-api-key/)

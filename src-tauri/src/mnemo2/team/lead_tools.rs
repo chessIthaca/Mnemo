@@ -26,6 +26,7 @@ use super::agent_watch;
 use super::audit::{audit_agent_started_refusal, AuditDispatch};
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
+use super::deletion::worker_checkout;
 use super::findings_ledger;
 use super::merge::QueuedCall;
 use super::record::{
@@ -50,6 +51,9 @@ pub(crate) const SESSION_SEARCH_LEAD_MAX_LIMIT: usize = 30;
 
 /// The most hits one worker `session_search` call returns (plan 5d3e19ac).
 pub(crate) const SESSION_SEARCH_WORKER_MAX_LIMIT: usize = 10;
+
+/// The most workers one lead `team_delete` call removes at once.
+pub(crate) const TEAM_DELETE_MAX: usize = 50;
 
 /// The tier a worker's offered tools are chosen from: an audit worker never
 /// gets `session_search`, whatever its tier (plan 5d3e19ac). Callers pass the
@@ -387,6 +391,17 @@ impl TeamRuntime {
                 safety: SafetyLevel::NeedsApproval,
                 timeout_ms: Some(30_000),
             },
+            HostToolSpec {
+                name: "team_delete".to_string(),
+                description: "Delete workers you no longer need: their record, checkout and branch. Call with preview true first. Unmerged or uncommitted work is refused unless discard_work is true; a worker with a merge in progress or a running proof is always refused. Never delete worker branches or checkouts with git yourself.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "worker_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"The workers to delete."},
+                    "preview":{"type":"boolean","description":"Report what deleting each worker would remove and change nothing; call this first."},
+                    "discard_work":{"type":"boolean","description":"Delete even when the worker has unmerged commits or uncommitted changes: that work is lost."}
+                },"required":["worker_ids"]}),
+                safety: SafetyLevel::NeedsApproval,
+                timeout_ms: Some(120_000),
+            },
         ]
     }
 
@@ -697,6 +712,138 @@ impl TeamRuntime {
         tools
     }
 
+    /// `team_delete`: remove workers the lead no longer needs — their record,
+    /// checkout and branch — through the same deletion Mnemo2's delete dialog
+    /// runs (plan 9d256baa step 4). With `preview` true it changes nothing.
+    async fn team_delete(&self, args: Value) -> ToolResult {
+        let Some(raw) = args.get("worker_ids").and_then(Value::as_array) else {
+            return ToolResult::error("team_delete requires a 'worker_ids' array of worker ids");
+        };
+        let ids: Vec<String> = raw
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        if ids.len() != raw.len() {
+            return ToolResult::error(
+                "team_delete: every 'worker_ids' entry must be a non-empty worker id string",
+            );
+        }
+        if ids.is_empty() {
+            return ToolResult::error("team_delete: name at least one worker to delete");
+        }
+        if ids.len() > TEAM_DELETE_MAX {
+            return ToolResult::error(format!(
+                "team_delete: {} workers at once is more than the {TEAM_DELETE_MAX} allowed; split the batch",
+                ids.len()
+            ));
+        }
+        let preview = args
+            .get("preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let discard_work = args
+            .get("discard_work")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // An id with no worker fails the whole deletion batch, so it is
+        // reported on its own and only the workers that exist are deleted.
+        let mut lines: Vec<Option<String>> = vec![None; ids.len()];
+        let mut known: Vec<(usize, WorkerRecord)> = Vec::new();
+        let mut failed = 0_usize;
+        for (index, id) in ids.iter().enumerate() {
+            match self.worker(id).await {
+                Ok(record) => known.push((index, record)),
+                Err(_) => {
+                    lines[index] = Some(format!("{id}: no worker {id}"));
+                    failed += 1;
+                }
+            }
+        }
+        let batch: Vec<String> = known
+            .iter()
+            .map(|(_, record)| record.id.clone())
+            .collect();
+        let mut rows: Vec<Value> = Vec::new();
+        if preview {
+            let checked = if batch.is_empty() {
+                Vec::new()
+            } else {
+                match self.deletion_preview(&batch).await {
+                    Ok(checked) => checked,
+                    Err(error) => return ToolResult::error(error),
+                }
+            };
+            for ((index, record), deletion) in known.iter().zip(checked.iter()) {
+                let checkout = match worker_checkout(&self.workspace_root, record) {
+                    Some(kind) if deletion.checkout => kind.path().display().to_string(),
+                    _ => "none".to_string(),
+                };
+                let branch = if deletion.branch.is_empty() {
+                    "none".to_string()
+                } else {
+                    deletion.branch.clone()
+                };
+                let outcome = if let Some(reason) = &deletion.blocked {
+                    format!("cannot be deleted: {reason}")
+                } else if deletion.discards_work() {
+                    "would discard work".to_string()
+                } else {
+                    "can be deleted".to_string()
+                };
+                lines[*index] = Some(format!(
+                    "{}: branch {branch}, checkout {checkout}, {} unmerged commit(s), uncommitted work {} — {outcome}",
+                    deletion.worker_id,
+                    deletion.unmerged_commits,
+                    if deletion.uncommitted { "yes" } else { "no" },
+                ));
+                rows.push(json!({
+                    "worker_id": deletion.worker_id,
+                    "branch": deletion.branch,
+                    "checkout": checkout,
+                    "unmerged_commits": deletion.unmerged_commits,
+                    "uncommitted": deletion.uncommitted,
+                    "blocked": deletion.blocked,
+                    "can_be_deleted": deletion.blocked.is_none(),
+                }));
+            }
+        } else if !batch.is_empty() {
+            let outcome = match self.delete_workers(&batch, discard_work).await {
+                Ok(outcome) => outcome,
+                Err(error) => return ToolResult::error(error),
+            };
+            for ((index, _), result) in known.iter().zip(outcome.results.iter()) {
+                match &result.error {
+                    None => lines[*index] = Some(format!("deleted {}", result.worker_id)),
+                    Some(error) => {
+                        lines[*index] = Some(format!("{}: {error}", result.worker_id));
+                        failed += 1;
+                    }
+                }
+            }
+            rows = outcome
+                .results
+                .iter()
+                .map(|result| {
+                    json!({
+                        "worker_id": result.worker_id,
+                        "name": result.name,
+                        "error": result.error,
+                    })
+                })
+                .collect();
+        }
+        let text = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let data = json!(rows);
+        if failed == 0 {
+            ToolResult::success(text).with_data(data)
+        } else {
+            ToolResult::error(text).with_data(data)
+        }
+    }
+
     /// Execute a built-in lead host-tool call.
     pub async fn handle_lead_host_tool(&self, name: &str, args: Value) -> ToolResult {
         // Boxed: the future of the whole tool table is large, and callers
@@ -705,7 +852,22 @@ impl TeamRuntime {
     }
 
     /// Execute a lead host-tool call with its caller's identity attached.
+    ///
+    /// Boxed so every caller — tests with several calls included — holds only
+    /// a pointer and not the whole tool table on its stack.
     pub async fn handle_lead_host_tool_from(
+        &self,
+        name: &str,
+        args: Value,
+        sender: MessageSender,
+    ) -> ToolResult {
+        Box::pin(self.lead_host_tool_body(name, args, sender)).await
+    }
+
+    /// The lead host-tool table itself, boxed by
+    /// [`Self::handle_lead_host_tool_from`] so that a caller's stack holds a
+    /// pointer instead of this whole body.
+    async fn lead_host_tool_body(
         &self,
         name: &str,
         args: Value,
@@ -1061,6 +1223,9 @@ impl TeamRuntime {
         }
         if name == "history_query" {
             return self.history_query(args).await;
+        }
+        if name == "team_delete" {
+            return Box::pin(self.team_delete(args)).await;
         }
         let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
             return ToolResult::error(format!("{name} requires a 'worker_id' string"));

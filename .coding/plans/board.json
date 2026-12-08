@@ -8827,6 +8827,116 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "A standalone analysis script and a lead-run experiment; no product behaviour changes, and spec_owners lists none of the files as governed."
+    },
+    {
+      "id": "0e0f44ec",
+      "status": "open",
+      "created_at_ms": 1796718369102,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "config-files",
+          "added": [
+            {
+              "requirement": "Endpoint API keys can live in the OS keychain",
+              "text": "The system SHALL keep endpoint API keys in keys.toml by default and, when `[general] key_storage = \"keychain\"` is set on Windows or macOS, SHALL keep each endpoint key in the OS keychain with only a `keychain:<endpoint>` reference in keys.toml. Switching the setting SHALL move every endpoint key to the new place before clearing the old one. A reference the keychain cannot read MUST be kept unchanged and reported, and MUST NOT be dropped or replaced by plain text. MCP OAuth tokens stay in keys.toml.",
+              "why": "A security review found endpoint API keys stored as plain text at rest in keys.toml. File permissions limit who can read it, but an OS keychain is stronger. It is optional rather than forced because macOS can prompt for keychain access after an unsigned rebuild, and some users copy ~/.mnemo between machines; a forced migration would break both.",
+              "change": "optional OS keychain storage for endpoint API keys",
+              "scenarios": [
+                {
+                  "name": "Switch to the keychain",
+                  "when": [
+                    "the user switches key storage to the keychain on Windows or macOS"
+                  ],
+                  "then": [
+                    "every endpoint key is written to the OS keychain",
+                    "keys.toml holds only keychain:<endpoint> references for them"
+                  ],
+                  "and": [
+                    "requests to those endpoints still authenticate"
+                  ]
+                },
+                {
+                  "name": "Switch back to the file",
+                  "when": [
+                    "the user switches key storage back to the file"
+                  ],
+                  "then": [
+                    "keys.toml holds the keys again",
+                    "the OS keychain items are removed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Default is unchanged",
+                  "when": [
+                    "key_storage is not set"
+                  ],
+                  "then": [
+                    "keys.toml and config.toml are written exactly as before"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unreadable reference",
+                  "when": [
+                    "a keychain reference cannot be read"
+                  ],
+                  "then": [
+                    "the reference stays in keys.toml unchanged",
+                    "that endpoint is treated as having no key and its name is reported"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "command-safety",
+          "added": [
+            {
+              "requirement": "The Safety page switches where API keys are stored",
+              "text": "The Safety page SHALL show where endpoint API keys are stored, in keys.toml or in the OS keychain, and SHALL let the user switch between the two with its own Save button. The keychain option MUST be disabled with a note on platforms other than Windows and macOS, and the page SHALL list any keychain references that cannot be read.",
+              "why": "Key storage is a security choice, and the Safety page is where the user already makes them; the user asked for it as an option in the Settings dialog. A separate Save button keeps a key move from riding along with an unrelated approval-mode save.",
+              "change": "API key storage switch on the Safety page",
+              "scenarios": [
+                {
+                  "name": "Turn the keychain on",
+                  "when": [
+                    "the user selects the OS keychain and saves on Windows or macOS"
+                  ],
+                  "then": [
+                    "the keys move and the page shows the keychain as the saved choice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unsupported platform",
+                  "when": [
+                    "the page opens on a platform other than Windows or macOS"
+                  ],
+                  "then": [
+                    "the keychain option is disabled with a note"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "tier-ladder: src/config/mod.rs changes only how keys.toml is loaded and saved; the tier ladder and its serialized writes are untouched. tool-suite: src/mcp/oauth.rs is named only as a file not to touch. The behaviour that does change is covered by the config-files and command-safety deltas."
     }
   ]
 }

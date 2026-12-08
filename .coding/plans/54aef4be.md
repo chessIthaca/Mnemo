@@ -91,6 +91,9 @@ Every worker SHALL be one record in the project's `team.json` ledger, and each r
 ## Bug
 After a hard reboot on 2026-12-08, .coding/mnemo2/team.json was 431 KB of zero bytes and team.json.bak did not exist, so Mnemo2 refused to open the project ("could not decode … team.json: expected value at line 1 column 1") and every worker record was lost. A worker's uncommitted check_run.rs in its pool checkout was zeroed the same way.
 
+## Regression test
+a_zeroed_ledger_loads_from_the_backup
+
 ## Decisions
 - 2026-12-08: no spec impact: Beyond the worker-lifecycle delta, no specified behaviour changes: persistence.rs is listed under tier-ladder but this plan changes only how the ledger reaches disk, not tiers; project.rs (project-lifecycle), check_queue.rs (check-runs), plan_board.rs (plan-board, worker-brief) and backlog.rs (backlog) only gain an fsync before their existing rename, with identical contents, backups and errors.
 

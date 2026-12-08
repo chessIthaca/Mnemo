@@ -122,9 +122,10 @@ pub mod instances;
 /// routing log summary.
 pub mod routing_settings;
 
-/// The Safety settings commands (approval mode + the project's safety
-/// rules) — the backend of the Settings dialog's Safety page (plan
-/// f1bd54e5).
+/// The Safety settings commands (approval mode, the project's safety rules,
+/// the git commands that always ask, and where the endpoint API keys are
+/// stored) — the backend of the Settings dialog's Safety page (plan
+/// f1bd54e5, key storage in plan 0e0f44ec).
 pub mod safety_settings;
 
 /// The MCP server settings commands (list/save/test the global and
@@ -783,6 +784,7 @@ pub fn run() {
             safety_settings::save_safety_mode,
             safety_settings::save_safety_rules,
             safety_settings::save_git_approval,
+            safety_settings::save_key_storage,
             mcp_settings::mcp_settings_get,
             mcp_settings::mcp_settings_save,
             mcp_settings::mcp_settings_test,

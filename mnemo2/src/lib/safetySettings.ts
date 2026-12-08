@@ -4,11 +4,13 @@ import { isTauriRuntime } from "./runtime";
 /**
  * Safety settings for the Safety page: the transport to
  * `safety_settings_get` / `save_safety_mode` / `save_safety_rules` /
- * `save_git_approval`, the four `[general] safety` modes with their
- * one-line explanations, the rule shapes the editor saves, and the git
- * subcommands that always ask. The wire shapes mirror
- * `SafetySettingsWire` in `src-tauri/src/mnemo2/safety_settings.rs` — the
- * JSON keys are snake_case, like every other Mnemo2 DTO.
+ * `save_git_approval` / `save_key_storage`, the four `[general] safety`
+ * modes with their one-line explanations, the rule shapes the editor saves,
+ * the git subcommands that always ask, and where the endpoint API keys
+ * live. The wire shapes mirror `SafetySettingsWire` in
+ * `src-tauri/src/mnemo2/safety_settings.rs` — the JSON keys are snake_case,
+ * like every other Mnemo2 DTO; the key-storage fields reach the page in
+ * camelCase through `normalizeSafetySettings`.
  */
 
 // ── Wire shapes (the `safety_settings_get` snapshot) ────────────────────────
@@ -22,6 +24,12 @@ export type SafetyModeId =
 
 /** How a rule's `pattern` is interpreted. */
 export type SafetyRuleKind = "literal" | "command_class";
+
+/**
+ * Where the endpoint API keys are stored (`[general] key_storage`): in
+ * `keys.toml` (the default) or in the OS keychain.
+ */
+export type KeyStorageId = "file" | "keychain";
 
 /** One `[[rule]]` in the project's `safety.toml`. */
 export interface SafetyRule {
@@ -42,12 +50,22 @@ export interface SafetySettings {
   project_open: boolean;
   /** An open lead is live — a mode save applies to its next action. */
   live_lead: boolean;
+  /** Where the endpoint API keys live: `keys.toml` or the OS keychain. */
+  keyStorage: KeyStorageId;
+  /** This platform has an OS keychain (Windows, macOS) — the keychain option is on. */
+  keychainSupported: boolean;
+  /** Endpoints whose keychain reference cannot be read, sorted; they have no key. */
+  unresolvedKeys: string[];
 }
 
 /** The raw wire snapshot: a literal rule's `kind` is omitted (serde skips the default). */
-interface SafetySettingsWire extends Omit<SafetySettings, "mode" | "rules"> {
+interface SafetySettingsWire
+  extends Omit<SafetySettings, "mode" | "rules" | "keyStorage" | "keychainSupported" | "unresolvedKeys"> {
   mode: string;
   rules: { tool: string; pattern: string; kind?: SafetyRuleKind }[];
+  key_storage: KeyStorageId;
+  keychain_supported: boolean;
+  unresolved_keys: string[];
 }
 
 // ── Mode metadata ──────────────────────────────────────────────────────────
@@ -117,6 +135,9 @@ export function normalizeSafetySettings(wire: SafetySettingsWire): SafetySetting
     git_approval: [...(wire.git_approval ?? [])],
     project_open: wire.project_open,
     live_lead: wire.live_lead,
+    keyStorage: wire.key_storage === "keychain" ? "keychain" : "file",
+    keychainSupported: wire.keychain_supported === true,
+    unresolvedKeys: [...(wire.unresolved_keys ?? [])],
   };
 }
 
@@ -183,6 +204,8 @@ export interface SafetyTransport {
   saveRules(rules: SafetyRule[]): Promise<SafetySettings>;
   /** Save `[git] core_operations`; applies to the lead's next git call. */
   saveGitApproval(operations: string[]): Promise<SafetySettings>;
+  /** Switch where the endpoint API keys are stored; moves every one of them. */
+  saveKeyStorage(storage: KeyStorageId): Promise<SafetySettings>;
 }
 
 /** The real IPC transport over the Tauri bindings. */
@@ -195,6 +218,8 @@ export function createTauriSafetyTransport(bindings: SafetyTransportBindings): S
       bindings.invoke<SafetySettingsWire>("save_safety_rules", { rules }).then(normalizeSafetySettings),
     saveGitApproval: (operations) =>
       bindings.invoke<SafetySettingsWire>("save_git_approval", { operations }).then(normalizeSafetySettings),
+    saveKeyStorage: (storage) =>
+      bindings.invoke<SafetySettingsWire>("save_key_storage", { storage }).then(normalizeSafetySettings),
   };
 }
 

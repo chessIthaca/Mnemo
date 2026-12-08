@@ -1133,7 +1133,7 @@ impl BacklogStore {
             }
         }
         let tmp = self.path.with_extension("tmp");
-        if let Err(e) = std::fs::write(&tmp, content) {
+        if let Err(e) = crate::durable::write_synced(&tmp, content.as_bytes()) {
             eprintln!(
                 "warning: failed to write backlog tmp {}: {e}",
                 tmp.display()
@@ -1145,6 +1145,8 @@ impl BacklogStore {
                 "warning: failed to rename backlog tmp over {}: {e}",
                 self.path.display()
             );
+        } else {
+            crate::durable::sync_parent_dir(&self.path);
         }
     }
 

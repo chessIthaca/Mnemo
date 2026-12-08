@@ -6208,6 +6208,12 @@ async fn a_merge_notice_states_the_close_before_the_review() {
                 .iter()
                 .find(|notice| notice.contains("is done"))
                 .unwrap_or_else(|| panic!("no board notice: {notices:?}"));
+            // The step-done line opens the notice, the close line follows it,
+            // and the bounded review line comes after both.
+            assert!(
+                notice.starts_with(&format!("Plan {plan} step 1 is done:")),
+                "{notice}"
+            );
             let head: String = notice.chars().take(500).collect();
             assert!(head.contains("is done"), "{notice}");
             assert!(head.contains("is closed"), "{notice}");

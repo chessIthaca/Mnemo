@@ -1,6 +1,6 @@
 # Exact commands only: run them as written in the checkout root.
 # Nothing else may appear on the line — no chaining, piping, or redirection.
-commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2", "cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e", "cargo clippy -p mnemo2-app --features slow-e2e --all-targets", "cargo test --workspace --lib -- --ignored mnemo2::"]
+commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace --all-targets", "npm test --workspace mnemo2", "npm run check --workspace mnemo2", "cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e", "cargo clippy -p mnemo2-app --features slow-e2e --all-targets", "cargo test --workspace --lib -- --ignored mnemo2::", "cargo check -p mnemo --no-default-features --features kernel,headless --example second_consumer"]
 
 [paths]
 # A worker's run skips a command when no changed file matches its globs
@@ -37,6 +37,9 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # real git through the team runtime. `--lib` reuses the default run's build;
 # `mnemo2::` leaves out the `mnemo` lib's own ignored tests.
 "cargo test --workspace --lib -- --ignored mnemo2::" = "on_request"
+# Builds the second-consumer example's feature set, which no other check
+# compiles, so an app-only helper cannot break the examples job unnoticed.
+"cargo check -p mnemo --no-default-features --features kernel,headless --example second_consumer" = "lead"
 
 [lanes]
 # command -> lane name (1-32 of a-z, 0-9, -). Commands in different lanes run at
@@ -50,6 +53,7 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 # cargo test. A remote worker's run on its node ignores this table.
 "cargo clippy --workspace --all-targets" = "clippy"
 "cargo clippy -p mnemo2-app --features slow-e2e --all-targets" = "clippy"
+"cargo check -p mnemo --no-default-features --features kernel,headless --example second_consumer" = "clippy"
 "npm test --workspace mnemo2" = "node"
 "npm run check --workspace mnemo2" = "node"
 

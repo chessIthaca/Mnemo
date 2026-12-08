@@ -20,6 +20,9 @@ pub mod app;
 pub mod browser;
 pub mod codegraph;
 pub mod config;
+/// Synced writes for state files replaced by rename (plan 54aef4be).
+/// Ungated: the app's state writers and every feature set build it.
+pub mod durable;
 pub mod error;
 /// The public headless API (§5.3) — G10's `headless` slice (§5.9.10):
 /// Engine/AgentSession/Setup/*Api, implying `kernel`. Off only for

@@ -681,10 +681,11 @@ pub(super) struct CommandOutcome {
     /// The rerun's own `run_checks` block, appended to the detail of a flaked
     /// command so the pass carries the evidence it stood on.
     rerun_output: String,
-    /// A failing command's whole output (both streams, at most
+    /// A failing command's output (both streams, without libtest's passing and
+    /// ignored test lines, at most
     /// [`mnemo::tool::agent::run_checks::FULL_OUTPUT_TAIL_BYTES`]), which the
     /// flake rerun reads its test names and counts from. `None` when the tool
-    /// gave none, or when the output was longer and its head was cut: then
+    /// gave none, or when that output was longer and its head was cut: then
     /// failing names may be lost, and nothing is rerun.
     full_output: Option<String>,
 }
@@ -1147,8 +1148,9 @@ const MAX_EXCERPT_LINES: usize = 15;
 /// what it extracted is not always what the lead needs: the FactoryGame lead's
 /// failing notice carried cargo's `error: 1 target failed:` block alone — not
 /// one test name and no panic — because the block's excerpt came from stderr.
-/// The tool's `output_tail` holds the whole output, so the lines are rebuilt
-/// from it when the block named none (plan 9d256baa step 1).
+/// The tool's `output_tail` holds the whole output minus libtest's passing and
+/// ignored test lines, so the lines are rebuilt from it when the block named
+/// none (plan 9d256baa step 1).
 fn failure_excerpt(tail: &str) -> String {
     let lines: Vec<&str> = tail.lines().collect();
     let mut kept: Vec<&str> = Vec::new();

@@ -1087,10 +1087,7 @@ impl TeamRuntime {
                 Ok(None) => None,
                 Ok(Some(mut output)) => {
                     if let Some(stale) = stale.as_ref() {
-                        output = format!(
-                            "{output}\n{}",
-                            stale_base_line(stale.missing, worker_id, &stale.lead_branch)
-                        );
+                        output = format!("{output}\n{}", stale_base_line(stale, worker_id));
                     }
                     Some(ToolResult::success(output))
                 }
@@ -1244,11 +1241,7 @@ impl TeamRuntime {
             answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
         }
         if let (true, Some(stale)) = (answer.success, stale) {
-            answer.output = format!(
-                "{}\n{}",
-                answer.output,
-                stale_base_line(stale.missing, worker_id, &stale.lead_branch)
-            );
+            answer.output = format!("{}\n{}", answer.output, stale_base_line(&stale, worker_id));
         }
         if let (true, Some(line)) = (answer.success, check_run_line) {
             answer.output = format!("{}\n{line}", answer.output);
@@ -1496,6 +1489,11 @@ impl TeamRuntime {
                     (self.stale_base(worker).await, view.as_object_mut())
                 {
                     object.insert("stale_base".to_string(), json!(stale.missing));
+                    // The files the lead also changed ride next to the count,
+                    // so the lead sees what may break without a line to read.
+                    if !stale.overlap.is_empty() {
+                        object.insert("stale_overlap".to_string(), json!(stale.overlap));
+                    }
                     // The hint rides where the lead looks: the stale count
                     // itself names the call that fixes it (never in `detail`,
                     // which is the whole record).

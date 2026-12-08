@@ -1456,7 +1456,7 @@ async fn worker_with_commits_is_flagged_stale_not_rewritten() {
         assert!(check.success, "{}", check.output);
         assert!(
             check.output.contains(
-                "stale base: the lead branch has 1 commit(s) this branch does not; the checks ran without them. If they matter, run team_integrate {\"worker_id\":\"routingworker\",\"branch\":\"main\"}; checks and review then start over."
+                "stale base: the lead branch has 1 commit(s) this branch lacks, in 1 file(s) it does not change; the lead check after the merge covers the combination. If they matter, run team_integrate {\"worker_id\":\"routingworker\",\"branch\":\"main\"}."
             ),
             "{}",
             check.output
@@ -1510,6 +1510,258 @@ async fn stale_base_note_names_team_integrate() {
             .await;
         assert!(check.success, "{}", check.output);
         assert!(check.output.contains(&call), "{}", check.output);
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// The implementation worker the stale-base tests report on.
+const STALE_WORKER: &str = "stalework01";
+
+/// A team with one implementation worker whose branch forked from the lead
+/// branch at the seed commit, checked out in its own worktree, so either
+/// branch can gain commits afterwards.
+struct StaleBaseFixture {
+    root: tempfile::TempDir,
+    _state: tempfile::TempDir,
+    /// The git the fixture's repositories live in.
+    git: TestGit,
+    team: TeamRuntime,
+    /// The worker's checkout, on the worker's branch.
+    checkout: std::path::PathBuf,
+}
+
+impl StaleBaseFixture {
+    /// The `team_status` entry for the worker.
+    async fn status(&self) -> Value {
+        team_status_answer(&self.team, json!({"worker_id": STALE_WORKER})).await["result"][0]
+            .clone()
+    }
+
+    /// The worker's stale report: missing lead commits, the lead files they
+    /// change, and the files the branch also changes.
+    async fn stale(&self) -> Option<(u64, usize, Vec<String>)> {
+        let worker = self
+            .team
+            .worker(STALE_WORKER)
+            .await
+            .expect("the worker's record");
+        self.team
+            .stale_base(&worker)
+            .await
+            .map(|stale| (stale.missing, stale.lead_files, stale.overlap))
+    }
+
+    /// What `team_check` answers for the worker at its tip.
+    async fn check_line(&self) -> String {
+        let check = self
+            .team
+            .handle_lead_host_tool(
+                "team_check",
+                json!({"worker_id": STALE_WORKER, "name": "cargo test", "status": "passed"}),
+            )
+            .await;
+        assert!(check.success, "{}", check.output);
+        check.output
+    }
+}
+
+/// The lead checkout (on `main`) and the worker's checkout (`checkout`),
+/// with `.coding/` tracked so the lead can commit its own bookkeeping.
+async fn stale_base_fixture() -> StaleBaseFixture {
+    let git = TestGit::fake();
+    let root = tempfile::tempdir().expect("workspace");
+    let state = tempfile::tempdir().expect("state");
+    init_git(&git, root.path());
+    git.commit_files(
+        root.path(),
+        "track .coding",
+        &[(".gitignore", ".worktrees/\n")],
+    );
+    let record = worker(root.path(), STALE_WORKER);
+    let checkout = record.worktree.clone();
+    git.worktree_add(root.path(), &checkout, &record.branch, "main");
+    let team = open_test_team(&git, root.path(), state.path(), vec![record]).await;
+    StaleBaseFixture {
+        root,
+        _state: state,
+        git,
+        team,
+        checkout,
+    }
+}
+
+#[tokio::test]
+async fn stale_base_ignores_bookkeeping_only_lead_commits() {
+    crate::mnemo2::test_budget::within_budget("stale_base_ignores_bookkeeping_only_lead_commits", async move {
+        let fixture = stale_base_fixture().await;
+        fixture.git.commit_files(
+            &fixture.checkout,
+            "worker change",
+            &[("src/worker.rs", "worker\n")],
+        );
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            ".coding/plans/plan1.md",
+            "coding: bookkeeping",
+        );
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            ".coding/reviews/review1.md",
+            "coding: bookkeeping",
+        );
+
+        assert_eq!(fixture.stale().await, None, "bookkeeping is not a stale base");
+        let status = fixture.status().await;
+        assert!(status.get("stale_base").is_none(), "{status}");
+        assert!(status.get("hint").is_none(), "{status}");
+        let line = fixture.check_line().await;
+        assert!(!line.contains("stale base:"), "{line}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_base_names_overlapping_files() {
+    crate::mnemo2::test_budget::within_budget("stale_base_names_overlapping_files", async move {
+        let fixture = stale_base_fixture().await;
+        fixture.git.commit_files(
+            &fixture.checkout,
+            "worker change",
+            &[("src/shared.rs", "worker\n"), ("src/only_worker.rs", "worker\n")],
+        );
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            "src/shared.rs",
+            "lead moves a shared file",
+        );
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            "src/only_lead.rs",
+            "lead moves its own file",
+        );
+
+        let (missing, lead_files, overlap) = fixture.stale().await.expect("a stale report");
+        assert_eq!(missing, 2);
+        assert_eq!(lead_files, 2, "both lead files count, bookkeeping aside");
+        assert_eq!(overlap, vec!["src/shared.rs".to_string()]);
+
+        let status = fixture.status().await;
+        assert_eq!(status["stale_base"], 2, "{status}");
+        assert_eq!(status["stale_overlap"], json!(["src/shared.rs"]), "{status}");
+        assert_eq!(
+            status["hint"],
+            "team_integrate {\"worker_id\":\"stalework01\",\"branch\":\"main\"}",
+            "{status}"
+        );
+
+        let line = fixture.check_line().await;
+        assert!(
+            line.contains(
+                "stale base: the lead branch changed 1 file(s) this branch also changes (src/shared.rs) since it branched; the checks ran without those changes."
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("Run team_integrate {\"worker_id\":\"stalework01\",\"branch\":\"main\"}"),
+            "{line}"
+        );
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_base_without_overlap_says_the_files_are_untouched() {
+    crate::mnemo2::test_budget::within_budget("stale_base_without_overlap_says_the_files_are_untouched", async move {
+        let fixture = stale_base_fixture().await;
+        fixture.git.commit_files(
+            &fixture.checkout,
+            "worker change",
+            &[("src/worker.rs", "worker\n")],
+        );
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            "src/only_lead.rs",
+            "lead moves its own file",
+        );
+
+        let (missing, lead_files, overlap) = fixture.stale().await.expect("a stale report");
+        assert_eq!(missing, 1);
+        assert_eq!(lead_files, 1);
+        assert!(overlap.is_empty());
+
+        let status = fixture.status().await;
+        assert_eq!(status["stale_base"], 1, "{status}");
+        assert!(status.get("stale_overlap").is_none(), "{status}");
+
+        let line = fixture.check_line().await;
+        assert!(
+            line.contains(
+                "stale base: the lead branch has 1 commit(s) this branch lacks, in 1 file(s) it does not change; the lead check after the merge covers the combination. If they matter, run team_integrate {\"worker_id\":\"stalework01\",\"branch\":\"main\"}."
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("also changes"), "{line}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_git_error_keeps_the_plain_stale_base_report() {
+    crate::mnemo2::test_budget::within_budget("a_git_error_keeps_the_plain_stale_base_report", async move {
+        let fixture = stale_base_fixture().await;
+        fixture.git.commit_files(
+            &fixture.checkout,
+            "worker change",
+            &[("src/worker.rs", "worker\n")],
+        );
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            "src/only_lead.rs",
+            "lead moves its own file",
+        );
+        let fail_merge_base = || {
+            fixture.git.as_fake().fail_next(
+                "merge_base",
+                fixture.root.path(),
+                mnemo::project::git_seam::GitError::Failed {
+                    args: vec![
+                        "merge-base".to_string(),
+                        "wt/agent-stalework01".to_string(),
+                        "main".to_string(),
+                    ],
+                    code: Some(128),
+                    stderr: "fatal: injected merge-base failure".to_string(),
+                    stdout: String::new(),
+                },
+            );
+        };
+
+        // The plain report survives the error instead of hiding it.
+        fail_merge_base();
+        let (missing, lead_files, overlap) = fixture.stale().await.expect("a stale report");
+        assert_eq!(missing, 1);
+        assert_eq!(lead_files, 0, "git could not name the files");
+        assert!(overlap.is_empty());
+
+        // And the line `team_check` appends keeps its plain text.
+        fail_merge_base();
+        let line = fixture.check_line().await;
+        assert!(
+            line.contains(
+                "stale base: the lead branch has 1 commit(s) this branch does not; the checks ran without them. If they matter, run team_integrate {\"worker_id\":\"stalework01\",\"branch\":\"main\"}; checks and review then start over."
+            ),
+            "{line}"
+        );
         fixture.team.shutdown().await;
     })
     .await;

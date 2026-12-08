@@ -1283,9 +1283,7 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
 /// nothing (plan 9d256baa step 4).
 #[tokio::test]
 async fn team_delete_previews_without_deleting() {
-    crate::mnemo2::test_budget::within_budget(
-        "team_delete_previews_without_deleting",
-        async move {
+    crate::mnemo2::test_budget::within_budget("team_delete_previews_without_deleting", async move {
             let git = TestGit::fake();
             let root = tempfile::tempdir().expect("workspace");
             let state = tempfile::tempdir().expect("state");
@@ -1334,9 +1332,7 @@ async fn team_delete_previews_without_deleting() {
 /// deletes the worker and its branch (plan 9d256baa step 4).
 #[tokio::test]
 async fn team_delete_refuses_unmerged_work_without_discard() {
-    crate::mnemo2::test_budget::within_budget(
-        "team_delete_refuses_unmerged_work_without_discard",
-        async move {
+    crate::mnemo2::test_budget::within_budget("team_delete_refuses_unmerged_work_without_discard", async move {
             let git = TestGit::fake();
             let root = tempfile::tempdir().expect("workspace");
             let state = tempfile::tempdir().expect("state");
@@ -1395,9 +1391,7 @@ async fn team_delete_refuses_unmerged_work_without_discard() {
 /// record, checkout and branch through the lead tool (plan 9d256baa step 4).
 #[tokio::test]
 async fn team_delete_removes_a_stopped_worker_and_its_branch() {
-    crate::mnemo2::test_budget::within_budget(
-        "team_delete_removes_a_stopped_worker_and_its_branch",
-        async move {
+    crate::mnemo2::test_budget::within_budget("team_delete_removes_a_stopped_worker_and_its_branch", async move {
             let git = TestGit::fake();
             let root = tempfile::tempdir().expect("workspace");
             let state = tempfile::tempdir().expect("state");
@@ -1432,9 +1426,7 @@ async fn team_delete_removes_a_stopped_worker_and_its_branch() {
 /// the batch from being deleted (plan 9d256baa step 4).
 #[tokio::test]
 async fn team_delete_reports_an_unknown_id_without_failing_the_rest() {
-    crate::mnemo2::test_budget::within_budget(
-        "team_delete_reports_an_unknown_id_without_failing_the_rest",
-        async move {
+    crate::mnemo2::test_budget::within_budget("team_delete_reports_an_unknown_id_without_failing_the_rest", async move {
             let git = TestGit::fake();
             let root = tempfile::tempdir().expect("workspace");
             let state = tempfile::tempdir().expect("state");
@@ -1483,9 +1475,7 @@ async fn team_delete_reports_an_unknown_id_without_failing_the_rest() {
 /// of the batch is still deleted (plan 9d256baa step 4).
 #[tokio::test]
 async fn a_detached_legacy_checkout_fails_only_its_own_worker() {
-    crate::mnemo2::test_budget::within_budget(
-        "a_detached_legacy_checkout_fails_only_its_own_worker",
-        async move {
+    crate::mnemo2::test_budget::within_budget("a_detached_legacy_checkout_fails_only_its_own_worker", async move {
             let git = TestGit::fake();
             let root = tempfile::tempdir().expect("workspace");
             let state = tempfile::tempdir().expect("state");
@@ -1540,9 +1530,7 @@ async fn a_detached_legacy_checkout_fails_only_its_own_worker() {
 /// against a checkout that is gone (plan 9d256baa step 4).
 #[tokio::test]
 async fn deleting_a_worker_cancels_its_queued_check_run() {
-    crate::mnemo2::test_budget::within_budget(
-        "deleting_a_worker_cancels_its_queued_check_run",
-        async move {
+    crate::mnemo2::test_budget::within_budget("deleting_a_worker_cancels_its_queued_check_run", async move {
             let git = TestGit::fake();
             let root = tempfile::tempdir().expect("workspace");
             let state = tempfile::tempdir().expect("state");

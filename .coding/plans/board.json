@@ -8936,7 +8936,7 @@
       ],
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "tier-ladder: src/config/mod.rs changes only how keys.toml is loaded and saved; the tier ladder and its serialized writes are untouched. tool-suite: src/mcp/oauth.rs is named only as a file not to touch. The behaviour that does change is covered by the config-files and command-safety deltas."
+      "no_spec_impact": "Restores existing remote-team behaviour (the worker's closing answer reaches the hub record) that the keychain merge broke; no requirement changes."
     }
   ]
 }

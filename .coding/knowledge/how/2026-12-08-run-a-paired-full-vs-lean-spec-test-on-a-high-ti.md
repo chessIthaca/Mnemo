@@ -15,3 +15,8 @@ While the lean-vs-full spec experiment is open, a fresh high-tier (Opus agent) s
 - The winner has fewer first-review findings, then fewer fix rounds, then lower cost; a tie goes to B. Merge the winner, team_stop the other, and plan_step_done its step as "paired run: discarded variant".
 - Record the pair with `python scripts/spec_ab.py add` (spec lengths via `spec_ab.py spec-chars`). `spec_ab.py report` joins the ledger (.coding/experiments/spec_ab.jsonl) with the outcome rows in ~/.mnemo/laya/training/dispatch_routing.jsonl.
 - Stop at 8 pairs, or at 4 if B has a high finding A did not in 3 of 4.
+
+Amended 2026-12-08: Rule added after the first pair: an arm that is not clean after its 2 allowed fix rounds loses, whatever its first-review finding count. The first-review tiebreak applies only between arms that both reached a clean review. Practical costs:
+- Every fix round of a high-risk arm needs a fresh audit at the new tip before team_review accepts it. team_audit_dispatch continues the earlier audit agent with a new reviewer_id, and an id whose first 8 characters match an existing branch is refused, so use short distinct ids such as reXa01k2.
+- Adjudicate both arms by one standard: a residual accepted for one arm is accepted for the other, and a gap flagged in one arm's code is flagged in the other's.
+- Record each pair with `python scripts/spec_ab.py add`. The minutes are agent active time summed over the first run and every fix round.

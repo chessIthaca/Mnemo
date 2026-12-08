@@ -8964,10 +8964,10 @@
     },
     {
       "id": "d008753f",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796734209537,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796750367694,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d008753f-20261208-171927.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -9358,6 +9358,100 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Beyond the external-lead, worker-lifecycle, check-runs, merge-gate and plan-board deltas above, no specified behaviour changes: dispatch.rs only computes the stale-base report that external-lead specifies (no routing, tier or brief change); mcp_server.rs is touched only in its tests (tool-list and approval-hint expectations); plan_board.rs gains a drift preview and an integration-step read helper, neither of which changes what a worker's brief contains (worker-brief)."
+    },
+    {
+      "id": "54aef4be",
+      "status": "open",
+      "created_at_ms": 1796750489110,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "worker-lifecycle",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A worker is a persisted record with one lifecycle status",
+              "text": "Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`, `working`, `needs_you`, `idle`, `paused`, `interrupted`, `completed`, `stopped`, `failed`, `in_review`, `fixing`, `merging`, `merged`, `conflict`, `cancelled`. Whether a worker has work in progress SHALL be answered from that status through one shared predicate, so the MCP summaries, the snapshot's counters and the machine-wide overview cannot count the same team differently. A record written by an older Mnemo SHALL load with defaults for every field it predates. Every save SHALL write the new ledger to disk before it replaces `team.json` and SHALL keep the ledger it replaces as `team.json.bak`. A `team.json` that cannot be decoded SHALL be kept aside as `team.json.corrupt` and the team loaded from `team.json.bak`; only when neither decodes SHALL the load fail, never starting from an empty team.",
+              "why": "On 2026-12-08 a hard reboot left team.json as 431 KB of zero bytes: the save renamed its unsynced temp over the ledger, NTFS kept the rename but not the data, and the save had deleted team.json.bak because it considered the backup redundant. Mnemo2 refused the project and every worker record was lost. Syncing before the replace closes the window, and keeping the previous ledger as the backup turns any remaining damage into the loss of one save instead of the whole team. Writing a journal of record changes was rejected as far larger than the problem; refusing the load without a backup is kept, because an empty team would orphan every checkout.",
+              "decisions": [
+                "The backup is a hard link to the replaced ledger (a synced copy where links are unavailable), so keeping it costs no extra write of the ledger's bytes.",
+                "A failed backup step logs and lets the save succeed: losing the backup is better than losing the save.",
+                "A damaged primary is renamed to team.json.corrupt, never deleted, so a human can still inspect it."
+              ],
+              "change": "ledger saves sync before replacing and keep the previous ledger as the backup",
+              "scenarios": [
+                {
+                  "name": "A dispatched worker is in the ledger",
+                  "when": [
+                    "the lead dispatches a worker"
+                  ],
+                  "then": [
+                    "a record exists in `team.json` with status `dispatching`, its branch and its tier"
+                  ],
+                  "and": [
+                    "the Mission Control list shows it without a reload of the project"
+                  ]
+                },
+                {
+                  "name": "An older ledger still loads",
+                  "when": [
+                    "a `team.json` written before a field existed is loaded"
+                  ],
+                  "then": [
+                    "every record decodes with that field's default"
+                  ],
+                  "and": [
+                    "no worker is dropped from the team"
+                  ]
+                },
+                {
+                  "name": "A busy worker is counted once",
+                  "when": [
+                    "a summary counts the workers with work in progress"
+                  ],
+                  "then": [
+                    "it counts the statuses the shared predicate reports"
+                  ],
+                  "and": [
+                    "the snapshot's active count agrees with it"
+                  ]
+                },
+                {
+                  "name": "A zeroed ledger loads from the backup",
+                  "when": [
+                    "two saves have run",
+                    "team.json is then overwritten with zero bytes"
+                  ],
+                  "then": [
+                    "the team loads as it was after the first save"
+                  ],
+                  "and": [
+                    "the zeroed file is kept as team.json.corrupt"
+                  ]
+                },
+                {
+                  "name": "No usable backup still refuses",
+                  "when": [
+                    "team.json cannot be decoded",
+                    "no team.json.bak decodes"
+                  ],
+                  "then": [
+                    "the load fails and no file is changed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Beyond the worker-lifecycle delta, no specified behaviour changes: persistence.rs is listed under tier-ladder but this plan changes only how the ledger reaches disk, not tiers; project.rs (project-lifecycle), check_queue.rs (check-runs), plan_board.rs (plan-board, worker-brief) and backlog.rs (backlog) only gain an fsync before their existing rename, with identical contents, backups and errors."
     }
   ]
 }

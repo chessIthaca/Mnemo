@@ -22,6 +22,7 @@
 
 pub mod endpoints;
 pub mod general;
+pub mod keychain;
 pub mod keys;
 pub mod mcp;
 pub mod patch;
@@ -30,12 +31,14 @@ pub mod settings_dto;
 
 pub use endpoints::{Endpoint, EndpointKind, ModelSpec, PricingEntry, Tier, TierLadder, kind_wire};
 pub use general::{
-    BudgetConfig, EmbeddingModel, GeneralConfig, GeneralSection, GitConfig, MachineConfig,
-    MarkdownConfig, ModelRef, ModelsConfig, OptimizerConfig, SafetyMode, ShellFilterConfig,
-    ShellFilterOverride, TraceConfig, VerifyConfig, VisionModel, DEFAULT_HEAVY_COMMANDS,
-    EMBEDDING_MODEL_SENTINEL_HASH, MAX_HEAVY_COMMANDS, MIN_HEAVY_COMMANDS,
+    BudgetConfig, EmbeddingModel, GeneralConfig, GeneralSection, GitConfig, KeyStorage,
+    MachineConfig, MarkdownConfig, ModelRef, ModelsConfig, OptimizerConfig, SafetyMode,
+    ShellFilterConfig, ShellFilterOverride, TraceConfig, VerifyConfig, VisionModel,
+    DEFAULT_HEAVY_COMMANDS, EMBEDDING_MODEL_SENTINEL_HASH, MAX_HEAVY_COMMANDS,
+    MIN_HEAVY_COMMANDS,
 };
-pub use keys::KeyStore;
+pub use keychain::{keychain_supported, MemoryKeychain, SecretBackend};
+pub use keys::{KeyLocation, KeyStore};
 pub use mcp::McpServerDef;
 pub use projects::{ProjectEntry, ProjectRegistry};
 
@@ -239,15 +242,45 @@ impl Config {
     /// Before reading, recovers any interrupted atomic write: if a live file is
     /// missing but a sibling `.bak` or committed `.tmp` remains (Windows
     /// crash window), that survivor is restored into place.
+    ///
+    /// Keychain references in `keys.toml` resolve through the default OS
+    /// backend ([`keychain::default_backend`]); see [`Config::load_with`].
     pub fn load(config_dir: &Path) -> Result<Self> {
+        Self::load_with(config_dir, &*keychain::default_backend())
+    }
+
+    /// [`Config::load`] with `keys.toml`'s keychain references resolved
+    /// through `backend`. With `[general] key_storage = "keychain"` on a
+    /// platform that has an OS keychain, new keys default to the keychain.
+    pub fn load_with(config_dir: &Path, backend: &dyn SecretBackend) -> Result<Self> {
+        Self::load_inner(config_dir, backend, false)
+    }
+
+    /// [`Config::load_with`]; `lock_held` says the caller already holds the
+    /// config write lock ([`ConfigUpdate`]), so recovery and migration write
+    /// without taking it again.
+    fn load_inner(
+        config_dir: &Path,
+        backend: &dyn SecretBackend,
+        lock_held: bool,
+    ) -> Result<Self> {
         for name in ["config.toml", "endpoints.toml", "keys.toml", "mcp.toml"] {
-            recover_interrupted_write(&config_dir.join(name));
+            let path = config_dir.join(name);
+            if !lock_held {
+                recover_interrupted_write(&path);
+            } else if recovery_needed(&path) {
+                recover_interrupted_write_unlocked(&path);
+            }
         }
         let config_path = config_dir.join("config.toml");
         let endpoints_path = config_dir.join("endpoints.toml");
         let mut loaded = read_tier_load(&config_path, &endpoints_path)?;
         if loaded.lanes_migrated || loaded.tiers_migrated {
-            let _lock = ConfigWriteLock::acquire(config_dir)?;
+            let _lock = if lock_held {
+                None
+            } else {
+                Some(ConfigWriteLock::acquire(config_dir)?)
+            };
             // A competing loader may have completed the migration while we
             // waited. Re-read both inputs before deciding or writing anything.
             loaded = read_tier_load(&config_path, &endpoints_path)?;
@@ -264,7 +297,10 @@ impl Config {
                 loaded.general.save_unlocked(&config_path)?;
             }
         }
-        let keys = KeyStore::load_or_default(&config_dir.join("keys.toml"))?;
+        let mut keys = KeyStore::load_with(&config_dir.join("keys.toml"), backend)?;
+        if loaded.general.general.key_storage == KeyStorage::Keychain && keychain_supported() {
+            keys.set_default_location(KeyLocation::Keychain);
+        }
         let mcp = mcp::load_or_default(&config_dir.join("mcp.toml"))?;
         let projects = ProjectRegistry::load_or_default(&config_dir.join("projects.toml"))?;
         Ok(Self {
@@ -342,19 +378,45 @@ impl Config {
     ///    and surface the error — so a mid-commit crash leaves a recoverable
     ///    previous generation rather than a mixed old/new set.
     /// 6. On full success, delete the `.bak` files.
+    ///
+    /// Keychain-held keys follow [`KeyStore::save_with`]'s order: the values
+    /// are stored in the keychain before any staging file is written (a
+    /// failure aborts the whole save with no file changed), a save whose
+    /// files then fail to land puts those keychain items back, and keychain
+    /// items `keys.toml` no longer references are deleted only after every
+    /// file is committed. Uses the default OS backend; see
+    /// [`Config::save_all_with`].
     pub fn save_all(&self, config_dir: &Path) -> Result<()> {
-        self.save_all_inner(config_dir, None)
+        self.save_all_with(config_dir, &*keychain::default_backend())
+    }
+
+    /// [`Config::save_all`] with keychain writes and deletes going through
+    /// `backend`.
+    pub fn save_all_with(&self, config_dir: &Path, backend: &dyn SecretBackend) -> Result<()> {
+        self.save_all_inner(config_dir, None, backend)
     }
 
     fn save_all_inner(
         &self,
         config_dir: &Path,
         after_tier_read: Option<&(dyn Fn() + Send + Sync)>,
+        backend: &dyn SecretBackend,
     ) -> Result<()> {
         // This guard covers the read-preserve-commit window, not just the
         // final rename: a concurrent set_tiers must wait until our snapshot
         // has committed, then apply its own read-modify-write afterward.
         let _lock = ConfigWriteLock::acquire(config_dir)?;
+        self.save_all_locked(config_dir, after_tier_read, backend)
+    }
+
+    /// [`Config::save_all_with`]'s body; the caller holds the config write
+    /// lock.
+    fn save_all_locked(
+        &self,
+        config_dir: &Path,
+        after_tier_read: Option<&(dyn Fn() + Send + Sync)>,
+        backend: &dyn SecretBackend,
+    ) -> Result<()> {
         // Serialize everything *before* touching disk so a serde failure
         // never partially updates files.
         let config_text = toml::to_string_pretty(&self.general)?;
@@ -375,7 +437,11 @@ impl Config {
             };
             toml::to_string_pretty(&file)?
         };
-        let keys_text = {
+        let keys_path = config_dir.join("keys.toml");
+        // The keychain accounts keys.toml references before this save: the
+        // ones it drops are deleted once the new files are committed.
+        let keychain_refs_before = keys::references_on_disk(&keys_path);
+        let keys = {
             // MCP OAuth tokens live in keys.toml but are managed by the MCP
             // flow, NOT by the Settings keys UI — a plain rewrite from
             // memory would wipe them on every save. Merge: preserve on-disk
@@ -389,16 +455,16 @@ impl Config {
             // endpoints save prunes the stale entry so no new endpoint can
             // inherit the old Jev key.
             let mut keys = self.keys.clone();
-            let keys_path = config_dir.join("keys.toml");
-            if let Ok(disk) = KeyStore::load_or_default(&keys_path) {
+            if let Ok(disk) = KeyStore::load_with(&keys_path, backend) {
                 for (name, value) in disk.iter() {
                     if name.starts_with("mcp-") && keys.get(name).is_none() {
                         keys.insert(name.to_string(), value.to_string());
                     }
                 }
             }
-            keys.to_toml_string()?
+            keys
         };
+        let keys_text = keys.to_toml_string()?;
         let mcp_text = {
             let file = mcp::McpFile {
                 server: self.mcp.clone(),
@@ -419,32 +485,46 @@ impl Config {
             mcp_text.as_str(),
         ];
 
-        // Stage all temps first — failure here leaves live files untouched.
-        for (path, text) in paths.iter().zip(texts.iter()) {
-            write_atomic_staged(path, text)?;
-        }
+        // Keychain writes come before any staged file: a failure here aborts
+        // the save with every live file untouched, and a key is never
+        // dropped from the file before the keychain holds it.
+        let keychain_writes = keys.write_keychain(&keychain_refs_before, backend)?;
 
-        // Snapshot existing targets to .bak so we can roll back mid-rename.
-        for path in &paths {
-            if path.exists() {
-                let bak = backup_path(path);
-                fs::copy(path, &bak)?;
+        let files = (|| -> Result<()> {
+            // Stage all temps first — failure here leaves live files untouched.
+            for (path, text) in paths.iter().zip(texts.iter()) {
+                write_atomic_staged(path, text)?;
             }
-        }
 
-        // Commit renames; on failure restore any file that has a backup.
-        let mut committed: Vec<&Path> = Vec::new();
-        for path in &paths {
-            if let Err(e) = commit_atomic_rename(path) {
-                // Roll back everything already committed + leave uncommitted
-                // temps cleaned up best-effort. Restore failures are logged
-                // and surfaced in the returned error (quality review LOW 6) —
-                // a silent rollback failure leaves a half-renamed config set
-                // with no trace.
-                let restore_failures = rollback_partial_commit(&paths, &committed, path);
-                return Err(describe_rollback_failure(e, &restore_failures));
+            // Snapshot existing targets to .bak so we can roll back mid-rename.
+            for path in &paths {
+                if path.exists() {
+                    let bak = backup_path(path);
+                    fs::copy(path, &bak)?;
+                }
             }
-            committed.push(path.as_path());
+
+            // Commit renames; on failure restore any file that has a backup.
+            let mut committed: Vec<&Path> = Vec::new();
+            for path in &paths {
+                if let Err(e) = commit_atomic_rename(path) {
+                    // Roll back everything already committed + leave
+                    // uncommitted temps cleaned up best-effort. Restore
+                    // failures are logged and surfaced in the returned error
+                    // (quality review LOW 6) — a silent rollback failure
+                    // leaves a half-renamed config set with no trace.
+                    let restore_failures = rollback_partial_commit(&paths, &committed, path);
+                    return Err(describe_rollback_failure(e, &restore_failures));
+                }
+                committed.push(path.as_path());
+            }
+            Ok(())
+        })();
+        if let Err(e) = files {
+            // The new keys.toml did not land: put back the keychain items
+            // this save wrote, so no orphan or changed item outlives it.
+            keychain_writes.undo_unless_committed(&keys_path, &keys_text, backend);
+            return Err(e);
         }
 
         // Success — drop backups.
@@ -458,7 +538,41 @@ impl Config {
         for (path, text) in paths.iter().zip(texts.iter()) {
             record_live_file_written(path, text);
         }
+        // Only now, with the new keys.toml committed, clear the keychain
+        // items it no longer references (a failure only warns).
+        keys.delete_dropped_keychain_items(&keychain_refs_before, backend);
         Ok(())
+    }
+}
+
+/// A config read-modify-write no other writer can interleave with: holds the
+/// config write lock from [`ConfigUpdate::begin`] until dropped, across a
+/// [`ConfigUpdate::load`] and a [`ConfigUpdate::save_all`]. Nothing that
+/// takes the lock itself (`Config::load`, `Config::save_all`,
+/// [`KeyStore::save`], [`write_atomic`]) may run on this config dir while it
+/// is held: the lock is not reentrant.
+pub(crate) struct ConfigUpdate {
+    dir: PathBuf,
+    _lock: ConfigWriteLock,
+}
+
+impl ConfigUpdate {
+    /// Take the config write lock of `config_dir` (waits up to 5 s).
+    pub(crate) fn begin(config_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            _lock: ConfigWriteLock::acquire(config_dir)?,
+            dir: config_dir.to_path_buf(),
+        })
+    }
+
+    /// [`Config::load_with`] under the held lock.
+    pub(crate) fn load(&self, backend: &dyn SecretBackend) -> Result<Config> {
+        Config::load_inner(&self.dir, backend, true)
+    }
+
+    /// [`Config::save_all_with`] under the held lock.
+    pub(crate) fn save_all(&self, config: &Config, backend: &dyn SecretBackend) -> Result<()> {
+        config.save_all_locked(&self.dir, None, backend)
     }
 }
 
@@ -1431,6 +1545,180 @@ api_key = "sk-super-secret"
         );
     }
 
+    /// A backend that fails the test on any call: the default file storage
+    /// must never reach the keychain.
+    struct Untouchable;
+
+    impl SecretBackend for Untouchable {
+        fn get(&self, account: &str) -> std::result::Result<Option<String>, String> {
+            panic!("file storage read the keychain for '{account}'")
+        }
+        fn set(&self, account: &str, _: &str) -> std::result::Result<(), String> {
+            panic!("file storage wrote the keychain for '{account}'")
+        }
+        fn delete(&self, account: &str) -> std::result::Result<(), String> {
+            panic!("file storage deleted the keychain item '{account}'")
+        }
+    }
+
+    /// With `key_storage` unset, a load and a save write keys.toml and
+    /// config.toml exactly as before the keychain option existed, and never
+    /// call the keychain.
+    #[test]
+    fn file_mode_output_is_unchanged() {
+        let dir = tempdir().unwrap();
+        let keys_text = "[mcp-fs]\napi_key = \"tok\"\n\n[openai]\napi_key = \"sk-plain\"\n";
+        write(&dir.path().join("keys.toml"), keys_text);
+        write(
+            &dir.path().join("config.toml"),
+            "[general]\ndefault_provider = \"openai\"\n",
+        );
+
+        let cfg = Config::load_with(dir.path(), &Untouchable).unwrap();
+        assert_eq!(cfg.general.general.key_storage, KeyStorage::File);
+        assert_eq!(cfg.keys.default_location(), KeyLocation::File);
+        cfg.save_all_with(dir.path(), &Untouchable).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("keys.toml")).unwrap(),
+            keys_text,
+            "keys.toml is byte-identical"
+        );
+        let config_text = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(!config_text.contains("key_storage"), "{config_text}");
+        assert_eq!(config_text, toml::to_string_pretty(&cfg.general).unwrap());
+
+        // A key added in file mode is plain text, as always.
+        let mut store = KeyStore::load_with(&dir.path().join("keys.toml"), &Untouchable).unwrap();
+        store.insert("new".to_string(), "sk-new".to_string());
+        store
+            .save_with(&dir.path().join("keys.toml"), &Untouchable)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("keys.toml")).unwrap(),
+            "[mcp-fs]\napi_key = \"tok\"\n\n[new]\napi_key = \"sk-new\"\n\n\
+             [openai]\napi_key = \"sk-plain\"\n"
+        );
+    }
+
+    #[test]
+    fn keychain_mode_load_defaults_new_keys_to_the_keychain_where_supported() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            "[general]\nkey_storage = \"keychain\"\n",
+        );
+        let cfg = Config::load_with(dir.path(), &MemoryKeychain::new()).unwrap();
+        assert_eq!(cfg.general.general.key_storage, KeyStorage::Keychain);
+        let expected = if keychain_supported() {
+            KeyLocation::Keychain
+        } else {
+            KeyLocation::File
+        };
+        assert_eq!(cfg.keys.default_location(), expected);
+    }
+
+    /// save_all writes the keychain before any file: a keychain failure
+    /// aborts the whole save and leaves every live file as it was.
+    #[test]
+    fn save_all_aborts_with_no_file_changed_when_the_keychain_fails() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            "[general]\ndefault_provider = \"openai\"\n",
+        );
+        write(&dir.path().join("keys.toml"), "[openai]\napi_key = \"sk-plain\"\n");
+        let failing = MemoryKeychain::failing();
+        let mut cfg = Config::load_with(dir.path(), &failing).unwrap();
+        let before: Vec<Option<String>> = CONFIG_FILE_NAMES
+            .iter()
+            .map(|name| fs::read_to_string(dir.path().join(name)).ok())
+            .collect();
+        cfg.general.general.key_storage = KeyStorage::Keychain;
+        assert_eq!(cfg.keys.move_all_to(KeyLocation::Keychain), 1);
+
+        let error = cfg.save_all_with(dir.path(), &failing).unwrap_err().to_string();
+        assert!(error.contains("openai"), "{error}");
+        assert!(!error.contains("sk-plain"), "{error}");
+        let after: Vec<Option<String>> = CONFIG_FILE_NAMES
+            .iter()
+            .map(|name| fs::read_to_string(dir.path().join(name)).ok())
+            .collect();
+        assert_eq!(after, before, "no live file changed");
+        for name in CONFIG_FILE_NAMES {
+            assert!(
+                !staging_path(&dir.path().join(name)).exists(),
+                "no staging file was written for {name}"
+            );
+        }
+
+        // The same save through a working keychain moves the key.
+        let backend = MemoryKeychain::new();
+        cfg.save_all_with(dir.path(), &backend).unwrap();
+        assert_eq!(backend.stored("openai").as_deref(), Some("sk-plain"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("keys.toml")).unwrap(),
+            "[openai]\napi_key = \"keychain:openai\"\n"
+        );
+        let reloaded = Config::load_with(dir.path(), &backend).unwrap();
+        assert_eq!(reloaded.key_for("openai"), Some("sk-plain"));
+        assert_eq!(reloaded.general.general.key_storage, KeyStorage::Keychain);
+    }
+
+    /// A save_all whose files fail after the keychain writes puts the
+    /// keychain items back: no orphan item, no changed secret.
+    #[test]
+    fn save_all_puts_back_keychain_items_when_the_files_fail() {
+        let dir = tempdir().unwrap();
+        let keys_before = "[a]\napi_key = \"keychain:a\"\n";
+        write(&dir.path().join("keys.toml"), keys_before);
+        let backend = MemoryKeychain::with_items([("a", "sk-old")]);
+        let mut cfg = Config::load_with(dir.path(), &backend).unwrap();
+        cfg.keys.insert("a".to_string(), "sk-new".to_string());
+        cfg.keys
+            .insert_at("b".to_string(), "sk-b".to_string(), KeyLocation::Keychain);
+        // A directory where keys.toml's staging file goes fails the files.
+        fs::create_dir(staging_path(&dir.path().join("keys.toml"))).unwrap();
+
+        assert!(cfg.save_all_with(dir.path(), &backend).is_err());
+        assert_eq!(backend.stored("a").as_deref(), Some("sk-old"));
+        assert_eq!(backend.accounts(), vec!["a".to_string()]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("keys.toml")).unwrap(),
+            keys_before
+        );
+    }
+
+    /// A ConfigUpdate holds the write lock from its load to its save: a
+    /// competing writer waits for it, and its own load and save do not try
+    /// to take the lock again.
+    #[test]
+    fn config_update_holds_the_write_lock_across_load_and_save() {
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            "[general]\ndefault_provider = \"openai\"\n",
+        );
+        let backend = MemoryKeychain::new();
+        let update = ConfigUpdate::begin(dir.path()).unwrap();
+        let mut cfg = update.load(&backend).unwrap();
+        let contended = ConfigWriteLock::acquire_with_timeout(
+            dir.path(),
+            None,
+            std::time::Duration::from_millis(100),
+        );
+        assert!(contended.is_err(), "another writer waits for the update");
+        cfg.general.general.default_provider = Some("other".to_string());
+        update.save_all(&cfg, &backend).unwrap();
+        drop(update);
+        assert!(ConfigWriteLock::acquire(dir.path()).is_ok());
+        let reloaded = Config::load_with(dir.path(), &backend).unwrap();
+        assert_eq!(
+            reloaded.general.general.default_provider.as_deref(),
+            Some("other")
+        );
+    }
+
     #[test]
     fn endpoints_save_prunes_laya_hosted_key() {
         // The hosted-classifier key is no longer an endpoint key and has no
@@ -2203,7 +2491,7 @@ mod config_write_lock_tests {
                         .recv_timeout(Duration::from_secs(2))
                         .unwrap();
                 };
-                cached.save_all_inner(&dir, Some(&hook))
+                cached.save_all_inner(&dir, Some(&hook), &MemoryKeychain::new())
             })
         };
         read_rx.recv_timeout(Duration::from_secs(2)).unwrap();

@@ -63,6 +63,10 @@ jobs:
         run: npm ci
       - name: Rust tests (workspace, mnemo + mnemo-app)
         run: cargo test --workspace
+      # The one test that touches the real OS keychain (Windows Credential
+      # Manager) — #[ignore]d in the normal run (plan 0e0f44ec).
+      - name: OS keychain round trip (Windows Credential Manager)
+        run: cargo test -p mnemo --lib os_keychain_round_trip -- --ignored
       - name: Build + test Mnemo2 host (feature-enabled)
         run: |
           cargo build -p mnemo2-app
@@ -172,6 +176,11 @@ jobs:
           # The gated e2e suites are `required-features = ["slow-e2e"]` targets
           # of mnemo2-app, so the workspace run above skips them.
           cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e 2>&1 | tee -a macos-test-output.txt
+      # The one test that touches the real OS keychain (the macOS login
+      # Keychain) — #[ignore]d in the normal run (plan 0e0f44ec). It runs
+      # before the signing steps switch the default keychain.
+      - name: OS keychain round trip (macOS Keychain)
+        run: cargo test -p mnemo --lib os_keychain_round_trip -- --ignored
       # Re-run the WHOLE workspace with stdout/stderr captured — `--no-capture`
       # surfaces the panics the summary line alone hides. cargo has no
       # "only the failed tests" mode, so this re-runs everything (it only

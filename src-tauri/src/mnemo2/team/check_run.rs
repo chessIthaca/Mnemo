@@ -1114,6 +1114,90 @@ fn failing_test_names(text: &str) -> Vec<String> {
     names
 }
 
+/// The headline a failing command's notice carries when its tests are known:
+/// how many failed and which, up to five names then a count of the rest. It
+/// replaces cargo's own target summary (`1 target failed:`), which names the
+/// crate to rerun rather than the test to fix (plan 9d256baa step 1).
+fn failed_tests_headline(names: &[String]) -> String {
+    /// The names a headline lists before it counts the rest.
+    const SHOWN: usize = 5;
+    let count = names.len();
+    let noun = if count == 1 { "test" } else { "tests" };
+    let shown: Vec<&str> = names.iter().take(SHOWN).map(String::as_str).collect();
+    let more = count - shown.len();
+    let rest = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!("{count} {noun} failed: {}{rest}", shown.join(", "))
+}
+
+/// The most failure lines a rebuilt excerpt carries.
+const MAX_EXCERPT_LINES: usize = 15;
+
+/// The failure lines of a failing `cargo test` command's full output: each
+/// failing test's `test <name> ... FAILED` line, its `---- <name> stdout ----`
+/// header and the panic message under it, then its name under `failures:`.
+///
+/// The check tool extracts the same lines for the FAIL block it prints, but
+/// what it extracted is not always what the lead needs: the FactoryGame lead's
+/// failing notice carried cargo's `error: 1 target failed:` block alone — not
+/// one test name and no panic — because the block's excerpt came from stderr.
+/// The tool's `output_tail` holds the whole output, so the lines are rebuilt
+/// from it when the block named none (plan 9d256baa step 1).
+fn failure_excerpt(tail: &str) -> String {
+    let lines: Vec<&str> = tail.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_failures = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        let failing_test = trimmed.starts_with("test ")
+            && trimmed.ends_with("FAILED")
+            && !trimmed.starts_with("test result");
+        let section = trimmed.starts_with("---- ") && trimmed.ends_with(" ----");
+        if trimmed == "failures:" {
+            in_failures = true;
+            kept.push(line);
+        } else if in_failures {
+            if trimmed.is_empty() {
+                in_failures = false;
+            } else if line.starts_with(char::is_whitespace) {
+                // A test path never carries whitespace; the footer lines of the
+                // `failures:` list always do.
+                if !trimmed.chars().any(char::is_whitespace) {
+                    kept.push(line);
+                }
+            } else {
+                in_failures = false;
+            }
+        } else if failing_test || section {
+            kept.push(line);
+        } else if trimmed.contains("panicked at") {
+            kept.push(line);
+            // The panic message is the line under the `panicked at` one.
+            if let Some(message) = lines.get(index + 1).filter(|line| !line.trim().is_empty()) {
+                kept.push(message);
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    kept.truncate(MAX_EXCERPT_LINES);
+    kept.join("\n")
+}
+
+/// The failing test names `text` names, keeping only the ones a rerun may type
+/// (see [`is_valid_test_name`]).
+fn valid_test_names(text: &str) -> Vec<String> {
+    failing_test_names(text)
+        .into_iter()
+        .filter(|name| is_valid_test_name(name))
+        .collect()
+}
+
 /// Whether `line` is libtest's `running N test(s)` banner: a test binary
 /// accepted its arguments and started its tests.
 fn is_running_banner(line: &str) -> bool {
@@ -1782,6 +1866,30 @@ fn build_report_at(
                 String::new(),
             ),
         };
+        let mut headline = headline;
+        let mut failing = failing;
+        // A failing command names its failing tests up front, and its excerpt
+        // keeps their `FAILED` lines and panics (plan 9d256baa step 1): the
+        // entry's whole output says which tests failed even when the block the
+        // tool printed named only cargo's target summary.
+        if !is_counted {
+            let names = entry
+                .get("output_tail")
+                .and_then(Value::as_str)
+                .map(valid_test_names)
+                .unwrap_or_default();
+            if !names.is_empty() {
+                headline = failed_tests_headline(&names);
+                if !names.iter().any(|name| failing.contains(name.as_str())) {
+                    let rebuilt = failure_excerpt(
+                        entry.get("output_tail").and_then(Value::as_str).unwrap_or_default(),
+                    );
+                    if !rebuilt.is_empty() {
+                        failing = rebuilt;
+                    }
+                }
+            }
+        }
         outcomes.push(CommandOutcome {
             command: command.to_string(),
             passed: is_counted,
@@ -1875,8 +1983,19 @@ impl CheckCtx {
             text.push('\n');
         }
         text.push_str(&format!("{subject}: {passed} passed, {failed} failed.\n"));
-        for note in &report.notes {
-            text.push_str(note);
+        // The failing blocks come first, then the commands with no result, then
+        // the passes: Claude Code's Monitor shows only the first ~500
+        // characters of a notice, so what the lead acts on leads (plan 9d256baa
+        // step 1). Within a group the configured command order holds.
+        for outcome in outcomes.iter().filter(|outcome| !outcome.passed) {
+            text.push_str(&outcome.notice_block());
+            text.push('\n');
+        }
+        for command in &report.missing {
+            text.push_str(&format!("NO RESULT {command} (the tool returned no entry)\n"));
+        }
+        for outcome in outcomes.iter().filter(|outcome| outcome.passed) {
+            text.push_str(&outcome.notice_block());
             text.push('\n');
         }
         if outcomes.iter().any(|outcome| outcome.skipped) {
@@ -1891,12 +2010,9 @@ impl CheckCtx {
                 }
             }
         }
-        for outcome in outcomes {
-            text.push_str(&outcome.notice_block());
+        for note in &report.notes {
+            text.push_str(note);
             text.push('\n');
-        }
-        for command in &report.missing {
-            text.push_str(&format!("NO RESULT {command} (the tool returned no entry)\n"));
         }
         text.push_str(next);
         text
@@ -2373,8 +2489,12 @@ impl CheckCtx {
                     short(&tip)
                 )
             }
-            Ok(snapshot) => match run.finished(
-                run_all_observed(
+            Ok(snapshot) => {
+                // The same one flake rerun a worker's run gets (plan 9d256baa
+                // step 1): a test that timed out once on a loaded machine must
+                // not block the lead branch. It runs while this run still holds
+                // the machine's check ticket, as a worker's run does.
+                let mut outcome = run_all_observed(
                     self.git.clone(),
                     &snapshot,
                     &commands,
@@ -2382,31 +2502,43 @@ impl CheckCtx {
                     &self.config_dir,
                     Some(&run),
                 )
-                .await,
-            ) {
-                Err(error) => format!(
-                    "Mnemo could not run the checks on {branch} at {}: {error}",
-                    short(&tip)
-                ),
-                Ok(mut report) => {
-                    report.notes.extend(scope_notes);
-                    let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
-                    if now != tip {
-                        report.notes.push(format!(
-                            "The result is for {}: the lead branch has since moved to {}.",
-                            short(&tip),
-                            short(&now)
-                        ));
-                    }
-                    let next = if report.all_passed() {
-                        "The lead branch passes the checks."
-                    } else {
-                        "The lead branch fails the checks; nothing was recorded on any worker."
-                    };
-                    let subject = format!("Mnemo ran the checks on {branch} at {}", short(&tip));
-                    Self::notice_text(None, &subject, &report, next)
+                .await;
+                if let Ok(report) = outcome.as_mut() {
+                    rerun_flakes(
+                        self.git.clone(),
+                        &snapshot,
+                        &self.workspace_root,
+                        "lead",
+                        &self.config_dir,
+                        report,
+                    )
+                    .await;
                 }
-            },
+                match run.finished(outcome) {
+                    Err(error) => format!(
+                        "Mnemo could not run the checks on {branch} at {}: {error}",
+                        short(&tip)
+                    ),
+                    Ok(mut report) => {
+                        report.notes.extend(scope_notes);
+                        let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
+                        if now != tip {
+                            report.notes.push(format!(
+                                "The result is for {}: the lead branch has since moved to {}.",
+                                short(&tip),
+                                short(&now)
+                            ));
+                        }
+                        let next = if report.all_passed() {
+                            "The lead branch passes the checks."
+                        } else {
+                            "The lead branch fails the checks; nothing was recorded on any worker."
+                        };
+                        let subject = format!("Mnemo ran the checks on {branch} at {}", short(&tip));
+                        Self::notice_text(None, &subject, &report, next)
+                    }
+                }
+            }
         };
         let text = with_wait_note(text, None, waited);
         drop(guard);

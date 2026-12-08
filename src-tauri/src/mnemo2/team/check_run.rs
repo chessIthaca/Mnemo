@@ -4115,9 +4115,7 @@ mod tests {
     /// characters, before any PASS line (plan 9d256baa step 1).
     #[test]
     fn a_failed_check_names_the_failing_test_up_front() {
-        crate::mnemo2::test_budget::within_budget_sync(
-            "a_failed_check_names_the_failing_test_up_front",
-            move || {
+        crate::mnemo2::test_budget::within_budget_sync("a_failed_check_names_the_failing_test_up_front", move || {
                 let dir = tempfile::tempdir().expect("checkout");
                 let cargo = "cargo test --workspace --no-fail-fast";
                 let clippy = "cargo clippy --workspace --all-targets";
@@ -4171,9 +4169,7 @@ mod tests {
     /// step 1).
     #[test]
     fn failing_commands_come_before_passing_ones_in_a_notice() {
-        crate::mnemo2::test_budget::within_budget_sync(
-            "failing_commands_come_before_passing_ones_in_a_notice",
-            move || {
+        crate::mnemo2::test_budget::within_budget_sync("failing_commands_come_before_passing_ones_in_a_notice", move || {
                 let passing = |command: &str| CommandOutcome {
                     command: command.to_string(),
                     passed: true,

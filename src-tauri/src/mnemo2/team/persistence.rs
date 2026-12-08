@@ -17,6 +17,7 @@
 //! worker's transcript.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -154,19 +155,27 @@ impl TeamPersistence {
         PathBuf::from(name)
     }
 
-    fn decode(path: &std::path::Path) -> Result<Option<PersistedTeam>, String> {
-        // Retried like every other ledger file operation: a load keeps a ledger
-        // it cannot read aside as damaged, so a transient denial must not count.
-        let bytes = match retry_io(|| std::fs::read(path)) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(format!("could not read {}: {err}", path.display()));
-            }
-        };
-        serde_json::from_slice(&bytes)
-            .map(Some)
+    /// Read a ledger file, `None` when it does not exist. Retried like every
+    /// other ledger file operation, so a brief hold by a scanner or a second
+    /// instance does not fail the load.
+    fn read_ledger(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+        match retry_io(|| std::fs::read(path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("could not read {}: {err}", path.display())),
+        }
+    }
+
+    /// Decode the bytes read from the ledger file at `path`.
+    fn decode_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<PersistedTeam, String> {
+        serde_json::from_slice(bytes)
             .map_err(|err| format!("could not decode {}: {err}", path.display()))
+    }
+
+    fn decode(path: &std::path::Path) -> Result<Option<PersistedTeam>, String> {
+        Self::read_ledger(path)?
+            .map(|bytes| Self::decode_bytes(path, &bytes))
+            .transpose()
     }
 
     /// Remove temp files a crashed save left behind: the ledger's
@@ -279,19 +288,26 @@ impl TeamPersistence {
         Ok(())
     }
 
-    /// Load the ledger. A `team.json` that does not decode while `team.json.bak`
-    /// does - a hard reset can leave it full of zero bytes - is kept aside as
-    /// `team.json.corrupt` (its bytes are never destroyed, and a rename that
-    /// cannot do that fails the load) and the team loads from the backup; the
-    /// next save writes a fresh `team.json`. When neither decodes the load
-    /// fails and no file is touched: corruption never becomes an empty team.
+    /// Load the ledger. A `team.json` whose bytes were read but do not decode
+    /// while `team.json.bak` does - a hard reset can leave it full of zero
+    /// bytes - is kept aside as `team.json.corrupt` (its bytes are never
+    /// destroyed, and a rename that cannot do that fails the load) and the team
+    /// loads from the backup; the next save writes a fresh `team.json`. When
+    /// neither decodes the load fails and no file is touched: corruption never
+    /// becomes an empty team.
+    ///
+    /// A `team.json` that cannot be read fails the load and touches nothing
+    /// too: its bytes may well be the newest good ledger, and keeping it aside
+    /// would load the team one save older and let the next save drop the
+    /// newest records.
     pub(super) fn load(&self) -> Result<Option<PersistedTeam>, String> {
         self.sweep_stale_temps();
         let backup = self.backup_path();
-        let loaded = match Self::decode(&self.path) {
-            Ok(Some(team)) => Some((team, self.path.clone())),
-            Ok(None) => Self::decode(&backup)?.map(|team| (team, backup.clone())),
-            Err(primary_error) => match Self::decode(&backup) {
+        let primary = Self::read_ledger(&self.path)?;
+        let loaded = match primary.map(|bytes| Self::decode_bytes(&self.path, &bytes)) {
+            Some(Ok(team)) => Some((team, self.path.clone())),
+            None => Self::decode(&backup)?.map(|team| (team, backup.clone())),
+            Some(Err(primary_error)) => match Self::decode(&backup) {
                 Ok(Some(team)) => {
                     // Before any save below: a save would keep the damaged
                     // ledger as the backup, replacing the good one.
@@ -393,6 +409,10 @@ impl TeamPersistence {
     fn keep_backup(&self) {
         let backup = self.backup_path();
         let temp = Self::unique_temp(&backup);
+        // A crash leftover at this name (a reused pid and sequence) may still
+        // link a live ledger's bytes: removing the name never touches them,
+        // and neither the link nor the copy below then meets an existing file.
+        let _ = std::fs::remove_file(&temp);
         match retry_io(|| std::fs::hard_link(&self.path, &temp)) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
@@ -578,12 +598,19 @@ fn corrupt_path(file: &std::path::Path) -> PathBuf {
     file.with_extension("json.corrupt")
 }
 
-/// Copy `from` to `to` and sync the copy's data: the backup's fallback on a
-/// filesystem without hard links.
-fn copy_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    std::fs::copy(from, to)?;
-    // A write handle: Windows refuses to flush a read-only one.
-    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
+/// Copy `from` to the new file `to` and sync the copy's data: the backup's
+/// fallback on a filesystem without hard links. The copy is always a fresh
+/// file (`create_new`), so it never writes into bytes another name shares,
+/// and it takes none of the source's attributes: a read-only ledger still
+/// yields a backup, synced through the copy's own write handle.
+pub(super) fn copy_synced(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(from)?;
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    copy.write_all(&bytes)?;
+    copy.sync_all()
 }
 
 /// Record a lost or damaged conversation on the worker, keeping any earlier
@@ -595,7 +622,7 @@ fn note_loss(worker: &mut WorkerRecord, message: String) {
     });
 }
 
-/// Windows can transiently deny a rename or remove while an indexer, an
+/// Windows can transiently deny a read, rename or remove while an indexer, an
 /// antivirus scan, or a second ledger writer still holds the file: retry a
 /// few times before reporting a failure.
 fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -603,7 +630,7 @@ fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T>
     for _ in 0..5 {
         match op() {
             Ok(value) => return Ok(value),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if is_transient(&err) => {
                 last = Some(err);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -611,6 +638,25 @@ fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T>
         }
     }
     Err(last.expect("a retried IO attempt"))
+}
+
+/// Whether an IO error is a transient hold worth retrying: a denied access,
+/// or another process holding the file without sharing it.
+fn is_transient(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || held_by_another_process(err)
+}
+
+/// Windows' sharing violation (32) and lock violation (33): std maps neither
+/// to `PermissionDenied`.
+#[cfg(windows)]
+fn held_by_another_process(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+/// No other platform reports a hold apart from `PermissionDenied`.
+#[cfg(not(windows))]
+fn held_by_another_process(_err: &std::io::Error) -> bool {
+    false
 }
 
 /// Convert one stored tier id, returning whether it changed.

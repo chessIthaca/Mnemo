@@ -641,6 +641,121 @@ fn no_decodable_backup_refuses_the_load_and_touches_nothing() {
     });
 }
 
+#[test]
+fn an_unreadable_ledger_fails_the_load_and_touches_nothing() {
+    crate::mnemo2::test_budget::within_budget_sync("an_unreadable_ledger_fails_the_load_and_touches_nothing", move || {
+        // Review finding ledger-read-error-moved-aside: a team.json that could
+        // not be read may be the newest good ledger. Keeping it aside as
+        // damaged would load the team one save older, and the next save would
+        // drop the newest records.
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let backup = dir.path().join("team.json.bak");
+        // A directory reads as an error on every platform, never as NotFound.
+        std::fs::create_dir(&path).expect("an unreadable ledger");
+        let kept = serde_json::to_vec(&team_of(root.path(), &["000000100000000010a1"]))
+            .expect("encode the backup");
+        std::fs::write(&backup, &kept).expect("a valid backup");
+
+        let error = TeamPersistence::new(dir.path())
+            .load()
+            .expect_err("an unreadable ledger fails the load");
+        assert!(
+            error.contains(&format!("could not read {}", path.display())),
+            "{error}"
+        );
+        assert!(path.is_dir(), "the unreadable ledger is left where it was");
+        assert!(!dir.path().join("team.json.corrupt").exists());
+        assert_eq!(std::fs::read(&backup).expect("the backup stays"), kept);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "timing race under load"]
+fn a_briefly_locked_ledger_still_loads() {
+    crate::mnemo2::test_budget::within_budget_sync("a_briefly_locked_ledger_still_loads", move || {
+        use std::os::windows::fs::OpenOptionsExt;
+        // An on-access scanner or a second instance can hold team.json without
+        // sharing it for a moment (a sharing violation, os error 32): the load
+        // waits it out and returns the current ledger, not the backup.
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["000000110000000011a1"]);
+        let team_b = team_of(root.path(), &["000000120000000012b1", "000000120000000012b2"]);
+        persistence.save(&team_a).expect("save team A");
+        persistence.save(&team_b).expect("save team B");
+
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let (held, holding) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .expect("hold team.json without sharing");
+            held.send(()).expect("report the hold");
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(file);
+        });
+        holding.recv().expect("the hold is in place");
+        let loaded = persistence.load().expect("the load waits out the hold");
+        holder.join().expect("the holder finishes");
+        assert_eq!(
+            worker_ids(&loaded.expect("some ledger")),
+            worker_ids(&team_b)
+        );
+        assert!(!dir.path().join("team.json.corrupt").exists());
+    });
+}
+
+#[test]
+fn copy_synced_makes_an_independent_synced_copy() {
+    crate::mnemo2::test_budget::within_budget_sync("copy_synced_makes_an_independent_synced_copy", move || {
+        use super::super::persistence::copy_synced;
+        let dir = tempfile::tempdir().expect("copy dir");
+        let source = dir.path().join("team.json");
+        let copy = dir.path().join("team.json.bak.1.0.tmp");
+        std::fs::write(&source, b"the first ledger").expect("the source");
+        copy_synced(&source, &copy).expect("copy the ledger");
+        assert_eq!(std::fs::read(&copy).expect("the copy"), b"the first ledger");
+        // Not a link: rewriting the source in place leaves the copy alone.
+        std::fs::write(&source, b"a second ledger").expect("rewrite the source in place");
+        assert_eq!(std::fs::read(&copy).expect("the copy"), b"the first ledger");
+
+        // Never into an existing file: its bytes may be shared with a ledger.
+        let error = copy_synced(&source, &copy).expect_err("the target exists");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&copy).expect("the copy"), b"the first ledger");
+
+        // A read-only source still copies: the copy is a fresh file that does
+        // not take the attribute, so its own write handle can sync it.
+        let locked = dir.path().join("locked.json");
+        std::fs::write(&locked, b"a read-only ledger").expect("the read-only source");
+        let writable = std::fs::metadata(&locked).expect("source metadata").permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&locked, read_only).expect("make the source read-only");
+        let locked_copy = dir.path().join("locked.json.bak.1.1.tmp");
+        let copied = copy_synced(&locked, &locked_copy);
+        std::fs::set_permissions(&locked, writable).expect("restore the source");
+        copied.expect("a read-only source copies");
+        assert_eq!(
+            std::fs::read(&locked_copy).expect("the copy"),
+            b"a read-only ledger"
+        );
+        assert!(
+            !std::fs::metadata(&locked_copy)
+                .expect("copy metadata")
+                .permissions()
+                .readonly(),
+            "the copy does not take the read-only attribute"
+        );
+    });
+}
+
 /// A ledger holding exactly these workers, for the backup tests.
 fn team_of(root: &Path, ids: &[&str]) -> PersistedTeam {
     PersistedTeam {

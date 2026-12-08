@@ -225,7 +225,21 @@ When team_merge would be refused only because the worker's regression proof or a
 - **WHEN** the queued merge's check run fails
 - **THEN** nothing is merged and the notice carries the refusal
 
+### Requirement: A merge notice leads with the board outcome
+The lead notice a merge sends SHALL put the step's done line and the plan's closed or cannot-close line before the review summary, and SHALL shorten the review summary to at most 160 characters; the plan's Progress line SHALL keep the full merge outcome.
+
+**Why:** The merge notice opened with an unbounded review summary, so the line saying whether the plan closed or what blocks it fell past the ~500 characters Claude Code's Monitor shows, and the lead had to call plan_show to learn it. Leading with the board outcome and bounding the summary keeps the actionable part visible while the plan's Progress keeps the full record.
+
+**History:**
+- 2026-12-08 · added · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · merge notices lead with the board outcome and bound the review summary · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+
+#### Scenario: The close is visible
+- **WHEN** the last step of a plan merges with a 600-character review summary
+- **THEN** the notice's first 500 characters say the step is done and the plan is closed
+- **AND** the review line is at most 160 characters plus its label
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec files change only through a plan" — undeclared spec file edits are refused at merge; added "A merge under no spec impact confirms behaviour signals" — behaviour signals need a confirmed reason under no spec impact; modified "A merge train checks reviewed workers together" — a passing train meets each member's checks gate only; the other merge gates, the spec gates included, still apply; Purpose: the Purpose names the spec gates: declared spec edits and the spec-impact reason · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Mnemo commits the lead's bookkeeping before a merge" — Mnemo commits .coding bookkeeping itself before merge and dispatch.; added "A merge waiting only on a running check run or proof is queued" — team_merge queues behind a running check run or regression proof.; modified "A merge happens only on the reviewed, checked tip" — A still-running check run or regression proof queues the merge instead of refusing it.; modified "A conflict halts the merge and leaves nothing behind" — States that the pre-merge bookkeeping commit stays on a conflict.; renamed "A conflict halts the merge and leaves nothing behind" → "A conflict halts the merge and leaves nothing of the worker behind" · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "A merge notice leads with the board outcome" — merge notices lead with the board outcome and bound the review summary · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)

@@ -123,12 +123,13 @@ A worker's branch SHALL count as landed only when the ledger's own test holds: t
 - **AND** the plan board and the ledger agree it is done
 
 ### Requirement: Deleting a worker removes its record and releases its checkout
-Deleting a worker SHALL run the per-worker Git checks first, then remove the record from `team.json` and release the checkout — deleting a legacy `agent-<id8>` worktree, detaching a pool checkout for reuse. A checkout Git will not let go yet SHALL be kept in the trash folder and swept later rather than left in place, and a checkout another worker still holds SHALL refuse deletion with a message naming the holder. Deleting a worker SHALL NOT delete the branch of a worker whose merge landed, which `merge-gate` owns.
+Deleting a worker SHALL cancel its queued or running check runs, then run the per-worker Git checks, then remove the record from `team.json` and release the checkout — deleting a legacy `agent-<id8>` worktree, detaching a pool checkout for reuse. A checkout Git will not let go yet SHALL be kept in the trash folder and swept later rather than left in place, and a checkout another worker still holds SHALL refuse deletion with a message naming the holder. A worker whose checkout cannot be inspected SHALL fail with its own error while the other workers of the same request are still deleted. Deleting a worker SHALL NOT delete the branch of a worker whose merge landed, which `merge-gate` owns.
 
-**Why:** A checkout is a full working tree with the worker's uncommitted state, so deleting the record first and the folder afterwards is how a deletion leaves an orphan nothing points at and nothing cleans up. The per-worker Git checks come first because a shared or locked checkout must be refused before anything is removed — the refusal is the whole safety property. The trash exists because Windows keeps a handle on a directory a process has not finished with: moving it aside finishes the deletion the lead asked for while leaving the content recoverable.
+**Why:** With team_delete the lead deletes workers in batches, often a whole abandoned plan at once, so one legacy checkout on a detached HEAD must not fail the entire batch, and a deleted worker must not leave a queued check run behind that later runs against a checkout that no longer exists. The per-worker Git checks still come first because a shared or locked checkout must be refused before anything is removed.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · DECISION 3f91efd8 and BUG 7ad79a59 (deleting a worker and the trash fallback) in `src-tauri/src/mnemo2/team/deletion.rs`
+- 2026-12-08 · modified · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · deletion cancels the worker's check runs and a broken checkout fails only its own worker · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 
 #### Scenario: A worker is deleted
 - **WHEN** the lead deletes a worker whose checkout is free
@@ -144,6 +145,15 @@ Deleting a worker SHALL run the per-worker Git checks first, then remove the rec
 - **WHEN** another worker still holds the checkout
 - **THEN** the deletion is refused
 - **AND** the message names the holder
+
+#### Scenario: One broken checkout in a batch
+- **WHEN** the lead deletes three workers and one legacy checkout is on a detached HEAD
+- **THEN** that worker reports its error
+- **AND** the other two are deleted
+
+#### Scenario: A queued check run
+- **WHEN** a worker with a queued check run is deleted
+- **THEN** its check run is cancelled
 
 ### Requirement: A follow-up audit record names the audit it continues
 An audit worker record SHALL carry `audit_previous`, the id of the audit it continues, when it is a follow-up audit, and SHALL omit it otherwise; records written before this field existed SHALL load with no previous audit.
@@ -161,3 +171,4 @@ An audit worker record SHALL carry `audit_previous`, the id of the audit it cont
 
 - 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "A follow-up audit record names the audit it continues" — Audit records gain audit_previous. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
 - 2026-12-08 · plan 54aef4be "A hard reset must not zero Mnemo2's team ledger: sync before replace, keep the previous ledger as backup" · modified "A worker is a persisted record with one lifecycle status" — ledger saves sync before replacing and keep the previous ledger as the backup (revised during plan) · [change](../../changes/archive/2026-12-08-54aef4be-a-hard-reset-must-not-zero-mnemo2-s-team/)
+- 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · modified "Deleting a worker removes its record and releases its checkout" — deletion cancels the worker's check runs and a broken checkout fails only its own worker · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)

@@ -26,6 +26,9 @@ const WIRE = {
   project_open: true,
   live_lead: true,
   git_approval: ["merge", "push"],
+  key_storage: "file" as const,
+  keychain_supported: true,
+  unresolved_keys: [] as string[],
 };
 
 /** The four words the backend's `parse_safety_mode` accepts. */
@@ -68,6 +71,33 @@ describe("safety settings normalization", () => {
       project_open: true,
       live_lead: true,
       git_approval: ["merge", "push"],
+      keyStorage: "file",
+      keychainSupported: true,
+      unresolvedKeys: [],
+    });
+  });
+
+
+  it("maps the wire's key-storage fields onto the page's names", () => {
+    const keychainWire = { ...WIRE, key_storage: "keychain" as const, unresolved_keys: ["work"] };
+    expect(normalizeSafetySettings(keychainWire)).toMatchObject({
+      keyStorage: "keychain",
+      keychainSupported: true,
+      unresolvedKeys: ["work"],
+    });
+  });
+
+
+  it("reads a wire without the key-storage fields as plain file storage", () => {
+    // The backend always sends them; an older host's reply simply lacks them,
+    // and the page must not offer a switch it cannot make.
+    const olderWire = JSON.parse(
+      JSON.stringify({ ...WIRE, key_storage: undefined, keychain_supported: undefined, unresolved_keys: undefined }),
+    );
+    expect(normalizeSafetySettings(olderWire)).toMatchObject({
+      keyStorage: "file",
+      keychainSupported: false,
+      unresolvedKeys: [],
     });
   });
 
@@ -156,12 +186,14 @@ describe("safety transport", () => {
     await expect(transport.saveMode("autonomous")).resolves.toEqual(normalizeSafetySettings(WIRE));
     await expect(transport.saveRules(rules)).resolves.toEqual(normalizeSafetySettings(WIRE));
     await expect(transport.saveGitApproval(["merge"])).resolves.toEqual(normalizeSafetySettings(WIRE));
+    await expect(transport.saveKeyStorage("keychain")).resolves.toEqual(normalizeSafetySettings(WIRE));
 
     expect(invoked).toEqual([
       { command: "safety_settings_get", args: undefined },
       { command: "save_safety_mode", args: { mode: "autonomous" } },
       { command: "save_safety_rules", args: { rules } },
       { command: "save_git_approval", args: { operations: ["merge"] } },
+      { command: "save_key_storage", args: { storage: "keychain" } },
     ]);
   });
 
@@ -171,6 +203,7 @@ describe("safety transport", () => {
       saveMode: async () => normalizeSafetySettings(WIRE),
       saveRules: async () => normalizeSafetySettings(WIRE),
       saveGitApproval: async () => normalizeSafetySettings(WIRE),
+      saveKeyStorage: async () => normalizeSafetySettings(WIRE),
     };
     expect(createSafetyTransport()).toBeNull();
     setPreviewSafetyTransport(planted);

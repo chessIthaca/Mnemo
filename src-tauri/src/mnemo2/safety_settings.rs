@@ -35,11 +35,24 @@
 //!   call follows it — no restart. Machine-global, so the field shows with
 //!   or without a project; team workers never prompt in any case.
 //!
+//! - **Where endpoint API keys are stored** — `[general] key_storage`:
+//!   `keys.toml` (the default) or the OS keychain (Windows Credential
+//!   Manager, macOS Keychain). `Setup::set_key_storage` moves every endpoint
+//!   key to the new place before clearing the old one and is the one switch
+//!   for both directions; the page only offers it where an OS keychain
+//!   exists. MCP sign-in tokens stay in `keys.toml` either way, and a
+//!   keychain reference that cannot be read is reported, never dropped.
+//!
 //! Every write is validated first: the mode by the shared settings
 //! validator, each rule's literal pattern by the kernel's own
 //! `Rule::new` (a typo'd regex would otherwise save fine and silently
-//! never match), and each git subcommand by [`validate_git_approval`] (a
-//! wrong word would save fine and never gate anything).
+//! never match), each git subcommand by [`validate_git_approval`] (a
+//! wrong word would save fine and never gate anything), and the key-storage
+//! word by [`parse_key_storage`].
+//!
+//! `Setup::set_key_storage` blocks (it takes the live-config apply lock and
+//! talks to the OS keychain), so that one write runs on a blocking thread and
+//! its error text is passed through verbatim — the user reads it as-is.
 
 use std::path::Path;
 
@@ -47,7 +60,7 @@ use serde::Serialize;
 use tauri::State;
 
 use mnemo::config::settings_dto::SettingsSaveDto;
-use mnemo::config::{Config, SafetyMode};
+use mnemo::config::{keychain_supported, Config, KeyStorage, SafetyMode};
 use mnemo::headless::{SafetyRuleDto, SafetyRulesDto, Setup};
 use mnemo::safety_rules::{Rule, RuleKind};
 
@@ -79,6 +92,17 @@ pub struct SafetySettingsWire {
     /// next tool call. False: the save persists and applies when the next
     /// project opens.
     pub live_lead: bool,
+    /// `[general] key_storage`: where endpoint API keys live — `file`
+    /// (`keys.toml`, the default) or `keychain` (the OS keychain, with
+    /// `keychain:<endpoint>` references left in `keys.toml`).
+    pub key_storage: String,
+    /// Whether this platform has an OS keychain (Windows, macOS). False: the
+    /// page shows the keychain option disabled with a note.
+    pub keychain_supported: bool,
+    /// Endpoint names whose `keychain:<endpoint>` reference cannot be read
+    /// (item deleted outside Mnemo, access denied, another OS), sorted. Those
+    /// endpoints count as having no key until the key is entered again.
+    pub unresolved_keys: Vec<String>,
 }
 
 /// The kebab-case wire word for a mode — the exact strings the shared
@@ -148,6 +172,44 @@ fn validate_git_approval(ops: &[String]) -> Result<Vec<String>, String> {
     Ok(clean)
 }
 
+/// The page word for a key-storage choice — the two `[general] key_storage`
+/// values, exactly as they are saved.
+fn key_storage_word(storage: KeyStorage) -> &'static str {
+    match storage {
+        KeyStorage::File => "file",
+        KeyStorage::Keychain => "keychain",
+    }
+}
+
+/// Parse a key-storage word from the page into the saved enum. Only the two
+/// spellings are accepted: an unknown word is refused instead of falling back
+/// to the default, which would leave the keys where they were while the page
+/// looked saved.
+fn parse_key_storage(word: &str) -> Result<KeyStorage, String> {
+    match word.trim().to_lowercase().as_str() {
+        "file" => Ok(KeyStorage::File),
+        "keychain" => Ok(KeyStorage::Keychain),
+        other => Err(format!("Unknown key storage '{other}': use file or keychain.")),
+    }
+}
+
+/// Switch where endpoint API keys are stored and move every endpoint key —
+/// in both directions, the new place written before the old one is cleared
+/// (the kernel's `Setup::set_key_storage`).
+///
+/// It runs on a blocking thread: the kernel takes the live-config apply lock
+/// (polling for up to ten seconds) and calls the OS keychain, so awaiting it
+/// on a runtime thread could stall other work. Its `EngineError` message goes
+/// through untouched — `Display` would prepend the machine code, and the page
+/// shows these words to the user verbatim.
+async fn switch_key_storage(setup: &Setup, storage: KeyStorage) -> Result<usize, String> {
+    let setup = setup.clone();
+    tauri::async_runtime::spawn_blocking(move || setup.set_key_storage(storage))
+        .await
+        .map_err(|err| format!("The key storage change did not finish: {err}"))?
+        .map_err(|err| err.message().to_string())
+}
+
 /// Save `[general] safety` through the shared patch pipeline (validation +
 /// persist + the live handle on an open lead).
 async fn save_mode(setup: &Setup, mode: &str) -> Result<(), String> {
@@ -202,6 +264,9 @@ async fn read_snapshot(
         git_approval: config.general.git.core_operations.clone(),
         project_open: runtime.is_some(),
         live_lead: runtime.is_some(),
+        key_storage: key_storage_word(config.general.general.key_storage).to_string(),
+        keychain_supported: keychain_supported(),
+        unresolved_keys: setup.unresolved_keychain_keys(),
     })
 }
 
@@ -240,6 +305,21 @@ pub async fn save_git_approval(
 ) -> Result<SafetySettingsWire, String> {
     let (setup, runtime) = settings_setup(&state).await?;
     save_git_approval_list(&setup, operations).await?;
+    read_snapshot(&setup, runtime.as_deref()).await
+}
+
+/// Switch where endpoint API keys are stored — `file` (`keys.toml`) or
+/// `keychain` (the OS keychain) — moving every endpoint key, and return the
+/// fresh snapshot. Refused, with the reason shown verbatim, where the platform
+/// has no OS keychain and while a keychain reference cannot be read.
+#[tauri::command]
+pub async fn save_key_storage(
+    state: State<'_, Mnemo2State>,
+    storage: String,
+) -> Result<SafetySettingsWire, String> {
+    let (setup, runtime) = settings_setup(&state).await?;
+    let storage = parse_key_storage(&storage)?;
+    switch_key_storage(&setup, storage).await?;
     read_snapshot(&setup, runtime.as_deref()).await
 }
 
@@ -385,6 +465,40 @@ mod tests {
             SafetyMode::AutoApproveProject,
             "the rejection wrote nothing"
         );
+    }
+
+    /// Both page words parse back to their variant, and an unknown word is
+    /// refused by name — a silent default would leave the keys where they are
+    /// while the page looked saved.
+    #[test]
+    fn parse_key_storage_accepts_file_and_keychain_and_rejects_others() {
+        assert_eq!(parse_key_storage("file").expect("file parses"), KeyStorage::File);
+        assert_eq!(
+            parse_key_storage("keychain").expect("keychain parses"),
+            KeyStorage::Keychain
+        );
+        for storage in [KeyStorage::File, KeyStorage::Keychain] {
+            assert_eq!(
+                parse_key_storage(key_storage_word(storage)).expect("the page word parses"),
+                storage,
+                "the word the page shows must parse back"
+            );
+        }
+        assert_eq!(
+            parse_key_storage("yolo").expect_err("an unknown word is rejected"),
+            "Unknown key storage 'yolo': use file or keychain."
+        );
+    }
+
+    /// A config with no `[general] key_storage` shows file storage, whether or
+    /// not this platform has a keychain, and no unreadable references.
+    #[tokio::test]
+    async fn snapshot_reports_file_storage_by_default() {
+        let (_dir, setup) = fixture();
+        let wire = read_snapshot(&setup, None).await.expect("snapshot");
+        assert_eq!(wire.key_storage, "file");
+        assert_eq!(wire.keychain_supported, keychain_supported());
+        assert!(wire.unresolved_keys.is_empty());
     }
 
     #[test]

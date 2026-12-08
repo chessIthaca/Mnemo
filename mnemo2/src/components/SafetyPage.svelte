@@ -8,6 +8,7 @@
     ruleDraft,
     rulesDiffer,
     safetyModeMeta,
+    type KeyStorageId,
     type SafetyModeId,
     type SafetyRule,
     type SafetySettings,
@@ -19,13 +20,15 @@
   /**
    * The Safety settings page: the four `[general] safety` approval modes
    * (the autonomous one visibly marked risky), the open project's
-   * auto-approve rules, and the machine-global git commands that always
-   * ask. Each saves on its own button through the sanctioned settings
-   * pipeline — the mode moves the open lead's live approval gate on its
-   * next action, the rules replace `<project>/.coding/safety.toml` (which
-   * the lead re-reads on its next dispatch), and the git list moves the
-   * lead's next git call. Workers never prompt in any mode, and the page
-   * says so instead of implying a gate the team does not have.
+   * auto-approve rules, the machine-global git commands that always ask,
+   * and where the endpoint API keys are stored. Each saves on its own
+   * button through the sanctioned settings pipeline — the mode moves the
+   * open lead's live approval gate on its next action, the rules replace
+   * `<project>/.coding/safety.toml` (which the lead re-reads on its next
+   * dispatch), the git list moves the lead's next git call, and the key
+   * storage switch moves every endpoint key to the OS keychain or back.
+   * Workers never prompt in any mode, and the page says so instead of
+   * implying a gate the team does not have.
    */
   let { transport }: { transport: SafetyTransport } = $props();
 
@@ -50,10 +53,16 @@
   let gitError = $state("");
   let gitSaved = $state(false);
 
+  let keyStorageDraft = $state<KeyStorageId>("file");
+  let keyStorageSaving = $state(false);
+  let keyStorageError = $state("");
+  let keyStorageSaved = $state(false);
+
   const modeDirty = $derived(modeDraft !== (snapshot?.mode ?? modeDraft));
   const rulesDirty = $derived(rulesDiffer(rulesDraft, rulesOriginal));
   const gitDirty = $derived(gitKey(gitDraft) !== gitKey(gitOriginal));
-  trackUnsaved(() => modeDirty || rulesDirty || gitDirty);
+  const keyStorageDirty = $derived(keyStorageDraft !== (snapshot?.keyStorage ?? keyStorageDraft));
+  trackUnsaved(() => modeDirty || rulesDirty || gitDirty || keyStorageDirty);
   /** The draft selects the no-prompt mode: show the standing warning. */
   const riskySelected = $derived(safetyModeMeta(modeDraft).risky);
 
@@ -77,11 +86,13 @@
   function accept(settings: SafetySettings): void {
     // Dirtiness is judged before the snapshot is replaced.
     const keepMode = modeDirty;
+    const keepKeyStorage = keyStorageDirty;
     snapshot = settings;
     loadError = "";
     if (!keepMode) modeDraft = settings.mode;
     if (!rulesDirty) adoptRules(settings);
     if (!gitDirty) adoptGit(settings);
+    if (!keepKeyStorage) keyStorageDraft = settings.keyStorage;
   }
 
   /** Make the snapshot's rules both the draft and the saved original. */
@@ -188,6 +199,28 @@
     gitDraft = gitOriginal;
     gitError = "";
     gitSaved = false;
+  }
+
+  async function saveKeyStorage(): Promise<void> {
+    keyStorageError = "";
+    keyStorageSaved = false;
+    keyStorageSaving = true;
+    try {
+      const saved = await transport.saveKeyStorage(keyStorageDraft);
+      accept(saved);
+      keyStorageDraft = saved.keyStorage;
+      keyStorageSaved = true;
+    } catch (failure) {
+      keyStorageError = errorText(failure);
+    } finally {
+      keyStorageSaving = false;
+    }
+  }
+
+  function discardKeyStorage(): void {
+    keyStorageDraft = snapshot?.keyStorage ?? keyStorageDraft;
+    keyStorageError = "";
+    keyStorageSaved = false;
   }
 </script>
 
@@ -345,6 +378,80 @@
         </div>
       </section>
 
+      <section class="group" aria-label="API keys">
+        <header>
+          <h3>API keys</h3>
+          <p class="micro">Where the endpoint API keys live.</p>
+        </header>
+        <div class="mode-list" role="radiogroup" aria-label="API key storage">
+          <label class="mode-row" class:selected={keyStorageDraft === "file"}>
+            <input
+              type="radio"
+              name="key-storage"
+              value="file"
+              bind:group={keyStorageDraft}
+              onchange={() => (keyStorageSaved = false)}
+            />
+            <span class="mode-text">
+              <strong>In keys.toml (default)</strong>
+              <span class="micro">Your user account's own file — the way Mnemo has always stored them.</span>
+            </span>
+          </label>
+          <label
+            class="mode-row"
+            class:selected={keyStorageDraft === "keychain"}
+            class:disabled={!snapshot.keychainSupported}
+          >
+            <input
+              type="radio"
+              name="key-storage"
+              value="keychain"
+              bind:group={keyStorageDraft}
+              disabled={!snapshot.keychainSupported}
+              onchange={() => (keyStorageSaved = false)}
+            />
+            <span class="mode-text">
+              <strong>In the OS keychain (Windows Credential Manager or macOS Keychain)</strong>
+              {#if !snapshot.keychainSupported}
+                <span class="micro">Only available on Windows and macOS.</span>
+              {/if}
+            </span>
+          </label>
+        </div>
+        <p class="micro">
+          Switching moves every endpoint key. MCP sign-in tokens stay in keys.toml. macOS may ask once to let Mnemo
+          read its keychain items.
+        </p>
+        {#if snapshot.unresolvedKeys.length > 0}
+          <p class="unresolved-note" role="note">
+            These keys are in the OS keychain but could not be read: {snapshot.unresolvedKeys.join(", ")}. Enter them
+            again on the Endpoints page.
+          </p>
+        {/if}
+        <div class="section-actions">
+          {#if keyStorageError}<p class="section-error" role="alert">{keyStorageError}</p>{/if}
+          {#if keyStorageSaved && !keyStorageDirty}
+            <p class="section-note">
+              Saved. The endpoint keys are {keyStorageDraft === "keychain" ? "in the OS keychain" : "back in keys.toml"}.
+            </p>
+          {/if}
+          <div class="section-buttons">
+            <button
+              class="button button-quiet"
+              disabled={keyStorageSaving || !keyStorageDirty}
+              onclick={discardKeyStorage}>Discard</button
+            >
+            <button
+              class="button button-primary"
+              disabled={keyStorageSaving || !keyStorageDirty}
+              onclick={saveKeyStorage}
+            >
+              {keyStorageSaving ? "Saving…" : "Save key storage"}
+            </button>
+          </div>
+        </div>
+      </section>
+
       <section class="group" aria-label="When this applies">
         <header>
           <h3>When this applies</h3>
@@ -388,6 +495,7 @@
   }
   .mode-row.selected { border-color: var(--accent); background: var(--accent-soft); }
   .mode-row.risky.selected { border-color: var(--danger); background: var(--surface); }
+  .mode-row.disabled { cursor: not-allowed; opacity: 0.6; }
   .mode-text { display: grid; gap: 1px; }
   .mode-title { display: flex; align-items: baseline; gap: 8px; }
   .mode-title strong { font-weight: 620; }
@@ -402,6 +510,17 @@
   }
   .current-badge { color: var(--muted); font-size: 0.82em; }
   .risky-note {
+    margin: 0;
+    padding: 8px 10px;
+    border-left: 3px solid var(--danger);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--danger);
+    font-size: var(--text-body);
+    line-height: 1.5;
+  }
+
+  .unresolved-note {
     margin: 0;
     padding: 8px 10px;
     border-left: 3px solid var(--danger);

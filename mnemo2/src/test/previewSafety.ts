@@ -10,13 +10,14 @@
 
 import {
   setPreviewSafetyTransport,
+  type KeyStorageId,
   type SafetyModeId,
   type SafetyRule,
   type SafetySettings,
   type SafetyTransport,
 } from "../lib/safetySettings";
 
-/** The snapshot the scene shows: a project-scoped mode, two rules and the default git list. */
+/** The snapshot the scene shows: a project-scoped mode, two rules, the default git list, file key storage. */
 export function previewSafetySettings(): SafetySettings {
   return {
     mode: "auto-approve-project",
@@ -27,12 +28,19 @@ export function previewSafetySettings(): SafetySettings {
     git_approval: ["merge", "push"],
     project_open: true,
     live_lead: true,
+    keyStorage: "file",
+    keychainSupported: true,
+    unresolvedKeys: [],
   };
 }
 
 /** A copy of the seeded snapshot (the page never mutates the transport's own state). */
 function clone(snapshot: SafetySettings): SafetySettings {
-  return { ...snapshot, rules: snapshot.rules.map((rule) => ({ ...rule })) };
+  return {
+    ...snapshot,
+    rules: snapshot.rules.map((rule) => ({ ...rule })),
+    unresolvedKeys: [...snapshot.unresolvedKeys],
+  };
 }
 
 /** A fake transport over the seeded snapshot; saves mutate it like the real ones would. */
@@ -50,6 +58,10 @@ export function createPreviewSafetyTransport(): SafetyTransport {
     },
     saveGitApproval: async (operations: string[]) => {
       snapshot = { ...snapshot, git_approval: [...operations] };
+      return clone(snapshot);
+    },
+    saveKeyStorage: async (storage: KeyStorageId) => {
+      snapshot = { ...snapshot, keyStorage: storage };
       return clone(snapshot);
     },
   };

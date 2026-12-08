@@ -1573,6 +1573,31 @@ impl PlanBoard {
         Ok(true)
     }
 
+    /// `(plan_id, 0-based step)` for each open plan whose undone Integration
+    /// check step is the only step left: every other step is done. A passing
+    /// lead check that contains all of such a plan's merges ticks the step
+    /// (plan 9d256baa step 6). A plan with two undone Integration check steps,
+    /// or a board or plan file that cannot be read, lists nothing.
+    pub fn open_integration_steps(&self) -> Vec<(String, usize)> {
+        let _guard = self.guard();
+        let Ok(board) = self.load_board() else {
+            return Vec::new();
+        };
+        let mut ready = Vec::new();
+        for entry in board.plans.iter().filter(|e| e.status == BoardStatus::Open) {
+            let Ok(plan) = self.load_plan(&entry.id) else {
+                continue;
+            };
+            let mut undone = plan.steps.iter().enumerate().filter(|(_, s)| !s.done);
+            if let (Some((index, step)), None) = (undone.next(), undone.next()) {
+                if step.header.as_deref() == Some(INTEGRATION_HEADER) {
+                    ready.push((entry.id.clone(), index));
+                }
+            }
+        }
+        ready
+    }
+
     /// Mark `step` (0-based) done and append `outcome_line` to `## Progress`.
     /// `Ok(false)` when the step was already done.
     pub fn tick(&self, id: &str, step: usize, outcome_line: &str) -> Result<bool, String> {
@@ -3956,6 +3981,40 @@ mod tests {
         board.tick(&plan.id, 3, "verified").unwrap();
         assert!(!board.ensure_integration_step(&plan.id, &[0, 1]).unwrap());
         assert_eq!(board.get(&plan.id).unwrap().steps.len(), 4);
+    }
+
+    #[test]
+    fn open_integration_steps_lists_only_ready_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        // Ready: every step but the Integration check is done.
+        let ready = shared_file_plan(&board);
+        board.ensure_integration_step(&ready.id, &[0, 1]).unwrap();
+        for step in 0..3 {
+            board.tick(&ready.id, step, "merged").unwrap();
+        }
+        // Another step is still undone.
+        let pending = shared_file_plan(&board);
+        board.ensure_integration_step(&pending.id, &[0, 1]).unwrap();
+        board.tick(&pending.id, 0, "merged").unwrap();
+        board.tick(&pending.id, 2, "merged").unwrap();
+        // No Integration check step: the last undone step is an ordinary one.
+        let plain = shared_file_plan(&board);
+        board.tick(&plain.id, 0, "merged").unwrap();
+        board.tick(&plain.id, 1, "merged").unwrap();
+        // Ready, but abandoned.
+        let gone = shared_file_plan(&board);
+        board.ensure_integration_step(&gone.id, &[0, 1]).unwrap();
+        for step in 0..3 {
+            board.tick(&gone.id, step, "merged").unwrap();
+        }
+        board.abandon(&gone.id, "obsolete").unwrap();
+
+        assert_eq!(board.open_integration_steps(), vec![(ready.id.clone(), 3)]);
+
+        // Once ticked, the step is no longer listed.
+        board.tick(&ready.id, 3, "verified").unwrap();
+        assert!(board.open_integration_steps().is_empty());
     }
 
     #[test]

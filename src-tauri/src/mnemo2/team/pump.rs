@@ -1512,7 +1512,16 @@ pub(super) async fn pump_worker(
                             worker.error = None;
                             changed = true;
                         }
-                        refresh = true;
+                        // Only a compaction between turns refreshes the
+                        // transcript: no turn end follows it. Inside a live
+                        // turn the session answers a snapshot with its
+                        // pre-request history (no in-flight assistant turn),
+                        // or with an empty one while a tool runs, so a
+                        // refresh would replace the record's transcript with
+                        // a stale one that outlives Completed until the
+                        // turn-end refresh lands. That turn-end refresh
+                        // carries the compacted conversation anyway.
+                        refresh = !turn_active;
                     }
                     SerializableAgentEvent::Finished {
                         reason: mnemo::provider::FinishReason::LimitReached { which },
@@ -1726,7 +1735,9 @@ pub(super) async fn pump_worker(
                                 };
                             }
                             worker.error = (!retrying).then(|| error.clone());
-                            refresh = true;
+                            // As for `Compacted`: a turn that goes on
+                            // refreshes at its own end, never mid-turn.
+                            refresh = !turn_active;
                             changed = true;
                         } else if !retrying {
                             busy.store(false, Ordering::SeqCst);

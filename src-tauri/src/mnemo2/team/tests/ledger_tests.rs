@@ -1713,3 +1713,229 @@ fn a_failed_transcript_write_leaves_the_ledger_untouched() {
         );
     });
 }
+
+/// A worker session the test drives by hand: its events are what the test
+/// sends on `events`, and a snapshot answers with `conversation` as it stands
+/// then, counting the call.
+struct HandDrivenSession {
+    id: SessionId,
+    events: broadcast::Sender<SessionEvent>,
+    conversation: std::sync::Mutex<Vec<mnemo::provider::Message>>,
+    snapshots: std::sync::atomic::AtomicUsize,
+}
+
+impl HandDrivenSession {
+    fn set_conversation(&self, texts: &[(mnemo::provider::Role, &str)]) {
+        *self.conversation.lock().expect("conversation lock") = texts
+            .iter()
+            .map(|(role, text)| mnemo::provider::Message::text(*role, *text))
+            .collect();
+    }
+
+    fn snapshots(&self) -> usize {
+        self.snapshots.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::mnemo2::team::worker_session::WorkerSession for HandDrivenSession {
+    fn id(&self) -> SessionId {
+        self.id
+    }
+
+    fn events(&self) -> mnemo::headless::EventReceiver<SessionEvent> {
+        mnemo::headless::EventReceiver::from_broadcast(self.events.subscribe())
+    }
+
+    async fn is_open(&self) -> bool {
+        true
+    }
+
+    async fn send(&self, _command: SessionCommand) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn snapshot(&self) -> Result<mnemo::headless::SessionSnapshot, String> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(mnemo::headless::SessionSnapshot {
+            transcript: Transcript {
+                messages: self.conversation.lock().expect("conversation lock").clone(),
+            },
+            model: None,
+            used_tokens: 0,
+            max_tokens: 0,
+            pending: None,
+        })
+    }
+
+    async fn set_model(
+        &self,
+        _model: &str,
+        _effort: Option<String>,
+    ) -> Result<mnemo::headless::session::ModelSwitch, String> {
+        Err("not used by this test".to_string())
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn close_and_wait(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The texts of a worker record's transcript, in order.
+async fn record_texts(team: &TeamRuntime, worker_id: &str) -> Vec<String> {
+    team.worker(worker_id)
+        .await
+        .expect("worker")
+        .transcript
+        .messages
+        .iter()
+        .map(|message| message.content.as_text())
+        .collect()
+}
+
+/// A compaction inside a live turn leaves the record's transcript to the turn
+/// end. Mid-turn a session answers a snapshot with its pre-request history,
+/// which lacks the turn's closing answer (or with nothing while a tool runs);
+/// folded into the record it outlived Completed until the turn-end refresh
+/// landed, so a reader saw the turn without its answer (the remote e2e's
+/// "the worker's closing answer reaches the hub record: Some(\"\")"). The turn
+/// end still folds the whole conversation, and a compaction between turns
+/// still refreshes the record.
+#[tokio::test]
+async fn a_mid_turn_compaction_leaves_the_transcript_to_the_turn_end() {
+    crate::mnemo2::test_budget::within_budget("a_mid_turn_compaction_leaves_the_transcript_to_the_turn_end", async move {
+        use mnemo::provider::Role;
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let worker_id = "midcompact01";
+        let generation = 1;
+        let mut record = worker(root.path(), worker_id);
+        record.generation = generation;
+        record.transcript = transcript_of(&["the previous turn"]);
+        let team = Arc::new(open_test_team(&git, root.path(), state.path(), vec![record]).await);
+
+        let agent = 77;
+        let (events, _) = broadcast::channel(64);
+        let session = Arc::new(HandDrivenSession {
+            id: serde_json::from_value(json!(agent)).expect("session id"),
+            events: events.clone(),
+            conversation: std::sync::Mutex::new(Vec::new()),
+            snapshots: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let shared: SharedWorkerSession = session.clone();
+        let receiver = shared.events();
+        let pump = tokio::spawn(pump_worker(
+            worker_id.to_string(),
+            generation,
+            shared,
+            receiver,
+            team.events.clone(),
+            Arc::new(AtomicBool::new(false)),
+            team.messages.clone(),
+            team.records.clone(),
+            team.usage.clone(),
+            team.save_lock.clone(),
+            team.pricing.clone(),
+            team.merge_lock.clone(),
+            Arc::new(Vec::new()),
+            team.persistence.clone(),
+            team.routing_log_path.clone(),
+            team.routing.clone(),
+            team.signals.clone(),
+            Arc::new(Mutex::new(route_question::Strikes::new(NUDGE_STRIKE_LIMIT))),
+            Arc::new(AtomicBool::new(false)),
+            team.models.clone(),
+            team.tiers.clone(),
+            team.live.clone(),
+            team.fail_next_close.clone(),
+            team.board(),
+            team.proof_ctx(),
+            team.usage_limits(),
+        ));
+        let send = |event: SerializableAgentEvent| {
+            events
+                .send(SessionEvent {
+                    agent,
+                    event,
+                    rates: None,
+                })
+                .expect("the pump listens");
+        };
+
+        // The turn runs, and compacts before its next model request: what a
+        // snapshot answers now is the pre-request history.
+        session.set_conversation(&[
+            (Role::User, "the previous turn"),
+            (Role::Assistant, ""),
+            (Role::System, "post-compaction digest"),
+        ]);
+        send(SerializableAgentEvent::Started);
+        send(SerializableAgentEvent::CompactStarted);
+        eventually(|| async {
+            let worker = team.worker(worker_id).await.ok()?;
+            (worker.status == WorkerStatus::Working && worker.compacting).then_some(())
+        })
+        .await;
+        send(SerializableAgentEvent::Compacted {
+            before: 9_600,
+            after: 9_700,
+        });
+        eventually(|| async {
+            let worker = team.worker(worker_id).await.ok()?;
+            (!worker.compacting).then_some(())
+        })
+        .await;
+        // A refresh would snapshot 10 ms after the event: give it far more.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            session.snapshots(),
+            0,
+            "a compaction inside a live turn takes no snapshot"
+        );
+        assert_eq!(
+            record_texts(&team, worker_id).await,
+            vec!["the previous turn".to_string()],
+            "the record keeps its transcript while the turn runs"
+        );
+
+        // The turn ends with its answer: the turn-end refresh folds it.
+        session.set_conversation(&[
+            (Role::User, "the previous turn"),
+            (Role::Assistant, ""),
+            (Role::System, "post-compaction digest"),
+            (Role::Assistant, "done"),
+        ]);
+        send(SerializableAgentEvent::Finished {
+            reason: mnemo::provider::FinishReason::Stop,
+        });
+        eventually(|| async {
+            let worker = team.worker(worker_id).await.ok()?;
+            let last = worker.transcript.messages.last()?.content.as_text();
+            (worker.status == WorkerStatus::Completed && last == "done").then_some(())
+        })
+        .await;
+
+        // A compaction between turns has no turn end after it: it refreshes.
+        session.set_conversation(&[(Role::System, "the compacted conversation")]);
+        send(SerializableAgentEvent::CompactStarted);
+        send(SerializableAgentEvent::Compacted {
+            before: 9_700,
+            after: 120,
+        });
+        eventually(|| async {
+            (record_texts(&team, worker_id).await == vec!["the compacted conversation".to_string()])
+                .then_some(())
+        })
+        .await;
+
+        pump.abort();
+        team.shutdown().await;
+    })
+    .await;
+}

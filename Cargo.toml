@@ -166,6 +166,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+# Optional OS keychain for endpoint API keys (`[general] key_storage =
+# "keychain"`, plan 0e0f44ec): the `v1` feature selects the native store per
+# target, the Windows Credential Manager here and the macOS Keychain below.
+# Declared for these two targets only, so other platforms pull in no keyring
+# (no dbus or Secret Service on Linux) and report the option as unavailable.
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
 
 [target.'cfg(unix)'.dependencies]
 # Unix-only: `statvfs` for the Machine settings page's free-disk line (plan

@@ -29,8 +29,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::keys::{KeySource, Secret};
+use crate::config::keychain::{SecretBackend, KEYCHAIN_UNSUPPORTED};
+use crate::config::keys::{KeyLocation, KeySource, KeyStore, Secret};
 use crate::config::mcp::McpServerWire;
+use crate::config::KeyStorage;
 use crate::config::settings_dto::{SettingsSaveDto, VisionModelDto};
 
 mod endpoint_detail;
@@ -460,6 +462,12 @@ pub struct Setup {
     /// is the default; `Env`/`InMemory` are host-managed READ sources
     /// (the write paths refuse them).
     key_source: KeySource,
+    /// Where `keys.toml`'s keychain references resolve and keychain-held
+    /// keys are written (plan 0e0f44ec): the cached OS keychain by default,
+    /// a [`crate::config::MemoryKeychain`] in tests and bindings
+    /// ([`Setup::with_secret_backend`]). Every config load and save of this
+    /// Setup goes through it.
+    secret_backend: SecretBackendHandle,
     /// The live-engine handles (D4, §5.8 :527) — `None` until
     /// [`Setup::for_engine`]; `patch_settings` applies through them.
     live: Option<LiveHandles>,
@@ -488,6 +496,17 @@ pub struct Setup {
     /// [`ApplyPause`].
     #[cfg(test)]
     apply_pause: Option<Arc<ApplyPause>>,
+}
+
+/// The [`SecretBackend`] a [`Setup`] uses — a newtype so `Setup` keeps its
+/// derived `Debug` (a backend prints as an opaque marker, never its items).
+#[derive(Clone)]
+struct SecretBackendHandle(Arc<dyn SecretBackend>);
+
+impl fmt::Debug for SecretBackendHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBackend")
+    }
 }
 
 /// A test-only gate that parks [`Setup::apply_live`] at its checkpoint: the
@@ -546,6 +565,7 @@ impl Setup {
         Ok(Self {
             config_dir,
             key_source: KeySource::default(),
+            secret_backend: SecretBackendHandle(crate::config::keychain::default_backend()),
             live: None,
             embedder_status_arc,
             last_applied: Arc::new(std::sync::Mutex::new(last_applied)),
@@ -568,6 +588,28 @@ impl Setup {
     pub fn with_key_source(mut self, source: KeySource) -> Self {
         self.key_source = source;
         self
+    }
+
+    /// Point this Setup at a different keychain backend (plan 0e0f44ec):
+    /// every config load and save, [`Setup::set_api_key`],
+    /// [`Setup::has_api_key`] and the key-storage switch then resolve and
+    /// write keychain-held keys through `backend` instead of the OS
+    /// keychain — a [`crate::config::MemoryKeychain`] for tests and bindings.
+    pub fn with_secret_backend(mut self, backend: Arc<dyn SecretBackend>) -> Self {
+        self.secret_backend = SecretBackendHandle(backend);
+        self
+    }
+
+    /// The keychain backend this Setup loads and saves through.
+    fn backend(&self) -> &dyn SecretBackend {
+        &*self.secret_backend.0
+    }
+
+    /// Whether `endpoint`'s key is available through this Setup's
+    /// [`KeySource`], with keychain references resolved through its backend.
+    fn has_key(&self, keys_path: &Path, endpoint: &str) -> bool {
+        self.key_source
+            .has_key_with(keys_path, endpoint, self.backend())
     }
 
     /// Test seam: park [`Setup::apply_live`] at its checkpoint (see
@@ -613,7 +655,7 @@ impl Setup {
             endpoints: config
                 .endpoints
                 .iter()
-                .map(|e| Self::endpoint_dto(e, self.key_source.has_key(&keys_path, &e.name)))
+                .map(|e| Self::endpoint_dto(e, self.has_key(&keys_path, &e.name)))
                 .collect(),
         })
     }
@@ -628,6 +670,7 @@ impl Setup {
         Self {
             config_dir: self.config_dir.clone(),
             key_source: self.key_source.clone(),
+            secret_backend: self.secret_backend.clone(),
             embedder_status_arc: brain.embedder_status.clone(),
             last_applied: Arc::clone(&self.last_applied),
             apply_lock: Arc::clone(&self.apply_lock),
@@ -677,7 +720,7 @@ impl Setup {
             crate::config::settings_dto::validate_and_apply_settings_patch(&current, &patch)
                 .map_err(EngineError::start_failed)?;
         new_config
-            .save_all(&self.config_dir)
+            .save_all_with(&self.config_dir, self.backend())
             .map_err(|e| EngineError::start_failed(e.to_string()))?;
         let Some(live) = &self.live else {
             // Nothing live to apply: the save alone is the whole effect.
@@ -1419,7 +1462,7 @@ impl Setup {
     /// Load the config for the endpoints group — one error mapping for
     /// every read.
     fn load_config(&self) -> Result<Config, EngineError> {
-        Config::load(&self.config_dir).map_err(|e| {
+        Config::load_with(&self.config_dir, self.backend()).map_err(|e| {
             EngineError::start_failed(format!(
                 "config load from '{}' failed: {e}",
                 self.config_dir.display()
@@ -1435,7 +1478,7 @@ impl Setup {
         Ok(config
             .endpoints
             .iter()
-            .map(|e| Self::endpoint_dto(e, self.key_source.has_key(&keys_path, &e.name)))
+            .map(|e| Self::endpoint_dto(e, self.has_key(&keys_path, &e.name)))
             .collect())
     }
 
@@ -1462,17 +1505,24 @@ impl Setup {
 
         // The surviving endpoints' keys merged with the provided one
         // (apply_endpoints rebuilds the store keeping keys for
-        // existing endpoints only).
-        let mut api_keys: HashMap<String, String> = HashMap::new();
+        // existing endpoints only), each with its location so a
+        // keychain-held key stays in the keychain.
+        let mut api_keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
         for ep in &built {
-            if let Some(k) = current.keys.get(&ep.name) {
-                api_keys.insert(ep.name.clone(), k.to_string());
+            if let Some(entry) = current.keys.carry(&ep.name) {
+                api_keys.insert(ep.name.clone(), entry);
             }
         }
         if let Some(secret) = &key {
             match &self.key_source {
                 KeySource::File => {
-                    api_keys.insert(endpoint.name.clone(), secret.expose().to_string());
+                    api_keys.insert(
+                        endpoint.name.clone(),
+                        (
+                            secret.expose().to_string(),
+                            current.keys.insert_location(&endpoint.name),
+                        ),
+                    );
                 }
                 _ => {
                     return Err(EngineError::start_failed(
@@ -1500,7 +1550,7 @@ impl Setup {
             &api_keys,
         );
         new_config
-            .save_all(&self.config_dir)
+            .save_all_with(&self.config_dir, self.backend())
             .map_err(|e| EngineError::start_failed(e.to_string()))?;
         Ok(())
     }
@@ -1522,10 +1572,10 @@ impl Setup {
                 "endpoint '{name}' does not exist"
             )));
         }
-        let mut api_keys: HashMap<String, String> = HashMap::new();
+        let mut api_keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
         for ep in &built {
-            if let Some(k) = current.keys.get(&ep.name) {
-                api_keys.insert(ep.name.clone(), k.to_string());
+            if let Some(entry) = current.keys.carry(&ep.name) {
+                api_keys.insert(ep.name.clone(), entry);
             }
         }
         let default_provider = current.general.general.default_provider.clone();
@@ -1576,7 +1626,7 @@ impl Setup {
             )));
         }
         new_config
-            .save_all(&self.config_dir)
+            .save_all_with(&self.config_dir, self.backend())
             .map_err(|e| EngineError::start_failed(e.to_string()))?;
         if tiers != old_tiers {
             crate::config::endpoints::save_tier_ladder(&tiers_path, &tiers)
@@ -1589,15 +1639,25 @@ impl Setup {
     /// is no getter (only [`Setup::has_api_key`]). The `File` source
     /// persists to `keys.toml` (atomic write + user-only permissions);
     /// `Env`/`InMemory` refuse (host-managed).
+    ///
+    /// The key goes where the endpoint's key already lives; a new one goes
+    /// where the saved `[general] key_storage` says (the OS keychain only on
+    /// Windows and macOS). A keychain-held key reaches `keys.toml` only as
+    /// its `keychain:<endpoint>` reference.
     pub fn set_api_key(&self, endpoint_name: &str, secret: Secret) -> Result<(), EngineError> {
         match &self.key_source {
             KeySource::File => {
                 let keys_path = self.config_dir.join("keys.toml");
-                let mut store = crate::config::keys::KeyStore::load_or_default(&keys_path)
+                let mut store = KeyStore::load_with(&keys_path, self.backend())
                     .map_err(|e| EngineError::start_failed(e.to_string()))?;
+                if self.key_storage()? == KeyStorage::Keychain
+                    && crate::config::keychain_supported()
+                {
+                    store.set_default_location(KeyLocation::Keychain);
+                }
                 store.insert(endpoint_name.to_string(), secret.expose().to_string());
                 store
-                    .save(&keys_path)
+                    .save_with(&keys_path, self.backend())
                     .map_err(|e| EngineError::start_failed(e.to_string()))?;
                 Ok(())
             }
@@ -1609,10 +1669,86 @@ impl Setup {
     }
 
     /// Whether a key is AVAILABLE for an endpoint (§5.8 :535) — never
-    /// the value. Consults the [`KeySource`] (file/env/map).
+    /// the value. Consults the [`KeySource`] (file/env/map); a keychain
+    /// reference the keychain cannot answer counts as no key.
     pub fn has_api_key(&self, endpoint_name: &str) -> bool {
-        self.key_source
-            .has_key(&self.config_dir.join("keys.toml"), endpoint_name)
+        self.has_key(&self.config_dir.join("keys.toml"), endpoint_name)
+    }
+
+    /// Where endpoint API keys are stored: the saved `[general]
+    /// key_storage` (`file` when unset).
+    pub fn key_storage(&self) -> Result<KeyStorage, EngineError> {
+        let path = self.config_dir.join("config.toml");
+        crate::config::GeneralConfig::load_or_default(&path)
+            .map(|general| general.general.key_storage)
+            .map_err(|e| {
+                EngineError::start_failed(format!(
+                    "config load from '{}' failed: {e}",
+                    path.display()
+                ))
+            })
+    }
+
+    /// Switch where endpoint API keys are stored and move every endpoint key
+    /// there (plan 0e0f44ec); returns how many keys moved. The MCP OAuth
+    /// tokens stay in `keys.toml`.
+    ///
+    /// - The storage already saved: `Ok(0)`, nothing written.
+    /// - `Keychain` on a platform without an OS keychain: refused with
+    ///   exactly [`KEYCHAIN_UNSUPPORTED`].
+    /// - `File` while keychain references cannot be read: refused, naming
+    ///   them — their keys would be lost.
+    /// - Otherwise the new place is written before the old one is cleared:
+    ///   keychain items first, then the config files (one `save_all`, which
+    ///   records them as this process's own write for the live-settings
+    ///   watcher), then the keychain items the file no longer references.
+    ///   A failure leaves every file unchanged.
+    ///
+    /// Error messages ([`EngineError::message`]) are meant for the user
+    /// verbatim.
+    pub fn set_key_storage(&self, storage: KeyStorage) -> Result<usize, EngineError> {
+        let mut config = self.load_config()?;
+        if config.general.general.key_storage == storage {
+            return Ok(0);
+        }
+        if storage == KeyStorage::Keychain && !crate::config::keychain_supported() {
+            return Err(EngineError::start_failed(KEYCHAIN_UNSUPPORTED));
+        }
+        let unresolved = config.keys.unresolved();
+        if storage == KeyStorage::File && !unresolved.is_empty() {
+            return Err(EngineError::start_failed(format!(
+                "These keys are in the OS keychain but cannot be read: {}. Enter them again \
+                 on the Endpoints page, then switch.",
+                unresolved.join(", ")
+            )));
+        }
+        config.general.general.key_storage = storage;
+        let moved = config.keys.move_all_to(match storage {
+            KeyStorage::File => KeyLocation::File,
+            KeyStorage::Keychain => KeyLocation::Keychain,
+        });
+        config
+            .save_all_with(&self.config_dir, self.backend())
+            .map_err(|e| {
+                EngineError::start_failed(match e {
+                    crate::error::Error::Config(message) => message,
+                    other => other.to_string(),
+                })
+            })?;
+        // The same stamp a Settings save leaves: this Setup's baseline is
+        // what it just wrote.
+        self.mark_applied(self.saved_fingerprint());
+        Ok(moved)
+    }
+
+    /// The endpoint names whose `keychain:` reference in `keys.toml` cannot
+    /// be read (item deleted outside Mnemo, access denied, another OS),
+    /// sorted. Those endpoints have no key until it is entered again. Empty
+    /// when `keys.toml` cannot be read at all.
+    pub fn unresolved_keychain_keys(&self) -> Vec<String> {
+        KeyStore::load_with(&self.config_dir.join("keys.toml"), self.backend())
+            .map(|store| store.unresolved())
+            .unwrap_or_default()
     }
 
     /// Fetch the live model list for an endpoint (§5.8 :536) — the
@@ -2693,5 +2829,178 @@ mod tests {
             notice.message
         );
         engine.shutdown().await.expect("shutdown");
+    }
+
+    // ── Key storage (plan 0e0f44ec). Every test runs on a MemoryKeychain
+    // through `with_secret_backend`: none touches the real OS keychain.
+
+    use crate::config::MemoryKeychain;
+
+    const KEYS_IN_FILE: &str = "[a]\napi_key = \"sk-secret-a\"\n\n[b]\napi_key = \"sk-secret-b\"\n\n\
+                                [mcp-fs]\napi_key = \"tok\"\n";
+
+    /// A config dir with endpoints `a` and `b`, the given `[general]` extra
+    /// line and keys.toml, opened on `backend`.
+    fn key_storage_fixture(
+        general_extra: &str,
+        keys: &str,
+        backend: Arc<MemoryKeychain>,
+    ) -> (tempfile::TempDir, Setup) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[general]\ndefault_provider = \"a\"\ndefault_model = \"m\"\n\
+                 bundled_embedding_model = \"hash\"\n{general_extra}"
+            ),
+        )
+        .unwrap();
+        let endpoint = |name: &str| {
+            format!(
+                "[[endpoint]]\nname = \"{name}\"\nkind = \"openai\"\n\
+                 base_url = \"http://127.0.0.1:9/v1/\"\nmodels = [\"m\"]\n\n"
+            )
+        };
+        std::fs::write(
+            dir.path().join("endpoints.toml"),
+            [endpoint("a"), endpoint("b")].concat(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("keys.toml"), keys).unwrap();
+        let setup = Setup::open(Some(dir.path().to_path_buf()))
+            .unwrap()
+            .with_secret_backend(backend);
+        (dir, setup)
+    }
+
+    fn read(dir: &tempfile::TempDir, name: &str) -> String {
+        std::fs::read_to_string(dir.path().join(name)).unwrap()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn set_key_storage_moves_keys_both_ways() {
+        let backend = Arc::new(MemoryKeychain::new());
+        let (dir, setup) = key_storage_fixture("", KEYS_IN_FILE, backend.clone());
+        assert_eq!(setup.key_storage().unwrap(), KeyStorage::File);
+
+        // File → keychain: the backend holds the values, keys.toml only the
+        // references (the MCP token stays in the file).
+        assert_eq!(setup.set_key_storage(KeyStorage::Keychain).unwrap(), 2);
+        let keys = read(&dir, "keys.toml");
+        assert!(!keys.contains("sk-secret"), "{keys}");
+        assert!(keys.contains("[a]\napi_key = \"keychain:a\""), "{keys}");
+        assert!(keys.contains("[b]\napi_key = \"keychain:b\""), "{keys}");
+        assert!(keys.contains("[mcp-fs]\napi_key = \"tok\""), "{keys}");
+        assert_eq!(backend.accounts(), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(backend.stored("a").as_deref(), Some("sk-secret-a"));
+        assert_eq!(backend.stored("b").as_deref(), Some("sk-secret-b"));
+        assert!(read(&dir, "config.toml").contains("key_storage = \"keychain\""));
+        assert_eq!(setup.key_storage().unwrap(), KeyStorage::Keychain);
+        // Requests still authenticate: the loaded config resolves the keys.
+        let config = setup.load_config().unwrap();
+        assert_eq!(config.key_for("a"), Some("sk-secret-a"));
+        assert!(setup.has_api_key("a") && setup.has_api_key("b"));
+        assert!(setup.unresolved_keychain_keys().is_empty());
+
+        // The saved storage again: nothing moves, nothing is written.
+        let (keys_before, config_before) = (read(&dir, "keys.toml"), read(&dir, "config.toml"));
+        assert_eq!(setup.set_key_storage(KeyStorage::Keychain).unwrap(), 0);
+        assert_eq!(read(&dir, "keys.toml"), keys_before);
+        assert_eq!(read(&dir, "config.toml"), config_before);
+
+        // Keychain → file: plain text again, the keychain emptied.
+        assert_eq!(setup.set_key_storage(KeyStorage::File).unwrap(), 2);
+        assert_eq!(read(&dir, "keys.toml"), KEYS_IN_FILE);
+        assert!(backend.accounts().is_empty());
+        assert!(!read(&dir, "config.toml").contains("key_storage"));
+        assert_eq!(setup.key_storage().unwrap(), KeyStorage::File);
+        assert!(setup.has_api_key("a") && setup.has_api_key("b"));
+    }
+
+    #[test]
+    fn set_key_storage_refuses_file_with_unresolved_refs() {
+        let backend = Arc::new(MemoryKeychain::with_items([("a", "sk-secret-a")]));
+        let (dir, setup) = key_storage_fixture(
+            "key_storage = \"keychain\"\n",
+            "[a]\napi_key = \"keychain:a\"\n\n[b]\napi_key = \"keychain:b\"\n",
+            backend.clone(),
+        );
+        assert_eq!(setup.unresolved_keychain_keys(), vec!["b".to_string()]);
+        assert!(setup.has_api_key("a"));
+        assert!(!setup.has_api_key("b"), "an unreadable reference is no key");
+
+        let (keys_before, config_before) = (read(&dir, "keys.toml"), read(&dir, "config.toml"));
+        let error = setup.set_key_storage(KeyStorage::File).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "These keys are in the OS keychain but cannot be read: b. Enter them again on \
+             the Endpoints page, then switch."
+        );
+        assert_eq!(read(&dir, "keys.toml"), keys_before, "nothing was written");
+        assert_eq!(read(&dir, "config.toml"), config_before);
+        assert_eq!(backend.accounts(), vec!["a".to_string()]);
+
+        // Entering the key again resolves the reference; then the switch
+        // goes through.
+        setup
+            .set_api_key("b", Secret::new("sk-secret-b"))
+            .unwrap();
+        assert!(setup.unresolved_keychain_keys().is_empty());
+        let keys = read(&dir, "keys.toml");
+        assert!(keys.contains("[b]\napi_key = \"keychain:b\""), "{keys}");
+        assert!(!keys.contains("sk-secret"), "{keys}");
+        assert_eq!(setup.set_key_storage(KeyStorage::File).unwrap(), 2);
+        let keys = read(&dir, "keys.toml");
+        assert!(keys.contains("[b]\napi_key = \"sk-secret-b\""), "{keys}");
+        assert!(backend.accounts().is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn set_api_key_in_keychain_mode_writes_no_plaintext() {
+        let backend = Arc::new(MemoryKeychain::with_items([("a", "sk-secret-a")]));
+        let (dir, setup) = key_storage_fixture(
+            "key_storage = \"keychain\"\n",
+            "[a]\napi_key = \"keychain:a\"\n\n[mcp-fs]\napi_key = \"tok\"\n",
+            backend.clone(),
+        );
+        // A new key and a rotated one.
+        setup.set_api_key("b", Secret::new("sk-secret-new")).unwrap();
+        setup
+            .set_api_key("a", Secret::new("sk-secret-rotated"))
+            .unwrap();
+        let keys = read(&dir, "keys.toml");
+        assert!(!keys.contains("sk-secret"), "{keys}");
+        assert!(keys.contains("[a]\napi_key = \"keychain:a\""), "{keys}");
+        assert!(keys.contains("[b]\napi_key = \"keychain:b\""), "{keys}");
+        assert!(keys.contains("[mcp-fs]\napi_key = \"tok\""), "{keys}");
+        assert_eq!(backend.stored("a").as_deref(), Some("sk-secret-rotated"));
+        assert_eq!(backend.stored("b").as_deref(), Some("sk-secret-new"));
+        assert!(setup.has_api_key("b"));
+
+        // An endpoint save (here: removing `b`) keeps `a` in the keychain
+        // and clears `b`'s item after the file drops it.
+        setup.remove_endpoint("b").unwrap();
+        let keys = read(&dir, "keys.toml");
+        assert!(!keys.contains("sk-secret"), "{keys}");
+        assert!(keys.contains("[a]\napi_key = \"keychain:a\""), "{keys}");
+        assert!(!keys.contains("[b]"), "{keys}");
+        assert_eq!(backend.accounts(), vec!["a".to_string()]);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn set_key_storage_keychain_is_refused_where_unsupported() {
+        let backend = Arc::new(MemoryKeychain::new());
+        let (dir, setup) = key_storage_fixture("", KEYS_IN_FILE, backend.clone());
+        let error = setup.set_key_storage(KeyStorage::Keychain).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "The OS keychain is only available on Windows and macOS."
+        );
+        assert_eq!(read(&dir, "keys.toml"), KEYS_IN_FILE);
+        assert!(!read(&dir, "config.toml").contains("key_storage"));
+        assert!(backend.accounts().is_empty());
     }
 }

@@ -1114,6 +1114,90 @@ fn failing_test_names(text: &str) -> Vec<String> {
     names
 }
 
+/// The headline a failing command's notice carries when its tests are known:
+/// how many failed and which, up to five names then a count of the rest. It
+/// replaces cargo's own target summary (`1 target failed:`), which names the
+/// crate to rerun rather than the test to fix (plan 9d256baa step 1).
+fn failed_tests_headline(names: &[String]) -> String {
+    /// The names a headline lists before it counts the rest.
+    const SHOWN: usize = 5;
+    let count = names.len();
+    let noun = if count == 1 { "test" } else { "tests" };
+    let shown: Vec<&str> = names.iter().take(SHOWN).map(String::as_str).collect();
+    let more = count - shown.len();
+    let rest = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!("{count} {noun} failed: {}{rest}", shown.join(", "))
+}
+
+/// The most failure lines a rebuilt excerpt carries.
+const MAX_EXCERPT_LINES: usize = 15;
+
+/// The failure lines of a failing `cargo test` command's full output: each
+/// failing test's `test <name> ... FAILED` line, its `---- <name> stdout ----`
+/// header and the panic message under it, then its name under `failures:`.
+///
+/// The check tool extracts the same lines for the FAIL block it prints, but
+/// what it extracted is not always what the lead needs: the FactoryGame lead's
+/// failing notice carried cargo's `error: 1 target failed:` block alone — not
+/// one test name and no panic — because the block's excerpt came from stderr.
+/// The tool's `output_tail` holds the whole output, so the lines are rebuilt
+/// from it when the block named none (plan 9d256baa step 1).
+fn failure_excerpt(tail: &str) -> String {
+    let lines: Vec<&str> = tail.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_failures = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        let failing_test = trimmed.starts_with("test ")
+            && trimmed.ends_with("FAILED")
+            && !trimmed.starts_with("test result");
+        let section = trimmed.starts_with("---- ") && trimmed.ends_with(" ----");
+        if trimmed == "failures:" {
+            in_failures = true;
+            kept.push(line);
+        } else if in_failures {
+            if trimmed.is_empty() {
+                in_failures = false;
+            } else if line.starts_with(char::is_whitespace) {
+                // A test path never carries whitespace; the footer lines of the
+                // `failures:` list always do.
+                if !trimmed.chars().any(char::is_whitespace) {
+                    kept.push(line);
+                }
+            } else {
+                in_failures = false;
+            }
+        } else if failing_test || section {
+            kept.push(line);
+        } else if trimmed.contains("panicked at") {
+            kept.push(line);
+            // The panic message is the line under the `panicked at` one.
+            if let Some(message) = lines.get(index + 1).filter(|line| !line.trim().is_empty()) {
+                kept.push(message);
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    kept.truncate(MAX_EXCERPT_LINES);
+    kept.join("\n")
+}
+
+/// The failing test names `text` names, keeping only the ones a rerun may type
+/// (see [`is_valid_test_name`]).
+fn valid_test_names(text: &str) -> Vec<String> {
+    failing_test_names(text)
+        .into_iter()
+        .filter(|name| is_valid_test_name(name))
+        .collect()
+}
+
 /// Whether `line` is libtest's `running N test(s)` banner: a test binary
 /// accepted its arguments and started its tests.
 fn is_running_banner(line: &str) -> bool {
@@ -1782,6 +1866,30 @@ fn build_report_at(
                 String::new(),
             ),
         };
+        let mut headline = headline;
+        let mut failing = failing;
+        // A failing command names its failing tests up front, and its excerpt
+        // keeps their `FAILED` lines and panics (plan 9d256baa step 1): the
+        // entry's whole output says which tests failed even when the block the
+        // tool printed named only cargo's target summary.
+        if !is_counted {
+            let names = entry
+                .get("output_tail")
+                .and_then(Value::as_str)
+                .map(valid_test_names)
+                .unwrap_or_default();
+            if !names.is_empty() {
+                headline = failed_tests_headline(&names);
+                if !names.iter().any(|name| failing.contains(name.as_str())) {
+                    let rebuilt = failure_excerpt(
+                        entry.get("output_tail").and_then(Value::as_str).unwrap_or_default(),
+                    );
+                    if !rebuilt.is_empty() {
+                        failing = rebuilt;
+                    }
+                }
+            }
+        }
         outcomes.push(CommandOutcome {
             command: command.to_string(),
             passed: is_counted,
@@ -1875,8 +1983,19 @@ impl CheckCtx {
             text.push('\n');
         }
         text.push_str(&format!("{subject}: {passed} passed, {failed} failed.\n"));
-        for note in &report.notes {
-            text.push_str(note);
+        // The failing blocks come first, then the commands with no result, then
+        // the passes: Claude Code's Monitor shows only the first ~500
+        // characters of a notice, so what the lead acts on leads (plan 9d256baa
+        // step 1). Within a group the configured command order holds.
+        for outcome in outcomes.iter().filter(|outcome| !outcome.passed) {
+            text.push_str(&outcome.notice_block());
+            text.push('\n');
+        }
+        for command in &report.missing {
+            text.push_str(&format!("NO RESULT {command} (the tool returned no entry)\n"));
+        }
+        for outcome in outcomes.iter().filter(|outcome| outcome.passed) {
+            text.push_str(&outcome.notice_block());
             text.push('\n');
         }
         if outcomes.iter().any(|outcome| outcome.skipped) {
@@ -1891,12 +2010,9 @@ impl CheckCtx {
                 }
             }
         }
-        for outcome in outcomes {
-            text.push_str(&outcome.notice_block());
+        for note in &report.notes {
+            text.push_str(note);
             text.push('\n');
-        }
-        for command in &report.missing {
-            text.push_str(&format!("NO RESULT {command} (the tool returned no entry)\n"));
         }
         text.push_str(next);
         text
@@ -2373,8 +2489,12 @@ impl CheckCtx {
                     short(&tip)
                 )
             }
-            Ok(snapshot) => match run.finished(
-                run_all_observed(
+            Ok(snapshot) => {
+                // The same one flake rerun a worker's run gets (plan 9d256baa
+                // step 1): a test that timed out once on a loaded machine must
+                // not block the lead branch. It runs while this run still holds
+                // the machine's check ticket, as a worker's run does.
+                let mut outcome = run_all_observed(
                     self.git.clone(),
                     &snapshot,
                     &commands,
@@ -2382,31 +2502,43 @@ impl CheckCtx {
                     &self.config_dir,
                     Some(&run),
                 )
-                .await,
-            ) {
-                Err(error) => format!(
-                    "Mnemo could not run the checks on {branch} at {}: {error}",
-                    short(&tip)
-                ),
-                Ok(mut report) => {
-                    report.notes.extend(scope_notes);
-                    let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
-                    if now != tip {
-                        report.notes.push(format!(
-                            "The result is for {}: the lead branch has since moved to {}.",
-                            short(&tip),
-                            short(&now)
-                        ));
-                    }
-                    let next = if report.all_passed() {
-                        "The lead branch passes the checks."
-                    } else {
-                        "The lead branch fails the checks; nothing was recorded on any worker."
-                    };
-                    let subject = format!("Mnemo ran the checks on {branch} at {}", short(&tip));
-                    Self::notice_text(None, &subject, &report, next)
+                .await;
+                if let Ok(report) = outcome.as_mut() {
+                    rerun_flakes(
+                        self.git.clone(),
+                        &snapshot,
+                        &self.workspace_root,
+                        "lead",
+                        &self.config_dir,
+                        report,
+                    )
+                    .await;
                 }
-            },
+                match run.finished(outcome) {
+                    Err(error) => format!(
+                        "Mnemo could not run the checks on {branch} at {}: {error}",
+                        short(&tip)
+                    ),
+                    Ok(mut report) => {
+                        report.notes.extend(scope_notes);
+                        let now = phase3::tip(&*self.git, &self.workspace_root).await.unwrap_or_default();
+                        if now != tip {
+                            report.notes.push(format!(
+                                "The result is for {}: the lead branch has since moved to {}.",
+                                short(&tip),
+                                short(&now)
+                            ));
+                        }
+                        let next = if report.all_passed() {
+                            "The lead branch passes the checks."
+                        } else {
+                            "The lead branch fails the checks; nothing was recorded on any worker."
+                        };
+                        let subject = format!("Mnemo ran the checks on {branch} at {}", short(&tip));
+                        Self::notice_text(None, &subject, &report, next)
+                    }
+                }
+            }
         };
         let text = with_wait_note(text, None, waited);
         drop(guard);
@@ -3959,6 +4091,192 @@ mod tests {
         );
         assert!(notice.contains("so nothing ran"), "{notice}");
         assert!(!root.join("marker-repo").exists(), "{notice}");
+        team.shutdown().await;
+    }
+
+    /// The `run_checks` entry of a command that exited `code`, whose whole
+    /// output is `tail`.
+    fn failed_entry(command: &str, checkout: &Path, code: i64, tail: &str) -> Value {
+        json!({
+            "command": command,
+            "exit_code": code,
+            "tree_before": "tree",
+            "tree_after": "tree",
+            "cwd": checkout.display().to_string(),
+            "output_tail": tail,
+            "output_truncated": false,
+        })
+    }
+
+    /// The FactoryGame lead's failed notice named cargo's `1 target failed:` and
+    /// nothing else: what the check tool printed for that command carried
+    /// cargo's `error:` lines, not the test. The entry's whole output names the
+    /// test and its panic, so the notice must name them inside the first 500
+    /// characters, before any PASS line (plan 9d256baa step 1).
+    #[test]
+    fn a_failed_check_names_the_failing_test_up_front() {
+        crate::mnemo2::test_budget::within_budget_sync("a_failed_check_names_the_failing_test_up_front", move || {
+                let dir = tempfile::tempdir().expect("checkout");
+                let cargo = "cargo test --workspace --no-fail-fast";
+                let clippy = "cargo clippy --workspace --all-targets";
+                let commands: Vec<String> = [cargo, clippy]
+                    .iter()
+                    .map(|command| command.to_string())
+                    .collect();
+                // What the tool printed: the failing block holds cargo's own
+                // summary lines and no test name.
+                let output = format!(
+                    "FAIL {cargo} (exit 101, 83.2s)\nerror: test failed, to rerun pass `-p fg_actors --lib`\nerror: 1 target failed:\n    `-p fg_actors --lib`\n\nPASS {clippy} (exit 0, 41.0s)\n\n1 passed, 1 failed"
+                );
+                // What the entry's whole output says.
+                let full = "running 4 tests\ntest steady_a ... ok\ntest fg_actors::x::y ... FAILED\ntest steady_b ... ok\n\nfailures:\n\n---- fg_actors::x::y stdout ----\nthread 'fg_actors::x::y' panicked at fg_actors/src/lib.rs:42:5:\nWALL-CLOCK TIMEOUT: fg_actors::x::y ran past its 10 s test budget\n\nfailures:\n    fg_actors::x::y\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n\nerror: test failed, to rerun pass `-p fg_actors --lib`\n";
+                let result = ToolResult {
+                    success: true,
+                    output,
+                    data: Some(json!({"checks": [
+                        failed_entry(cargo, dir.path(), 101, full),
+                        entry(clippy, dir.path()),
+                    ]})),
+                };
+                let report = build_report(dir.path(), &commands, &json!({}), &result)
+                    .expect("a report");
+                let failed = &report.outcomes[0];
+                assert!(!failed.passed, "{failed:?}");
+                assert_eq!(failed.headline, "1 test failed: fg_actors::x::y");
+                assert!(
+                    failed.failing.contains("test fg_actors::x::y ... FAILED"),
+                    "{}",
+                    failed.failing
+                );
+                assert!(failed.failing.contains("WALL-CLOCK TIMEOUT:"), "{}", failed.failing);
+
+                let notice = CheckCtx::notice_text(None, "subject", &report, "NEXT");
+                let flat = notice.replace('\n', " · ");
+                let head: String = flat.chars().take(500).collect();
+                assert!(head.contains("fg_actors::x::y"), "{head}");
+                assert!(head.contains("WALL-CLOCK TIMEOUT:"), "{head}");
+                let panic_at = head.find("WALL-CLOCK TIMEOUT:").expect("the panic message");
+                let pass_at = head.find("PASS ").unwrap_or(head.len());
+                assert!(panic_at < pass_at, "the failure comes first: {head}");
+                assert!(notice.ends_with("NEXT"), "{notice}");
+            },
+        );
+    }
+
+    /// The failing blocks come before the commands with no result, and both
+    /// before every PASS line, whatever the configured order was: Claude Code's
+    /// Monitor shows only the first ~500 characters of a notice (plan 9d256baa
+    /// step 1).
+    #[test]
+    fn failing_commands_come_before_passing_ones_in_a_notice() {
+        crate::mnemo2::test_budget::within_budget_sync("failing_commands_come_before_passing_ones_in_a_notice", move || {
+                let passing = |command: &str| CommandOutcome {
+                    command: command.to_string(),
+                    passed: true,
+                    headline: "exit 0, 1.0s".to_string(),
+                    failing: String::new(),
+                    changed_files: false,
+                    skipped: false,
+                    flaky: Vec::new(),
+                    rerun_output: String::new(),
+                    full_output: None,
+                };
+                let report = RunReport {
+                    outcomes: vec![
+                        passing("cargo fmt --check"),
+                        CommandOutcome {
+                            command: "cargo test --workspace --no-fail-fast".to_string(),
+                            passed: false,
+                            headline: "exit 101, 9.0s".to_string(),
+                            failing: "test a_failing_test ... FAILED".to_string(),
+                            ..passing("")
+                        },
+                        passing("cargo clippy --workspace --all-targets"),
+                    ],
+                    missing: vec!["npm test --workspace mnemo2".to_string()],
+                    notes: vec!["a run note".to_string()],
+                };
+                let notice = CheckCtx::notice_text(None, "subject", &report, "NEXT");
+                let at = |needle: &str| {
+                    notice
+                        .find(needle)
+                        .unwrap_or_else(|| panic!("{needle} is missing: {notice}"))
+                };
+                assert!(at("subject: 2 passed, 1 failed.") < at("FAIL cargo test"), "{notice}");
+                assert!(at("FAIL cargo test") < at("NO RESULT npm test"), "{notice}");
+                assert!(at("NO RESULT npm test") < at("PASS cargo fmt"), "{notice}");
+                assert!(at("PASS cargo fmt") < at("PASS cargo clippy"), "{notice}");
+                assert!(at("PASS cargo clippy") < at("a run note"), "{notice}");
+                assert!(at("a run note") < at("NEXT"), "{notice}");
+            },
+        );
+    }
+
+    /// A crate whose only test fails on every run.
+    const ALWAYS_FAILS_LIB: &str =
+        "#[test]\nfn always_fails() {\n    panic!(\"it always fails\");\n}\n";
+
+    /// A lead check command: a real `cargo test` of a crate outside the lead
+    /// checkout, so neither its build nor its marker files touch the snapshot's
+    /// tree.
+    async fn lead_check_with_crate(
+        lib_rs: &str,
+    ) -> (FlakeRig, Vec<tempfile::TempDir>, PathBuf, TeamRuntime) {
+        let rig = FlakeRig::new(lib_rs);
+        let command = rig.command_with("--no-fail-fast ");
+        let (dirs, root, team) = lead_fixture(&[command.as_str()]).await;
+        (rig, dirs, root, team)
+    }
+
+    /// The bodies of the project root's backlog ideas.
+    fn backlog_bodies(root: &Path) -> Vec<String> {
+        backlog::read_items(&backlog::backlog_file(root))
+            .into_iter()
+            .map(|item| item.text)
+            .collect()
+    }
+
+    /// A test that fails once on the lead check passes it: the same single
+    /// rerun a worker's run gets turns the command into a pass that names the
+    /// flake, the lead branch passes, and the flake becomes a backlog idea for
+    /// the lead (plan 9d256baa step 1).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_lead_check_reruns_a_flaky_test_and_passes() {
+        let (_rig, _dirs, root, team) = lead_check_with_crate(FLAKY_LIB).await;
+        let notice = run_lead_checks(&team).await;
+        assert!(notice.contains("flaky: flaky_once"), "{notice}");
+        assert!(notice.contains("1 passed, 0 failed."), "{notice}");
+        assert!(
+            notice.trim_end().ends_with("The lead branch passes the checks."),
+            "{notice}"
+        );
+        let items = backlog_bodies(&root);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].starts_with("Flaky test: flaky_once"), "{}", items[0]);
+        assert!(items[0].contains("worker: lead"), "{}", items[0]);
+        team.shutdown().await;
+    }
+
+    /// A test that fails again on the lead check's one rerun still fails it,
+    /// and writes no flake idea (plan 9d256baa step 1).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_lead_check_test_that_fails_twice_still_fails() {
+        let (_rig, _dirs, root, team) = lead_check_with_crate(ALWAYS_FAILS_LIB).await;
+        let notice = run_lead_checks(&team).await;
+        assert!(notice.contains("0 passed, 1 failed."), "{notice}");
+        assert!(notice.contains("FAIL cargo test"), "{notice}");
+        assert!(notice.contains("always_fails"), "{notice}");
+        assert!(
+            notice
+                .trim_end()
+                .ends_with("The lead branch fails the checks; nothing was recorded on any worker."),
+            "{notice}"
+        );
+        assert!(backlog_bodies(&root).is_empty(), "a failed check writes no idea");
         team.shutdown().await;
     }
 }

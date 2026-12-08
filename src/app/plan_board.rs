@@ -19,13 +19,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::app::backlog::{BacklogStatus, BacklogStore};
 use crate::app::openspec::archive::{self, DeclaredSpecEdit, SpecEdit};
 use crate::app::openspec::drift::{
-    run_drift_with_timeout, DriftInput, DriftKind, SpecDriftChecker, DRIFT_CALL_TIMEOUT,
+    run_drift_with_timeout, DriftInput, DriftItem, DriftKind, SpecDriftChecker, DRIFT_CALL_TIMEOUT,
+    DRIFT_PREVIEW_TIMEOUT,
 };
 use crate::app::openspec::hygiene::HygieneReport;
 use crate::app::openspec::ownership;
@@ -554,74 +556,27 @@ impl PlanBoard {
     async fn drift_gate(&self, id: &str) -> Result<Vec<String>, String> {
         // The plan-wide hash, the specs to check, and every current spec's own
         // hash (what the merged-back entry remembers once the checks are done).
-        let (hash, wanted, current) = {
-            let _guard = self.guard();
-            let board = self.load_board()?;
-            let Some(entry) = board.plans.iter().find(|entry| entry.id == id) else {
-                return Err(unknown(id));
-            };
-            if entry.status != BoardStatus::Open
-                || (entry.spec_deltas.is_empty() && entry.spec_edits.is_empty())
-            {
-                return Ok(Vec::new());
-            }
-            let openspec_dir = self.openspec_dir();
-            if archive::already_archived(&openspec_dir, id) {
-                return Ok(Vec::new());
-            }
-            let hash = drift_hash(entry);
-            if entry.drift_hash.as_deref() == Some(hash.as_str()) {
-                return Ok(open_finding_reasons(entry, id));
-            }
-            let plan = self.load_plan(id)?;
-            let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
-            let prepared = archive::prepare_close(
-                &openspec_dir,
-                id,
-                &plan,
-                &resolved,
-                Self::spec_changes_of(entry),
-                &entry.sections,
-                &today(),
-            )?;
-            let mut wanted: Vec<DriftInput> = Vec::new();
-            let mut current: Vec<(String, String)> = Vec::new();
-            for (capability, before, after, lines) in &prepared.merged {
-                let capability = capability.trim().to_string();
-                let check_hash = spec_check_hash(after, lines);
-                if entry.drift_checked.get(&capability) != Some(&check_hash) {
-                    wanted.push(DriftInput {
-                        capability: capability.clone(),
-                        before: before.clone(),
-                        after: after.clone(),
-                        plan_id: id.to_string(),
-                        plan_title: plan.title.clone(),
-                        changes: lines.clone(),
-                    });
-                }
-                current.push((capability, check_hash));
-            }
-            (hash, wanted, current)
+        let (hash, wanted, current) = match self.prepare_drift(id, true)? {
+            DriftPreparation::Nothing => return Ok(Vec::new()),
+            DriftPreparation::Recorded(reasons) => return Ok(reasons),
+            DriftPreparation::Work {
+                hash,
+                wanted,
+                current,
+            } => (hash, wanted, current),
         };
-        let checker = self.drift_checker.as_deref();
-        let results = futures::future::join_all(
-            wanted
-                .iter()
-                .map(|input| run_drift_with_timeout(checker, input, DRIFT_CALL_TIMEOUT)),
-        )
-        .await;
         let mut checked: BTreeMap<String, String> = current.into_iter().collect();
         let mut complete = true;
         let mut items = Vec::new();
         // Results arrive in input order: finding ids keep the capability order.
         // Every current spec's hash is already in `checked`; a spec whose check
         // did not complete is dropped from it so the next attempt checks it.
-        for (input, (found, completed)) in wanted.into_iter().zip(results) {
-            if !completed {
-                checked.remove(&input.capability);
+        for outcome in self.check_drift(wanted, DRIFT_CALL_TIMEOUT).await {
+            if !outcome.completed {
+                checked.remove(&outcome.input.capability);
                 complete = false;
             }
-            items.extend(found);
+            items.extend(outcome.items);
         }
         let _guard = self.guard();
         let mut board = self.load_board()?;
@@ -666,6 +621,142 @@ impl PlanBoard {
         Ok(reasons)
     }
 
+    /// The prepare phase of the drift pass: the specs the plan's spec changes
+    /// touch, the merged text the close would write for each, and which of them
+    /// still need a check.
+    ///
+    /// `reuse` turns on the gate's two caches: a plan-wide hash equal to the
+    /// last completed pass answers with the findings it recorded, and a
+    /// capability whose own check hash is unchanged is left out of `wanted`.
+    /// The advisory preview passes `false`, so it always looks at the current
+    /// merged text and neither reads nor writes the cache. Runs under the board
+    /// guard for its whole length and never awaits.
+    fn prepare_drift(&self, id: &str, reuse: bool) -> Result<DriftPreparation, String> {
+        let _guard = self.guard();
+        let board = self.load_board()?;
+        let Some(entry) = board.plans.iter().find(|entry| entry.id == id) else {
+            return Err(unknown(id));
+        };
+        if entry.status != BoardStatus::Open
+            || (entry.spec_deltas.is_empty() && entry.spec_edits.is_empty())
+        {
+            return Ok(DriftPreparation::Nothing);
+        }
+        let openspec_dir = self.openspec_dir();
+        if archive::already_archived(&openspec_dir, id) {
+            return Ok(DriftPreparation::Nothing);
+        }
+        let hash = drift_hash(entry);
+        if reuse && entry.drift_hash.as_deref() == Some(hash.as_str()) {
+            return Ok(DriftPreparation::Recorded(open_finding_reasons(entry, id)));
+        }
+        let plan = self.load_plan(id)?;
+        let resolved = Schema::resolve(&openspec_dir, Some(&entry.schema))?;
+        let prepared = archive::prepare_close(
+            &openspec_dir,
+            id,
+            &plan,
+            &resolved,
+            Self::spec_changes_of(entry),
+            &entry.sections,
+            &today(),
+        )?;
+        let mut wanted: Vec<DriftInput> = Vec::new();
+        let mut current: Vec<(String, String)> = Vec::new();
+        for (capability, before, after, lines) in &prepared.merged {
+            let capability = capability.trim().to_string();
+            let check_hash = spec_check_hash(after, lines);
+            if !reuse || entry.drift_checked.get(&capability) != Some(&check_hash) {
+                wanted.push(DriftInput {
+                    capability: capability.clone(),
+                    before: before.clone(),
+                    after: after.clone(),
+                    plan_id: id.to_string(),
+                    plan_title: plan.title.clone(),
+                    changes: lines.clone(),
+                });
+            }
+            current.push((capability, check_hash));
+        }
+        Ok(DriftPreparation::Work {
+            hash,
+            wanted,
+            current,
+        })
+    }
+
+    /// The check phase of the drift pass: one pass per wanted spec, all of them
+    /// at the same time, in the order `wanted` lists them.
+    ///
+    /// `limit` bounds each spec's model call; a pass that did not complete says
+    /// so, so a caller that remembers what it checked runs it again. No lock is
+    /// held across the awaits.
+    async fn check_drift(&self, wanted: Vec<DriftInput>, limit: Duration) -> Vec<DriftCheck> {
+        let checker = self.drift_checker.as_deref();
+        let results = futures::future::join_all(
+            wanted
+                .iter()
+                .map(|input| run_drift_with_timeout(checker, input, limit)),
+        )
+        .await;
+        wanted
+            .into_iter()
+            .zip(results)
+            .map(|(input, (items, completed))| DriftCheck {
+                input,
+                items,
+                completed,
+            })
+            .collect()
+    }
+
+    /// The advisory contradiction preview `plan_create` and `plan_update`
+    /// append when they record spec changes.
+    ///
+    /// Runs the same prepare and check phases as the close-time drift pass,
+    /// each spec bounded by [`DRIFT_PREVIEW_TIMEOUT`], and persists nothing: no
+    /// finding, no per-spec check hash, no plan-wide hash. One line per finding
+    /// naming the capability, the kind, the contradicted statement and why,
+    /// plus one line for a spec whose check did not finish. Empty when the plan
+    /// is not open, carries no spec changes, or nothing was found — and empty
+    /// on a prepare error, because the preview never refuses the plan tool that
+    /// calls it. The close-time drift pass stays the authority.
+    pub async fn drift_preview(&self, id: &str) -> Vec<String> {
+        self.drift_preview_with_timeout(id, DRIFT_PREVIEW_TIMEOUT)
+            .await
+    }
+
+    /// [`PlanBoard::drift_preview`] with the per-spec time limit supplied by the
+    /// caller.
+    async fn drift_preview_with_timeout(&self, id: &str, limit: Duration) -> Vec<String> {
+        let wanted = match self.prepare_drift(id, false) {
+            Ok(DriftPreparation::Work { wanted, .. }) => wanted,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                eprintln!("spec drift preview for plan {id} skipped: {error}");
+                return Vec::new();
+            }
+        };
+        let mut lines = Vec::new();
+        for check in self.check_drift(wanted, limit).await {
+            for item in check.items {
+                lines.push(format!(
+                    "{} ({}): \"{}\" — {}",
+                    item.capability,
+                    drift_kind_words(item.kind),
+                    item.excerpt,
+                    item.explanation
+                ));
+            }
+            if !check.completed {
+                lines.push(format!(
+                    "{}: the check did not finish in time; the close re-checks it",
+                    check.input.capability
+                ));
+            }
+        }
+        lines
+    }
 
     /// The merged text of every capability this plan's close would write; for
     /// an already archived plan, the text already on disk.
@@ -2997,6 +3088,34 @@ fn backfill_change_lines(deltas: &[Delta], edits: &[SpecEdit]) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// What the drift pass's prepare phase found to do.
+enum DriftPreparation {
+    /// Nothing to check: the plan is not open, carries no spec changes, or is
+    /// already archived.
+    Nothing,
+    /// The gate's cache answered: these recorded findings still block the close.
+    Recorded(Vec<String>),
+    /// The specs to check, with the plan-wide hash a completed pass remembers.
+    Work {
+        /// The hash of the plan's spec deltas and edits.
+        hash: String,
+        /// One input per spec whose merged text changed since its last check.
+        wanted: Vec<DriftInput>,
+        /// Every current spec with its own check hash.
+        current: Vec<(String, String)>,
+    },
+}
+
+/// The outcome of one spec's drift check.
+struct DriftCheck {
+    /// The spec the check ran on.
+    input: DriftInput,
+    /// What it found.
+    items: Vec<DriftItem>,
+    /// Whether its model pass completed.
+    completed: bool,
 }
 
 /// A stable hash of the plan's spec changes, so the drift pass re-runs only
@@ -6420,6 +6539,102 @@ mod tests {
                 1,
                 "the completed check is reused"
             );
+        }
+
+        /// The persisted board row of `id`, as board.json carries it.
+        fn board_row(dir: &Path, id: &str) -> serde_json::Value {
+            let raw = std::fs::read_to_string(dir.join(".coding").join("plans").join("board.json"))
+                .expect("board.json");
+            let json: serde_json::Value = serde_json::from_str(&raw).expect("parse board.json");
+            json["plans"]
+                .as_array()
+                .expect("plans array")
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("the plan row is persisted: {raw}"))
+        }
+
+        #[tokio::test]
+        async fn drift_preview_persists_nothing_and_the_close_still_gates() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = ScriptedDrift::flagging("monsters");
+            let board = repo_board(dir.path()).with_drift_checker(checker.clone());
+            let plan = two_spec_plan(&board);
+            complete_steps(&board, &plan.id);
+
+            let preview = board.drift_preview(&plan.id).await;
+            assert_eq!(preview.len(), 1, "{preview:?}");
+            assert!(
+                preview[0].starts_with(
+                    "monsters (answered question): \"Should monsters hunt in packs?\""
+                ),
+                "{preview:?}"
+            );
+            assert!(preview[0].ends_with("— the plan answered it"), "{preview:?}");
+            assert_eq!(checker.count("monsters"), 1);
+            assert_eq!(
+                checker.count("roster"),
+                1,
+                "the preview checks every touched spec"
+            );
+
+            // Nothing was persisted: no finding, no per-spec hash, no plan hash.
+            let row = board_row(dir.path(), &plan.id);
+            assert!(row.get("spec_findings").is_none(), "{row}");
+            assert!(row.get("drift_hash").is_none(), "{row}");
+            assert!(row.get("drift_checked").is_none(), "{row}");
+
+            // The close runs the pass itself and still blocks on the same item.
+            let CloseOutcome::Blocked { reasons } =
+                board.try_close(&plan.id, &FakeLedger::passing()).await
+            else {
+                panic!("the close still gates on the drifted spec");
+            };
+            assert!(
+                reasons.iter().any(|reason| reason.contains("spec drift d1")),
+                "{reasons:?}"
+            );
+            let row = board_row(dir.path(), &plan.id);
+            assert_eq!(row["spec_findings"][0]["id"], "d1", "{row}");
+            assert_eq!(row["spec_findings"][0]["status"], "open", "{row}");
+        }
+
+        /// A drift checker slower than any short limit a test injects.
+        struct SlowDrift;
+
+        #[async_trait]
+        impl SpecDriftChecker for SlowDrift {
+            async fn check(&self, _input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(Vec::new())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_slow_preview_names_the_unfinished_spec() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let board = repo_board(dir.path()).with_drift_checker(Arc::new(SlowDrift));
+            let plan = two_spec_plan(&board);
+            let preview = board
+                .drift_preview_with_timeout(&plan.id, std::time::Duration::from_millis(10))
+                .await;
+            assert_eq!(preview.len(), 2, "{preview:?}");
+            for capability in ["monsters", "roster"] {
+                let line = preview
+                    .iter()
+                    .find(|line| line.starts_with(&format!("{capability}:")))
+                    .unwrap_or_else(|| panic!("a line for {capability}: {preview:?}"));
+                assert!(
+                    line.ends_with("the check did not finish in time; the close re-checks it"),
+                    "{line}"
+                );
+            }
+            // The preview remembered nothing, so the close checks both again.
+            let row = board_row(dir.path(), &plan.id);
+            assert!(row.get("drift_hash").is_none(), "{row}");
         }
     }
 

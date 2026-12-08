@@ -54,6 +54,14 @@ const CHANGES_CAP: usize = 200;
 /// spec is simply checked again on the next attempt.
 pub const DRIFT_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// The most time one capability's drift check may take when a plan tool runs it
+/// as an advisory preview.
+///
+/// The preview rides a `plan_create` or `plan_update` result, so it must not
+/// hold the lead up long: a spec past this limit is named as not checked and
+/// the close-time pass checks it again with [`DRIFT_CALL_TIMEOUT`].
+pub const DRIFT_PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Status phrases that a merged requirement may have just made false.
 ///
 /// Matched case-insensitively; the list is deliberately literal, because each

@@ -671,43 +671,53 @@ fn an_unreadable_ledger_fails_the_load_and_touches_nothing() {
     });
 }
 
-#[cfg(windows)]
-#[test]
-#[ignore = "timing race under load"]
-fn a_briefly_locked_ledger_still_loads() {
-    crate::mnemo2::test_budget::within_budget_sync("a_briefly_locked_ledger_still_loads", move || {
-        use std::os::windows::fs::OpenOptionsExt;
-        // An on-access scanner or a second instance can hold team.json without
-        // sharing it for a moment (a sharing violation, os error 32): the load
-        // waits it out and returns the current ledger, not the backup.
-        let dir = tempfile::tempdir().expect("ledger dir");
-        let root = tempfile::tempdir().expect("workspace");
-        let persistence = TeamPersistence::new(dir.path());
-        let team_a = team_of(root.path(), &["000000110000000011a1"]);
-        let team_b = team_of(root.path(), &["000000120000000012b1", "000000120000000012b2"]);
-        persistence.save(&team_a).expect("save team A");
-        persistence.save(&team_b).expect("save team B");
+/// Run the ledger's `retry_io` over an operation that fails with the raw OS
+/// error `codes` in turn and then succeeds; returns the outcome and the
+/// number of calls.
+fn retried(codes: &[i32]) -> (std::io::Result<usize>, usize) {
+    let calls = std::cell::Cell::new(0_usize);
+    let outcome = super::super::persistence::retry_io(|| {
+        let call = calls.get();
+        calls.set(call + 1);
+        match codes.get(call) {
+            Some(&code) => Err(std::io::Error::from_raw_os_error(code)),
+            None => Ok(call + 1),
+        }
+    });
+    (outcome, calls.get())
+}
 
-        let path = dir.path().join(TEAM_STATE_FILE);
-        let (held, holding) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&path)
-                .expect("hold team.json without sharing");
-            held.send(()).expect("report the hold");
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            drop(file);
-        });
-        holding.recv().expect("the hold is in place");
-        let loaded = persistence.load().expect("the load waits out the hold");
-        holder.join().expect("the holder finishes");
+#[test]
+fn a_held_ledger_file_is_retried() {
+    crate::mnemo2::test_budget::within_budget_sync("a_held_ledger_file_is_retried", move || {
+        // Review finding ledger-read-error-moved-aside: an on-access scanner or
+        // a second instance can hold team.json for a moment. Windows reports
+        // that as a sharing (32) or lock (33) violation, which std does not map
+        // to PermissionDenied; both are retried like a denied access.
+        let (outcome, calls) = retried(&[32]);
+        assert_eq!(outcome.expect("a sharing violation is waited out"), 2);
+        assert_eq!(calls, 2);
+
+        let (outcome, calls) = retried(&[33, 33]);
+        assert_eq!(outcome.expect("a lock violation is waited out"), 3);
+        assert_eq!(calls, 3);
+
+        // Os error 2 is NotFound everywhere: not a hold, returned at once.
+        let (outcome, calls) = retried(&[2]);
         assert_eq!(
-            worker_ids(&loaded.expect("some ledger")),
-            worker_ids(&team_b)
+            outcome.expect_err("a missing file is not retried").kind(),
+            std::io::ErrorKind::NotFound
         );
-        assert!(!dir.path().join("team.json.corrupt").exists());
+        assert_eq!(calls, 1);
+
+        // A hold that outlasts the retries reports its own error after five
+        // calls; a sixth would have succeeded.
+        let (outcome, calls) = retried(&[32; 5]);
+        assert_eq!(
+            outcome.expect_err("a lasting hold fails").raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(calls, 5);
     });
 }
 

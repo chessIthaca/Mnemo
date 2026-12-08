@@ -625,7 +625,7 @@ fn note_loss(worker: &mut WorkerRecord, message: String) {
 /// Windows can transiently deny a read, rename or remove while an indexer, an
 /// antivirus scan, or a second ledger writer still holds the file: retry a
 /// few times before reporting a failure.
-fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(super) fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut last = None;
     for _ in 0..5 {
         match op() {
@@ -643,20 +643,17 @@ fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T>
 /// Whether an IO error is a transient hold worth retrying: a denied access,
 /// or another process holding the file without sharing it.
 fn is_transient(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::PermissionDenied || held_by_another_process(err)
-}
-
-/// Windows' sharing violation (32) and lock violation (33): std maps neither
-/// to `PermissionDenied`.
-#[cfg(windows)]
-fn held_by_another_process(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(32 | 33))
-}
-
-/// No other platform reports a hold apart from `PermissionDenied`.
-#[cfg(not(windows))]
-fn held_by_another_process(_err: &std::io::Error) -> bool {
-    false
+    // The Windows codes for a file another process holds; std maps neither to
+    // `PermissionDenied`. On other platforms 32 and 33 are EPIPE and EDOM,
+    // which no file read, link, rename or remove returns, so the check does
+    // nothing there.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+        )
 }
 
 /// Convert one stored tier id, returning whether it changed.

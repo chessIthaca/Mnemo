@@ -6,16 +6,19 @@ One Mnemo2 worker from dispatch to its last state: the record that survives a re
 ## Requirements
 
 ### Requirement: A worker is a persisted record with one lifecycle status
-Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`, `working`, `needs_you`, `idle`, `paused`, `interrupted`, `completed`, `stopped`, `failed`, `in_review`, `fixing`, `merging`, `merged`, `conflict`, `cancelled`. Whether a worker has work in progress SHALL be answered from that status through one shared predicate, so the MCP summaries, the snapshot's counters and the machine-wide overview cannot count the same team differently. A record written by an older Mnemo SHALL load with defaults for every field it predates, and a `team.json` that cannot be decoded SHALL fail the load instead of starting from an empty team.
+Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`, `working`, `needs_you`, `idle`, `paused`, `interrupted`, `completed`, `stopped`, `failed`, `in_review`, `fixing`, `merging`, `merged`, `conflict`, `cancelled`. Whether a worker has work in progress SHALL be answered from that status through one shared predicate, so the MCP summaries, the snapshot's counters and the machine-wide overview cannot count the same team differently. A record written by an older Mnemo SHALL load with defaults for every field it predates. Every save SHALL write the new ledger to disk before it replaces `team.json` and SHALL keep the ledger it replaces as `team.json.bak` whenever that backup step succeeds; a backup step that fails SHALL be logged and SHALL NOT fail the save. When `team.json` cannot be decoded and `team.json.bak` can, the damaged file SHALL be kept aside as `team.json.corrupt` and the team loaded from `team.json.bak`; when neither decodes, the load SHALL fail without changing any file, never starting from an empty team.
 
-**Why:** A worker outlives the message that dispatched it, and the app may be restarted while a turn is in flight, so the record — not a chat tab and not a window's memory — is the only durable description of the work in flight. The status set is written down once because the lead reads it from three surfaces (`team_status`, the window snapshot, the machine-wide instances overview) and a second list of "running" statuses is how those surfaces begin to disagree about whether a worker is busy. The load rule is the other half of that bet: the ledger is the only copy of the team on disk, so a decode failure that quietly produced an empty team would orphan every checkout and branch the records still point at, while a refused load leaves the file for the next start and for a human.
+**Why:** On 2026-12-08 a hard reboot left team.json as 431 KB of zero bytes: the save renamed its unsynced temp over the ledger, NTFS kept the rename but not the data, and the save had deleted team.json.bak because it considered the backup redundant. Mnemo2 refused the project and every worker record was lost. Syncing before the replace closes the window, and keeping the previous ledger as the backup turns any remaining damage into the loss of one save instead of the whole team. Writing a journal of record changes was rejected as far larger than the problem; refusing the load without a backup is kept, because an empty team would orphan every checkout.
 
 **Decisions:**
-- One status enum in `src-tauri/src/mnemo2/team/record.rs` with `is_running()` and `waiting_on_user()` as its only predicates; no caller keeps its own status list.
-- A field an older record does not carry decodes with its default (the pre-tiers backup and the `laya_tier` legacy field), because an upgrade must never make the team unloadable.
+- The backup is a hard link to the replaced ledger (a synced copy where links are unavailable), so keeping it costs no extra write of the ledger's bytes.
+- A failed backup step is logged and the save still succeeds: losing the backup is better than losing the save.
+- A damaged primary is renamed to team.json.corrupt only when the backup decodes, and never deleted, so a human can still inspect it; with no usable backup nothing is touched.
+- Superseded during plan 54aef4be: "Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`…" — rejected because The close-time drift pass found the text contradicting its own 'No usable backup still refuses' scenario (the corrupt rename happens only with a decodable backup) and its own decision that a failed backup step must not fail the save; the text now states both conditions.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · the `WorkerStatus` enum and the `team.json` store in `src-tauri/src/mnemo2/team/record.rs` and `team/persistence.rs`; SPEC 8bdd320b (Mission Control reads the ledger) and plan e9cc916d (a resumed agent keeps its record)
+- 2026-12-08 · modified · plan 54aef4be "A hard reset must not zero Mnemo2's team ledger: sync before replace, keep the previous ledger as backup" · ledger saves sync before replacing and keep the previous ledger as the backup (revised during plan) · [change](../../changes/archive/2026-12-08-54aef4be-a-hard-reset-must-not-zero-mnemo2-s-team/)
 
 #### Scenario: A dispatched worker is in the ledger
 - **WHEN** the lead dispatches a worker
@@ -31,6 +34,17 @@ Every worker SHALL be one record in the project's `team.json` ledger, and each r
 - **WHEN** a summary counts the workers with work in progress
 - **THEN** it counts the statuses the shared predicate reports
 - **AND** the snapshot's active count agrees with it
+
+#### Scenario: A zeroed ledger loads from the backup
+- **WHEN** two saves have run
+- **WHEN** team.json is then overwritten with zero bytes
+- **THEN** the team loads as it was after the first save
+- **AND** the zeroed file is kept as team.json.corrupt
+
+#### Scenario: No usable backup still refuses
+- **WHEN** team.json cannot be decoded
+- **WHEN** no team.json.bak decodes
+- **THEN** the load fails and no file is changed
 
 ### Requirement: Every ledger change is saved first and announced by a stateless signal
 A change to a worker record SHALL be persisted before it is announced, and the window SHALL learn about it from a signal that carries no team data: the window re-reads the team and never patches its own copy from the event. The signal SHALL therefore be safe to drop — a missed signal costs a stale list until the next change or read, never a wrong row.
@@ -146,3 +160,4 @@ An audit worker record SHALL carry `audit_previous`, the id of the audit it cont
 ## History
 
 - 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "A follow-up audit record names the audit it continues" — Audit records gain audit_previous. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+- 2026-12-08 · plan 54aef4be "A hard reset must not zero Mnemo2's team ledger: sync before replace, keep the previous ledger as backup" · modified "A worker is a persisted record with one lifecycle status" — ledger saves sync before replacing and keep the previous ledger as the backup (revised during plan) · [change](../../changes/archive/2026-12-08-54aef4be-a-hard-reset-must-not-zero-mnemo2-s-team/)

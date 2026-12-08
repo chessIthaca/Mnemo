@@ -1969,9 +1969,12 @@ impl PlanBoard {
     fn save_board(&self, board: &BoardFile) -> Result<(), String> {
         let text = serde_json::to_string_pretty(board).map_err(|e| e.to_string())?;
         let tmp = self.plans_dir.join(format!("{BOARD_FILE}.tmp"));
-        std::fs::write(&tmp, text)
-            .and_then(|_| std::fs::rename(&tmp, self.plans_dir.join(BOARD_FILE)))
-            .map_err(|e| format!("could not write {BOARD_FILE}: {e}"))
+        let path = self.plans_dir.join(BOARD_FILE);
+        crate::durable::write_synced(&tmp, text.as_bytes())
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("could not write {BOARD_FILE}: {e}"))?;
+        crate::durable::sync_parent_dir(&path);
+        Ok(())
     }
 
     fn load_plan(&self, id: &str) -> Result<PlanFile, String> {

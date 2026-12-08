@@ -1277,3 +1277,304 @@ async fn cleanup_never_touches_mnemo1_runall_worktrees() {
     );
 }
 
+
+/// The lead's `team_delete` preview lists what deleting a worker would remove
+/// — branch, checkout, unmerged commits, uncommitted work — and deletes
+/// nothing (plan 9d256baa step 4).
+#[tokio::test]
+async fn team_delete_previews_without_deleting() {
+    crate::mnemo2::test_budget::within_budget(
+        "team_delete_previews_without_deleting",
+        async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let record = worker(root.path(), "00000001000000000001");
+            provision_agent_worktree(
+                git.as_git(),
+                root.path().to_path_buf(),
+                record.id.clone(),
+                "main".to_string(),
+            )
+            .await
+            .expect("provision the worker checkout");
+            let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+
+            let answer = team
+                .handle_lead_host_tool(
+                    "team_delete",
+                    json!({"worker_ids": [record.id.clone()], "preview": true}),
+                )
+                .await;
+
+            assert!(answer.success, "{}", answer.output);
+            let line = answer.output.lines().next().expect("one line").to_string();
+            assert!(
+                line.starts_with(&format!("{}: branch {}", record.id, record.branch)),
+                "{line}"
+            );
+            assert!(line.contains("0 unmerged commit(s)"), "{line}");
+            assert!(line.contains("uncommitted work no"), "{line}");
+            assert!(line.ends_with("can be deleted"), "{line}");
+            let rows = answer.data.expect("the rows");
+            assert_eq!(rows[0]["worker_id"], json!(record.id));
+            assert_eq!(rows[0]["unmerged_commits"], json!(0));
+            // The preview deleted nothing.
+            assert!(team.worker(&record.id).await.is_ok());
+            assert!(record.worktree.exists());
+            assert!(branch_exists(git.as_git(), root.path(), &record.branch).await);
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// Unmerged work is refused without `discard_work`, and the same call with it
+/// deletes the worker and its branch (plan 9d256baa step 4).
+#[tokio::test]
+async fn team_delete_refuses_unmerged_work_without_discard() {
+    crate::mnemo2::test_budget::within_budget(
+        "team_delete_refuses_unmerged_work_without_discard",
+        async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let record = worker(root.path(), "00000001000000000001");
+            provision_agent_worktree(
+                git.as_git(),
+                root.path().to_path_buf(),
+                record.id.clone(),
+                "main".to_string(),
+            )
+            .await
+            .expect("provision the worker checkout");
+            std::fs::write(record.worktree.join("change.txt"), "change\n").expect("worker change");
+            git.as_git()
+                .stage(&record.worktree, &["change.txt"])
+                .await
+                .expect("stage the worker change");
+            git.as_git()
+                .commit(&record.worktree, "worker change")
+                .await
+                .expect("commit the worker change");
+            let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+
+            let refused = team
+                .handle_lead_host_tool("team_delete", json!({"worker_ids": [record.id.clone()]}))
+                .await;
+
+            assert!(!refused.success, "{}", refused.output);
+            assert!(
+                refused.output.contains("confirm discarding it"),
+                "{}",
+                refused.output
+            );
+            assert!(team.worker(&record.id).await.is_ok());
+            assert!(branch_exists(git.as_git(), root.path(), &record.branch).await);
+
+            let deleted = team
+                .handle_lead_host_tool(
+                    "team_delete",
+                    json!({"worker_ids": [record.id.clone()], "discard_work": true}),
+                )
+                .await;
+
+            assert!(deleted.success, "{}", deleted.output);
+            assert_eq!(deleted.output, format!("deleted {}", record.id));
+            assert!(team.worker(&record.id).await.is_err());
+            assert!(!branch_exists(git.as_git(), root.path(), &record.branch).await);
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// A stopped worker with no unmerged work and no uncommitted file loses its
+/// record, checkout and branch through the lead tool (plan 9d256baa step 4).
+#[tokio::test]
+async fn team_delete_removes_a_stopped_worker_and_its_branch() {
+    crate::mnemo2::test_budget::within_budget(
+        "team_delete_removes_a_stopped_worker_and_its_branch",
+        async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let record = worker(root.path(), "00000001000000000001");
+            provision_agent_worktree(
+                git.as_git(),
+                root.path().to_path_buf(),
+                record.id.clone(),
+                "main".to_string(),
+            )
+            .await
+            .expect("provision the worker checkout");
+            let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+
+            let answer = team
+                .handle_lead_host_tool("team_delete", json!({"worker_ids": [record.id.clone()]}))
+                .await;
+
+            assert!(answer.success, "{}", answer.output);
+            assert_eq!(answer.output, format!("deleted {}", record.id));
+            assert!(team.worker(&record.id).await.is_err());
+            assert!(!record.worktree.exists());
+            assert!(!branch_exists(git.as_git(), root.path(), &record.branch).await);
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// An id with no worker is reported on its own and does not keep the rest of
+/// the batch from being deleted (plan 9d256baa step 4).
+#[tokio::test]
+async fn team_delete_reports_an_unknown_id_without_failing_the_rest() {
+    crate::mnemo2::test_budget::within_budget(
+        "team_delete_reports_an_unknown_id_without_failing_the_rest",
+        async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let record = worker(root.path(), "00000001000000000001");
+            provision_agent_worktree(
+                git.as_git(),
+                root.path().to_path_buf(),
+                record.id.clone(),
+                "main".to_string(),
+            )
+            .await
+            .expect("provision the worker checkout");
+            let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+            let unknown = "00000002000000000002";
+
+            let answer = team
+                .handle_lead_host_tool(
+                    "team_delete",
+                    json!({"worker_ids": [record.id.clone(), unknown]}),
+                )
+                .await;
+
+            assert!(!answer.success, "{}", answer.output);
+            assert!(
+                answer.output.contains(&format!("deleted {}", record.id)),
+                "{}",
+                answer.output
+            );
+            assert!(
+                answer
+                    .output
+                    .contains(&format!("{unknown}: no worker {unknown}")),
+                "{}",
+                answer.output
+            );
+            assert!(team.worker(&record.id).await.is_err());
+            assert!(!branch_exists(git.as_git(), root.path(), &record.branch).await);
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// One legacy checkout on a detached HEAD fails only its own worker: the rest
+/// of the batch is still deleted (plan 9d256baa step 4).
+#[tokio::test]
+async fn a_detached_legacy_checkout_fails_only_its_own_worker() {
+    crate::mnemo2::test_budget::within_budget(
+        "a_detached_legacy_checkout_fails_only_its_own_worker",
+        async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let detached = worker(root.path(), "00000001000000000001");
+            let fine = worker(root.path(), "00000002000000000002");
+            for record in [&detached, &fine] {
+                provision_agent_worktree(
+                    git.as_git(),
+                    root.path().to_path_buf(),
+                    record.id.clone(),
+                    "main".to_string(),
+                )
+                .await
+                .expect("provision the worker checkout");
+            }
+            git.as_git()
+                .switch_detach(&detached.worktree, Some("main"))
+                .await
+                .expect("detach the legacy checkout");
+            let team = open_test_team(
+                &git,
+                root.path(),
+                state.path(),
+                vec![detached.clone(), fine.clone()],
+            )
+            .await;
+
+            let answer = team
+                .handle_lead_host_tool(
+                    "team_delete",
+                    json!({"worker_ids": [detached.id.clone(), fine.id.clone()]}),
+                )
+                .await;
+
+            assert!(!answer.success, "{}", answer.output);
+            let lines: Vec<&str> = answer.output.lines().collect();
+            assert_eq!(lines.len(), 2, "{}", answer.output);
+            assert!(lines[0].contains("detached HEAD"), "{}", answer.output);
+            assert_eq!(lines[1], format!("deleted {}", fine.id));
+            // Only the detached worker survives, with its branch.
+            assert!(team.worker(&detached.id).await.is_ok());
+            assert!(branch_exists(git.as_git(), root.path(), &detached.branch).await);
+            assert!(team.worker(&fine.id).await.is_err());
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// A worker deleted with a queued check run cancels it, so nothing later runs
+/// against a checkout that is gone (plan 9d256baa step 4).
+#[tokio::test]
+async fn deleting_a_worker_cancels_its_queued_check_run() {
+    crate::mnemo2::test_budget::within_budget(
+        "deleting_a_worker_cancels_its_queued_check_run",
+        async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let state = tempfile::tempdir().expect("state");
+            init_git(&git, root.path());
+            let record = worker(root.path(), "00000001000000000001");
+            provision_agent_worktree(
+                git.as_git(),
+                root.path().to_path_buf(),
+                record.id.clone(),
+                "main".to_string(),
+            )
+            .await
+            .expect("provision the worker checkout");
+            let team = open_test_team(&git, root.path(), state.path(), vec![record.clone()]).await;
+            assert!(
+                team.check_runs.hold_for_test(&record.id),
+                "the check run claims the worker"
+            );
+
+            let outcome = team
+                .delete_workers(std::slice::from_ref(&record.id), false)
+                .await
+                .expect("delete the worker");
+
+            assert!(outcome.results[0].error.is_none(), "{:?}", outcome.results);
+            assert!(
+                team.check_runs.is_cancelled(&record.id),
+                "the worker's check run is cancelled, not left behind"
+            );
+            assert!(team.worker(&record.id).await.is_err());
+            team.shutdown().await;
+        },
+    )
+    .await;
+}

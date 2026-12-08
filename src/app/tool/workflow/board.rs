@@ -1172,7 +1172,8 @@ impl Tool for PlanAbandonTool {
         ToolSchema::new(
             "plan_abandon",
             "Close a plan WITHOUT review, recording why. Last resort: the plan file stays as \
-             the record. Stop or cancel its workers separately.",
+             the record. Its workers stay: stop running ones with team_stop and remove them with \
+             team_delete.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1199,7 +1200,11 @@ impl Tool for PlanAbandonTool {
         match self.board.abandon(&args.plan_id, &args.reason) {
             Ok(plan) => ToolResult {
                 success: true,
-                output: format!("Abandoned plan {} \"{}\".", plan.id, plan.title),
+                output: format!(
+                    "Abandoned plan {} \"{}\". Its workers and branches stay until you remove them: \
+                     team_status with plan_id lists them, team_delete removes them (preview first).",
+                    plan.id, plan.title
+                ),
                 data: Some(plan_data(&plan)),
             },
             Err(e) => ToolResult::error(format!("plan_abandon failed: {e}")),

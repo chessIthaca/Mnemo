@@ -3328,6 +3328,7 @@ mod tests {
         for expected in [
             "team_dispatch",
             "team_status",
+            "team_delete",
             "session_search",
             "team_merge",
             "plan_create",
@@ -3400,8 +3401,9 @@ mod tests {
         fixture.shutdown().await;
     }
 
-    /// A tool that needs approval carries the MCP hints that say so (only
-    /// `team_hosts` does); every other tool lists no annotations.
+    /// A tool that needs approval carries the MCP hints that say so
+    /// (`team_hosts` and `team_delete` do); every other tool lists no
+    /// annotations.
     #[tokio::test]
     async fn a_tool_that_needs_approval_lists_its_hints() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
@@ -3415,6 +3417,13 @@ mod tests {
             .expect("team_hosts is listed");
         assert_eq!(hosts["annotations"]["readOnlyHint"], false);
         assert_eq!(hosts["annotations"]["destructiveHint"], true);
+        // Deleting workers destroys their record, checkout and branch.
+        let delete = tools
+            .iter()
+            .find(|tool| tool["name"] == "team_delete")
+            .expect("team_delete is listed");
+        assert_eq!(delete["annotations"]["readOnlyHint"], false);
+        assert_eq!(delete["annotations"]["destructiveHint"], true);
         let status = tools
             .iter()
             .find(|tool| tool["name"] == "team_status")

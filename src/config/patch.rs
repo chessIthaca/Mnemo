@@ -853,7 +853,14 @@ mod tests {
         assert_eq!(renamed.keys.get("new"), Some("sk-secret-old"));
         assert_eq!(renamed.keys.location("plain"), Some(KeyLocation::File));
         assert_eq!(renamed.keys.location("lost"), Some(KeyLocation::Unresolved));
-        assert_eq!(renamed.keys.default_location(), KeyLocation::Keychain);
+        // `key_storage = "keychain"` makes the keychain the default for new
+        // keys only where this build has one.
+        let expected_default = if crate::config::keychain_supported() {
+            KeyLocation::Keychain
+        } else {
+            KeyLocation::File
+        };
+        assert_eq!(renamed.keys.default_location(), expected_default);
         renamed.save_all_with(dir.path(), &backend).unwrap();
 
         let text = std::fs::read_to_string(dir.path().join("keys.toml")).unwrap();

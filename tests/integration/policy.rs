@@ -154,6 +154,11 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
         "Chromium profile tests rely on Windows file locking",
     ),
     (
+        "src/config/keychain.rs",
+        "native OS keychain: Windows Credential Manager and macOS Keychain share one cfg \
+         branch; other targets get the unsupported backend",
+    ),
+    (
         "src/config/keys.rs",
         "Windows user-only DACL via windows-sys and icacls",
     ),

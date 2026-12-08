@@ -498,6 +498,19 @@ pub struct Setup {
     apply_pause: Option<Arc<ApplyPause>>,
 }
 
+/// How long a synchronous live-config change ([`Setup::set_key_storage`])
+/// waits for [`Setup::apply_lock`] before giving up.
+const APPLY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A config error as the text shown to the user: a `Config` error's own
+/// message (written for the user), any other error's display.
+fn user_message(error: crate::error::Error) -> String {
+    match error {
+        crate::error::Error::Config(message) => message,
+        other => other.to_string(),
+    }
+}
+
 /// The [`SecretBackend`] a [`Setup`] uses — a newtype so `Setup` keeps its
 /// derived `Debug` (a backend prints as an opaque marker, never its items).
 #[derive(Clone)]
@@ -1702,12 +1715,27 @@ impl Setup {
     ///   keychain items first, then the config files (one `save_all`, which
     ///   records them as this process's own write for the live-settings
     ///   watcher), then the keychain items the file no longer references.
-    ///   A failure leaves every file unchanged.
+    ///   A failure leaves every file unchanged and puts back the keychain
+    ///   items it wrote.
+    ///
+    /// The switch is one live-config change ([`Setup::apply_lock`]) and holds
+    /// the config write lock from its load to its save, so no other writer's
+    /// change can land in between and be lost. It blocks the calling thread
+    /// while it waits for either lock: from async code, call it through
+    /// `spawn_blocking`.
     ///
     /// Error messages ([`EngineError::message`]) are meant for the user
     /// verbatim.
     pub fn set_key_storage(&self, storage: KeyStorage) -> Result<usize, EngineError> {
-        let mut config = self.load_config()?;
+        let _apply = self.lock_apply_blocking()?;
+        let update = crate::config::ConfigUpdate::begin(&self.config_dir)
+            .map_err(|e| EngineError::start_failed(user_message(e)))?;
+        let mut config = update.load(self.backend()).map_err(|e| {
+            EngineError::start_failed(format!(
+                "config load from '{}' failed: {e}",
+                self.config_dir.display()
+            ))
+        })?;
         if config.general.general.key_storage == storage {
             return Ok(0);
         }
@@ -1727,18 +1755,32 @@ impl Setup {
             KeyStorage::File => KeyLocation::File,
             KeyStorage::Keychain => KeyLocation::Keychain,
         });
-        config
-            .save_all_with(&self.config_dir, self.backend())
-            .map_err(|e| {
-                EngineError::start_failed(match e {
-                    crate::error::Error::Config(message) => message,
-                    other => other.to_string(),
-                })
-            })?;
+        update
+            .save_all(&config, self.backend())
+            .map_err(|e| EngineError::start_failed(user_message(e)))?;
+        drop(update);
         // The same stamp a Settings save leaves: this Setup's baseline is
         // what it just wrote.
         self.mark_applied(self.saved_fingerprint());
         Ok(moved)
+    }
+
+    /// Take [`Setup::apply_lock`] from synchronous code, waiting up to
+    /// [`APPLY_LOCK_WAIT`]. It polls: `blocking_lock` panics inside an async
+    /// runtime, and a sync caller may be on one.
+    fn lock_apply_blocking(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, EngineError> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Ok(guard) = self.apply_lock.try_lock() {
+                return Ok(guard);
+            }
+            if started.elapsed() >= APPLY_LOCK_WAIT {
+                return Err(EngineError::start_failed(
+                    "Another settings change is still being applied. Try again in a moment.",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// The endpoint names whose `keychain:` reference in `keys.toml` cannot
@@ -2877,9 +2919,12 @@ mod tests {
         std::fs::read_to_string(dir.path().join(name)).unwrap()
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn set_key_storage_moves_keys_both_ways() {
+        if !crate::config::keychain_supported() {
+            // Covered by set_key_storage_keychain_is_refused_where_unsupported.
+            return;
+        }
         let backend = Arc::new(MemoryKeychain::new());
         let (dir, setup) = key_storage_fixture("", KEYS_IN_FILE, backend.clone());
         assert_eq!(setup.key_storage().unwrap(), KeyStorage::File);
@@ -2941,24 +2986,61 @@ mod tests {
         assert_eq!(read(&dir, "config.toml"), config_before);
         assert_eq!(backend.accounts(), vec!["a".to_string()]);
 
-        // Entering the key again resolves the reference; then the switch
-        // goes through.
+        // Entering the key again resolves the reference — in the keychain
+        // where there is one, else in the file (a keychain write there would
+        // fail every time); then the switch goes through.
         setup
             .set_api_key("b", Secret::new("sk-secret-b"))
             .unwrap();
         assert!(setup.unresolved_keychain_keys().is_empty());
         let keys = read(&dir, "keys.toml");
-        assert!(keys.contains("[b]\napi_key = \"keychain:b\""), "{keys}");
-        assert!(!keys.contains("sk-secret"), "{keys}");
-        assert_eq!(setup.set_key_storage(KeyStorage::File).unwrap(), 2);
+        if crate::config::keychain_supported() {
+            assert!(keys.contains("[b]\napi_key = \"keychain:b\""), "{keys}");
+            assert!(!keys.contains("sk-secret"), "{keys}");
+            assert_eq!(setup.set_key_storage(KeyStorage::File).unwrap(), 2);
+        } else {
+            assert!(keys.contains("[b]\napi_key = \"sk-secret-b\""), "{keys}");
+            assert_eq!(setup.set_key_storage(KeyStorage::File).unwrap(), 1);
+        }
         let keys = read(&dir, "keys.toml");
+        assert!(keys.contains("[a]\napi_key = \"sk-secret-a\""), "{keys}");
         assert!(keys.contains("[b]\napi_key = \"sk-secret-b\""), "{keys}");
         assert!(backend.accounts().is_empty());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    /// The switch is one live-config change: it waits for a change in flight
+    /// (here: the apply lock held by the test) and writes nothing until that
+    /// one is done.
+    #[test]
+    fn set_key_storage_waits_for_the_apply_lock() {
+        let supported = crate::config::keychain_supported();
+        let backend = Arc::new(MemoryKeychain::new());
+        let (dir, setup) = key_storage_fixture("", KEYS_IN_FILE, backend);
+        let held = setup.apply_lock.clone();
+        let guard = held.try_lock().unwrap();
+        let switch = {
+            let setup = setup.clone();
+            let target = if supported {
+                KeyStorage::Keychain
+            } else {
+                KeyStorage::File
+            };
+            std::thread::spawn(move || setup.set_key_storage(target))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!switch.is_finished(), "the switch waits for the apply lock");
+        assert_eq!(read(&dir, "keys.toml"), KEYS_IN_FILE, "nothing written yet");
+        drop(guard);
+        let moved = switch.join().unwrap().unwrap();
+        assert_eq!(moved, if supported { 2 } else { 0 });
+    }
+
     #[test]
     fn set_api_key_in_keychain_mode_writes_no_plaintext() {
+        if !crate::config::keychain_supported() {
+            // Keychain mode is never the default for new keys there.
+            return;
+        }
         let backend = Arc::new(MemoryKeychain::with_items([("a", "sk-secret-a")]));
         let (dir, setup) = key_storage_fixture(
             "key_storage = \"keychain\"\n",
@@ -2989,9 +3071,12 @@ mod tests {
         assert_eq!(backend.accounts(), vec!["a".to_string()]);
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn set_key_storage_keychain_is_refused_where_unsupported() {
+        if crate::config::keychain_supported() {
+            // Covered by set_key_storage_moves_keys_both_ways.
+            return;
+        }
         let backend = Arc::new(MemoryKeychain::new());
         let (dir, setup) = key_storage_fixture("", KEYS_IN_FILE, backend.clone());
         let error = setup.set_key_storage(KeyStorage::Keychain).unwrap_err();

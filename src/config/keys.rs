@@ -23,9 +23,12 @@
 //!   reported by [`KeyStore::unresolved`], never dropped or replaced, and the
 //!   endpoint counts as having no key.
 //!
-//! [`KeyStore::save_with`] never loses a key: it writes the keychain first,
-//! then the file, and only then deletes keychain items the file no longer
-//! references.
+//! [`KeyStore::save_with`] never loses a key: under the config write lock it
+//! writes the keychain first, then the file, and only then deletes keychain
+//! items the file no longer references (accounts compared ignoring ASCII
+//! case, as the Windows Credential Manager does). A failure puts back the
+//! items the save wrote. Two keychain-held names that differ only in letter
+//! case are refused.
 //!
 //! ## File permissions (Quality M6)
 //!
@@ -45,12 +48,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::config::keychain::{default_backend, SecretBackend};
+use crate::config::keychain::{default_backend, keychain_supported, SecretBackend};
 use crate::error::Result;
 
 /// Formerly the hosted Laya classifier's key; the name stays reserved and a
@@ -137,12 +139,6 @@ pub struct KeyStore {
     /// Where a key inserted under a new name goes: `File` (the default) or
     /// `Keychain` (`[general] key_storage = "keychain"` on a supported OS).
     default_location: KeyLocation,
-    /// The secret each keychain account is known to hold: what this store
-    /// loaded or last saved there. [`KeyStore::save_with`] skips a write the
-    /// keychain already holds. Shared by clones, because it mirrors the OS
-    /// store rather than one store's edits (`Config::save_all` saves a
-    /// clone).
-    in_keychain: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl KeyStore {
@@ -168,18 +164,14 @@ impl KeyStore {
         }
         let file: KeysFile = toml::from_str(&text)?;
         let mut store = Self::default();
-        let mut known = HashMap::new();
         for (name, entry) in file.keys {
             let api_key = entry.api_key;
             let stored = match reference_account(&api_key) {
                 Some(account) if !is_mcp_token(&name) => match backend.get(account) {
-                    Ok(Some(value)) => {
-                        known.insert(account.to_string(), value.clone());
-                        StoredKey {
-                            location: KeyLocation::Keychain,
-                            value,
-                        }
-                    }
+                    Ok(Some(value)) => StoredKey {
+                        location: KeyLocation::Keychain,
+                        value,
+                    },
                     Ok(None) | Err(_) => StoredKey {
                         location: KeyLocation::Unresolved,
                         value: api_key,
@@ -192,7 +184,6 @@ impl KeyStore {
             };
             store.keys.insert(name, stored);
         }
-        store.in_keychain = Arc::new(Mutex::new(known));
         Ok(store)
     }
 
@@ -237,14 +228,14 @@ impl KeyStore {
 
     /// The location [`KeyStore::insert`] gives a value stored under `name`:
     /// `mcp-*` names are always `File`; an existing entry keeps its place
-    /// (an `Unresolved` one becomes `Keychain`, where its reference points);
-    /// a new name takes the default location.
+    /// (an `Unresolved` one goes where [`reentry_location`] says); a new
+    /// name takes the default location.
     pub fn insert_location(&self, name: &str) -> KeyLocation {
         if is_mcp_token(name) {
             return KeyLocation::File;
         }
         match self.keys.get(name).map(|key| key.location) {
-            Some(KeyLocation::Unresolved) => KeyLocation::Keychain,
+            Some(KeyLocation::Unresolved) => reentry_location(keychain_supported()),
             Some(location) => location,
             None => self.default_location,
         }
@@ -298,13 +289,12 @@ impl KeyStore {
             .map(|key| (key.value.clone(), key.location))
     }
 
-    /// An empty store with this one's default location and keychain
-    /// knowledge: the starting point when a save rebuilds the key set.
+    /// An empty store with this one's default location: the starting point
+    /// when a save rebuilds the key set.
     pub fn empty_like(&self) -> Self {
         Self {
             keys: HashMap::new(),
             default_location: self.default_location,
-            in_keychain: Arc::clone(&self.in_keychain),
         }
     }
 
@@ -396,11 +386,60 @@ impl KeyStore {
             .collect()
     }
 
-    /// Save step 2: store every `Keychain` entry whose value the keychain
-    /// does not already hold (per what this store loaded or last saved).
-    /// The first failure aborts with an error naming the account, never the
-    /// key; nothing after it is written.
-    pub(crate) fn write_keychain(&self, backend: &dyn SecretBackend) -> Result<()> {
+    /// Refuse a key set the OS keychain cannot keep apart: a `Keychain`
+    /// entry whose account differs from another referenced account only in
+    /// ASCII letter case. The Windows Credential Manager matches names
+    /// ignoring case, so one key would overwrite the other.
+    fn refuse_case_collisions(&self) -> Result<()> {
+        let mut accounts: Vec<(&str, &str)> = self
+            .keys
+            .iter()
+            .filter_map(|(name, key)| match key.location {
+                KeyLocation::File => None,
+                KeyLocation::Keychain => Some((name.as_str(), name.as_str())),
+                KeyLocation::Unresolved => {
+                    reference_account(&key.value).map(|account| (account, name.as_str()))
+                }
+            })
+            .collect();
+        accounts.sort_unstable();
+        for (account, name) in &accounts {
+            if self.location(name) != Some(KeyLocation::Keychain) {
+                continue;
+            }
+            if let Some((_, other)) = accounts
+                .iter()
+                .find(|(other, _)| other != account && other.eq_ignore_ascii_case(account))
+            {
+                let (first, second) = if name <= other { (name, other) } else { (other, name) };
+                return Err(crate::error::Error::Config(format!(
+                    "The endpoints '{first}' and '{second}' differ only in letter case, and \
+                     the OS keychain cannot tell their keys apart. Rename one of them to keep \
+                     both keys in the keychain."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Save step 2: store every `Keychain` entry in the keychain, under the
+    /// config write lock. `on_disk` is what the file on disk references now
+    /// ([`references_on_disk`], read under that lock).
+    ///
+    /// A write is skipped only when the file on disk already references the
+    /// account and `backend` (for the OS store: the process-wide cache,
+    /// which every delete clears) holds the same value; every other entry is
+    /// written. The first failure puts back what this call already wrote
+    /// and aborts with an error naming the account, never the key. A key set
+    /// with two accounts differing only in letter case is refused before
+    /// anything is written. On success the returned [`KeychainWrites`] lets
+    /// a save whose file write then fails put the items back.
+    pub(crate) fn write_keychain(
+        &self,
+        on_disk: &BTreeSet<String>,
+        backend: &dyn SecretBackend,
+    ) -> Result<KeychainWrites> {
+        self.refuse_case_collisions()?;
         let mut pending: Vec<(&String, &String)> = self
             .keys
             .iter()
@@ -408,42 +447,43 @@ impl KeyStore {
             .map(|(name, key)| (name, &key.value))
             .collect();
         pending.sort();
-        let mut known = self.in_keychain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writes = KeychainWrites::default();
         for (account, value) in pending {
-            if known.get(account) == Some(value) {
-                continue;
-            }
-            backend.set(account, value).map_err(|e| {
-                crate::error::Error::Config(format!(
+            let prior = match backend.get(account) {
+                Ok(Some(held)) if held == *value && on_disk.contains(account) => continue,
+                Ok(Some(held)) => Prior::Held(held),
+                Ok(None) => Prior::Absent,
+                Err(_) => Prior::Unknown,
+            };
+            if let Err(e) = backend.set(account, value) {
+                writes.undo(backend);
+                return Err(crate::error::Error::Config(format!(
                     "could not store the key for '{account}' in the OS keychain: {e}"
-                ))
-            })?;
-            known.insert(account.clone(), value.clone());
+                )));
+            }
+            writes.written.push((account.clone(), prior));
         }
-        Ok(())
+        Ok(writes)
     }
 
     /// Save step 4: delete every keychain account the file referenced before
-    /// the save (`before`) and no longer references. Runs only after the new
-    /// file is on disk; a failed delete only warns (the item is orphaned, no
-    /// key is lost).
+    /// the save (`before`) and no longer references, comparing accounts
+    /// ignoring ASCII case (a case-only rename on the case-insensitive
+    /// Windows store keeps the one item). Runs only after the new file is on
+    /// disk; a failed delete only warns (the item is orphaned, no key is
+    /// lost).
     pub(crate) fn delete_dropped_keychain_items(
         &self,
         before: &BTreeSet<String>,
         backend: &dyn SecretBackend,
     ) {
         let now = self.referenced_accounts();
-        for account in before.difference(&now) {
-            match backend.delete(account) {
-                Ok(()) => {
-                    self.in_keychain
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(account);
-                }
-                Err(e) => eprintln!(
-                    "keys: warning — could not remove the OS keychain item '{account}': {e}"
-                ),
+        for account in before {
+            if now.iter().any(|kept| kept.eq_ignore_ascii_case(account)) {
+                continue;
+            }
+            if let Err(e) = backend.delete(account) {
+                eprintln!("keys: warning — could not remove the OS keychain item '{account}': {e}");
             }
         }
     }
@@ -461,21 +501,31 @@ impl KeyStore {
     /// restricts the file's permissions to the current user only (Quality
     /// M6 — see [`restrict_permissions`]).
     ///
-    /// The order never loses a key:
+    /// The whole save holds the config write lock, and its order never
+    /// loses a key:
     /// 1. read the references the file on disk holds now;
-    /// 2. store every changed `Keychain` value with `backend.set` — any
-    ///    failure aborts here and leaves the file untouched;
-    /// 3. write the file;
+    /// 2. store the `Keychain` values with [`KeyStore::write_keychain`] —
+    ///    any failure puts back what it wrote and leaves the file untouched;
+    /// 3. write the file — if that fails, the keychain items step 2 wrote
+    ///    are put back as they were;
     /// 4. delete each account the old file referenced and the new one does
     ///    not (a failure only warns).
     ///
     /// With no keychain entries and no references on disk the backend is
     /// never called, and the file is exactly what it always was.
     pub fn save_with(&self, path: &Path, backend: &dyn SecretBackend) -> Result<()> {
-        let before = references_on_disk(path);
-        self.write_keychain(backend)?;
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let _lock = super::ConfigWriteLock::acquire(dir)?;
         let text = self.to_toml_string()?;
-        crate::config::write_atomic(path, &text)?;
+        let before = references_on_disk(path);
+        let writes = self.write_keychain(&before, backend)?;
+        if let Err(e) = crate::config::write_atomic_unlocked(path, &text) {
+            writes.undo_unless_committed(path, &text, backend);
+            return Err(e);
+        }
         // The live-settings watcher must treat this write as this process's own
         // save, not as a hand edit (the MCP token store writes through here on
         // every OAuth refresh).
@@ -490,6 +540,72 @@ impl KeyStore {
         }
         self.delete_dropped_keychain_items(&before, backend);
         Ok(())
+    }
+}
+
+/// Where a key entered again for an `Unresolved` entry goes: the keychain
+/// its reference points at where this build has one, else the file (another
+/// OS never reaches that keychain, so a keychain write would fail every
+/// time and the endpoint would stay without a key).
+fn reentry_location(keychain_available: bool) -> KeyLocation {
+    if keychain_available {
+        KeyLocation::Keychain
+    } else {
+        KeyLocation::File
+    }
+}
+
+/// What a keychain account held before a save wrote it.
+enum Prior {
+    /// No item: undone by deleting the one the save created.
+    Absent,
+    /// This secret: undone by storing it again.
+    Held(String),
+    /// The keychain could not say: the write cannot be undone.
+    Unknown,
+}
+
+/// The keychain items one save wrote ([`KeyStore::write_keychain`]), each
+/// with what it held before, so a save that fails afterwards can put them
+/// back.
+#[derive(Default)]
+#[must_use = "a failed save must put the keychain items back"]
+pub(crate) struct KeychainWrites {
+    written: Vec<(String, Prior)>,
+}
+
+impl KeychainWrites {
+    /// Put every written item back as it was, the last write first: delete
+    /// one the save created, store the old secret of one it replaced. A
+    /// failure, or an item whose earlier state was unknown, only warns.
+    pub(crate) fn undo(self, backend: &dyn SecretBackend) {
+        for (account, prior) in self.written.into_iter().rev() {
+            let undone = match prior {
+                Prior::Absent => backend.delete(&account),
+                Prior::Held(secret) => backend.set(&account, &secret),
+                Prior::Unknown => Err("its earlier state is unknown".to_string()),
+            };
+            if let Err(e) = undone {
+                eprintln!(
+                    "keys: warning — could not put back the OS keychain item '{account}' after \
+                     a failed save: {e}"
+                );
+            }
+        }
+    }
+
+    /// After a failed file write: [`KeychainWrites::undo`], unless the file
+    /// at `path` holds `text` after all (the new file landed and references
+    /// the items written).
+    pub(crate) fn undo_unless_committed(
+        self,
+        path: &Path,
+        text: &str,
+        backend: &dyn SecretBackend,
+    ) {
+        if fs::read_to_string(path).ok().as_deref() != Some(text) {
+            self.undo(backend);
+        }
     }
 }
 
@@ -1215,6 +1331,152 @@ api_key = "sk-xyz"
         let (value, location) = store.carry("openai").unwrap();
         rebuilt.insert_at("openai".to_string(), value, location);
         rebuilt.save_with(&path, &backend).unwrap();
+    }
+
+    /// A write is skipped only when the keychain really holds the value: an
+    /// item deleted after the load is written again.
+    #[test]
+    fn save_recreates_an_item_deleted_between_load_and_save() {
+        let (_dir, path) = keys_file("[openai]\napi_key = \"keychain:openai\"\n");
+        let backend = MemoryKeychain::with_items([("openai", "sk-a")]);
+        let store = KeyStore::load_with(&path, &backend).unwrap();
+        backend.delete("openai").unwrap();
+        store.save_with(&path, &backend).unwrap();
+        assert_eq!(backend.stored("openai").as_deref(), Some("sk-a"));
+        assert_eq!(
+            KeyStore::load_with(&path, &backend).unwrap().get("openai"),
+            Some("sk-a")
+        );
+    }
+
+    /// Two writers race: one moves the key to the file (deleting the item),
+    /// then one that loaded before it saves the key back into the keychain.
+    /// The later save must store the item again, not trust its stale load.
+    #[test]
+    fn save_after_a_racing_move_to_the_file_keeps_the_key() {
+        let (_dir, path) = keys_file("[openai]\napi_key = \"keychain:openai\"\n");
+        let backend = MemoryKeychain::with_items([("openai", "sk-a")]);
+        let stale = KeyStore::load_with(&path, &backend).unwrap();
+        let mut racing = KeyStore::load_with(&path, &backend).unwrap();
+        assert_eq!(racing.move_all_to(KeyLocation::File), 1);
+        racing.save_with(&path, &backend).unwrap();
+        assert!(backend.accounts().is_empty());
+
+        stale.save_with(&path, &backend).unwrap();
+        let reloaded = KeyStore::load_with(&path, &backend).unwrap();
+        assert_eq!(reloaded.get("openai"), Some("sk-a"));
+        assert_eq!(reloaded.location("openai"), Some(KeyLocation::Keychain));
+    }
+
+    /// On a case-insensitive store (the Windows Credential Manager) a
+    /// case-only rename writes the item the old name already held: deleting
+    /// the old name would delete the key.
+    #[test]
+    fn case_only_rename_keeps_the_keychain_item() {
+        let (_dir, path) = keys_file("[OpenAI]\napi_key = \"keychain:OpenAI\"\n");
+        let backend = MemoryKeychain::with_items([("OpenAI", "sk-a")]).case_insensitive();
+        let store = KeyStore::load_with(&path, &backend).unwrap();
+        let mut renamed = store.empty_like();
+        let (value, location) = store.carry("OpenAI").unwrap();
+        renamed.insert_at("openai".to_string(), value, location);
+        renamed.save_with(&path, &backend).unwrap();
+
+        assert_eq!(backend.stored("openai").as_deref(), Some("sk-a"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[openai]\napi_key = \"keychain:openai\"\n"
+        );
+        let reloaded = KeyStore::load_with(&path, &backend).unwrap();
+        assert_eq!(reloaded.get("openai"), Some("sk-a"));
+        assert!(reloaded.unresolved().is_empty());
+    }
+
+    #[test]
+    fn keychain_names_differing_only_in_case_are_refused() {
+        let before = "[OpenAI]\napi_key = \"keychain:OpenAI\"\n";
+        let (_dir, path) = keys_file(before);
+        let backend = MemoryKeychain::with_items([("OpenAI", "sk-a")]).case_insensitive();
+        let mut store = KeyStore::load_with(&path, &backend).unwrap();
+        store.insert_at("openai".to_string(), "sk-b".to_string(), KeyLocation::Keychain);
+        let error = store.save_with(&path, &backend).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "The endpoints 'OpenAI' and 'openai' differ only in letter case, and the OS \
+                 keychain cannot tell their keys apart."
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("sk-"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(backend.stored("OpenAI").as_deref(), Some("sk-a"), "nothing was written");
+
+        // An unreadable reference collides too; in the file both names are fine.
+        let (_dir, path) = keys_file("[OpenAI]\napi_key = \"keychain:OpenAI\"\n");
+        let empty = MemoryKeychain::new().case_insensitive();
+        let mut store = KeyStore::load_with(&path, &empty).unwrap();
+        store.insert_at("openai".to_string(), "sk-b".to_string(), KeyLocation::Keychain);
+        assert!(store.save_with(&path, &empty).is_err());
+        assert!(empty.accounts().is_empty());
+        store.insert_at("openai".to_string(), "sk-b".to_string(), KeyLocation::File);
+        store.save_with(&path, &empty).unwrap();
+    }
+
+    /// A save that fails part-way puts back the keychain items it already
+    /// wrote: a replaced one gets its old secret back, a created one is
+    /// deleted.
+    #[test]
+    fn failed_keychain_write_puts_back_the_items_already_written() {
+        // `a` is replaced, then storing `b` (the second set) fails.
+        let before = "[a]\napi_key = \"keychain:a\"\n";
+        let (_dir, path) = keys_file(before);
+        let backend = MemoryKeychain::with_items([("a", "sk-old")]).failing_set(2);
+        let mut store = KeyStore::load_with(&path, &backend).unwrap();
+        store.insert("a".to_string(), "sk-new".to_string());
+        store.insert_at("b".to_string(), "sk-b".to_string(), KeyLocation::Keychain);
+        let error = store.save_with(&path, &backend).unwrap_err().to_string();
+        assert!(error.contains("'b'"), "{error}");
+        assert_eq!(backend.stored("a").as_deref(), Some("sk-old"));
+        assert_eq!(backend.accounts(), vec!["a".to_string()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        // Two new items: the one created first is deleted again.
+        let (_dir, path) = keys_file("");
+        let backend = MemoryKeychain::new().failing_set(2);
+        let mut store = KeyStore::default();
+        store.set_default_location(KeyLocation::Keychain);
+        store.insert("a".to_string(), "sk-a".to_string());
+        store.insert("b".to_string(), "sk-b".to_string());
+        assert!(store.save_with(&path, &backend).is_err());
+        assert!(backend.accounts().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn failed_file_write_puts_back_the_keychain_items() {
+        let before = "[a]\napi_key = \"keychain:a\"\n";
+        let (dir, path) = keys_file(before);
+        let backend = MemoryKeychain::with_items([("a", "sk-old")]);
+        let mut store = KeyStore::load_with(&path, &backend).unwrap();
+        store.insert("a".to_string(), "sk-new".to_string());
+        store.insert_at("b".to_string(), "sk-b".to_string(), KeyLocation::Keychain);
+        // A directory where the staging file goes fails the file write.
+        fs::create_dir(dir.path().join("keys.toml.tmp")).unwrap();
+        assert!(store.save_with(&path, &backend).is_err());
+        assert_eq!(backend.stored("a").as_deref(), Some("sk-old"));
+        assert_eq!(backend.accounts(), vec!["a".to_string()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn reentered_unresolved_key_goes_to_the_keychain_only_where_there_is_one() {
+        assert_eq!(reentry_location(true), KeyLocation::Keychain);
+        assert_eq!(reentry_location(false), KeyLocation::File);
+        let (_dir, path) = keys_file("[gone]\napi_key = \"keychain:gone\"\n");
+        let store = KeyStore::load_with(&path, &MemoryKeychain::new()).unwrap();
+        assert_eq!(
+            store.insert_location("gone"),
+            reentry_location(keychain_supported())
+        );
     }
 
     #[test]

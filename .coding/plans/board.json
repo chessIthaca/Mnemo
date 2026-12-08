@@ -5643,10 +5643,10 @@
     },
     {
       "id": "8bdbe2cc",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796125708729,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713452179,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-8bdbe2cc-20261208-070412.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5725,10 +5725,10 @@
     },
     {
       "id": "2f7266a1",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796128384874,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713457547,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-2f7266a1-20261208-070417.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5736,10 +5736,10 @@
     },
     {
       "id": "0a63d58c",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796131126417,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713458636,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0a63d58c-20261208-070418.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5747,10 +5747,10 @@
     },
     {
       "id": "d4d7605c",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796197334723,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713597140,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d4d7605c-20261208-070637.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -5884,8 +5884,115 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "dispatch-routing",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "kNN overlay over the routing log",
+              "text": "The system SHALL answer routing questions only from a kNN index over labelled rows of `dispatch_routing.jsonl`, within a 500 ms budget, and SHALL use its vote only when at least `knn_min_rows` (30) workers carry a real label and the top label's weighted share is at least `knn_min_share` (0.80). Real labels (outcome, lead or user reroute, lead override) SHALL weigh 1.0 and imported `label_import` rows 0.5, and an imported label whose text already has a real label MUST NOT vote. Each route row SHALL record the hint's label and share when one cleared.",
+              "why": "Answering from the k nearest labelled rows is cheap and explainable, and with too few real labels or a weak share it says nothing rather than guessing. Imported judged or synthetic labels are weaker evidence than a proven outcome, so they count half and never warm a cold log on their own.",
+              "change": "imported label_import rows vote at half weight and never count toward knn_min_rows",
+              "revised_because": "Laya was removed from the product (plan d834ee41) after this delta was written; the overlay is now the only router and falls back to the fallback tier, not Laya.",
+              "scenarios": [
+                {
+                  "name": "Too few labels",
+                  "when": [
+                    "fewer than 30 workers carry a real label, however many label_import rows exist"
+                  ],
+                  "then": [
+                    "no hint is given and tier auto uses the fallback tier"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Imported labels count half",
+                  "when": [
+                    "the five nearest neighbours are two real routine labels and three imported high labels"
+                  ],
+                  "then": [
+                    "the overlay votes routine with a share of 2/3.5"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Real label wins over an import",
+                  "when": [
+                    "a label_import row and a really-labelled route row share the same text"
+                  ],
+                  "then": [
+                    "only the real label is indexed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "Laya is removed; dispatches are no longer classified by a model.",
+          "explanation": "The modified kNN overlay now says Laya answers when the kNN gate does not clear, so this removal status is no longer true.",
+          "status": "waived",
+          "reason": "The removal note is still true. The drift came from this plan's old delta mentioning Laya, and that delta has been rewritten without Laya."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "Laya is removed; only the kNN share gate remains.",
+          "explanation": "The modified kNN overlay reintroduces a Laya answer when the kNN gate does not clear, so saying only the kNN share gate remains is wrong.",
+          "status": "waived",
+          "reason": "The removal note is still true. The drift came from this plan's old delta mentioning Laya, and that delta has been rewritten without Laya."
+        },
+        {
+          "id": "d3",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "Laya, including its hosted Jev mode, is removed from the product.",
+          "explanation": "The modified kNN overlay now relies on Laya answering when kNN does not clear, so the claim that Laya is removed from the product is wrong.",
+          "status": "waived",
+          "reason": "The removal note is still true. The drift came from this plan's old delta mentioning Laya, and that delta has been rewritten without Laya."
+        },
+        {
+          "id": "d4",
+          "kind": "conflicting_requirements",
+          "capability": "dispatch-routing",
+          "excerpt": "The system SHALL first ask a kNN index over labelled rows of `dispatch_routing.jsonl` within a 500 ms sub-budget, using its answer only when at least `knn_min_rows` (30) workers carry a real label and",
+          "explanation": "This says Laya answers when the kNN vote does not clear, while Explicit choice wins and Offline fallback follow the review risk require fallback_tier or the high tier in that case, so both cannot hold.",
+          "status": "fixed",
+          "reason": "The plan's kNN delta was rewritten without Laya. It now falls back to the fallback tier, matching Explicit choice wins and Offline fallback."
+        },
+        {
+          "id": "d5",
+          "kind": "conflicting_requirements",
+          "capability": "dispatch-routing",
+          "excerpt": "Superseded during plan d4d7605c: \"The system SHALL first ask a kNN index over labelled rows of `dispatch_routing.jsonl` within a 500 ms sub-budget, using its answer only when at least `knn_min_r…\" — r",
+          "explanation": "The \"Offline fallback follows the review risk\" requirement sends a high-risk or bug_fixing auto dispatch with no clearing hint to the high tier, so the kNN overlay cannot always fall back to `fallback_tier`.",
+          "status": "waived",
+          "reason": "The \"Too few labels → fallback tier\" scenario is unchanged from the merged spec. \"Offline fallback follows the review risk\" already refines it for high-risk and bug_fixing auto dispatches, and this plan does not touch that."
+        },
+        {
+          "id": "d6",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "The routing log is per project and lives inside `.coding/`, the folder that travels with the repository, so a project keeps its own labelled decisions and a fresh clone or a new computer starts from t",
+          "explanation": "The new travel rule keeps `label_import` rows sourced from `route:` or `synthetic` machine-local, so the routing log is not wholly per project and a fresh clone does not get that full history.",
+          "status": "waived",
+          "reason": "That Why is about real routing decisions, and those still travel in full. Only imported route: or synthetic labels stay machine-local. The requirement text states this exception, and none are kept in the log today."
+        }
+      ],
+      "drift_hash": "c0cf18251afc837e0286848a34984f57ebbf93eb7400a5460cb36c6e8c628cf7",
+      "drift_checked": {
+        "dispatch-routing": "d64aa4ed761eccdcf72f92c78fad78164c779eb00e07ce26cf945c1e6fdfd088"
+      },
       "schema": "spec-driven@1",
       "sections": {}
     },
@@ -7375,10 +7482,10 @@
     },
     {
       "id": "892de584",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796541052008,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713511698,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-892de584-20261208-070511.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -7435,6 +7542,10 @@
           "renamed": []
         }
       ],
+      "drift_hash": "c80a32388f9936f1b86c9e8fc622fdff53642e33910d5920d6263226e001810a",
+      "drift_checked": {
+        "tool-suite": "bc7113458ddb329b1597d45658852c68509ab885d5e7b764b74348d45cf556ab"
+      },
       "schema": "spec-driven@1",
       "sections": {}
     },
@@ -7928,10 +8039,10 @@
     },
     {
       "id": "24891374",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796559069241,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713500203,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-24891374-20261208-070500.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -8675,10 +8786,10 @@
     },
     {
       "id": "fb2770b8",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796674662078,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796678101238,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-fb2770b8-20261207-211501.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -8705,6 +8816,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Adds tests only; no behaviour changes."
+    },
+    {
+      "id": "79652711",
+      "status": "open",
+      "created_at_ms": 1796717687037,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A standalone analysis script and a lead-run experiment; no product behaviour changes, and spec_owners lists none of the files as governed."
     }
   ]
 }

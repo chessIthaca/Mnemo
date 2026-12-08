@@ -477,7 +477,8 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
         .map_err(|err| format!("could not encode project state: {err}"))?;
     let temp = path.with_extension("json.tmp");
     let backup = path.with_extension("json.bak");
-    std::fs::write(&temp, bytes).map_err(|err| format!("could not write project state: {err}"))?;
+    mnemo::durable::write_synced(&temp, &bytes)
+        .map_err(|err| format!("could not write project state: {err}"))?;
     if !path.exists() && backup.exists() {
         std::fs::rename(&backup, path)
             .map_err(|err| format!("could not restore the state backup: {err}"))?;
@@ -491,7 +492,10 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
             .map_err(|err| format!("could not back up project state: {err}"))?;
     }
     match std::fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            mnemo::durable::sync_parent_dir(path);
+            Ok(())
+        }
         Err(error) => {
             if backup.exists() {
                 let _ = std::fs::rename(&backup, path);
@@ -877,6 +881,29 @@ mod tests {
         let mut invalid = preferences;
         invalid.browser_url = "file:///etc/passwd".to_string();
         assert!(save_preferences(one.path(), OWNER, &invalid).is_err());
+    }
+
+    /// Regression (plan 54aef4be): the state writer syncs its temp before the
+    /// rename replaces the old file, so a hard reset between the two cannot
+    /// leave a right-length file of zero bytes. Observable: the replaced
+    /// state is kept as the `.bak`, the new state is readable, and no
+    /// `.json.tmp` survives the write.
+    #[test]
+    fn write_json_leaves_no_temp_and_a_backup() {
+        let project = tempdir().expect("project");
+        let path = project.path().join("state").join("lead.json");
+        write_json(&path, &serde_json::json!({ "model": "first" })).expect("first write");
+        write_json(&path, &serde_json::json!({ "model": "second" })).expect("replacing write");
+        assert!(!path.with_extension("json.tmp").exists(), "the temp is renamed away");
+        assert_eq!(
+            read_json::<serde_json::Value>(&path).expect("read back"),
+            Some(serde_json::json!({ "model": "second" }))
+        );
+        assert_eq!(
+            read_json::<serde_json::Value>(&path.with_extension("json.bak")).expect("backup read"),
+            Some(serde_json::json!({ "model": "first" })),
+            "the backup holds the state the replacing write replaced"
+        );
     }
 
     #[test]

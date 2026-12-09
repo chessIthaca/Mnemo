@@ -129,13 +129,18 @@ The lead tool team_integrate SHALL merge an existing local branch into a worker'
 - **AND** the worker's tip is unchanged
 
 ### Requirement: The lead sees stale bases and uncommitted lead files
-team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes, and team_check and team_merge SHALL repeat that report without refusing. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.
+team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes. team_check and team_merge SHALL repeat that report without refusing, but only when one of those files is also changed by the worker's branch or Git could not compare the branches; team_status SHALL name the team_integrate call only in those cases. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.
 
-**Why:** Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. Filtering out bookkeeping and naming overlapping files keeps the warning for the case it exists for — a worker checked without lead changes to its own files — while a Git error still reports the plain count. Dropping the warning whenever files do not overlap was rejected: a non-overlapping change can still break the worker semantically, so it stays as a softer line.
+**Why:** Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. The warning matters when the lead changed a file the worker also changes after the worker branched, so the worker's checks ran without that change; when Git cannot compare the branches the plain count is shown rather than hidden. A softer line for lead changes to other files was kept at first, but it appeared on nearly every check and merge, and the lead check after the merge, which Mnemo now starts itself for a plan's Integration check, covers that combination. The count stays in team_status as status data.
+
+**Decisions:**
+- Superseded during plan 31fa0f84: "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.codin…" — rejected because The why sentence was ambiguous: it read as if a worker untouched by lead changes still got the warning.
+- Superseded during plan 31fa0f84: "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.codin…" — rejected because The why claimed a single case, but a Git error also shows the plain count.
 
 **History:**
 - 2026-11-22 · added · plan e5d93df3 "Workers start fresh and review rounds run faster" · team_status SHALL report, for an unmerged implementation worker, how many lead-branch commits its branch lacks, and… · [change](../../changes/archive/2026-11-22-e5d93df3-workers-start-fresh-and-review-rounds-run/)
 - 2026-12-08 · modified · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · the stale-base report ignores bookkeeping-only commits and names overlapping files · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-09 · modified · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · the stale-base line and hint appear only when files overlap or Git could not compare (revised during plan) · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 
 #### Scenario: Stale worker
 - **WHEN** a worker has commits
@@ -151,6 +156,12 @@ team_status SHALL report, for an unmerged implementation worker whose branch lac
 - **WHEN** a missing lead commit changes src/a.rs
 - **WHEN** the worker's branch also changes src/a.rs
 - **THEN** the stale-base line names src/a.rs
+
+#### Scenario: No overlap, no line
+- **WHEN** the missing lead commits change only src/b.rs
+- **WHEN** the worker's branch does not change src/b.rs
+- **THEN** team_check and team_merge add no stale-base line
+- **AND** team_status shows the stale_base count without a hint
 
 #### Scenario: Uncommitted lead notes
 - **WHEN** the lead checkout has an untracked .coding/notes.md
@@ -334,12 +345,13 @@ When an attached external lead calls plan_create without the required memory_sea
 - **AND** plan_create with only that draft id creates the plan
 
 ### Requirement: Lead tool replies are short by default
-The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and the stale-base report SHALL name the team_integrate call that brings the worker up to date.
+The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and every stale-base line, and team_status's hint where one is given, SHALL name the team_integrate call that brings the worker up to date.
 
-**Why:** Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it).
+**Why:** Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it). The hint now rides only where a stale-base line is due (overlapping files or a Git error), so a bare stale_base count in team_status carries none.
 
 **History:**
 - 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Short replies: prompt files, include on team_status, team_integrate named at stale base. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-09 · modified · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · the team_integrate hint rides only where a stale-base line is due · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 
 #### Scenario: Audit dispatch
 - **WHEN** the lead calls team_audit_dispatch
@@ -347,7 +359,7 @@ The claude_agent block SHALL hand the agent its full prompt as a file under .cod
 - **AND** the agent prompt names the prompt file
 
 #### Scenario: Stale worker
-- **WHEN** team_merge reports stale_base for a worker
+- **WHEN** team_merge reports a stale-base line for a worker
 - **THEN** the line names team_integrate with that worker id and the lead branch
 
 ### Requirement: team_resume keeps a Mnemo-run worker's runtime
@@ -437,3 +449,4 @@ The lead tool team_delete SHALL delete the named workers through the same deleti
 - 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "team_audit_dispatch says whether it continued an audit" — team_audit_dispatch gains fresh and reports continuation. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
 - 2026-12-07 · plan 909d1e63 "history_query: read-only SQL over Mnemo's own event history" · added "The lead can query Mnemo's history with read-only SQL" — history_query gives the lead read-only SQL over Mnemo's history. · [change](../../changes/archive/2026-12-07-909d1e63-history-query-read-only-sql-over-mnemo-s/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "The lead can delete workers it no longer needs" — team_delete lead tool with preview; plan_abandon names it; modified "Mnemo runs the full checks for the lead" — the lead check reruns a failing test once like a worker run; modified "The lead sees stale bases and uncommitted lead files" — the stale-base report ignores bookkeeping-only commits and names overlapping files · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "The lead sees stale bases and uncommitted lead files" — the stale-base line and hint appear only when files overlap or Git could not compare (revised during plan); modified "Lead tool replies are short by default" — the team_integrate hint rides only where a stale-base line is due · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)

@@ -75,8 +75,17 @@ reloaded), so the blast radius is exactly that button.
 - wry 0.58 moves to edition 2024 with MSRV 1.92; the repo's
   `rust-toolchain.toml` pins 1.99.1, so this costs nothing. `once_cell`
   is dropped; `webview2-com` stays at 0.39 and the `windows` crate at
-  0.62, so the Windows dependency tree is unchanged. (The other shifts
-  in 0.58 are in the Linux and mobile backends.)
+  0.62, so the Windows dependency tree is unchanged.
+- The Windows backend itself did change outside the two patched
+  functions: `webview2/drag_drop.rs` reworks the `DragDropController`
+  lifetime (the container's subclass now drops it on `WM_DESTROY`, and
+  `FileDropSource` is new); `webview2/util.rs` resolves the module
+  instance via `__ImageBase` (`get_instance_handle`); and
+  `InnerWebView::drop` detaches the parent subclass only for non-child
+  webviews. These are upstream changes, left unpatched; only an app
+  smoke test (Browser pane navigation, drag-drop, new-window handling)
+  exercises them. The Linux (gtk 0.19, webkit2gtk 3) and mobile
+  backends moved too.
 - Neither wry 0.58.2 nor `tauri-runtime-wry` 2.13.0 offers an
   environment-options hook for `AllowSingleSignOnUsingOSPrimaryAccount`
   or an ignore-cache reload, so both patches stay.

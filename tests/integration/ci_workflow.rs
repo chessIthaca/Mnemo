@@ -906,13 +906,15 @@ const UNUSED_PATCH_MSG: &str = "Cargo.lock carries a [[patch.unused]] entry: a [
 /// line in its `[[package]]` entry, so the resolved crate is the `vendor/`
 /// copy) and the lock must carry no `[[patch.unused]]`
 /// entries. This is the machine check behind the `.github/dependabot.yml`
-/// review note: bumping `tauri` past 2.13.x (or `tauri-runtime-wry` past
-/// 2.13.x) moves wry off `^0.58`, turning the override into a
+/// review note: any `tauri` / `tauri-runtime-wry` bump whose wry
+/// requirement the vendored 0.58.2 no longer meets (`^0.59`, or a 0.58.x
+/// floor above 0.58.2) turns the override into a
 /// `[[patch.unused]]` — the registry crate would then ship instead of the
 /// vendored build, losing the WebView2 OS-account SSO + hard-reload
 /// patches (vendor/wry/PATCHES.md) while CI stays green. (tao needs no
-/// check: tauri 2.13 resolves tao 0.38.x, which carries the PR #1215
-/// keyboard/IME deadlock fix natively — vendor/tao was dropped with it.)
+/// check: since tauri 2.12 the app runs upstream tao, which carries the
+/// PR #1215 keyboard/IME deadlock fix natively — vendor/tao was dropped
+/// then; tauri 2.13 resolves tao 0.38.x.)
 /// Review H1 of
 /// `.coding/reviews/2026-09-29-rust-ci-dependency-wave-review.md`.
 #[test]

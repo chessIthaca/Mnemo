@@ -374,6 +374,9 @@ impl InnerWebView {
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
       options.set_additional_browser_arguments(additional_browser_args);
+      // Mnemo patch: OS-account SSO (AAD + MSA) so the Browser tab signs in
+      // with the Windows primary account like Edge does — see PATCHES.md.
+      options.set_allow_single_sign_on_using_os_primary_account(true);
       options.set_are_browser_extensions_enabled(pl_attrs.browser_extensions_enabled);
 
       // Get user's system language
@@ -1613,8 +1616,28 @@ impl InnerWebView {
     unsafe { self.webview.NavigateToString(&html) }.map_err(Into::into)
   }
 
+  // Mnemo patch (see PATCHES.md): a HARD reload — WebView2's Reload()
+  // serves cached subresources, so the Browser tab went stale; CDP
+  // Page.reload with ignoreCache is the Ctrl+Shift+R equivalent. Falls
+  // back to Reload() when the CDP call itself fails.
   pub fn reload(&self) -> Result<()> {
-    unsafe { self.webview.Reload() }.map_err(Into::into)
+    let method = HSTRING::from("Page.reload");
+    let params = HSTRING::from(r#"{"ignoreCache":true}"#);
+    let called = unsafe {
+      self.webview.CallDevToolsProtocolMethod(
+        &method,
+        &params,
+        // fire-and-forget: the completion only echoes the call's JSON
+        // result — nothing to wait for
+        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+          move |_error_code, _result_object_as_json| Ok(()),
+        )),
+      )
+    };
+    match called {
+      Ok(()) => Ok(()),
+      Err(_) => unsafe { self.webview.Reload() }.map_err(Into::into),
+    }
   }
 
   pub fn go_forward(&self) -> Result<()> {

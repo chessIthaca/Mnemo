@@ -9776,10 +9776,10 @@
     },
     {
       "id": "31fa0f84",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796806451819,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796808864587,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-31fa0f84-20261209-093424.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -10108,9 +10108,25 @@
           "renamed": []
         }
       ],
+      "drift_hash": "a672a5f2f66d131e412e32d24df6c3ff4ab0ad619ab1a854c488617cf1205512",
+      "drift_checked": {
+        "external-lead": "a6758ea84cafebf8ae90ab102937409b33ea561bc8548c5377ffd761bbd51b39",
+        "plan-board": "92109bb10b0fb6a7b25ed5526ea146a4a8dcfa135284654674206bc739eefd6c"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "The behaviour changes are specified in the plan's external-lead and plan-board deltas. check_run.rs and merge.rs only implement plan-board's rule that the last merge starts the lead check. The merge notice keeps merge-gate's order: the new line sits before the Review line, so check-runs and merge-gate rules are unchanged. dispatch.rs only formats external-lead's stale-base line, with no routing, tier or brief change. src/app/plan_board.rs is named only as a file not to touch, so worker-brief is untouched."
+    },
+    {
+      "id": "f6e4e0ca",
+      "status": "open",
+      "created_at_ms": 1796813483882,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Dependency and CI-pin updates plus at most a Windows feature flag; no specified behaviour changes, and none of the files is governed by a capability."
     }
   ]
 }

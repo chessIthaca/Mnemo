@@ -1548,11 +1548,19 @@ pub(super) fn integrate_call(worker_id: &str, lead_branch: &str) -> String {
     format!("team_integrate {{\"worker_id\":\"{worker_id}\",\"branch\":\"{lead_branch}\"}}")
 }
 
-/// The line `team_check` and `team_merge` append for a stale worker branch:
-/// the lead files the branch also changes (or how many it does not), then the
-/// `team_integrate` call that brings it up to date.
-pub(super) fn stale_base_line(stale: &StaleBase, worker_id: &str) -> String {
+/// The line `team_check` and `team_merge` append for a stale worker branch: the
+/// lead files the branch also changes, or — when git could not compare the
+/// branches — the plain commit count, naming the `team_integrate` call that
+/// brings it up to date.
+///
+/// `None` when git compared the branches and none of the lead's files overlap
+/// the worker's: the lead check after the merge covers that combination, so
+/// only `team_status`'s count reports it.
+pub(super) fn stale_base_line(stale: &StaleBase, worker_id: &str) -> Option<String> {
     let call = integrate_call(worker_id, &stale.lead_branch);
+    if stale.overlap.is_empty() && stale.lead_files > 0 {
+        return None;
+    }
     if !stale.overlap.is_empty() {
         let listed = stale
             .overlap
@@ -1562,19 +1570,13 @@ pub(super) fn stale_base_line(stale: &StaleBase, worker_id: &str) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         let more = if stale.overlap.len() > 5 { ", ..." } else { "" };
-        return format!(
+        return Some(format!(
             "stale base: the lead branch changed {} file(s) this branch also changes ({listed}{more}) since it branched; the checks ran without those changes. Run {call}; checks and review then start over.",
             stale.overlap.len()
-        );
+        ));
     }
-    if stale.lead_files > 0 {
-        return format!(
-            "stale base: the lead branch has {} commit(s) this branch lacks, in {} file(s) it does not change; the lead check after the merge covers the combination. If they matter, run {call}.",
-            stale.missing, stale.lead_files
-        );
-    }
-    format!(
+    Some(format!(
         "stale base: the lead branch has {} commit(s) this branch does not; the checks ran without them. If they matter, run {call}; checks and review then start over.",
         stale.missing
-    )
+    ))
 }

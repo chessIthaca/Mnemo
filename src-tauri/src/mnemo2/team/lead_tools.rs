@@ -1251,8 +1251,11 @@ impl TeamRuntime {
             let early = match Box::pin(self.queue_lead_call(name, worker_id, &args)).await {
                 Ok(None) => None,
                 Ok(Some(mut output)) => {
-                    if let Some(stale) = stale.as_ref() {
-                        output = format!("{output}\n{}", stale_base_line(stale, worker_id));
+                    if let Some(line) = stale
+                        .as_ref()
+                        .and_then(|stale| stale_base_line(stale, worker_id))
+                    {
+                        output = format!("{output}\n{line}");
                     }
                     Some(ToolResult::success(output))
                 }
@@ -1406,7 +1409,9 @@ impl TeamRuntime {
             answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
         }
         if let (true, Some(stale)) = (answer.success, stale) {
-            answer.output = format!("{}\n{}", answer.output, stale_base_line(&stale, worker_id));
+            if let Some(line) = stale_base_line(&stale, worker_id) {
+                answer.output = format!("{}\n{line}", answer.output);
+            }
         }
         if let (true, Some(line)) = (answer.success, check_run_line) {
             answer.output = format!("{}\n{line}", answer.output);
@@ -1659,10 +1664,10 @@ impl TeamRuntime {
                     if !stale.overlap.is_empty() {
                         object.insert("stale_overlap".to_string(), json!(stale.overlap));
                     }
-                    // The hint rides where the lead looks: the stale count
-                    // itself names the call that fixes it (never in `detail`,
-                    // which is the whole record).
-                    if !detail {
+                    // The hint rides where the lead looks, and only where a
+                    // stale-base line is due — overlapping files, or a git
+                    // error (never in `detail`, which is the whole record).
+                    if !detail && stale_base_line(&stale, &worker.id).is_some() {
                         object.insert(
                             "hint".to_string(),
                             json!(integrate_call(&worker.id, &stale.lead_branch)),

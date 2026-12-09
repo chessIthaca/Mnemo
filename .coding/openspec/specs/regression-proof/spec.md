@@ -1,21 +1,23 @@
 # Regression proof
 
 ## Purpose
-What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, and the warning-free build that makes a green run mean what it says. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves and where that proof is kept.
+What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, the warning-free build that makes a green run mean what it says, and the source ratchets in tests/integration/policy.rs that hold rules no behaviour test can observe, such as syncing a temp before it replaces a live file. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves, where that proof is kept, and the policy ratchets that guard the code itself.
 
 ## Requirements
 
 ### Requirement: A defect fix carries a test that fails without the fix
-A defect fix SHALL ship with a regression test that reproduces the defect. When a plan names that test, Mnemo SHALL run a red check against the worker's own tip: reverse the change's source hunks in the worker's warm checkout, keep the change's test hunks applied, run the named test, and require it to fail without the source hunks. A test that still passes SHALL NOT be recorded as proof, and a tip whose named test has not been shown red SHALL NOT report regression proof. The checkout SHALL be restored to the tip after the check.
+A defect fix SHALL ship with a regression test that reproduces the defect. When a plan names that test, Mnemo SHALL run a red check against the worker's own tip: reverse the change's source hunks in the worker's warm checkout, keep the change's test hunks applied, run the named test, and require it to fail without the source hunks. The failing run SHALL count as red only when its output shows the named test itself ran; a run that fails without running it, because the build fails once the source hunks are gone or the test is no longer found, SHALL be inconclusive, and the reason SHALL say that the test did not run. A test that still passes SHALL NOT be recorded as proof, and a tip whose named test has not been shown red SHALL NOT report regression proof. The checkout SHALL be restored to the tip after the check.
 
-**Why:** A test that passes before the fix proves nothing about the fix: it may exercise the wrong behaviour, or the defect may still be there behind it. Reversing only the change's source hunks removes the fix while leaving the test in place, so the red run measures whether the test catches this defect — the one question the proof exists to answer. Running the check in the worker's own warm checkout keeps the build cache warm, and anchoring it to the tip means the evidence is about the exact code that will be merged.
+**Why:** A test that passes before the fix proves nothing about the fix: it may exercise the wrong behaviour, or the defect may still be there behind it. Reversing only the change's source hunks removes the fix while leaving the test in place, so the red run measures whether the test catches this defect. Running the check in the worker's own warm checkout keeps the build cache warm, and anchoring it to the tip means the evidence is about the exact code that will be merged. A failure only counts when the test actually ran. On 2026-12-08 a test that called helpers the fix added stopped compiling once the source hunks were reversed, and the bare non-zero exit was recorded as red although the test never ran. Reverting only the fix's call site automatically was rejected, because Mnemo cannot tell a fix hunk from a helper; an honest inconclusive result that the lead resolves with a manual red check is enough.
 
 **Decisions:**
 - Only source hunks are reversed; a test file's own hunks stay applied, and `git reset --hard <tip>` restores the checkout when a reversal cannot be cleanly undone (src-tauri/src/mnemo2/team/proof.rs:5-20).
 - When the faithful red check would require mutating a large or costly artifact (for example regenerating `Cargo.lock`), the check MAY run against a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit, with the deviation and its evidence in the commit message (agent.md, codified 2026-09-30 with plan ad7e2311; precedent plan f0758c0d).
+- The same evidence that proves the test ran at the tip proves it ran without the fix: the [regression] table's `ran` text for cargo, which matches a FAILED line too, and the executed-test counts for vitest and node --test, which count failures.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · agent.md's bug-fix rule, the red check in src-tauri/src/mnemo2/team/proof.rs, and the cheaper-checks change of plan f8088ffd · [change](../../changes/archive/2026-11-29-f8088ffd-mnemo-effectiveness-cheaper-checks-flake/)
+- 2026-12-09 · modified · plan c251a8ea "The regression proof counts a build failure as red" · a failing run counts as red only when it shows the regression test ran; a build failure is inconclusive · [change](../../changes/archive/2026-12-09-c251a8ea-the-regression-proof-counts-a-build-failu/)
 
 #### Scenario: A test that does not catch the defect
 - **WHEN** a worker submits a defect fix whose named regression test still passes with the source hunks reversed
@@ -30,6 +32,12 @@ A defect fix SHALL ship with a regression test that reproduces the defect. When 
 - **WHEN** the faithful red check would regenerate a large or costly artifact
 - **THEN** the check runs on a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit
 - **AND** the commit message states the deviation and carries the evidence
+
+#### Scenario: A test that cannot build without the fix
+- **WHEN** the named test calls a helper the change adds
+- **WHEN** the run without the source hunks fails to compile
+- **THEN** the proof is inconclusive, not red
+- **AND** its reason says the test did not run without the change's source hunks
 
 ### Requirement: Checks are recorded on the tip they ran on
 A check run SHALL be recorded against the exact commit it ran on, and a review or merge SHALL rely only on runs recorded for the tip under judgment. A run recorded before a later commit SHALL NOT count as a passing check for that newer tip, and after a fix commit the affected check scope SHALL be re-run on the new tip.
@@ -144,3 +152,28 @@ With `[general.verify]` enabled and a non-empty test command, the harness SHALL 
 #### Scenario: A passing verify
 - **WHEN** the verify command passes at a step boundary
 - **THEN** the step's tool result carries the pass and the run's output
+
+### Requirement: A temp that replaces a live file is synced before the rename
+Every writer that replaces a state file by renaming a temp file over it SHALL sync the temp's data to disk before the rename, and SHALL sync the parent directory after a successful rename where the platform supports it. The policy ratchet in tests/integration/policy.rs MUST fail on a production line that writes a temp named tmp, temp, tmp_path or temp_path with fs::write, and on a production file that renames such a temp without any write_synced or sync_all call.
+
+**Why:** A rename is journaled metadata, but the renamed file's data may still sit only in the OS cache, so after a hard reset the rename survives and the data does not, leaving a right-length file of zero bytes. This zeroed team.json on 2026-12-08, and twelve more writers had the same shape. A behaviour test cannot see a missing sync, so the rule is held by a source ratchet that fails on the pattern; a fixed list of sites was rejected because it would miss the next writer of the same shape.
+
+**Decisions:**
+- Writers that open their temp privately (mode 0o600, restricted before the bytes land) keep that code and call sync_all after the last write instead of mnemo::durable::write_synced, which would drop the mode.
+- sync_parent_dir is best effort and does nothing on Windows, where NTFS journals the rename itself.
+
+**History:**
+- 2026-12-09 · added · plan 2936814b "A hard reset must not zero the remaining state files: every temp is synced before it replaces a live file" · added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it · [change](../../changes/archive/2026-12-09-2936814b-a-hard-reset-must-not-zero-the-remaining/)
+
+#### Scenario: An unsynced temp write fails the ratchet
+- **WHEN** a production file writes `fs::write(&tmp, ...)` and renames the temp over a live file
+- **THEN** replace_writers_sync_their_temp_before_the_rename fails and names the file and line
+
+#### Scenario: A synced writer passes
+- **WHEN** the temp is written with mnemo::durable::write_synced, or with sync_all after its last write, before the rename
+- **THEN** the ratchet passes
+
+## History
+
+- 2026-12-09 · plan c251a8ea "The regression proof counts a build failure as red" · modified "A defect fix carries a test that fails without the fix" — a failing run counts as red only when it shows the regression test ran; a build failure is inconclusive · [change](../../changes/archive/2026-12-09-c251a8ea-the-regression-proof-counts-a-build-failu/)
+- 2026-12-09 · plan 2936814b "A hard reset must not zero the remaining state files: every temp is synced before it replaces a live file" · added "A temp that replaces a live file is synced before the rename" — added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it; Purpose: Purpose names the policy ratchets, now that the synced-temp rule joins the warning-free build there · [change](../../changes/archive/2026-12-09-2936814b-a-hard-reset-must-not-zero-the-remaining/)

@@ -186,6 +186,14 @@ pub(super) struct Observed {
     /// When the current run was started by a continuation or fix round: the
     /// silence clock starts there, not at the old transcript's last write.
     run_start_ms: u128,
+    /// The transcript offset before which the agent's usage belongs to an
+    /// earlier record: a follow-up audit that continues the earlier audit's
+    /// agent counts only what that agent spent after the continuation point
+    /// (plan 194c2961). It is separate from `run_floor`, which a fix round and
+    /// a resume of the same worker also set while their cost stays the agent's
+    /// whole cost; only [`super::audit::ContinuedAgent`] sets this one, and
+    /// [`Observed::reset_reading`] keeps it, since it is the record's.
+    cost_floor: Option<u64>,
     /// The byte offset just past the last line that handed the agent's report
     /// back (a `SubagentHandback` call): the run it lies in has ended.
     handback_at: Option<u64>,
@@ -519,8 +527,8 @@ impl AgentWatch {
         let mut inner = self.lock();
         let observed = inner.states.entry(worker.id.clone()).or_default();
         if observed.agent_id != agent_id {
-            // The floor is set below, from this run's start.
-            *observed = Observed::starting(&agent_id, now, None);
+            // The floors are set below, from this run's start.
+            *observed = Observed::starting(&agent_id, now, None, worker.claude_agent_cost_floor);
         }
         observed.run_floor = Some(len);
         observed.run_start_ms = now;
@@ -786,21 +794,32 @@ fn read_line(observed: &mut Observed, line: &[u8], end: u64) {
     if let Some(stop) = message.get("stop_reason").and_then(Value::as_str) {
         observed.last_stop = Some(stop.to_string());
     }
+    // A continued audit counts only what its agent wrote past its cost floor:
+    // what lies before it is the earlier record's cost. The run floor cannot
+    // gate this, since a fix round and a resume of the same worker set it while
+    // their cost stays the agent's whole one.
+    let counts_usage = observed.cost_floor.is_none_or(|floor| end > floor);
     if let Some(blocks) = message.get("content").and_then(Value::as_array) {
         let calls = blocks
             .iter()
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
             .count();
-        observed.tool_calls = observed.tool_calls.saturating_add(calls as u64);
+        if counts_usage {
+            observed.tool_calls = observed.tool_calls.saturating_add(calls as u64);
+        }
     }
     if let Some(usage) = message.get("usage") {
         // One line per content block, each repeating the message's id and
-        // usage: the message counts once.
+        // usage: the message counts once. The id is remembered below the floor
+        // too, so a message split across it is counted at most once.
         if let Some(id) = message.get("id").and_then(Value::as_str) {
             if observed.last_message_id.as_deref() == Some(id) {
                 return;
             }
             observed.last_message_id = Some(id.to_string());
+        }
+        if !counts_usage {
+            return;
         }
         let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
         let cache_write_tokens = count("cache_creation_input_tokens");
@@ -866,18 +885,27 @@ fn fingerprint(file: &mut std::fs::File, len: u64) -> Option<u64> {
 
 impl Observed {
     /// A fresh reading state for `agent_id` at `at_ms`, seeded with the run
-    /// floor the record carries: after a restart, or when the watch first
-    /// sees the worker, the previous run's hand-back stays before the floor.
-    fn starting(agent_id: &str, at_ms: u128, run_floor: Option<u64>) -> Observed {
+    /// floor and the cost floor the record carries: after a restart, or when
+    /// the watch first sees the worker, the previous run's hand-back stays
+    /// before the run floor, and a continued audit's earlier usage stays before
+    /// the cost floor.
+    fn starting(
+        agent_id: &str,
+        at_ms: u128,
+        run_floor: Option<u64>,
+        cost_floor: Option<u64>,
+    ) -> Observed {
         Observed {
             agent_id: agent_id.to_string(),
             registered_ms: at_ms,
             run_floor,
+            cost_floor,
             ..Observed::default()
         }
     }
 
-    /// Forget everything read: the file is new or was replaced.
+    /// Forget everything read: the file is new or was replaced. The cost floor
+    /// stays: it belongs to the record, not to the reading.
     fn reset_reading(&mut self) {
         self.offset = 0;
         self.tool_calls = 0;
@@ -1045,7 +1073,12 @@ pub(super) fn look(watch: &AgentWatch, worker: &WorkerRecord, now: u128) -> Opti
     let mut inner = watch.lock();
     let observed = inner.states.entry(worker.id.clone()).or_default();
     if observed.agent_id != agent_id {
-        *observed = Observed::starting(&agent_id, now, worker.claude_agent_run_floor);
+        *observed = Observed::starting(
+            &agent_id,
+            now,
+            worker.claude_agent_run_floor,
+            worker.claude_agent_cost_floor,
+        );
     }
     if observed.path != path {
         observed.path = path.clone();
@@ -1121,8 +1154,16 @@ fn look_remote(watch: &AgentWatch, worker: &WorkerRecord, agent_id: String, now:
     let seen = inner.remote_seen.get(&worker.id).cloned().unwrap_or_default();
     let observed = inner.states.entry(worker.id.clone()).or_default();
     if observed.agent_id != agent_id {
-        *observed = Observed::starting(&agent_id, now, worker.claude_agent_run_floor);
+        *observed = Observed::starting(
+            &agent_id,
+            now,
+            worker.claude_agent_run_floor,
+            worker.claude_agent_cost_floor,
+        );
     }
+    // Whatever the host reports is what this record's agent spent: a remote
+    // audit is never continued (`continuable_audit_agent` needs a local
+    // transcript), so there is no cost floor to apply here.
     observed.offset = seen.size;
     observed.tool_calls = seen.tool_calls;
     observed.tokens = seen.tokens;
@@ -2922,7 +2963,7 @@ mod tests {
             ));
             text.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n");
             std::fs::write(&path, &text).expect("write");
-            let mut observed = Observed::starting("a1", 0, None);
+            let mut observed = Observed::starting("a1", 0, None, None);
             read_all(&mut observed, &path);
             let once = TokenSums {
                 input_tokens: 2,
@@ -2957,7 +2998,7 @@ mod tests {
             assert_eq!(observed.usage_by_model["claude-sonnet-5-5"].all.total(), 10);
 
             // A fresh reading of the same file (a restart) arrives at the same sums.
-            let mut again = Observed::starting("a1", 0, None);
+            let mut again = Observed::starting("a1", 0, None, None);
             read_all(&mut again, &path);
             assert_eq!(again.usage, observed.usage);
             assert_eq!(again.usage_by_model, observed.usage_by_model);
@@ -2977,7 +3018,7 @@ mod tests {
                 "{\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}",
             );
             std::fs::write(&path, &text).expect("write");
-            let mut observed = Observed::starting("a3", 0, None);
+            let mut observed = Observed::starting("a3", 0, None, None);
             read_all(&mut observed, &path);
             assert_eq!(observed.usage.cache_write_tokens, 4_000);
             assert_eq!(observed.usage.cache_write_1h_tokens, 1_000);
@@ -3004,7 +3045,7 @@ mod tests {
                 usage,
             ));
             std::fs::write(&path, &text).expect("write");
-            let mut observed = Observed::starting("a2", 0, None);
+            let mut observed = Observed::starting("a2", 0, None, None);
             read_all(&mut observed, &path);
             assert_eq!(observed.started_ms, Some(epoch("2026-11-27T09:00:00.000Z")));
 
@@ -3022,7 +3063,7 @@ mod tests {
             std::fs::write(&path, &text).expect("append");
             let second_run = Some(epoch("2026-11-27T10:30:00.000Z"));
             // After a restart: a fresh reading seeded with the record's floor.
-            let mut restarted = Observed::starting("a2", 0, Some(floor));
+            let mut restarted = Observed::starting("a2", 0, Some(floor), None);
             read_all(&mut restarted, &path);
             assert_eq!(restarted.started_ms, second_run);
             // The live reading, as `note_run_start` moves it to the new run.
@@ -3030,6 +3071,68 @@ mod tests {
             observed.started_ms = None;
             read_all(&mut observed, &path);
             assert_eq!(observed.started_ms, second_run);
+        });
+    }
+
+    #[test]
+    fn usage_below_the_cost_floor_is_not_counted() {
+        crate::mnemo2::test_budget::within_budget_sync("usage_below_the_cost_floor_is_not_counted", move || {
+            let dir = fixture_dir();
+            let path = dir.path().join("agent-a4.jsonl");
+            let mut text = assistant_line(
+                "msg_earlier",
+                "claude-opus-5-5",
+                "2026-11-27T09:00:05.000Z",
+                "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}",
+                "{\"input_tokens\":1000,\"output_tokens\":2000}",
+            );
+            // The continuation point: everything up to here is the earlier
+            // record's usage.
+            let floor = text.len() as u64;
+            text.push_str(&assistant_line(
+                "msg_after",
+                "claude-opus-5-5",
+                "2026-11-27T09:00:09.000Z",
+                "{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Bash\",\"input\":{}}",
+                "{\"input_tokens\":1,\"output_tokens\":2}",
+            ));
+            std::fs::write(&path, &text).expect("write");
+            let mut observed = Observed::starting("a4", 0, None, Some(floor));
+            read_all(&mut observed, &path);
+            assert_eq!(observed.usage.input_tokens, 1, "the earlier line is not counted");
+            assert_eq!(observed.usage.output_tokens, 2);
+            assert_eq!(observed.tokens, 3);
+            assert_eq!(observed.tool_calls, 1);
+            assert_eq!(observed.usage_by_model["claude-opus-5-5"].all.total(), 3);
+            // The run's start still follows the run floor, not the cost floor.
+            assert_eq!(observed.started_ms, Some(epoch("2026-11-27T09:00:05.000Z")));
+
+            // A message split across the floor (one line below it, one past it,
+            // the same id and usage): its usage counts at most once, and the
+            // line that names it first is the earlier record's, so nothing is
+            // added here. A tool call's own line lies past the floor and does
+            // count: the gate is positional.
+            let mut split = assistant_line(
+                "msg_split",
+                "claude-opus-5-5",
+                "2026-11-27T09:10:00.000Z",
+                "{\"type\":\"text\",\"text\":\"a\"}",
+                "{\"input_tokens\":5,\"output_tokens\":7}",
+            );
+            let split_floor = split.len() as u64;
+            split.push_str(&assistant_line(
+                "msg_split",
+                "claude-opus-5-5",
+                "2026-11-27T09:10:00.500Z",
+                "{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"Bash\",\"input\":{}}",
+                "{\"input_tokens\":5,\"output_tokens\":7}",
+            ));
+            let split_path = dir.path().join("agent-a5.jsonl");
+            std::fs::write(&split_path, &split).expect("write");
+            let mut across = Observed::starting("a5", 0, None, Some(split_floor));
+            read_all(&mut across, &split_path);
+            assert_eq!(across.tokens, 0);
+            assert_eq!(across.tool_calls, 1);
         });
     }
 }

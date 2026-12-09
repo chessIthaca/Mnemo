@@ -1804,6 +1804,21 @@ pub(crate) fn test_print_env(name: &str) -> String {
     }
 }
 
+/// A shell command that prints the file at `path` (relative to the run's cwd)
+/// to stdout and then exits with code 1.
+///
+/// The `run_checks` full-output tests need a real failing command whose output
+/// is a fixture they wrote: the tool only records `output_tail` for a command
+/// that failed (plan b142f825).
+#[cfg(test)]
+pub(crate) fn test_print_file_and_fail(path: &str) -> String {
+    if cfg!(windows) {
+        format!("Get-Content -Raw {path}; exit 1")
+    } else {
+        format!("cat {path}; exit 1")
+    }
+}
+
 /// A shell loop that writes its own pid to `pid_path` and then appends one
 /// line to `path` (both relative to the run's cwd) every 200 ms, forever —
 /// the heartbeat a test watches to prove a job's process tree is dead, plus

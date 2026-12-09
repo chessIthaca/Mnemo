@@ -5643,10 +5643,10 @@
     },
     {
       "id": "8bdbe2cc",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796125708729,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713452179,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-8bdbe2cc-20261208-070412.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5725,10 +5725,10 @@
     },
     {
       "id": "2f7266a1",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796128384874,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713457547,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-2f7266a1-20261208-070417.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5736,10 +5736,10 @@
     },
     {
       "id": "0a63d58c",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796131126417,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713458636,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0a63d58c-20261208-070418.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -5747,10 +5747,10 @@
     },
     {
       "id": "d4d7605c",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796197334723,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713597140,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d4d7605c-20261208-070637.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -5884,8 +5884,115 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "dispatch-routing",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "kNN overlay over the routing log",
+              "text": "The system SHALL answer routing questions only from a kNN index over labelled rows of `dispatch_routing.jsonl`, within a 500 ms budget, and SHALL use its vote only when at least `knn_min_rows` (30) workers carry a real label and the top label's weighted share is at least `knn_min_share` (0.80). Real labels (outcome, lead or user reroute, lead override) SHALL weigh 1.0 and imported `label_import` rows 0.5, and an imported label whose text already has a real label MUST NOT vote. Each route row SHALL record the hint's label and share when one cleared.",
+              "why": "Answering from the k nearest labelled rows is cheap and explainable, and with too few real labels or a weak share it says nothing rather than guessing. Imported judged or synthetic labels are weaker evidence than a proven outcome, so they count half and never warm a cold log on their own.",
+              "change": "imported label_import rows vote at half weight and never count toward knn_min_rows",
+              "revised_because": "Laya was removed from the product (plan d834ee41) after this delta was written; the overlay is now the only router and falls back to the fallback tier, not Laya.",
+              "scenarios": [
+                {
+                  "name": "Too few labels",
+                  "when": [
+                    "fewer than 30 workers carry a real label, however many label_import rows exist"
+                  ],
+                  "then": [
+                    "no hint is given and tier auto uses the fallback tier"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Imported labels count half",
+                  "when": [
+                    "the five nearest neighbours are two real routine labels and three imported high labels"
+                  ],
+                  "then": [
+                    "the overlay votes routine with a share of 2/3.5"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Real label wins over an import",
+                  "when": [
+                    "a label_import row and a really-labelled route row share the same text"
+                  ],
+                  "then": [
+                    "only the real label is indexed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "Laya is removed; dispatches are no longer classified by a model.",
+          "explanation": "The modified kNN overlay now says Laya answers when the kNN gate does not clear, so this removal status is no longer true.",
+          "status": "waived",
+          "reason": "The removal note is still true. The drift came from this plan's old delta mentioning Laya, and that delta has been rewritten without Laya."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "Laya is removed; only the kNN share gate remains.",
+          "explanation": "The modified kNN overlay reintroduces a Laya answer when the kNN gate does not clear, so saying only the kNN share gate remains is wrong.",
+          "status": "waived",
+          "reason": "The removal note is still true. The drift came from this plan's old delta mentioning Laya, and that delta has been rewritten without Laya."
+        },
+        {
+          "id": "d3",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "Laya, including its hosted Jev mode, is removed from the product.",
+          "explanation": "The modified kNN overlay now relies on Laya answering when kNN does not clear, so the claim that Laya is removed from the product is wrong.",
+          "status": "waived",
+          "reason": "The removal note is still true. The drift came from this plan's old delta mentioning Laya, and that delta has been rewritten without Laya."
+        },
+        {
+          "id": "d4",
+          "kind": "conflicting_requirements",
+          "capability": "dispatch-routing",
+          "excerpt": "The system SHALL first ask a kNN index over labelled rows of `dispatch_routing.jsonl` within a 500 ms sub-budget, using its answer only when at least `knn_min_rows` (30) workers carry a real label and",
+          "explanation": "This says Laya answers when the kNN vote does not clear, while Explicit choice wins and Offline fallback follow the review risk require fallback_tier or the high tier in that case, so both cannot hold.",
+          "status": "fixed",
+          "reason": "The plan's kNN delta was rewritten without Laya. It now falls back to the fallback tier, matching Explicit choice wins and Offline fallback."
+        },
+        {
+          "id": "d5",
+          "kind": "conflicting_requirements",
+          "capability": "dispatch-routing",
+          "excerpt": "Superseded during plan d4d7605c: \"The system SHALL first ask a kNN index over labelled rows of `dispatch_routing.jsonl` within a 500 ms sub-budget, using its answer only when at least `knn_min_r…\" — r",
+          "explanation": "The \"Offline fallback follows the review risk\" requirement sends a high-risk or bug_fixing auto dispatch with no clearing hint to the high tier, so the kNN overlay cannot always fall back to `fallback_tier`.",
+          "status": "waived",
+          "reason": "The \"Too few labels → fallback tier\" scenario is unchanged from the merged spec. \"Offline fallback follows the review risk\" already refines it for high-risk and bug_fixing auto dispatches, and this plan does not touch that."
+        },
+        {
+          "id": "d6",
+          "kind": "stale_statement",
+          "capability": "dispatch-routing",
+          "excerpt": "The routing log is per project and lives inside `.coding/`, the folder that travels with the repository, so a project keeps its own labelled decisions and a fresh clone or a new computer starts from t",
+          "explanation": "The new travel rule keeps `label_import` rows sourced from `route:` or `synthetic` machine-local, so the routing log is not wholly per project and a fresh clone does not get that full history.",
+          "status": "waived",
+          "reason": "That Why is about real routing decisions, and those still travel in full. Only imported route: or synthetic labels stay machine-local. The requirement text states this exception, and none are kept in the log today."
+        }
+      ],
+      "drift_hash": "c0cf18251afc837e0286848a34984f57ebbf93eb7400a5460cb36c6e8c628cf7",
+      "drift_checked": {
+        "dispatch-routing": "d64aa4ed761eccdcf72f92c78fad78164c779eb00e07ce26cf945c1e6fdfd088"
+      },
       "schema": "spec-driven@1",
       "sections": {}
     },
@@ -7375,10 +7482,10 @@
     },
     {
       "id": "892de584",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796541052008,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713511698,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-892de584-20261208-070511.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -7435,6 +7542,10 @@
           "renamed": []
         }
       ],
+      "drift_hash": "c80a32388f9936f1b86c9e8fc622fdff53642e33910d5920d6263226e001810a",
+      "drift_checked": {
+        "tool-suite": "bc7113458ddb329b1597d45658852c68509ab885d5e7b764b74348d45cf556ab"
+      },
       "schema": "spec-driven@1",
       "sections": {}
     },
@@ -7928,10 +8039,10 @@
     },
     {
       "id": "24891374",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796559069241,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796713500203,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-24891374-20261208-070500.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
@@ -7991,14 +8102,2031 @@
     },
     {
       "id": "a54f7658",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796566309323,
+      "closed_at_ms": 1796572466803,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a54f7658-20261206-155426.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump and changelog only; no behaviour changes."
+    },
+    {
+      "id": "2c211deb",
+      "status": "closed",
+      "created_at_ms": 1796590916014,
+      "closed_at_ms": 1796592330980,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-2c211deb-20261206-212530.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "The close-time drift pass is bounded and incremental",
+              "text": "The drift pass SHALL check the touched specs concurrently, SHALL give each spec's model check at most 90 seconds before falling back to the deterministic check for that spec, and SHALL re-check on a later close attempt only the specs whose merged text or change lines differ from the last successful check. A spec whose model check failed or timed out SHALL be checked again on the next attempt.",
+              "why": "A sequential, unbounded pass made FactoryGame's 7-spec close take 8–10 minutes per attempt, and every retry after fixing one finding paid for all specs again. Rejected: dropping the model pass (it is what catches stale prose) and a plan-wide cache only (any plan_update invalidated it).",
+              "decisions": [
+                "Findings keep their ids in capability order although the checks run concurrently.",
+                "The checker runs at the trivial tier's low reasoning effort."
+              ],
+              "scenarios": [
+                {
+                  "name": "A slow model check",
+                  "when": [
+                    "one spec's drift model call takes longer than 90 seconds"
+                  ],
+                  "then": [
+                    "that spec's deterministic findings stand and the close continues"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A retry after a fix",
+                  "when": [
+                    "the lead fixes a finding in spec A and retries the close of a plan touching specs A and B"
+                  ],
+                  "then": [
+                    "only spec A is checked again"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "8c91090085be737fe38e9c85c3ac34ffdc48d402b3e2a57d38ead002c5383135",
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "runtime.rs only changes the reasoning effort the drift checker requests; no lead-session behaviour changes. The plan-board change is covered by its delta; worker-brief is untouched."
+    },
+    {
+      "id": "cda8cd3c",
+      "status": "closed",
+      "created_at_ms": 1796655641761,
+      "closed_at_ms": 1796658684619,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-cda8cd3c-20261207-155124.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "review-findings",
+          "added": [
+            {
+              "requirement": "A second audit of a worker continues its first audit",
+              "text": "When a worker that already has a usable audit (reported, read-only check passed) is audited again at a new tip, team_audit_dispatch SHALL continue that audit by default: the new audit record SHALL name the audit it continues, and its brief SHALL carry only the earlier audit's own report and the changes since the tip it inspected, never the implementation worker's report, findings, review or the lead's adjudication. A Claude Code audit agent SHALL be continued with the same agent; a Mnemo audit session SHALL start from the earlier audit's transcript. `fresh: true` SHALL start a blank audit as before.",
+              "why": "A blank second audit re-reads the whole plan and diff and cannot tell which of its own earlier findings the fix addressed, so it costs more and checks less precisely. Continuing it keeps the audit independent of the implementer, because it only adds the audit's own earlier conclusions and the git delta. Rejected: reusing the same audit record (it would break tip-exact linkage) and passing the implementer's fix report (it anchors the auditor).",
+              "decisions": [
+                "Continuation is the default; fresh: true opts out.",
+                "A follow-up audit is a new record at the new tip, so linkage and staleness rules are unchanged."
+              ],
+              "change": "Second audits continue the first audit's context.",
+              "scenarios": [
+                {
+                  "name": "Audit after a fix round",
+                  "when": [
+                    "a worker's first audit reported at tip A and the worker's fix moved it to tip B",
+                    "the lead dispatches an audit with a new reviewer_id"
+                  ],
+                  "then": [
+                    "the new audit continues the first one and names it",
+                    "its brief holds the first audit's report and the changes from A to B only"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Blank audit on request",
+                  "when": [
+                    "the lead dispatches the second audit with fresh: true"
+                  ],
+                  "then": [
+                    "a blank audit starts with the full plan and diff, as before"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "team_audit_dispatch says whether it continued an audit",
+              "text": "team_audit_dispatch SHALL accept a `fresh` boolean and its answer SHALL state either which audit the new one continues or that it is a fresh audit and why; for a continued Claude Code audit agent the answer SHALL ask the lead to SendMessage that agent rather than launch a new one.",
+              "why": "The lead must know whether to launch a new agent or message an existing one; launching a fresh agent for a continuation would waste the kept context, and messaging a gone agent would stall the audit.",
+              "change": "team_audit_dispatch gains fresh and reports continuation.",
+              "scenarios": [
+                {
+                  "name": "Agent audit continued",
+                  "when": [
+                    "the earlier audit ran as the lead's Claude Code agent and the new one would too"
+                  ],
+                  "then": [
+                    "the answer carries continue_agent with that agent's id and no launch token"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "agent-workers",
+          "added": [
+            {
+              "requirement": "A continued audit agent finishes the new audit record",
+              "text": "When the lead continues an earlier audit agent for a follow-up audit, Mnemo SHALL follow that agent's transcript from the point of continuation and SHALL finish the follow-up audit record with the new report, leaving the earlier audit record unchanged, and SHALL run the read-only checkout check on the follow-up audit's own checkout.",
+              "why": "Without binding the continued run to the new record, the watcher would revive or re-finish the closed earlier audit and the new one would wait forever; checking the old checkout would pass an audit that changed files in the new one.",
+              "change": "Continued audit agents bind to the follow-up record.",
+              "scenarios": [
+                {
+                  "name": "Continued run reports",
+                  "when": [
+                    "the continued agent writes its report after the continuation"
+                  ],
+                  "then": [
+                    "the follow-up audit is finished with that report",
+                    "the earlier audit keeps its old report and stays closed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-lifecycle",
+          "added": [
+            {
+              "requirement": "A follow-up audit record names the audit it continues",
+              "text": "An audit worker record SHALL carry `audit_previous`, the id of the audit it continues, when it is a follow-up audit, and SHALL omit it otherwise; records written before this field existed SHALL load with no previous audit.",
+              "why": "Mission Control, the watcher and later reviews need to tell a continued audit from a blank one and find the earlier report; inferring it from timestamps or ids would be guesswork. An optional field keeps old team.json files loading unchanged.",
+              "change": "Audit records gain audit_previous.",
+              "scenarios": [
+                {
+                  "name": "Old ledger loads",
+                  "when": [
+                    "team.json was written before audit_previous existed"
+                  ],
+                  "then": [
+                    "every audit record loads with no previous audit"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "review-findings",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "An independent audit is read-only and links to the tip it inspected",
+              "text": "`team_audit_dispatch` SHALL spawn an audit worker with no plan step and with the plan and acceptance context ONLY — never the implementation worker's brief, summary, findings or conclusions — except that a follow-up audit that continues the worker's earlier audit SHALL instead carry only that earlier audit's own report and the changes since the tip it inspected. Its record SHALL carry the kind `audit`, the worker it audits and the tip it inspected. The audit worker SHALL be unable to edit, commit, merge, spawn work, ask the user or tick a plan step. Linking the audit on a review SHALL require a completed audit at exactly the reviewed tip with a nonempty lead adjudication, and a fix commit at a new tip SHALL make the previous audit stale.",
+              "why": "The lead writes the brief and then reviews against it, so a review by the same lead is the least likely place to find that the brief itself was wrong; a context that never saw the worker's claims is the construction that can disagree with them. A follow-up audit stays independent of the implementer: it adds only its own earlier conclusions and the git delta, never the worker's report, findings or the lead's review. Read-only keeps the auditor from becoming a second implementation path, and the tip makes independence checkable — an audit of the previous commit says nothing about the one being merged.",
+              "change": "A follow-up audit carries its own earlier report and the delta instead of the whole plan context.",
+              "scenarios": [
+                {
+                  "name": "An audit is dispatched",
+                  "when": [
+                    "the lead dispatches an audit for a high-risk worker"
+                  ],
+                  "then": [
+                    "the audit worker's brief carries the plan and acceptance context, or for a follow-up its own earlier report and the delta"
+                  ],
+                  "and": [
+                    "it carries none of the implementation worker's summary, findings or conclusions"
+                  ]
+                },
+                {
+                  "name": "An audit is linked",
+                  "when": [
+                    "the review links an audit worker"
+                  ],
+                  "then": [
+                    "the audit is completed, targets the worker and inspected the reviewed tip"
+                  ],
+                  "and": [
+                    "a nonempty adjudication is recorded"
+                  ]
+                },
+                {
+                  "name": "A fix commit after the audit",
+                  "when": [
+                    "a fix commit moves the worker's tip after the audit"
+                  ],
+                  "then": [
+                    "the audit is stale"
+                  ],
+                  "and": [
+                    "the review and merge are refused until a new audit, fresh or continued, ran at the new tip"
+                  ]
+                },
+                {
+                  "name": "An audit that changed its checkout",
+                  "when": [
+                    "an audit worker's unchanged-checkout check fails"
+                  ],
+                  "then": [
+                    "it can never be linked"
+                  ],
+                  "and": [
+                    "a fresh audit with a new reviewer must be dispatched"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "agent-workers",
+          "excerpt": "A run that starts after a close (a resume, a continuation or a restart) SHALL be bounded by a run floor — the transcript length at the run's start, kept in the worker record — so an earlier hand-back ",
+          "explanation": "A continuation must finish the follow-up audit record while leaving the earlier audit record unchanged, so the continuation's run floor cannot be kept in the earlier audit's worker record as this sentence requires.",
+          "status": "waived",
+          "reason": "No conflict. The continued run's floor IS kept in a worker record, the follow-up audit's own record (claude_agent_run_floor on the new record), which is the record of the run being bounded. The earlier audit's record is left alone, as the new requirement says."
+        },
+        {
+          "id": "d2",
+          "kind": "conflicting_requirements",
+          "capability": "external-lead",
+          "excerpt": "**AND** the agent prompt names the prompt file",
+          "explanation": "A continued audit's answer carries no launch token and tells the lead to SendMessage the existing agent, so there is no new agent prompt for this audit-dispatch scenario to name.",
+          "status": "waived",
+          "reason": "That scenario covers launching an agent, and a continuation launches none. Even so, the continued audit's message is written to the same prompt file (.coding/tmp/agent-prompts/<id>.md) and the continue_agent block points to it, so the prompt-file convention holds."
+        },
+        {
+          "id": "d3",
+          "kind": "conflicting_requirements",
+          "capability": "review-findings",
+          "excerpt": "`team_audit_dispatch` SHALL spawn an audit worker with no plan step and with the plan and acceptance context ONLY — never the implementation worker's brief, summary, findings or conclusions — and its ",
+          "explanation": "This requires every audit brief to carry plan and acceptance context only, while the new requirement requires a continued second audit's brief to carry only the earlier audit's report and the changes since its tip.",
+          "status": "waived",
+          "reason": "Resolved by a modified delta. The independent-audit requirement now names the follow-up exception: a follow-up audit carries its own earlier report and the delta, still never the implementer's claims. The merged text replaces the quoted sentence at close."
+        },
+        {
+          "id": "d4",
+          "kind": "conflicting_requirements",
+          "capability": "review-findings",
+          "excerpt": "`team_audit_dispatch` SHALL spawn an audit worker with no plan step and with the plan and acceptance context ONLY — never the implementation worker's brief, summary, findings or conclusions — except t",
+          "explanation": "It still requires spawning an audit worker for every audit, while the new requirement requires continuing the same Claude Code agent for a second audit, so the two requirements cannot both hold.",
+          "status": "waived",
+          "reason": "No conflict. A follow-up still creates a new audit worker record (kind audit, no plan step, its own tip). Only the Claude Code agent process behind it is reused. \"Spawn an audit worker\" refers to the worker record in Mnemo's ledger, which every audit gets."
+        }
+      ],
+      "drift_hash": "670e9d730cc5b5708ce792245e96b12ae666aa218a85b323f6a95a0e3dcd985a",
+      "drift_checked": {
+        "agent-workers": "70d6b6a9561ace18f3e1bf6016f7d369a5399f3b1d55dec08804d35e6fc2fccf",
+        "external-lead": "410e30c0e5f4ac2d85418c7342074d1470ea4130fef7245d8ba0b938a2e9c296",
+        "review-findings": "222a96e3c6bc821d9372e9a3c985d8228b6461734197c5f9b05310ce8381daf9",
+        "worker-lifecycle": "171c48d3d6bc86b3498ef1242ec8faed35ab4b61b0863bd26d4236d7cc004d58"
+      },
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "909d1e63",
+      "status": "closed",
+      "created_at_ms": 1796658772572,
+      "closed_at_ms": 1796660814871,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-909d1e63-20261207-162654.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "The lead can query Mnemo's history with read-only SQL",
+              "text": "Mnemo SHALL offer the lead a `history_query` tool that answers one read-only SELECT or WITH statement over an in-memory database built from the project's own history files (model calls, routing events, review findings, the live workers and their checks, the plan board and the backlog), SHALL describe the tables when called without a statement, SHALL refuse any statement that writes, attaches, sets a pragma or is a second statement, SHALL stop a query after 5 seconds, and SHALL return at most 200 rows with cells cut to 300 characters, saying when it cut.",
+              "why": "Questions about Mnemo's own behaviour (slow model calls, failing tests, tier outcomes) meant reading multi-megabyte JSON logs by hand. A query surface over the lossless logs answers them in one call, and research on agent memory found agentic SQL over raw logs beats curated summaries. Rejected: a fixed set of reports (cannot anticipate questions) and writing a persistent database (a second source of truth that drifts from the logs).",
+              "decisions": [
+                "The database is rebuilt in memory from the files, never stored.",
+                "Every table keeps the source JSON in a raw column for json_extract.",
+                "Lead-only for now; workers do not get it."
+              ],
+              "change": "history_query gives the lead read-only SQL over Mnemo's history.",
+              "scenarios": [
+                {
+                  "name": "Describe the history",
+                  "when": [
+                    "the lead calls history_query without sql"
+                  ],
+                  "then": [
+                    "the answer lists every table with its columns, row count and sample rows"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A write is refused",
+                  "when": [
+                    "the lead sends DELETE FROM findings"
+                  ],
+                  "then": [
+                    "the call fails with a read-only message and the files are unchanged"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A large result is capped",
+                  "when": [
+                    "a query returns more than 200 rows"
+                  ],
+                  "then": [
+                    "200 rows are shown and the total is named"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "756e35e2c3d6df83795a50799d937532c13146b3d08de5bc42928566287eff88",
+      "drift_checked": {
+        "external-lead": "bf5a701f55a31b86452698417b3a894bec29878115d6e73a2aa4d5b3c3a0e70a"
+      },
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "466cf90e",
+      "status": "closed",
+      "created_at_ms": 1796660902901,
+      "closed_at_ms": 1796664444714,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-466cf90e-20261207-172724.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "memory-store",
+          "added": [
+            {
+              "requirement": "A knowledge record names its sources and the commit it was written against",
+              "text": "memory_write, memory_supersede and memory_update SHALL accept an optional list of sources, each one of commit:<sha>, test:<name>, file:<path>[:line], plan:<id>, review:<path> or transcript:<worker>#<seq>, SHALL refuse any other form, and SHALL store them in the knowledge file's front matter together with the project's HEAD commit at write time. Sources SHALL NOT make a record plan-scoped.",
+              "why": "A curated record is a lossy summary written once; without pointers back to what it came from, a reader cannot check it and nothing can tell when it went stale. Linking records to commits, tests and files turns them into an index into the lossless history. Rejected: free-text evidence only (not checkable by a machine) and storing whole transcripts in records (too large, and the history already has them).",
+              "decisions": [
+                "Six fixed source prefixes, validated at write time.",
+                "The write-time HEAD commit is stamped automatically."
+              ],
+              "change": "Records carry sources and their writing commit.",
+              "scenarios": [
+                {
+                  "name": "Write with sources",
+                  "when": [
+                    "the lead writes a record with sources test:foo and file:src/a.rs"
+                  ],
+                  "then": [
+                    "the knowledge file's front matter lists both sources and the HEAD commit"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unknown source form",
+                  "when": [
+                    "the lead passes the source http://example.com"
+                  ],
+                  "then": [
+                    "the write is refused and the accepted forms are named"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "The memory check pass flags records whose sources are gone or changed",
+              "text": "The memory check pass SHALL report a live record whose commit, test, file, plan or review source no longer exists, and a record whose cited files changed in one or more commits since the commit it was written against, SHALL stamp both on the record, SHALL list them in HEALTH.md, and SHALL NOT report a source as gone when git itself fails.",
+              "why": "Stale records were only caught when a path moved; a record can be wrong long before that, when the code it describes changes. Counting commits to its cited files since it was written is a cheap, honest staleness signal that prompts the reader to check the source instead of trusting the summary.",
+              "change": "The check pass flags gone sources and changes since writing.",
+              "scenarios": [
+                {
+                  "name": "A removed test",
+                  "when": [
+                    "a record's source test:foo no longer appears in the code"
+                  ],
+                  "then": [
+                    "the record is stamped with sources_gone test:foo and listed in HEALTH.md"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A git failure",
+                  "when": [
+                    "git cannot run during the pass"
+                  ],
+                  "then": [
+                    "no source is reported gone"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "memory-search",
+          "added": [
+            {
+              "requirement": "memory_search marks records whose sources are gone or whose cited code changed",
+              "text": "memory_search SHALL append `[sources gone: ...]` to a hit whose record has gone sources and `[changed since written: N commits to <paths>]` to a hit whose cited files changed since it was written, naming at most five paths, next to the existing moved-paths mark.",
+              "why": "The reader of a search hit decides whether to trust it; the staleness signal has to be visible where the record is read, not only in HEALTH.md, or nobody acts on it.",
+              "change": "Search hits show gone sources and changes since writing.",
+              "scenarios": [
+                {
+                  "name": "Cited code changed",
+                  "when": [
+                    "a record's cited file src/a.rs changed in 3 commits since the record was written"
+                  ],
+                  "then": [
+                    "its search hit ends with [changed since written: 3 commits to src/a.rs]"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "memory-search",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A hit says how far it can be trusted",
+              "text": "Each hit SHALL render as `[tier] title (id: …, score: …, strength: …)` followed by the content capped at 200 characters, and SHALL carry, after that fixed group and in that order, whichever labels apply: `[machine]` for a record indexed from the machine-wide corpus, `[superseded]` for opted-in history, `[quarantined]` for a record the integrity sweep set aside, `[unconfirmed]` for a claim that records no evidence, `[cites moved paths: …]` naming citations the repository has moved past, `[sources gone: …]` naming sources the repository no longer has, and `[changed since written: N commits to …]` naming the cited files that changed since the record was written (at most five entries each, then `+N more`); a label SHALL NOT alter the fixed group or its frontend-parsed shape.",
+              "why": "A hit is a claim a model may act on, and each label answers a different way the claim could be wrong: the machine corpus holds facts from every project rather than this one, a superseded or quarantined row is history, a claim without evidence is a recollection, a moved path makes the citation stale, a gone source leaves the claim without its proof, and code changed since writing means the claim may describe an older state. The labels sit after the pinned group because the frontend's memory parser matches that group, so adding one must cost the parser nothing. The unconfirmed rule itself is memory-store's; this capability only renders its verdict in the result list.",
+              "decisions": [
+                "Every label is appended after the pinned `(id/score/strength)` group and never inside it, so the frontend's memory parser and the trace reader keep matching.",
+                "A hit's content is cut at 200 characters in the same line, keeping a page of several hits readable.",
+                "The provenance labels name at most five entries, so a record with many dead sources cannot blow the page cap."
+              ],
+              "change": "Hits also carry [sources gone: …] and [changed since written: …].",
+              "scenarios": [
+                {
+                  "name": "A machine record",
+                  "when": [
+                    "a hit comes from the machine-wide knowledge corpus"
+                  ],
+                  "then": [
+                    "its line carries `[machine]`"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Opted-in history",
+                  "when": [
+                    "the caller opts into superseded records"
+                  ],
+                  "then": [
+                    "those hits carry `[superseded]`"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A stale citation",
+                  "when": [
+                    "a knowledge record cites a path the repository has moved"
+                  ],
+                  "then": [
+                    "its line names the moved path before the content"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A claim without evidence",
+                  "when": [
+                    "a semantic record records no evidence"
+                  ],
+                  "then": [
+                    "its line carries `[unconfirmed]`"
+                  ],
+                  "and": [
+                    "the rule that decides this stays memory-store's"
+                  ]
+                },
+                {
+                  "name": "Provenance labels",
+                  "when": [
+                    "a record's test: source is gone and its cited file changed in 3 commits"
+                  ],
+                  "then": [
+                    "its line carries `[sources gone: test:foo]` then `[changed since written: 3 commits to src/a.rs]` after the moved-path label"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "memory-search",
+          "excerpt": "Each hit SHALL render as `[tier] title (id: …, score: …, strength: …)` followed by the content capped at 200 characters, and SHALL carry, after that fixed group and in that order, whichever labels app",
+          "explanation": "This requirement defines a closed ordered label set ending at `[cites moved paths: …]`, so the new requirement that hits also append `[sources gone: ...]` and `[changed since written: ...]` cannot both hold with it as written.",
+          "status": "waived",
+          "reason": "This is resolved by the plan's modified delta for \"A hit says how far it can be trusted\", which adds both labels to the ordered set. The quoted opening words are deliberately unchanged, so the excerpt check still finds them."
+        },
+        {
+          "id": "d2",
+          "kind": "stale_statement",
+          "capability": "memory-search",
+          "excerpt": "A hit is a claim a model may act on, and each label answers a different way the claim could be wrong: the machine corpus holds facts from every project rather than this one, a superseded or quarantine",
+          "explanation": "The sentence's enumeration of what each label means is made incomplete by the new `[sources gone]` and `[changed since written]` labels, which are additional ways a hit can be wrong that it does not mention.",
+          "status": "waived",
+          "reason": "This is resolved by the same modified delta: its Why now covers gone sources and code changed since writing. The quoted opening sentence is unchanged."
+        },
+        {
+          "id": "d3",
+          "kind": "conflicting_requirements",
+          "capability": "memory-store",
+          "excerpt": "It SHALL report cited repository paths that no longer exist — with a rename's new home when git can follow it, `gone` otherwise — unresolved `[[wiki-links]]`, duplicate live titles and the constitutio",
+          "explanation": "The new check requirement forbids reporting any source as gone when git itself fails, while this sentence mandates `gone` whenever git cannot follow a rename.",
+          "status": "waived",
+          "reason": "These are different subjects. The existing sentence is about body citations of missing paths: a path git answered has no rename for is `gone`. The new rule is about sources, and is only that a git failure is never reported as gone. The resolver already ends its lookups on a git failure rather than marking paths gone, so both hold."
+        },
+        {
+          "id": "d4",
+          "kind": "conflicting_requirements",
+          "capability": "memory-store",
+          "excerpt": "The memory check pass SHALL compare knowledge records against the repository without editing any record.",
+          "explanation": "The new source-check requirement says the pass SHALL stamp findings on the record, which contradicts the no-edit rule.",
+          "status": "waived",
+          "reason": "The stamps land on the derived index row's data, as moved_paths always has. The authored knowledge file (the record) is never edited, so the no-edit rule still holds. \"Stamp on the record\" in the new requirement means the derived row."
+        }
+      ],
+      "drift_hash": "c9c79b01290002fbd0ee33ccc6fabc7237c1de89c51d52940ce37d42ad561ed5",
+      "drift_checked": {
+        "memory-search": "2add0ed9a3c6154db12bf4cf5f57cfc8e0953d18f29a9fe6b656c963ba9ce1a4",
+        "memory-store": "d157d6211803d82599454293a88a1644ea4fb6d88ff265e01f362ba57cc49376"
+      },
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "5d3e19ac",
+      "status": "closed",
+      "created_at_ms": 1796663561311,
+      "closed_at_ms": 1796665658268,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-5d3e19ac-20261207-174738.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "worker-brief",
+          "added": [
+            {
+              "requirement": "Routine-tier workers can search past sessions",
+              "text": "The system SHALL offer session_search to implementation workers on the tiers listed in WORKER_SESSION_SEARCH_TIERS (initially routine only), SHALL NOT offer it to audit workers or other tiers, SHALL cap a worker's search at 10 hits, and SHALL count each worker's session_search calls on its worker record.",
+              "why": "A worker that hits an error an earlier worker already solved has no way to see that history; session_search over the lossless transcripts answers it. A cheap model that searches too much can cost more than it saves, so the rollout is limited to one tier and every call is counted, so cost per merge can be compared before widening. Rejected: offering it to every tier at once (unmeasured cost) and injecting search results into briefs automatically (noise for steps that need none).",
+              "decisions": [
+                "Routine tier first; the list is a constant so widening it is a one-line change after measurement.",
+                "Worker hits are capped at 10, default 5; the lead keeps 30/10."
+              ],
+              "change": "Routine workers get session_search with a per-worker call count.",
+              "scenarios": [
+                {
+                  "name": "Routine worker",
+                  "when": [
+                    "a routine-tier implementation worker is spawned"
+                  ],
+                  "then": [
+                    "its tools include session_search"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Other tiers and audits",
+                  "when": [
+                    "a high-tier worker or an audit worker is spawned"
+                  ],
+                  "then": [
+                    "its tools do not include session_search"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Counted",
+                  "when": [
+                    "a worker calls session_search twice"
+                  ],
+                  "then": [
+                    "its worker record shows session_searches 2"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "worker-brief",
+          "excerpt": "The prompt of an agent worker SHALL tell the agent to commit on its branch in its own checkout, SHALL name Mnemo's read tools (memory_search with the worker's id, search, search_read, graph_context, g",
+          "explanation": "The new requirement offers session_search to routine-tier implementation workers, but this requirement requires agent-worker prompts to forbid every Mnemo tool not in its enumerated read-tool list, which excludes session_search.",
+          "status": "waived",
+          "reason": "That requirement governs Claude Code agent workers (the high tier). This plan only offers session_search to Mnemo-session workers on the routine tier, as a host tool, and agent workers do not get it. The two apply to different worker kinds and do not conflict."
+        }
+      ],
+      "drift_hash": "96b65309f16d9b24f6541c8fb98387fc571a74507959c847a4fc38e8c74913f9",
+      "drift_checked": {
+        "worker-brief": "b38c7c242e6926244694430c5bbf80f05f5ae903389f1abcfe829466f5d17295"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The only behaviour change is worker-facing and is specified in the worker-brief delta. The lead's session_search (external-lead) is unchanged. fix_round_tests.rs is only a test file for dispatch-routing, and routing does not change. record.rs gains a counter field and no lifecycle rule changes (worker-lifecycle)."
+    },
+    {
+      "id": "6e81be98",
+      "status": "closed",
+      "created_at_ms": 1796665755610,
+      "closed_at_ms": 1796666850647,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-6e81be98-20261207-180730.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "This is research only. It adds an offline analysis script and report files and changes no product behaviour."
+    },
+    {
+      "id": "fb2770b8",
+      "status": "closed",
+      "created_at_ms": 1796674662078,
+      "closed_at_ms": 1796678101238,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-fb2770b8-20261207-211501.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "No OpenSpec requirement covers the plan_create recall rider or the close nudge's wording; the governed files change only these advisory texts."
+    },
+    {
+      "id": "194c2961",
+      "status": "closed",
+      "created_at_ms": 1796674689506,
+      "closed_at_ms": 1796677924574,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-194c2961-20261207-211204.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores the intended per-record cost of a continued audit; no OpenSpec requirement states how an agent worker's cost is summed, and the persisted field is additive with a serde default."
+    },
+    {
+      "id": "39074a3f",
+      "status": "closed",
+      "created_at_ms": 1796674713750,
+      "closed_at_ms": 1796677064835,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-39074a3f-20261207-205744.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Adds tests only; no behaviour changes."
+    },
+    {
+      "id": "79652711",
+      "status": "closed",
+      "created_at_ms": 1796717687037,
+      "closed_at_ms": 1796727136017,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-79652711-20261208-105216.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A standalone analysis script and a lead-run experiment; no product behaviour changes, and spec_owners lists none of the files as governed."
+    },
+    {
+      "id": "0e0f44ec",
+      "status": "closed",
+      "created_at_ms": 1796718369102,
+      "closed_at_ms": 1796729720049,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0e0f44ec-20261208-113520.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "config-files",
+          "added": [
+            {
+              "requirement": "Endpoint API keys can live in the OS keychain",
+              "text": "The system SHALL keep endpoint API keys in keys.toml by default and, when `[general] key_storage = \"keychain\"` is set on Windows or macOS, SHALL keep each endpoint key in the OS keychain with only a `keychain:<endpoint>` reference in keys.toml. Switching the setting SHALL move every endpoint key to the new place before clearing the old one. A reference the keychain cannot read MUST be kept unchanged and reported, and MUST NOT be dropped or replaced by plain text. MCP OAuth tokens stay in keys.toml.",
+              "why": "A security review found endpoint API keys stored as plain text at rest in keys.toml. File permissions limit who can read it, but an OS keychain is stronger. It is optional rather than forced because macOS can prompt for keychain access after an unsigned rebuild, and some users copy ~/.mnemo between machines; a forced migration would break both.",
+              "change": "optional OS keychain storage for endpoint API keys",
+              "scenarios": [
+                {
+                  "name": "Switch to the keychain",
+                  "when": [
+                    "the user switches key storage to the keychain on Windows or macOS"
+                  ],
+                  "then": [
+                    "every endpoint key is written to the OS keychain",
+                    "keys.toml holds only keychain:<endpoint> references for them"
+                  ],
+                  "and": [
+                    "requests to those endpoints still authenticate"
+                  ]
+                },
+                {
+                  "name": "Switch back to the file",
+                  "when": [
+                    "the user switches key storage back to the file"
+                  ],
+                  "then": [
+                    "keys.toml holds the keys again",
+                    "the OS keychain items are removed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Default is unchanged",
+                  "when": [
+                    "key_storage is not set"
+                  ],
+                  "then": [
+                    "keys.toml and config.toml are written exactly as before"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unreadable reference",
+                  "when": [
+                    "a keychain reference cannot be read"
+                  ],
+                  "then": [
+                    "the reference stays in keys.toml unchanged",
+                    "that endpoint is treated as having no key and its name is reported"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "command-safety",
+          "added": [
+            {
+              "requirement": "The Safety page switches where API keys are stored",
+              "text": "The Safety page SHALL show where endpoint API keys are stored, in keys.toml or in the OS keychain, and SHALL let the user switch between the two with its own Save button. The keychain option MUST be disabled with a note on platforms other than Windows and macOS, and the page SHALL list any keychain references that cannot be read.",
+              "why": "Key storage is a security choice, and the Safety page is where the user already makes them; the user asked for it as an option in the Settings dialog. A separate Save button keeps a key move from riding along with an unrelated approval-mode save.",
+              "change": "API key storage switch on the Safety page",
+              "scenarios": [
+                {
+                  "name": "Turn the keychain on",
+                  "when": [
+                    "the user selects the OS keychain and saves on Windows or macOS"
+                  ],
+                  "then": [
+                    "the keys move and the page shows the keychain as the saved choice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Unsupported platform",
+                  "when": [
+                    "the page opens on a platform other than Windows or macOS"
+                  ],
+                  "then": [
+                    "the keychain option is disabled with a note"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "command-safety",
+          "section": "Purpose",
+          "text": "When a tool call may run without asking the operator: the decision order (the safety mode, the project's auto-approve rules, and the operations no rule may ever silence), the rule shapes and the file they live in, the Safety page that edits mode, rules, the always-ask git list and where endpoint API keys are stored, and the limits that bound a shell call and a background job. What a worker's own permissions do with these is the worker lifecycle's subject, and how keys.toml and the OS keychain hold the keys is config-files' subject; this capability is about the lead's gate, the Safety page's controls and the two long-running tools' bounds.",
+          "change": "The Safety page also switches where endpoint API keys are stored; key storage itself lives in config-files."
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "command-safety",
+          "excerpt": "What a worker's own permissions do with these is the worker lifecycle's subject; this capability is about the lead's gate and the two long-running tools' bounds.",
+          "explanation": "The added requirement makes endpoint API-key storage part of this capability, so the purpose's scoping sentence no longer accurately describes what the capability covers.",
+          "status": "fixed",
+          "reason": "The Purpose edit replaces the scoping sentence. It names the Safety page's key-storage control and points key storage itself to config-files."
+        }
+      ],
+      "drift_hash": "9ee31bd557799ab717d6c5437f0a107ec7a303b61e4751b87ec3830057e7a8b2",
+      "drift_checked": {
+        "command-safety": "8ca357344d893285f478327ecd6e3ef7f35eb852b153d435459237499cdf9525",
+        "config-files": "34346a6ab9693f582df45ab89a58e52eca3ef000b5d7379bdbcc0101855142ee"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Restores existing remote-team behaviour (the worker's closing answer reaches the hub record) that the keychain merge broke; no requirement changes."
+    },
+    {
+      "id": "d008753f",
+      "status": "closed",
+      "created_at_ms": 1796734209537,
+      "closed_at_ms": 1796750367694,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-d008753f-20261208-171927.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Both changes leave specified behavior unchanged. memory_watcher.rs (governed by memory-search) changes only in its test module, and steering.rs and checks.toml are build hygiene."
+    },
+    {
+      "id": "9d256baa",
+      "status": "closed",
+      "created_at_ms": 1796743221638,
+      "closed_at_ms": 1796769254312,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-9d256baa-20261208-223414.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "The lead can delete workers it no longer needs",
+              "text": "The lead tool team_delete SHALL delete the named workers through the same deletion Mnemo2's delete dialog uses. With preview true it SHALL report each worker's branch, checkout, unmerged commits, uncommitted work and any reason it cannot be deleted, and SHALL delete nothing. Otherwise it SHALL refuse a worker whose unmerged or uncommitted work would be lost unless discard_work is true, SHALL always refuse a worker with a merge in progress or a running proof, and SHALL report one result per worker. plan_abandon SHALL tell the lead that the plan's workers remain and that team_delete removes them.",
+              "why": "After abandoning a plan the FactoryGame lead had no tool to remove its stopped workers and branches, so it used raw git, which the lead skill forbids and which bypasses the per-worker checks that keep shared or busy checkouts safe. Exposing the existing dialog deletion as a lead tool, with a preview and an explicit discard flag, gives the lead the safe path. A cleanup built into plan_abandon was rejected: abandoning a plan should not destroy work as a side effect.",
+              "change": "team_delete lead tool with preview; plan_abandon names it",
+              "scenarios": [
+                {
+                  "name": "Preview deletes nothing",
+                  "when": [
+                    "the lead calls team_delete with preview true for a stopped worker"
+                  ],
+                  "then": [
+                    "the result lists its branch, checkout and unmerged commits"
+                  ],
+                  "and": [
+                    "the worker still exists"
+                  ]
+                },
+                {
+                  "name": "Unmerged work is protected",
+                  "when": [
+                    "a worker has unmerged commits",
+                    "the lead calls team_delete without discard_work"
+                  ],
+                  "then": [
+                    "that worker is refused and its branch stays"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A stopped worker is removed",
+                  "when": [
+                    "the lead calls team_delete for a stopped worker with no unmerged work"
+                  ],
+                  "then": [
+                    "its record, checkout and branch are gone"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "Mnemo runs the full checks for the lead",
+              "text": "The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks \"lead\" SHALL run only on the lead check; a command marked \"on_request\" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a cargo test command fails in a local worker run or in the lead check and its failing tests pass on one rerun of just those tests, Mnemo SHALL count the command as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. A merge train SHALL NOT rerun: a failed train falls back to single worker runs, which do. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order within its failing and passing groups. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.",
+              "why": "The FactoryGame lead's merge was blocked on 2026-12-08 by a test that timed out once on a busy machine during the lead check, which unlike a worker run never reran it, so the lead had to rerun it by hand. The one-rerun rule already exists for worker runs; extending it to the lead check closes the gap without retrying whole runs. A marker-driven retry setting in checks.toml was rejected: it would be narrower than the existing any-failing-test rerun and project-specific.",
+              "decisions": [
+                "The lead check's flaky backlog item names `worker: lead`; merge trains keep no rerun because their failure already falls back to single runs that rerun.",
+                "Remote worker runs stay without a rerun: the node's check tool returns no full output to read the failing names from."
+              ],
+              "change": "the lead check reruns a failing test once like a worker run",
+              "scenarios": [
+                {
+                  "name": "Clean review triggers the checks",
+                  "when": [
+                    "the lead records a review with no open findings",
+                    "the tip has no passing checks"
+                  ],
+                  "then": [
+                    "Mnemo runs the worker checks and sends a notice"
+                  ],
+                  "and": [
+                    "team_merge succeeds once they passed"
+                  ]
+                },
+                {
+                  "name": "Merge waits",
+                  "when": [
+                    "Mnemo is running or queuing a worker's checks",
+                    "the lead calls team_merge"
+                  ],
+                  "then": [
+                    "the merge is refused until the notice"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Documentation-only change",
+                  "when": [
+                    "a worker's change touches only Markdown files"
+                  ],
+                  "then": [
+                    "every check is recorded as passed with a skipped detail"
+                  ],
+                  "and": [
+                    "no check command runs",
+                    "the notice says the checks were skipped as a documentation-only change"
+                  ]
+                },
+                {
+                  "name": "A flaky test on the lead check",
+                  "when": [
+                    "a lead check's cargo test fails one test",
+                    "that test passes on its single rerun"
+                  ],
+                  "then": [
+                    "the notice reports the command as passed and names the flaky test"
+                  ],
+                  "and": [
+                    "a Flaky test backlog item names it"
+                  ]
+                }
+              ]
+            },
+            {
+              "requirement": "The lead sees stale bases and uncommitted lead files",
+              "text": "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes, and team_check and team_merge SHALL repeat that report without refusing. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.",
+              "why": "Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. Filtering out bookkeeping and naming overlapping files keeps the warning for the case it exists for — a worker checked without lead changes to its own files — while a Git error still reports the plain count. Dropping the warning whenever files do not overlap was rejected: a non-overlapping change can still break the worker semantically, so it stays as a softer line.",
+              "change": "the stale-base report ignores bookkeeping-only commits and names overlapping files",
+              "scenarios": [
+                {
+                  "name": "Stale worker",
+                  "when": [
+                    "a worker has commits",
+                    "the lead branch has two commits changing source files the worker lacks"
+                  ],
+                  "then": [
+                    "team_status shows stale_base 2"
+                  ],
+                  "and": [
+                    "team_merge still merges"
+                  ]
+                },
+                {
+                  "name": "Only bookkeeping moved",
+                  "when": [
+                    "the lead branch's missing commits change only .coding/plans and .coding/reviews"
+                  ],
+                  "then": [
+                    "team_status shows no stale_base"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Overlap is named",
+                  "when": [
+                    "a missing lead commit changes src/a.rs",
+                    "the worker's branch also changes src/a.rs"
+                  ],
+                  "then": [
+                    "the stale-base line names src/a.rs"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Uncommitted lead notes",
+                  "when": [
+                    "the lead checkout has an untracked .coding/notes.md",
+                    "the lead dispatches"
+                  ],
+                  "then": [
+                    "the dispatch result warns and names .coding/notes.md"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-lifecycle",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Deleting a worker removes its record and releases its checkout",
+              "text": "Deleting a worker SHALL cancel its queued or running check runs, then run the per-worker Git checks, then remove the record from `team.json` and release the checkout — deleting a legacy `agent-<id8>` worktree, detaching a pool checkout for reuse. A checkout Git will not let go yet SHALL be kept in the trash folder and swept later rather than left in place, and a checkout another worker still holds SHALL refuse deletion with a message naming the holder. A worker whose checkout cannot be inspected SHALL fail with its own error while the other workers of the same request are still deleted. Deleting a worker SHALL NOT delete the branch of a worker whose merge landed, which `merge-gate` owns.",
+              "why": "With team_delete the lead deletes workers in batches, often a whole abandoned plan at once, so one legacy checkout on a detached HEAD must not fail the entire batch, and a deleted worker must not leave a queued check run behind that later runs against a checkout that no longer exists. The per-worker Git checks still come first because a shared or locked checkout must be refused before anything is removed.",
+              "change": "deletion cancels the worker's check runs and a broken checkout fails only its own worker",
+              "scenarios": [
+                {
+                  "name": "A worker is deleted",
+                  "when": [
+                    "the lead deletes a worker whose checkout is free"
+                  ],
+                  "then": [
+                    "the record leaves `team.json` and the checkout is released or removed"
+                  ],
+                  "and": [
+                    "the Mission Control list no longer shows the worker"
+                  ]
+                },
+                {
+                  "name": "Git still holds the checkout",
+                  "when": [
+                    "Git refuses to remove a worker's checkout"
+                  ],
+                  "then": [
+                    "the checkout is moved to the trash folder"
+                  ],
+                  "and": [
+                    "the worker's record is still removed"
+                  ]
+                },
+                {
+                  "name": "The checkout is in use",
+                  "when": [
+                    "another worker still holds the checkout"
+                  ],
+                  "then": [
+                    "the deletion is refused"
+                  ],
+                  "and": [
+                    "the message names the holder"
+                  ]
+                },
+                {
+                  "name": "One broken checkout in a batch",
+                  "when": [
+                    "the lead deletes three workers and one legacy checkout is on a detached HEAD"
+                  ],
+                  "then": [
+                    "that worker reports its error"
+                  ],
+                  "and": [
+                    "the other two are deleted"
+                  ]
+                },
+                {
+                  "name": "A queued check run",
+                  "when": [
+                    "a worker with a queued check run is deleted"
+                  ],
+                  "then": [
+                    "its check run is cancelled"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "check-runs",
+          "added": [
+            {
+              "requirement": "A failed check's notice leads with the failing tests",
+              "text": "A check-run notice SHALL keep its subject line and counts first, then list its failing commands before its no-result and passing ones, and a failing cargo test command's line SHALL name its failing tests (up to five, then a count of the rest) instead of only cargo's target summary, followed by the failure excerpt with the failing test lines and their panic messages.",
+              "why": "Claude Code's Monitor tool cuts a notice line at about 500 characters, and the FactoryGame lead's failed-check notice said only '1 target failed: fg_actors', so it reran a whole crate to find the test. Naming the failing tests in the command's line and putting failing commands first puts what the lead acts on inside the part it sees; the full detail stays in team_status.",
+              "change": "failed-check notices name failing tests first",
+              "scenarios": [
+                {
+                  "name": "A failing test is named up front",
+                  "when": [
+                    "a lead check's cargo test fails test fg_actors::a::b with a WALL-CLOCK TIMEOUT panic"
+                  ],
+                  "then": [
+                    "the notice's first 500 characters name fg_actors::a::b and the panic message"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Failures before passes",
+                  "when": [
+                    "a run has two passing commands and one failing command"
+                  ],
+                  "then": [
+                    "the failing command's block comes before both passing lines"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [
+            {
+              "requirement": "A merge notice leads with the board outcome",
+              "text": "The lead notice a merge sends SHALL put the step's done line and the plan's closed or cannot-close line before the review summary, and SHALL shorten the review summary to at most 160 characters; the plan's Progress line SHALL keep the full merge outcome.",
+              "why": "The merge notice opened with an unbounded review summary, so the line saying whether the plan closed or what blocks it fell past the ~500 characters Claude Code's Monitor shows, and the lead had to call plan_show to learn it. Leading with the board outcome and bounding the summary keeps the actionable part visible while the plan's Progress keeps the full record.",
+              "change": "merge notices lead with the board outcome and bound the review summary",
+              "scenarios": [
+                {
+                  "name": "The close is visible",
+                  "when": [
+                    "the last step of a plan merges with a 600-character review summary"
+                  ],
+                  "then": [
+                    "the notice's first 500 characters say the step is done and the plan is closed"
+                  ],
+                  "and": [
+                    "the review line is at most 160 characters plus its label"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "Spec changes are previewed for contradictions when they are written",
+              "text": "When plan_create or plan_update records spec deltas or spec edits, its result SHALL list the statements of the touched specs that the plan's spec changes contradict, found by the same check the close-time drift pass runs, as an advisory that refuses nothing and records no finding; a spec whose check does not finish within 30 seconds SHALL be named as not checked. The close-time drift pass SHALL still gate the close.",
+              "why": "Spec contradictions surfaced only when a plan tried to close, which cost the FactoryGame lead three extra rounds and cost this project a blocked close on the keychain plan, although everything the check needs exists as soon as the spec changes are written. Running the same check at write time as an advisory lets the lead fix the spec text before work starts, while keeping the close gate as the authority. Persisting the early findings as blocking d-ids was rejected: it would block closes on findings the lead already fixed through later edits.",
+              "change": "plan_create/plan_update preview spec drift as an advisory",
+              "scenarios": [
+                {
+                  "name": "A contradiction is previewed",
+                  "when": [
+                    "plan_update adds a spec edit that contradicts a sentence in the touched spec"
+                  ],
+                  "then": [
+                    "the result lists that sentence under 'Spec drift preview'"
+                  ],
+                  "and": [
+                    "no spec finding is recorded",
+                    "the close still blocks on it until it is fixed"
+                  ]
+                },
+                {
+                  "name": "No spec changes, no preview",
+                  "when": [
+                    "plan_update records only progress"
+                  ],
+                  "then": [
+                    "no drift check runs"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A passing lead check ticks the Integration check step",
+              "text": "When a lead check passes at a tip that contains every merge commit Mnemo still records for an open plan, at least one, and every other step of that plan is done, Mnemo SHALL tick the plan's undone Integration check step with a Progress line naming the lead check and its tip, SHALL try to close the plan, and SHALL say so in the lead check's notice. A failing lead check, a tip missing one of the plan's merges, or another undone step SHALL leave the step open.",
+              "why": "Mnemo adds an Integration check step whenever steps run in parallel, and the lead then repeats a full check run that Mnemo already did on the combined tree; the FactoryGame lead and this project both hit this on 2026-12-08. A passing lead check on a tip containing every merge of the plan is exactly the combined-result evidence the step asks for. Ticking from a merge train was rejected because a train runs before its members are merged into the lead branch.",
+              "change": "a passing lead check that covers every merge ticks the Integration check step",
+              "scenarios": [
+                {
+                  "name": "The step ticks itself",
+                  "when": [
+                    "every step but the Integration check is done",
+                    "a lead check passes at a tip containing every merge of the plan"
+                  ],
+                  "then": [
+                    "the Integration check step is done with a Progress line naming the lead check"
+                  ],
+                  "and": [
+                    "the plan closes and the notice says so"
+                  ]
+                },
+                {
+                  "name": "A missing merge keeps it open",
+                  "when": [
+                    "a lead check passes at a tip that lacks one of the plan's merges"
+                  ],
+                  "then": [
+                    "the Integration check step stays open"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "06655378757a4c2c5e2f4d21cb49383a9188191ff9361fa6b97eaf7ef87718c6",
+      "drift_checked": {
+        "check-runs": "e37a986bc3a84b9a252b16a72483fd9692e7826b803c95658a73a19618909d73",
+        "external-lead": "d93da8b226a1d01c82252dd482fda5cfd5536822b66d95deb1377003fc59f7a8",
+        "merge-gate": "377ed0d74d79c1d9d04db627bd9a3bfc00c3b325707100bcfc18cade35cde643",
+        "plan-board": "a514ddbc8e378c7af450d4883509abe5849cd4189bce4622048ba49df937611c",
+        "worker-lifecycle": "d269f3b12061e6ca67d029786408562a5bf445e634fb6cc5a8e797b1aa27b2ab"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Beyond the external-lead, worker-lifecycle, check-runs, merge-gate and plan-board deltas above, no specified behaviour changes: dispatch.rs only computes the stale-base report that external-lead specifies (no routing, tier or brief change); mcp_server.rs is touched only in its tests (tool-list and approval-hint expectations); plan_board.rs gains a drift preview and an integration-step read helper, neither of which changes what a worker's brief contains (worker-brief)."
+    },
+    {
+      "id": "54aef4be",
+      "status": "closed",
+      "created_at_ms": 1796750489110,
+      "closed_at_ms": 1796764503522,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-54aef4be-20261208-211503.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "worker-lifecycle",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A worker is a persisted record with one lifecycle status",
+              "text": "Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`, `working`, `needs_you`, `idle`, `paused`, `interrupted`, `completed`, `stopped`, `failed`, `in_review`, `fixing`, `merging`, `merged`, `conflict`, `cancelled`. Whether a worker has work in progress SHALL be answered from that status through one shared predicate, so the MCP summaries, the snapshot's counters and the machine-wide overview cannot count the same team differently. A record written by an older Mnemo SHALL load with defaults for every field it predates. Every save SHALL write the new ledger to disk before it replaces `team.json` and SHALL keep the ledger it replaces as `team.json.bak`. A `team.json` that cannot be decoded SHALL be kept aside as `team.json.corrupt` and the team loaded from `team.json.bak`; only when neither decodes SHALL the load fail, never starting from an empty team.",
+              "why": "On 2026-12-08 a hard reboot left team.json as 431 KB of zero bytes: the save renamed its unsynced temp over the ledger, NTFS kept the rename but not the data, and the save had deleted team.json.bak because it considered the backup redundant. Mnemo2 refused the project and every worker record was lost. Syncing before the replace closes the window, and keeping the previous ledger as the backup turns any remaining damage into the loss of one save instead of the whole team. Writing a journal of record changes was rejected as far larger than the problem; refusing the load without a backup is kept, because an empty team would orphan every checkout.",
+              "decisions": [
+                "The backup is a hard link to the replaced ledger (a synced copy where links are unavailable), so keeping it costs no extra write of the ledger's bytes.",
+                "A failed backup step logs and lets the save succeed: losing the backup is better than losing the save.",
+                "A damaged primary is renamed to team.json.corrupt, never deleted, so a human can still inspect it."
+              ],
+              "change": "ledger saves sync before replacing and keep the previous ledger as the backup",
+              "scenarios": [
+                {
+                  "name": "A dispatched worker is in the ledger",
+                  "when": [
+                    "the lead dispatches a worker"
+                  ],
+                  "then": [
+                    "a record exists in `team.json` with status `dispatching`, its branch and its tier"
+                  ],
+                  "and": [
+                    "the Mission Control list shows it without a reload of the project"
+                  ]
+                },
+                {
+                  "name": "An older ledger still loads",
+                  "when": [
+                    "a `team.json` written before a field existed is loaded"
+                  ],
+                  "then": [
+                    "every record decodes with that field's default"
+                  ],
+                  "and": [
+                    "no worker is dropped from the team"
+                  ]
+                },
+                {
+                  "name": "A busy worker is counted once",
+                  "when": [
+                    "a summary counts the workers with work in progress"
+                  ],
+                  "then": [
+                    "it counts the statuses the shared predicate reports"
+                  ],
+                  "and": [
+                    "the snapshot's active count agrees with it"
+                  ]
+                },
+                {
+                  "name": "A zeroed ledger loads from the backup",
+                  "when": [
+                    "two saves have run",
+                    "team.json is then overwritten with zero bytes"
+                  ],
+                  "then": [
+                    "the team loads as it was after the first save"
+                  ],
+                  "and": [
+                    "the zeroed file is kept as team.json.corrupt"
+                  ]
+                },
+                {
+                  "name": "No usable backup still refuses",
+                  "when": [
+                    "team.json cannot be decoded",
+                    "no team.json.bak decodes"
+                  ],
+                  "then": [
+                    "the load fails and no file is changed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-lifecycle",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A worker is a persisted record with one lifecycle status",
+              "text": "Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`, `working`, `needs_you`, `idle`, `paused`, `interrupted`, `completed`, `stopped`, `failed`, `in_review`, `fixing`, `merging`, `merged`, `conflict`, `cancelled`. Whether a worker has work in progress SHALL be answered from that status through one shared predicate, so the MCP summaries, the snapshot's counters and the machine-wide overview cannot count the same team differently. A record written by an older Mnemo SHALL load with defaults for every field it predates. Every save SHALL write the new ledger to disk before it replaces `team.json` and SHALL keep the ledger it replaces as `team.json.bak` whenever that backup step succeeds; a backup step that fails SHALL be logged and SHALL NOT fail the save. When `team.json` cannot be decoded and `team.json.bak` can, the damaged file SHALL be kept aside as `team.json.corrupt` and the team loaded from `team.json.bak`; when neither decodes, the load SHALL fail without changing any file, never starting from an empty team.",
+              "why": "On 2026-12-08 a hard reboot left team.json as 431 KB of zero bytes: the save renamed its unsynced temp over the ledger, NTFS kept the rename but not the data, and the save had deleted team.json.bak because it considered the backup redundant. Mnemo2 refused the project and every worker record was lost. Syncing before the replace closes the window, and keeping the previous ledger as the backup turns any remaining damage into the loss of one save instead of the whole team. Writing a journal of record changes was rejected as far larger than the problem; refusing the load without a backup is kept, because an empty team would orphan every checkout.",
+              "decisions": [
+                "The backup is a hard link to the replaced ledger (a synced copy where links are unavailable), so keeping it costs no extra write of the ledger's bytes.",
+                "A failed backup step is logged and the save still succeeds: losing the backup is better than losing the save.",
+                "A damaged primary is renamed to team.json.corrupt only when the backup decodes, and never deleted, so a human can still inspect it; with no usable backup nothing is touched."
+              ],
+              "change": "ledger saves sync before replacing and keep the previous ledger as the backup",
+              "revised_because": "The close-time drift pass found the text contradicting its own 'No usable backup still refuses' scenario (the corrupt rename happens only with a decodable backup) and its own decision that a failed backup step must not fail the save; the text now states both conditions.",
+              "scenarios": [
+                {
+                  "name": "A dispatched worker is in the ledger",
+                  "when": [
+                    "the lead dispatches a worker"
+                  ],
+                  "then": [
+                    "a record exists in `team.json` with status `dispatching`, its branch and its tier"
+                  ],
+                  "and": [
+                    "the Mission Control list shows it without a reload of the project"
+                  ]
+                },
+                {
+                  "name": "An older ledger still loads",
+                  "when": [
+                    "a `team.json` written before a field existed is loaded"
+                  ],
+                  "then": [
+                    "every record decodes with that field's default"
+                  ],
+                  "and": [
+                    "no worker is dropped from the team"
+                  ]
+                },
+                {
+                  "name": "A busy worker is counted once",
+                  "when": [
+                    "a summary counts the workers with work in progress"
+                  ],
+                  "then": [
+                    "it counts the statuses the shared predicate reports"
+                  ],
+                  "and": [
+                    "the snapshot's active count agrees with it"
+                  ]
+                },
+                {
+                  "name": "A zeroed ledger loads from the backup",
+                  "when": [
+                    "two saves have run",
+                    "team.json is then overwritten with zero bytes"
+                  ],
+                  "then": [
+                    "the team loads as it was after the first save"
+                  ],
+                  "and": [
+                    "the zeroed file is kept as team.json.corrupt"
+                  ]
+                },
+                {
+                  "name": "No usable backup still refuses",
+                  "when": [
+                    "team.json cannot be decoded",
+                    "no team.json.bak decodes"
+                  ],
+                  "then": [
+                    "the load fails and no file is changed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "worker-lifecycle",
+          "excerpt": "- **THEN** the load fails and no file is changed",
+          "explanation": "The requirement says a team.json that cannot be decoded is kept aside as team.json.corrupt, so this scenario's \"no file is changed\" cannot hold.",
+          "status": "waived",
+          "reason": "The quoted scenario stays on purpose, because it is correct. The conflict was in the requirement text, which has been reworded: the damaged team.json moves to team.json.corrupt only when team.json.bak decodes, and when neither decodes the load fails without changing any file. The code matches (persistence.rs load, and the test an_unreadable_ledger_fails_the_load_and_touches_nothing). The write-time drift preview no longer lists this conflict."
+        },
+        {
+          "id": "d2",
+          "kind": "conflicting_requirements",
+          "capability": "worker-lifecycle",
+          "excerpt": "- A failed backup step logs and lets the save succeed: losing the backup is better than losing the save.",
+          "explanation": "This allows a save to succeed without keeping team.json.bak, contradicting the requirement that every save SHALL keep the ledger it replaces as team.json.bak.",
+          "status": "fixed",
+          "reason": "The requirement text now says a backup step that fails is logged and does not fail the save, and the decision was reworded to match. The rule and the decision now agree, and the write-time drift preview no longer lists this conflict."
+        },
+        {
+          "id": "d3",
+          "kind": "stale_statement",
+          "capability": "worker-lifecycle",
+          "excerpt": "Superseded during plan 54aef4be: \"Every worker SHALL be one record in the project's `team.json` ledger, and each record SHALL carry exactly one lifecycle status from the fixed set: `dispatching`…\" — r",
+          "explanation": "The decision marks the requirement's opening sentence as superseded and rejected, but that same sentence remains in the current requirement text.",
+          "status": "waived",
+          "reason": "False positive created by the revised_because mechanism. Mnemo writes the \"Superseded during plan\" Decisions line itself, and it quotes only the first ~200 characters of the earlier version. That opening is unchanged in the revised requirement: the revision replaced only the save/backup and load sentences. So the archive line truthfully records the earlier version and does not mark the current opening sentence as rejected."
+        }
+      ],
+      "drift_hash": "2f18275184a0d3465fbcb8805d2db57d2d812b6c541000d76b42fb2dd2deefa9",
+      "drift_checked": {
+        "worker-lifecycle": "a11e6d183c220af94a6123ba0e2c4060a3117ae688cbbd745acda63184e1df67"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Beyond the worker-lifecycle delta, no specified behaviour changes: persistence.rs is listed under tier-ladder but this plan changes only how the ledger reaches disk, not tiers; project.rs (project-lifecycle), check_queue.rs (check-runs), plan_board.rs (plan-board, worker-brief) and backlog.rs (backlog) only gain an fsync before their existing rename, with identical contents, backups and errors."
+    },
+    {
+      "id": "6de38af2",
+      "status": "abandoned",
+      "created_at_ms": 1796764339097,
+      "closed_at_ms": 1796764372539,
+      "report_path": null,
+      "abandon_reason": "Scratch plan for 9d256baa step 8, served its purpose. plan_update with a delta that contradicts the worker-lifecycle landed rule returned a 'Spec drift preview' quoting the conflicting requirement and a stale rationale sentence, and recorded no spec finding. Nothing is dispatched and the delta must not reach the specs.",
+      "spec_deltas": [
+        {
+          "capability": "worker-lifecycle",
+          "added": [
+            {
+              "requirement": "A merged status alone marks a step landed",
+              "text": "A step SHALL count as landed as soon as its worker's status is `merged`, whether or not a revert commit is recorded for its merge, and surfaces SHALL read the status alone to decide it.",
+              "why": "Scratch delta for live verification of the spec drift preview; it deliberately contradicts the landed rule so the preview has something to quote. Never merged: the plan is abandoned.",
+              "scenarios": [
+                {
+                  "name": "A reverted merge still counts",
+                  "when": [
+                    "a worker's merge was reverted"
+                  ],
+                  "then": [
+                    "its step still counts as landed"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Scratch verification plan: no code changes, abandoned after the check, so no specified behaviour changes."
+    },
+    {
+      "id": "b142f825",
+      "status": "closed",
+      "created_at_ms": 1796765871118,
+      "closed_at_ms": 1796769295863,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b142f825-20261208-223455.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The fix restores already specified behaviour: external-lead's 'Mnemo runs the full checks for the lead' and regression-proof's 'One rerun separates a flake from a failure' already require the one rerun. check-runs does not specify the full-output cap, and the cap's size, notices and recorded checks do not change."
+    },
+    {
+      "id": "c251a8ea",
+      "status": "closed",
+      "created_at_ms": 1796801801491,
+      "closed_at_ms": 1796804644548,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c251a8ea-20261209-082404.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "regression-proof",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A defect fix carries a test that fails without the fix",
+              "text": "A defect fix SHALL ship with a regression test that reproduces the defect. When a plan names that test, Mnemo SHALL run a red check against the worker's own tip: reverse the change's source hunks in the worker's warm checkout, keep the change's test hunks applied, run the named test, and require it to fail without the source hunks. The failing run SHALL count as red only when its output shows the named test itself ran; a run that fails without running it, because the build fails once the source hunks are gone or the test is no longer found, SHALL be inconclusive, and the reason SHALL say that the test did not run. A test that still passes SHALL NOT be recorded as proof, and a tip whose named test has not been shown red SHALL NOT report regression proof. The checkout SHALL be restored to the tip after the check.",
+              "why": "A test that passes before the fix proves nothing about the fix: it may exercise the wrong behaviour, or the defect may still be there behind it. Reversing only the change's source hunks removes the fix while leaving the test in place, so the red run measures whether the test catches this defect. Running the check in the worker's own warm checkout keeps the build cache warm, and anchoring it to the tip means the evidence is about the exact code that will be merged. A failure only counts when the test actually ran. On 2026-12-08 a test that called helpers the fix added stopped compiling once the source hunks were reversed, and the bare non-zero exit was recorded as red although the test never ran. Reverting only the fix's call site automatically was rejected, because Mnemo cannot tell a fix hunk from a helper; an honest inconclusive result that the lead resolves with a manual red check is enough.",
+              "decisions": [
+                "Only source hunks are reversed; a test file's own hunks stay applied, and `git reset --hard <tip>` restores the checkout when a reversal cannot be cleanly undone (src-tauri/src/mnemo2/team/proof.rs:5-20).",
+                "When the faithful red check would require mutating a large or costly artifact (for example regenerating `Cargo.lock`), the check MAY run against a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit, with the deviation and its evidence in the commit message (agent.md, codified 2026-09-30 with plan ad7e2311; precedent plan f0758c0d).",
+                "The same evidence that proves the test ran at the tip proves it ran without the fix: the [regression] table's `ran` text for cargo, which matches a FAILED line too, and the executed-test counts for vitest and node --test, which count failures."
+              ],
+              "change": "a failing run counts as red only when it shows the regression test ran; a build failure is inconclusive",
+              "scenarios": [
+                {
+                  "name": "A test that does not catch the defect",
+                  "when": [
+                    "a worker submits a defect fix whose named regression test still passes with the source hunks reversed"
+                  ],
+                  "then": [
+                    "the tip carries no regression proof"
+                  ],
+                  "and": [
+                    "the completion and the review see that the test was not shown red"
+                  ]
+                },
+                {
+                  "name": "A test that proves the fix",
+                  "when": [
+                    "the named test fails on the reversed source hunks and passes on the tip"
+                  ],
+                  "then": [
+                    "the red outcome is recorded against that tip"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A costly artifact",
+                  "when": [
+                    "the faithful red check would regenerate a large or costly artifact"
+                  ],
+                  "then": [
+                    "the check runs on a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit"
+                  ],
+                  "and": [
+                    "the commit message states the deviation and carries the evidence"
+                  ]
+                },
+                {
+                  "name": "A test that cannot build without the fix",
+                  "when": [
+                    "the named test calls a helper the change adds",
+                    "the run without the source hunks fails to compile"
+                  ],
+                  "then": [
+                    "the proof is inconclusive, not red"
+                  ],
+                  "and": [
+                    "its reason says the test did not run without the change's source hunks"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "374929fd1d1510c1210541e67960680dc39419e49b687e9b97c53ea5b1a97eb2",
+      "drift_checked": {
+        "regression-proof": "19fdcc63507f51248cdc1944f1aa1b5d762585b9db81727eb3a263eb66537883"
+      },
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "2936814b",
+      "status": "closed",
+      "created_at_ms": 1796802079434,
+      "closed_at_ms": 1796805608552,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-2936814b-20261209-084008.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "regression-proof",
+          "added": [
+            {
+              "requirement": "A temp that replaces a live file is synced before the rename",
+              "text": "Every writer that replaces a state file by renaming a temp file over it SHALL sync the temp's data to disk before the rename, and SHALL sync the parent directory after a successful rename where the platform supports it. The policy ratchet in tests/integration/policy.rs MUST fail on a production line that writes a temp named tmp, temp, tmp_path or temp_path with fs::write, and on a production file that renames such a temp without any write_synced or sync_all call.",
+              "why": "A rename is journaled metadata, but the renamed file's data may still sit only in the OS cache, so after a hard reset the rename survives and the data does not, leaving a right-length file of zero bytes. This zeroed team.json on 2026-12-08, and twelve more writers had the same shape. A behaviour test cannot see a missing sync, so the rule is held by a source ratchet that fails on the pattern; a fixed list of sites was rejected because it would miss the next writer of the same shape.",
+              "decisions": [
+                "Writers that open their temp privately (mode 0o600, restricted before the bytes land) keep that code and call sync_all after the last write instead of mnemo::durable::write_synced, which would drop the mode.",
+                "sync_parent_dir is best effort and does nothing on Windows, where NTFS journals the rename itself."
+              ],
+              "change": "added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it",
+              "scenarios": [
+                {
+                  "name": "An unsynced temp write fails the ratchet",
+                  "when": [
+                    "a production file writes `fs::write(&tmp, ...)` and renames the temp over a live file"
+                  ],
+                  "then": [
+                    "replace_writers_sync_their_temp_before_the_rename fails and names the file and line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A synced writer passes",
+                  "when": [
+                    "the temp is written with mnemo::durable::write_synced, or with sync_all after its last write, before the rename"
+                  ],
+                  "then": [
+                    "the ratchet passes"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "regression-proof",
+          "section": "Purpose",
+          "text": "What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, the warning-free build that makes a green run mean what it says, and the source ratchets in tests/integration/policy.rs that hold rules no behaviour test can observe, such as syncing a temp before it replaces a live file. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves, where that proof is kept, and the policy ratchets that guard the code itself.",
+          "change": "Purpose names the policy ratchets, now that the synced-temp rule joins the warning-free build there"
+        }
+      ],
+      "drift_hash": "7dde3a5a0788fdfc81037b6b340ea33c31244e008ab91a84044199f056737267",
+      "drift_checked": {
+        "regression-proof": "9ecc3ec4c4ff663bdbaccfb575dac0d651c6beff0ed190d12daba90a07b15d8f"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The integration check step is verification only: it runs the existing checks and changes no file or behaviour."
+    },
+    {
+      "id": "31fa0f84",
+      "status": "closed",
+      "created_at_ms": 1796806451819,
+      "closed_at_ms": 1796808864587,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-31fa0f84-20261209-093424.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The lead sees stale bases and uncommitted lead files",
+              "text": "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes. team_check and team_merge SHALL repeat that report without refusing, but only when one of those files is also changed by the worker's branch or Git could not compare the branches; team_status SHALL name the team_integrate call only in those cases. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.",
+              "why": "Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. Filtering out bookkeeping and naming overlapping files keeps the warning for the case it exists for — a worker checked without lead changes to its own files — while a Git error still reports the plain count. A softer line for non-overlapping changes was kept at first, but it still appeared on nearly every check and merge, and the lead check after the merge — which Mnemo now starts itself for a plan's Integration check — covers that combination; the count stays in team_status as status data.",
+              "change": "the stale-base line and hint appear only when files overlap or Git could not compare",
+              "scenarios": [
+                {
+                  "name": "Stale worker",
+                  "when": [
+                    "a worker has commits",
+                    "the lead branch has two commits changing source files the worker lacks"
+                  ],
+                  "then": [
+                    "team_status shows stale_base 2"
+                  ],
+                  "and": [
+                    "team_merge still merges"
+                  ]
+                },
+                {
+                  "name": "Only bookkeeping moved",
+                  "when": [
+                    "the lead branch's missing commits change only .coding/plans and .coding/reviews"
+                  ],
+                  "then": [
+                    "team_status shows no stale_base"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Overlap is named",
+                  "when": [
+                    "a missing lead commit changes src/a.rs",
+                    "the worker's branch also changes src/a.rs"
+                  ],
+                  "then": [
+                    "the stale-base line names src/a.rs"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "No overlap, no line",
+                  "when": [
+                    "the missing lead commits change only src/b.rs",
+                    "the worker's branch does not change src/b.rs"
+                  ],
+                  "then": [
+                    "team_check and team_merge add no stale-base line"
+                  ],
+                  "and": [
+                    "team_status shows the stale_base count without a hint"
+                  ]
+                },
+                {
+                  "name": "Uncommitted lead notes",
+                  "when": [
+                    "the lead checkout has an untracked .coding/notes.md",
+                    "the lead dispatches"
+                  ],
+                  "then": [
+                    "the dispatch result warns and names .coding/notes.md"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A passing lead check ticks the Integration check step",
+              "text": "When a lead check passes at a tip that contains every merge commit Mnemo still records for an open plan, at least one, and every other step of that plan is done, Mnemo SHALL tick the plan's undone Integration check step with a Progress line naming the lead check and its tip, SHALL try to close the plan, and SHALL say so in the lead check's notice. A failing lead check, a tip missing one of the plan's merges, or another undone step SHALL leave the step open. When a merge ticks a step and leaves a plan's Integration check step as its only undone step, Mnemo SHALL start that lead check itself and say so in the merge notice; when a lead check is already running, Mnemo SHALL start one more after that check has finished and ticked what it covered, as long as an Integration check step is still open; when the lead check cannot start, the merge notice SHALL say why.",
+              "why": "Mnemo adds an Integration check step whenever steps run in parallel, and the lead then repeats a full check run that Mnemo already did on the combined tree; the FactoryGame lead and this project both hit this on 2026-12-08. A passing lead check on a tip containing every merge of the plan is exactly the combined-result evidence the step asks for. Ticking from a merge train was rejected because a train runs before its members are merged into the lead branch. Waiting for the lead to start that check still cost a call and a reminder, while the merge that leaves only the Integration check step is exactly when the check is due, so Mnemo starts it then; a check already running is followed by at most one more, so a plan it covered is never checked twice.",
+              "change": "the merge that leaves only the Integration check step starts the lead check",
+              "scenarios": [
+                {
+                  "name": "The step ticks itself",
+                  "when": [
+                    "every step but the Integration check is done",
+                    "a lead check passes at a tip containing every merge of the plan"
+                  ],
+                  "then": [
+                    "the Integration check step is done with a Progress line naming the lead check"
+                  ],
+                  "and": [
+                    "the plan closes and the notice says so"
+                  ]
+                },
+                {
+                  "name": "A missing merge keeps it open",
+                  "when": [
+                    "a lead check passes at a tip that lacks one of the plan's merges"
+                  ],
+                  "then": [
+                    "the Integration check step stays open"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The last merge starts the lead check",
+                  "when": [
+                    "a merge leaves a plan's Integration check step as its only undone step"
+                  ],
+                  "then": [
+                    "the merge notice says Mnemo started the lead check"
+                  ],
+                  "and": [
+                    "the lead check's pass ticks the step and closes the plan"
+                  ]
+                },
+                {
+                  "name": "A running lead check defers it",
+                  "when": [
+                    "a lead check is already running when that merge lands"
+                  ],
+                  "then": [
+                    "the merge notice says another lead check follows"
+                  ],
+                  "and": [
+                    "Mnemo starts one more lead check after the running one has finished its own tick"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Lead tool replies are short by default",
+              "text": "The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and every stale-base line, and team_status's hint where one is given, SHALL name the team_integrate call that brings the worker up to date.",
+              "why": "Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it). The hint now rides only where a stale-base line is due (overlapping files or a Git error), so a bare stale_base count in team_status carries none.",
+              "change": "the team_integrate hint rides only where a stale-base line is due",
+              "scenarios": [
+                {
+                  "name": "Audit dispatch",
+                  "when": [
+                    "the lead calls team_audit_dispatch"
+                  ],
+                  "then": [
+                    "the reply is under 4 kB"
+                  ],
+                  "and": [
+                    "the agent prompt names the prompt file"
+                  ]
+                },
+                {
+                  "name": "Stale worker",
+                  "when": [
+                    "team_merge reports a stale-base line for a worker"
+                  ],
+                  "then": [
+                    "the line names team_integrate with that worker id and the lead branch"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The lead sees stale bases and uncommitted lead files",
+              "text": "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes. team_check and team_merge SHALL repeat that report without refusing, but only when one of those files is also changed by the worker's branch or Git could not compare the branches; team_status SHALL name the team_integrate call only in those cases. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.",
+              "why": "Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. The warning exists for one case: the lead changed a file the worker also changes, after the worker branched, so the worker's checks ran without that change. Filtering out bookkeeping and naming the overlapping files keeps it for that case, while a Git error still reports the plain count. A softer line for lead changes to other files was kept at first, but it appeared on nearly every check and merge, and the lead check after the merge, which Mnemo now starts itself for a plan's Integration check, covers that combination. The count stays in team_status as status data.",
+              "change": "the stale-base line and hint appear only when files overlap or Git could not compare",
+              "revised_because": "The why sentence was ambiguous: it read as if a worker untouched by lead changes still got the warning.",
+              "scenarios": [
+                {
+                  "name": "Stale worker",
+                  "when": [
+                    "a worker has commits",
+                    "the lead branch has two commits changing source files the worker lacks"
+                  ],
+                  "then": [
+                    "team_status shows stale_base 2"
+                  ],
+                  "and": [
+                    "team_merge still merges"
+                  ]
+                },
+                {
+                  "name": "Only bookkeeping moved",
+                  "when": [
+                    "the lead branch's missing commits change only .coding/plans and .coding/reviews"
+                  ],
+                  "then": [
+                    "team_status shows no stale_base"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Overlap is named",
+                  "when": [
+                    "a missing lead commit changes src/a.rs",
+                    "the worker's branch also changes src/a.rs"
+                  ],
+                  "then": [
+                    "the stale-base line names src/a.rs"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "No overlap, no line",
+                  "when": [
+                    "the missing lead commits change only src/b.rs",
+                    "the worker's branch does not change src/b.rs"
+                  ],
+                  "then": [
+                    "team_check and team_merge add no stale-base line"
+                  ],
+                  "and": [
+                    "team_status shows the stale_base count without a hint"
+                  ]
+                },
+                {
+                  "name": "Uncommitted lead notes",
+                  "when": [
+                    "the lead checkout has an untracked .coding/notes.md",
+                    "the lead dispatches"
+                  ],
+                  "then": [
+                    "the dispatch result warns and names .coding/notes.md"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The lead sees stale bases and uncommitted lead files",
+              "text": "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes. team_check and team_merge SHALL repeat that report without refusing, but only when one of those files is also changed by the worker's branch or Git could not compare the branches; team_status SHALL name the team_integrate call only in those cases. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.",
+              "why": "Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. The warning matters when the lead changed a file the worker also changes after the worker branched, so the worker's checks ran without that change; when Git cannot compare the branches the plain count is shown rather than hidden. A softer line for lead changes to other files was kept at first, but it appeared on nearly every check and merge, and the lead check after the merge, which Mnemo now starts itself for a plan's Integration check, covers that combination. The count stays in team_status as status data.",
+              "change": "the stale-base line and hint appear only when files overlap or Git could not compare",
+              "revised_because": "The why claimed a single case, but a Git error also shows the plain count.",
+              "scenarios": [
+                {
+                  "name": "Stale worker",
+                  "when": [
+                    "a worker has commits",
+                    "the lead branch has two commits changing source files the worker lacks"
+                  ],
+                  "then": [
+                    "team_status shows stale_base 2"
+                  ],
+                  "and": [
+                    "team_merge still merges"
+                  ]
+                },
+                {
+                  "name": "Only bookkeeping moved",
+                  "when": [
+                    "the lead branch's missing commits change only .coding/plans and .coding/reviews"
+                  ],
+                  "then": [
+                    "team_status shows no stale_base"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Overlap is named",
+                  "when": [
+                    "a missing lead commit changes src/a.rs",
+                    "the worker's branch also changes src/a.rs"
+                  ],
+                  "then": [
+                    "the stale-base line names src/a.rs"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "No overlap, no line",
+                  "when": [
+                    "the missing lead commits change only src/b.rs",
+                    "the worker's branch does not change src/b.rs"
+                  ],
+                  "then": [
+                    "team_check and team_merge add no stale-base line"
+                  ],
+                  "and": [
+                    "team_status shows the stale_base count without a hint"
+                  ]
+                },
+                {
+                  "name": "Uncommitted lead notes",
+                  "when": [
+                    "the lead checkout has an untracked .coding/notes.md",
+                    "the lead dispatches"
+                  ],
+                  "then": [
+                    "the dispatch result warns and names .coding/notes.md"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "a672a5f2f66d131e412e32d24df6c3ff4ab0ad619ab1a854c488617cf1205512",
+      "drift_checked": {
+        "external-lead": "a6758ea84cafebf8ae90ab102937409b33ea561bc8548c5377ffd761bbd51b39",
+        "plan-board": "92109bb10b0fb6a7b25ed5526ea146a4a8dcfa135284654674206bc739eefd6c"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The behaviour changes are specified in the plan's external-lead and plan-board deltas. check_run.rs and merge.rs only implement plan-board's rule that the last merge starts the lead check. The merge notice keeps merge-gate's order: the new line sits before the Review line, so check-runs and merge-gate rules are unchanged. dispatch.rs only formats external-lead's stale-base line, with no routing, tier or brief change. src/app/plan_board.rs is named only as a file not to touch, so worker-brief is untouched."
+    },
+    {
+      "id": "f6e4e0ca",
+      "status": "open",
+      "created_at_ms": 1796813483882,
       "closed_at_ms": null,
       "report_path": null,
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "A version bump and changelog only; no behaviour changes."
+      "no_spec_impact": "Dependency and CI-pin updates plus at most a Windows feature flag; no specified behaviour changes, and none of the files is governed by a capability."
     }
   ]
 }

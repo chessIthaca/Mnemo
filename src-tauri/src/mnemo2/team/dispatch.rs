@@ -1345,12 +1345,16 @@ impl TeamRuntime {
     }
 
     /// How far a worker's branch is behind the lead branch: the lead commits
-    /// it lacks and the lead branch's name, so a report can name the
-    /// `team_integrate` call that brings it up to date.
+    /// it lacks, which files of those the branch also changes, and the lead
+    /// branch's name, so a report can name the `team_integrate` call that
+    /// brings it up to date.
     ///
     /// `None` unless that is worth reporting: an implementation worker with a
-    /// branch that is not Merged, Merging or Cancelled, and more than 0
-    /// missing. One git call; a git error is logged and reports nothing.
+    /// branch that is not Merged, Merging or Cancelled, more than 0 missing
+    /// lead commits, and missing lead commits that change files outside the
+    /// lead's own bookkeeping ([`phase3::is_lead_bookkeeping`]). A git error
+    /// keeps the plain commit count (`lead_files` 0, no overlap), so a failing
+    /// git call never hides a stale branch.
     pub(super) async fn stale_base(&self, worker: &WorkerRecord) -> Option<StaleBase> {
         if worker.kind != "implementation"
             || worker.branch.is_empty()
@@ -1362,7 +1366,7 @@ impl TeamRuntime {
             return None;
         }
         let lead = current_branch(&*self.git, &self.workspace_root).await.ok()?;
-        match commits_missing(
+        let missing = match commits_missing(
             &*self.git,
             self.workspace_root.clone(),
             worker.branch.clone(),
@@ -1370,16 +1374,74 @@ impl TeamRuntime {
         )
         .await
         {
-            Ok(0) => None,
-            Ok(missing) => Some(StaleBase {
-                missing,
-                lead_branch: lead,
-            }),
+            Ok(0) => return None,
+            Ok(missing) => missing,
             Err(err) => {
                 eprintln!("team: stale base of {} not counted: {err}", worker.id);
-                None
+                return None;
             }
+        };
+        let (lead_files, overlap) = self.stale_base_files(worker, &lead).await?;
+        Some(StaleBase {
+            missing,
+            lead_branch: lead,
+            lead_files,
+            overlap,
+        })
+    }
+
+    /// The files the lead commits since the branches split change, outside the
+    /// lead's own bookkeeping, and the ones `worker`'s branch also changes:
+    /// `None` when the lead changed only its own bookkeeping, and `(0, [])`
+    /// when git cannot compare the branches (the plain stale-base report).
+    async fn stale_base_files(
+        &self,
+        worker: &WorkerRecord,
+        lead: &str,
+    ) -> Option<(usize, Vec<String>)> {
+        let undecided = |err: &str| {
+            eprintln!("team: stale base of {} not compared: {err}", worker.id);
+            Some((0, Vec::new()))
+        };
+        let base = match self
+            .git
+            .merge_base(&self.workspace_root, &worker.branch, lead)
+            .await
+        {
+            Ok(Some(base)) => base,
+            Ok(None) => return undecided("the branches share no history"),
+            Err(err) => return undecided(&err.to_string()),
+        };
+        let lead_paths: Vec<String> = match self
+            .git
+            .diff_names(&self.workspace_root, &base, lead)
+            .await
+        {
+            Ok(paths) => paths
+                .into_iter()
+                .filter(|path| !phase3::is_lead_bookkeeping(path))
+                .collect(),
+            Err(err) => return undecided(&err.to_string()),
+        };
+        if lead_paths.is_empty() {
+            return None;
         }
+        let worker_paths = match self
+            .git
+            .diff_names(&self.workspace_root, &base, &worker.branch)
+            .await
+        {
+            Ok(paths) => paths,
+            Err(err) => return undecided(&err.to_string()),
+        };
+        let mut overlap: Vec<String> = lead_paths
+            .iter()
+            .filter(|path| worker_paths.contains(*path))
+            .cloned()
+            .collect();
+        overlap.sort();
+        overlap.dedup();
+        Some((lead_paths.len(), overlap))
     }
 
     /// The record's opening prompt ending with the base line, or the stored
@@ -1472,6 +1534,12 @@ pub(super) struct StaleBase {
     pub(super) missing: u64,
     /// The lead checkout's current branch.
     pub(super) lead_branch: String,
+    /// How many files those missing lead commits change outside the lead's own
+    /// bookkeeping; 0 when git could not compare the branches.
+    pub(super) lead_files: usize,
+    /// The files both the missing lead commits and the worker's branch change,
+    /// sorted; empty when git could not compare them or none overlap.
+    pub(super) overlap: Vec<String>,
 }
 
 /// The `team_integrate` call that brings `worker_id`'s branch up to date with
@@ -1480,11 +1548,35 @@ pub(super) fn integrate_call(worker_id: &str, lead_branch: &str) -> String {
     format!("team_integrate {{\"worker_id\":\"{worker_id}\",\"branch\":\"{lead_branch}\"}}")
 }
 
-/// The line `team_check` and `team_merge` append for a stale worker branch,
-/// naming the `team_integrate` call that brings it up to date.
-pub(super) fn stale_base_line(missing: u64, worker_id: &str, lead_branch: &str) -> String {
-    format!(
-        "stale base: the lead branch has {missing} commit(s) this branch does not; the checks ran without them. If they matter, run {}; checks and review then start over.",
-        integrate_call(worker_id, lead_branch)
-    )
+/// The line `team_check` and `team_merge` append for a stale worker branch: the
+/// lead files the branch also changes, or — when git could not compare the
+/// branches — the plain commit count, naming the `team_integrate` call that
+/// brings it up to date.
+///
+/// `None` when git compared the branches and none of the lead's files overlap
+/// the worker's: the lead check after the merge covers that combination, so
+/// only `team_status`'s count reports it.
+pub(super) fn stale_base_line(stale: &StaleBase, worker_id: &str) -> Option<String> {
+    let call = integrate_call(worker_id, &stale.lead_branch);
+    if stale.overlap.is_empty() && stale.lead_files > 0 {
+        return None;
+    }
+    if !stale.overlap.is_empty() {
+        let listed = stale
+            .overlap
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if stale.overlap.len() > 5 { ", ..." } else { "" };
+        return Some(format!(
+            "stale base: the lead branch changed {} file(s) this branch also changes ({listed}{more}) since it branched; the checks ran without those changes. Run {call}; checks and review then start over.",
+            stale.overlap.len()
+        ));
+    }
+    Some(format!(
+        "stale base: the lead branch has {} commit(s) this branch does not; the checks ran without them. If they matter, run {call}; checks and review then start over.",
+        stale.missing
+    ))
 }

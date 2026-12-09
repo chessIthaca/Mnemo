@@ -6,10 +6,11 @@
 //! is offered, the executor for lead tool calls, and the answer builders
 //! (`team_status`, worker answers) they return.
 
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use mnemo::app::history_db::HistoryDb;
 use mnemo::headless::HostToolSpec;
 use mnemo::memory::transcript_index::{
     SyncReport, TranscriptHit, TranscriptIndex, TranscriptSource,
@@ -25,6 +26,7 @@ use super::agent_watch;
 use super::audit::{audit_agent_started_refusal, AuditDispatch};
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
+use super::deletion::worker_checkout;
 use super::findings_ledger;
 use super::merge::QueuedCall;
 use super::record::{
@@ -38,6 +40,37 @@ use super::dispatch::{
     stale_base_line,
 };
 use super::TeamRuntime;
+
+/// The worker tiers offered `session_search` (plan 5d3e19ac). The rollout
+/// starts on the routine tier so the per-worker call count can show whether
+/// the searches pay for themselves before the tool widens to other tiers.
+pub(crate) const WORKER_SESSION_SEARCH_TIERS: &[&str] = &["routine"];
+
+/// The most hits one lead `session_search` call returns.
+pub(crate) const SESSION_SEARCH_LEAD_MAX_LIMIT: usize = 30;
+
+/// The most hits one worker `session_search` call returns (plan 5d3e19ac).
+pub(crate) const SESSION_SEARCH_WORKER_MAX_LIMIT: usize = 10;
+
+/// The most workers one lead `team_delete` call removes at once.
+pub(crate) const TEAM_DELETE_MAX: usize = 50;
+
+/// The tier a worker's offered tools are chosen from: an audit worker never
+/// gets `session_search`, whatever its tier (plan 5d3e19ac). Callers pass the
+/// result to [`TeamRuntime::worker_host_tools_for_tier`], so an audit gets the
+/// base tool set.
+pub(super) fn worker_tool_tier<'a>(kind: &str, tier: Option<&'a str>) -> Option<&'a str> {
+    if kind == "audit" {
+        None
+    } else {
+        tier
+    }
+}
+
+/// Whether the workers of one tier are offered `session_search`.
+pub(super) fn tier_offers_session_search(tier: Option<&str>) -> bool {
+    tier.is_some_and(|tier| WORKER_SESSION_SEARCH_TIERS.contains(&tier))
+}
 
 impl TeamRuntime {
     /// The lead's team delegation, review, and repair host tools.
@@ -120,8 +153,8 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_audit_dispatch".to_string(),
-                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. On a tier that runs as a Claude Code agent, while Claude Code leads and no model is passed, the answer carries a claude_agent block instead of a Mnemo session: launch it with the Agent tool using the block's subagent_type (the read-only mnemo:mnemo-audit agent), model, isolation and prompt unchanged; Mnemo finishes the audit when the agent ends and fails it if its checkout changed or its HEAD moved. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
-                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"reviewer_id":{"type":"string","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9]+$"},"tier":audit_tier,"model":{"type":"string"},"reasoning_effort":{"type":"string","enum":["max","high","medium","low","minimal","none"]},"brief":{"type":"string"}},"required":["worker_id","reviewer_id"]}),
+                description: "Dispatch a fresh read-only independent audit of one implementation worker's current branch/tip for a high-risk review. The reviewer_id is a stable unique 8-64 ASCII letters/digits ID of your choosing; retry a timed-out dispatch with that same identity for the same worker and tip, and choose a new reviewer_id after any fix commit moves the tip. By default the new audit continues this worker's newest usable earlier audit: it carries only that audit's own report and the change since the tip it inspected, and the answer says \"continues audit <id>\" (or \"fresh audit (<reason>)\"); pass fresh: true for a blank audit. When that earlier audit ran as your Claude Code agent and this one would too, the answer carries a continue_agent block instead of claude_agent: SendMessage its message to the agent it names and do not launch a new agent; Mnemo finishes the new audit from that agent's next report. The audit receives the worker's board plan, its intent brief, and the target diff — never the worker's own summary or findings — and cannot edit files, commit, merge, spawn, ask the user, or tick plan steps. On a tier that runs as a Claude Code agent, while Claude Code leads and no model is passed, the answer carries a claude_agent block instead of a Mnemo session: launch it with the Agent tool using the block's subagent_type (the read-only mnemo:mnemo-audit agent), model, isolation and prompt unchanged; Mnemo finishes the audit when the agent ends and fails it if its checkout changed or its HEAD moved. When it completes, link it through team_review's evidence.independent_reviewer_id and write an audit_adjudication; never merge the audit worker itself.".to_string(),
+                parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"reviewer_id":{"type":"string","minLength":8,"maxLength":64,"pattern":"^[A-Za-z0-9]+$"},"tier":audit_tier,"model":{"type":"string"},"reasoning_effort":{"type":"string","enum":["max","high","medium","low","minimal","none"]},"brief":{"type":"string"},"fresh":{"type":"boolean","description":"Start a blank audit instead of continuing this worker's previous audit. Default false: a worker already audited at an earlier tip has that audit continued with only its own earlier report and the changes since."}},"required":["worker_id","reviewer_id"]}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
             },
@@ -141,7 +174,7 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_run_checks".to_string(),
-                description: "Run the .coding/checks.toml commands through the machine's heavy-command slots. With worker_id it runs the worker-scope commands (every command the [scope] table does not mark lead or on_request) in that worker's checkout at its current tip and records each result as a check on that tip. Without worker_id it is the lead check: it runs the worker-scope and lead-scope commands on a snapshot of the lead branch's tip and records nothing; on_request adds the on_request commands (the real-git tier). Returns at once; a notice reports the results and names the commands left out by scope. Mnemo also starts a worker run on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
+                description: "Run the .coding/checks.toml commands through the machine's heavy-command slots. With worker_id it runs the worker-scope commands (every command the [scope] table does not mark lead or on_request) in that worker's checkout at its current tip and records each result as a check on that tip. Without worker_id it is the lead check: it runs the worker-scope and lead-scope commands on a snapshot of the lead branch's tip and records no check on any worker, but a pass whose tip holds every merge of a plan ticks that plan's Integration check step once every other step is done, and tries to close the plan. Mnemo also starts that lead check itself after the merge that leaves a plan's Integration check step as its only undone step. on_request adds the on_request commands (the real-git tier). Returns at once; a notice reports the results and names the commands left out by scope. Mnemo also starts a worker run on its own after a review with no open findings whose tip lacks passing checks. Use it instead of running the full checks yourself.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string","description":"The worker whose checkout to check; omit it to check the lead branch."},
                     "on_request":{"type":"boolean","description":"Also run the commands .coding/checks.toml marks on_request (the real-git tier). Pass it only when the human asked for those checks; lead check only."}
@@ -339,6 +372,15 @@ impl TeamRuntime {
                 timeout_ms: Some(60_000),
             },
             HostToolSpec {
+                name: "history_query".to_string(),
+                description: "Read-only SQL over Mnemo's own history in this project: llm_requests (every model call, from the trace index), routing_events (dispatch routing and outcomes), findings (review findings), workers and checks (the live team ledger), plans (the board) and backlog. Every table has a raw JSON column for json_extract. Call it without sql first to see the columns. At most 200 rows, 5 s.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "sql":{"type":"string","description":"One read-only SELECT or WITH statement over the history tables. Omit it to list the tables, their columns and sample rows."}
+                }}),
+                safety: SafetyLevel::AutoRun,
+                timeout_ms: Some(15_000),
+            },
+            HostToolSpec {
                 name: "team_hosts".to_string(),
                 description: "Manage worker hosts: other Windows or Mac computers that run Mnemo workers for this project. list: each paired host with its OS, connection, free slots and whether it passed the project's checks. pair: a one-time code (valid for 10 minutes) and the two commands to run on the new host. revoke: remove a host by name or id; its running workers fail and can be resumed. link: tie a host to the SSH connection the lead starts Claude Code sessions on; linking is the user's approval for the lead to start Claude workers there, and unlink withdraws it. Mnemo places workers on hosts by itself; to choose one, pass host to team_dispatch.".to_string(),
                 parameters: json!({"type":"object","properties":{
@@ -348,6 +390,17 @@ impl TeamRuntime {
                 },"required":["action"]}),
                 safety: SafetyLevel::NeedsApproval,
                 timeout_ms: Some(30_000),
+            },
+            HostToolSpec {
+                name: "team_delete".to_string(),
+                description: "Delete workers you no longer need: their record, checkout and branch. Call with preview true first. Unmerged or uncommitted work is refused unless discard_work is true; a worker with a merge in progress or a running proof is always refused. Never delete worker branches or checkouts with git yourself.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "worker_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"The workers to delete."},
+                    "preview":{"type":"boolean","description":"Report what deleting each worker would remove and change nothing; call this first."},
+                    "discard_work":{"type":"boolean","description":"Delete even when the worker has unmerged commits or uncommitted changes: that work is lost."}
+                },"required":["worker_ids"]}),
+                safety: SafetyLevel::NeedsApproval,
+                timeout_ms: Some(120_000),
             },
         ]
     }
@@ -636,6 +689,161 @@ impl TeamRuntime {
         ]
     }
 
+    /// The worker's host tools for its tier (plan 5d3e19ac): the base set from
+    /// [`Self::worker_host_tools`], plus `session_search` on the tiers in
+    /// [`WORKER_SESSION_SEARCH_TIERS`]. Pass the result of [`worker_tool_tier`]
+    /// so an audit worker gets the base set whatever its tier.
+    pub fn worker_host_tools_for_tier(&self, tier: Option<&str>) -> Vec<HostToolSpec> {
+        let mut tools = self.worker_host_tools();
+        if tier_offers_session_search(tier) {
+            tools.push(HostToolSpec {
+                name: "session_search".to_string(),
+                description: "Search past worker and lead conversations in this project: how an earlier step hit and solved the same error, test failure or file quirk. Use it when you are stuck or before a risky change, not for every step; your plan and the code come first. With query it returns matching messages; with worker and seq and no query it returns that one message.".to_string(),
+                parameters: json!({"type":"object","properties":{
+                    "query":{"type":"string","description":"Words to find in past messages. Optional when worker and seq name one message."},
+                    "worker":{"type":"string","description":"A worker id, or 'lead', to narrow the search or to read one message from that transcript."},
+                    "seq":{"type":"integer","description":"The message's zero-based index in the transcript, with worker and no query."},
+                    "limit":{"type":"integer","description":"Maximum matches (1-10, default 5)."}
+                }}),
+                safety: SafetyLevel::AutoRun,
+                timeout_ms: Some(60_000),
+            });
+        }
+        tools
+    }
+
+    /// `team_delete`: remove workers the lead no longer needs — their record,
+    /// checkout and branch — through the same deletion Mnemo2's delete dialog
+    /// runs (plan 9d256baa step 4). With `preview` true it changes nothing.
+    async fn team_delete(&self, args: Value) -> ToolResult {
+        let Some(raw) = args.get("worker_ids").and_then(Value::as_array) else {
+            return ToolResult::error("team_delete requires a 'worker_ids' array of worker ids");
+        };
+        let ids: Vec<String> = raw
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        if ids.len() != raw.len() {
+            return ToolResult::error(
+                "team_delete: every 'worker_ids' entry must be a non-empty worker id string",
+            );
+        }
+        if ids.is_empty() {
+            return ToolResult::error("team_delete: name at least one worker to delete");
+        }
+        if ids.len() > TEAM_DELETE_MAX {
+            return ToolResult::error(format!(
+                "team_delete: {} workers at once is more than the {TEAM_DELETE_MAX} allowed; split the batch",
+                ids.len()
+            ));
+        }
+        let preview = args
+            .get("preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let discard_work = args
+            .get("discard_work")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // An id with no worker fails the whole deletion batch, so it is
+        // reported on its own and only the workers that exist are deleted.
+        let mut lines: Vec<Option<String>> = vec![None; ids.len()];
+        let mut known: Vec<(usize, WorkerRecord)> = Vec::new();
+        let mut failed = 0_usize;
+        for (index, id) in ids.iter().enumerate() {
+            match self.worker(id).await {
+                Ok(record) => known.push((index, record)),
+                Err(_) => {
+                    lines[index] = Some(format!("{id}: no worker {id}"));
+                    failed += 1;
+                }
+            }
+        }
+        let batch: Vec<String> = known
+            .iter()
+            .map(|(_, record)| record.id.clone())
+            .collect();
+        let mut rows: Vec<Value> = Vec::new();
+        if preview {
+            let checked = if batch.is_empty() {
+                Vec::new()
+            } else {
+                match self.deletion_preview(&batch).await {
+                    Ok(checked) => checked,
+                    Err(error) => return ToolResult::error(error),
+                }
+            };
+            for ((index, record), deletion) in known.iter().zip(checked.iter()) {
+                let checkout = match worker_checkout(&self.workspace_root, record) {
+                    Some(kind) if deletion.checkout => kind.path().display().to_string(),
+                    _ => "none".to_string(),
+                };
+                let branch = if deletion.branch.is_empty() {
+                    "none".to_string()
+                } else {
+                    deletion.branch.clone()
+                };
+                let outcome = if let Some(reason) = &deletion.blocked {
+                    format!("cannot be deleted: {reason}")
+                } else if deletion.discards_work() {
+                    "would discard work".to_string()
+                } else {
+                    "can be deleted".to_string()
+                };
+                lines[*index] = Some(format!(
+                    "{}: branch {branch}, checkout {checkout}, {} unmerged commit(s), uncommitted work {} — {outcome}",
+                    deletion.worker_id,
+                    deletion.unmerged_commits,
+                    if deletion.uncommitted { "yes" } else { "no" },
+                ));
+                rows.push(json!({
+                    "worker_id": deletion.worker_id,
+                    "branch": deletion.branch,
+                    "checkout": checkout,
+                    "unmerged_commits": deletion.unmerged_commits,
+                    "uncommitted": deletion.uncommitted,
+                    "blocked": deletion.blocked,
+                    "can_be_deleted": deletion.blocked.is_none(),
+                }));
+            }
+        } else if !batch.is_empty() {
+            let outcome = match self.delete_workers(&batch, discard_work).await {
+                Ok(outcome) => outcome,
+                Err(error) => return ToolResult::error(error),
+            };
+            for ((index, _), result) in known.iter().zip(outcome.results.iter()) {
+                match &result.error {
+                    None => lines[*index] = Some(format!("deleted {}", result.worker_id)),
+                    Some(error) => {
+                        lines[*index] = Some(format!("{}: {error}", result.worker_id));
+                        failed += 1;
+                    }
+                }
+            }
+            rows = outcome
+                .results
+                .iter()
+                .map(|result| {
+                    json!({
+                        "worker_id": result.worker_id,
+                        "name": result.name,
+                        "error": result.error,
+                    })
+                })
+                .collect();
+        }
+        let text = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let data = json!(rows);
+        if failed == 0 {
+            ToolResult::success(text).with_data(data)
+        } else {
+            ToolResult::error(text).with_data(data)
+        }
+    }
+
     /// Execute a built-in lead host-tool call.
     pub async fn handle_lead_host_tool(&self, name: &str, args: Value) -> ToolResult {
         // Boxed: the future of the whole tool table is large, and callers
@@ -644,7 +852,22 @@ impl TeamRuntime {
     }
 
     /// Execute a lead host-tool call with its caller's identity attached.
+    ///
+    /// Boxed so every caller — tests with several calls included — holds only
+    /// a pointer and not the whole tool table on its stack.
     pub async fn handle_lead_host_tool_from(
+        &self,
+        name: &str,
+        args: Value,
+        sender: MessageSender,
+    ) -> ToolResult {
+        Box::pin(self.lead_host_tool_body(name, args, sender)).await
+    }
+
+    /// The lead host-tool table itself, boxed by
+    /// [`Self::handle_lead_host_tool_from`] so that a caller's stack holds a
+    /// pointer instead of this whole body.
+    async fn lead_host_tool_body(
         &self,
         name: &str,
         args: Value,
@@ -775,6 +998,9 @@ impl TeamRuntime {
                 .get("brief")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            // Continuing this worker's earlier audit is the default (plan
+            // cda8cd3c); `fresh` asks for a blank audit instead.
+            let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
             // From the attached external lead, a tier that runs as a Claude
             // Code agent audits as the lead's read-only agent: the answer's
             // claude_agent block carries it (plan c0387e12).
@@ -785,10 +1011,30 @@ impl TeamRuntime {
                 model,
                 reasoning_effort,
                 brief,
+                fresh,
                 sender,
             }))
             .await;
-            return dispatch_result(
+            let (result, continuation) = match result {
+                Ok(outcome) => (
+                    Ok((outcome.record, outcome.reused)),
+                    Some(outcome.continuation.line()),
+                ),
+                Err(error) => (Err(error), None),
+            };
+            // A follow-up whose earlier audit's agent is continued: the lead
+            // messages that agent instead of launching one (plan cda8cd3c).
+            if let (Ok((record, reused)), Some(continuation)) = (&result, &continuation) {
+                if continues_audit_agent(record) {
+                    return continue_audit_agent_answer(
+                        &self.workspace_root,
+                        record,
+                        *reused,
+                        continuation,
+                    );
+                }
+            }
+            let mut answer = dispatch_result(
                 result,
                 "team_audit_dispatch",
                 RoutingMode::Off,
@@ -796,6 +1042,21 @@ impl TeamRuntime {
                 explicit_model,
                 Vec::new(),
             );
+            // The lead must know which it got: a blank audit, or a follow-up
+            // that carries the earlier audit's own report and the delta. It
+            // rides inside the JSON receipt, whose shape the lead parses.
+            if let Some(continuation) = continuation {
+                let mut receipt: Value =
+                    serde_json::from_str(&answer.output).unwrap_or_else(|_| json!({}));
+                if let Some(result) = receipt.get_mut("result").and_then(Value::as_object_mut) {
+                    result.insert("continuation".to_string(), Value::String(continuation.clone()));
+                }
+                answer.output = receipt.to_string();
+                if let Some(payload) = answer.data.as_mut().and_then(Value::as_object_mut) {
+                    payload.insert("continuation".to_string(), Value::String(continuation));
+                }
+            }
+            return answer;
         }
         if name == "team_prove_regression" || name == "team_mutation_check" {
             let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
@@ -960,6 +1221,12 @@ impl TeamRuntime {
         if name == "session_search" {
             return self.session_search(args).await;
         }
+        if name == "history_query" {
+            return self.history_query(args).await;
+        }
+        if name == "team_delete" {
+            return Box::pin(self.team_delete(args)).await;
+        }
         let Some(worker_id) = args.get("worker_id").and_then(Value::as_str) else {
             return ToolResult::error(format!("{name} requires a 'worker_id' string"));
         };
@@ -984,11 +1251,11 @@ impl TeamRuntime {
             let early = match Box::pin(self.queue_lead_call(name, worker_id, &args)).await {
                 Ok(None) => None,
                 Ok(Some(mut output)) => {
-                    if let Some(stale) = stale.as_ref() {
-                        output = format!(
-                            "{output}\n{}",
-                            stale_base_line(stale.missing, worker_id, &stale.lead_branch)
-                        );
+                    if let Some(line) = stale
+                        .as_ref()
+                        .and_then(|stale| stale_base_line(stale, worker_id))
+                    {
+                        output = format!("{output}\n{line}");
                     }
                     Some(ToolResult::success(output))
                 }
@@ -1142,11 +1409,9 @@ impl TeamRuntime {
             answer.output = format!("{}\n{}", answer.output, replaced_line(tool, worker_id));
         }
         if let (true, Some(stale)) = (answer.success, stale) {
-            answer.output = format!(
-                "{}\n{}",
-                answer.output,
-                stale_base_line(stale.missing, worker_id, &stale.lead_branch)
-            );
+            if let Some(line) = stale_base_line(&stale, worker_id) {
+                answer.output = format!("{}\n{line}", answer.output);
+            }
         }
         if let (true, Some(line)) = (answer.success, check_run_line) {
             answer.output = format!("{}\n{line}", answer.output);
@@ -1394,10 +1659,15 @@ impl TeamRuntime {
                     (self.stale_base(worker).await, view.as_object_mut())
                 {
                     object.insert("stale_base".to_string(), json!(stale.missing));
-                    // The hint rides where the lead looks: the stale count
-                    // itself names the call that fixes it (never in `detail`,
-                    // which is the whole record).
-                    if !detail {
+                    // The files the lead also changed ride next to the count,
+                    // so the lead sees what may break without a line to read.
+                    if !stale.overlap.is_empty() {
+                        object.insert("stale_overlap".to_string(), json!(stale.overlap));
+                    }
+                    // The hint rides where the lead looks, and only where a
+                    // stale-base line is due — overlapping files, or a git
+                    // error (never in `detail`, which is the whole record).
+                    if !detail && stale_base_line(&stale, &worker.id).is_some() {
                         object.insert(
                             "hint".to_string(),
                             json!(integrate_call(&worker.id, &stale.lead_branch)),
@@ -1421,61 +1691,205 @@ impl TeamRuntime {
     /// `session_search`: search the past worker and lead transcripts, or read
     /// one message by its source and zero-based sequence number.
     async fn session_search(&self, args: Value) -> ToolResult {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
-            .map(str::to_string);
-        let worker = args
-            .get("worker")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|worker| !worker.is_empty())
-            .map(str::to_string);
-        let seq = args
-            .get("seq")
-            .and_then(Value::as_u64)
-            .and_then(|seq| usize::try_from(seq).ok());
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|limit| usize::try_from(limit).ok())
-            .unwrap_or(10);
-        let Some(state_dir) = self.persistence.path.parent().map(std::path::Path::to_path_buf)
-        else {
+        let Some(state_dir) = self.persistence.path.parent().map(Path::to_path_buf) else {
             return ToolResult::error("session_search cannot find the team's state directory");
         };
-        let index_path = state_dir.join("transcript_index.db");
-        let sources = transcript_sources(&state_dir);
-        let task = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let mut index = TranscriptIndex::open(&index_path)?;
-            let report = index.sync(&sources);
-            if let Some(query) = query {
-                // A worker with a query narrows the search; seq is ignored.
-                let hits = index.search(&query, worker.as_deref(), limit)?;
-                Ok(format_search_hits(&hits, &report))
-            } else if let (Some(worker), Some(seq)) = (worker, seq) {
-                match index.message(&worker, seq)? {
-                    Some(hit) => Ok(format_one_message(&index, &hit)),
-                    None => Ok(format!("No message #{seq} in {worker}.")),
-                }
-            } else {
-                Err(session_search_usage())
+        session_search_answer(state_dir, args, SESSION_SEARCH_LEAD_MAX_LIMIT).await
+    }
+
+    /// `history_query`: answer one read-only SELECT or WITH statement over the
+    /// project's own history files, or describe the tables when no statement is
+    /// given. SQLite is synchronous and a cache miss reads about 6 MB, so the
+    /// work runs on a blocking thread.
+    async fn history_query(&self, args: Value) -> ToolResult {
+        let sql = args
+            .get("sql")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|sql| !sql.is_empty())
+            .map(str::to_string);
+        let root = self.workspace_root.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let db = history_db_for(&root)?;
+            match sql {
+                Some(sql) => db.query(&sql),
+                None => Ok(db.describe()),
             }
         })
         .await;
         match task {
             Ok(Ok(output)) => ToolResult::success(output),
             Ok(Err(error)) => ToolResult::error(error),
-            Err(error) => ToolResult::error(format!("session_search task failed: {error}")),
+            Err(error) => ToolResult::error(format!("history_query task failed: {error}")),
         }
     }
+}
+
+/// How long one built history database is reused while its source files stay
+/// unchanged: a second `history_query` within this window skips the reload.
+const HISTORY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// The project files the history database is built from, relative to the
+/// project root: the three JSONL logs, the team ledger, the plan board and the
+/// backlog (the six files `HistoryDb::load` reads).
+const HISTORY_SOURCES: &[&[&str]] = &[
+    &[".coding", "logs", "trace-index.jsonl"],
+    &[".coding", "laya", "dispatch_routing.jsonl"],
+    &[".coding", "reviews", "findings.jsonl"],
+    &[".coding", "mnemo2", "team.json"],
+    &[".coding", "plans", "board.json"],
+    &[".coding", "backlog.jsonl"],
+];
+
+/// One source file's fingerprint: its path plus its length and modification
+/// time, or `None` when the file is absent (an absent file is a stable
+/// fingerprint too).
+type FileStamp = (std::path::PathBuf, Option<(u64, Option<std::time::SystemTime>)>);
+
+/// One built history database and the source-file fingerprints it came from.
+struct CachedHistory {
+    /// The six source files' fingerprints, in [`HISTORY_SOURCES`] order.
+    fingerprint: Vec<FileStamp>,
+    /// When the database was built.
+    built_at: Instant,
+    /// The in-memory database itself.
+    db: Arc<HistoryDb>,
+}
+
+/// The most recently built history database, reused while the source files are
+/// unchanged and it is younger than [`HISTORY_CACHE_TTL`].
+static HISTORY_CACHE: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
+
+/// How many history databases were built, so a test can prove a call reused the
+/// cache instead of reloading the files.
+#[cfg(test)]
+static HISTORY_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The project's history database: the cached one while `root`'s source files
+/// are unchanged and it is younger than [`HISTORY_CACHE_TTL`], otherwise a
+/// fresh in-memory database. Blocking: a miss reads the project's files, so the
+/// caller runs it off the async runtime.
+fn history_db_for(root: &Path) -> Result<Arc<HistoryDb>, String> {
+    let fingerprint = history_fingerprint(root);
+    let cache = HISTORY_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.fingerprint == fingerprint && entry.built_at.elapsed() < HISTORY_CACHE_TTL {
+                return Ok(Arc::clone(&entry.db));
+            }
+        }
+    }
+    let db = Arc::new(HistoryDb::load(root)?);
+    #[cfg(test)]
+    HISTORY_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    *guard = Some(CachedHistory {
+        fingerprint,
+        built_at: Instant::now(),
+        db: Arc::clone(&db),
+    });
+    Ok(db)
+}
+
+/// Each source file's [`FileStamp`], in [`HISTORY_SOURCES`] order.
+fn history_fingerprint(root: &Path) -> Vec<FileStamp> {
+    HISTORY_SOURCES
+        .iter()
+        .map(|segments| {
+            let mut path = root.to_path_buf();
+            for segment in *segments {
+                path.push(segment);
+            }
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            (path, stamp)
+        })
+        .collect()
+}
+
+/// How many history databases were built in this process. Tests only.
+#[cfg(test)]
+pub(super) fn history_builds() -> usize {
+    HISTORY_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Serializes the `history_query` tests: the cache is one process-wide entry,
+/// so two tests building at once would evict each other's.
+#[cfg(test)]
+pub(super) async fn history_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
 }
 
 /// How many characters of hit lines one `session_search` answer carries; the
 /// header and the cut notice always show.
 const SESSION_SEARCH_OUTPUT_CHARS: usize = 6_144;
+
+/// Answer one `session_search` call against `state_dir`'s transcript index.
+///
+/// The lead's method and the worker host tool share this one implementation
+/// (plan 5d3e19ac); only the hit cap differs. `max_limit` caps the hit count:
+/// a `limit` argument is clamped to `1..=max_limit`, and defaults to half the
+/// cap clamped to `1..=10` — 10 for the lead's 30 and 5 for a worker's 10.
+/// With `query` the answer is the matching messages; with `worker` and `seq`
+/// and no query, that one message; otherwise the usage line. The index work
+/// runs on a blocking thread.
+pub(super) async fn session_search_answer(
+    state_dir: PathBuf,
+    args: Value,
+    max_limit: usize,
+) -> ToolResult {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(str::to_string);
+    let worker = args
+        .get("worker")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|worker| !worker.is_empty())
+        .map(str::to_string);
+    let seq = args
+        .get("seq")
+        .and_then(Value::as_u64)
+        .and_then(|seq| usize::try_from(seq).ok());
+    let default_limit = (max_limit / 2).clamp(1, 10);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(default_limit)
+        .clamp(1, max_limit.max(1));
+    let index_path = state_dir.join("transcript_index.db");
+    let sources = transcript_sources(&state_dir);
+    let task = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut index = TranscriptIndex::open(&index_path)?;
+        let report = index.sync(&sources);
+        if let Some(query) = query {
+            // A worker with a query narrows the search; seq is ignored.
+            let hits = index.search(&query, worker.as_deref(), limit)?;
+            Ok(format_search_hits(&hits, &report))
+        } else if let (Some(worker), Some(seq)) = (worker, seq) {
+            match index.message(&worker, seq)? {
+                Some(hit) => Ok(format_one_message(&index, &hit)),
+                None => Ok(format!("No message #{seq} in {worker}.")),
+            }
+        } else {
+            Err(session_search_usage())
+        }
+    })
+    .await;
+    match task {
+        Ok(Ok(output)) => ToolResult::success(output),
+        Ok(Err(error)) => ToolResult::error(error),
+        Err(error) => ToolResult::error(format!("session_search task failed: {error}")),
+    }
+}
 
 /// The transcript files a team's state directory holds: every
 /// `transcripts/<worker id>.json`, plus `lead.json` as the `lead` source.
@@ -1942,6 +2356,79 @@ fn continue_agent_answer(worker: &WorkerRecord, action: &str, token: Option<&str
     let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(format!("{output}\n{how}\n\n{message}"))
         .with_data(json!({"worker": data, "continue_agent": block}))
+}
+
+/// Whether `audit` is a follow-up audit bound to its earlier audit's Claude
+/// Code agent that has not reported yet (plan cda8cd3c decision 5): the lead
+/// continues that agent instead of launching one.
+fn continues_audit_agent(audit: &WorkerRecord) -> bool {
+    audit.kind == "audit"
+        && audit.audit_previous.is_some()
+        && audit.claude_agent.is_some()
+        && audit.claude_agent_id.is_some()
+        && audit.remote.is_none()
+        && audit.status == WorkerStatus::Working
+}
+
+/// The `team_audit_dispatch` answer for a follow-up audit that continues the
+/// earlier audit's Claude Code agent: no `claude_agent` launch block, but a
+/// `continue_agent` block `{continue_agent, worktree, message, instruction}`
+/// whose message points at the follow-up brief written to the audit's prompt
+/// file (the full text stays in the block when that write fails), never with a
+/// launch token. The text after the JSON receipt says how to continue.
+fn continue_audit_agent_answer(
+    root: &Path,
+    audit: &WorkerRecord,
+    reused: bool,
+    continuation: &str,
+) -> ToolResult {
+    let agent_id = audit.claude_agent_id.clone().unwrap_or_default();
+    let full = super::record::continued_audit_agent_prompt(audit);
+    let file = super::dispatch::agent_prompt_file(root, &audit.id);
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&file, &full));
+    let message = match written {
+        Ok(()) => super::record::continued_audit_agent_pointer(audit, &file),
+        Err(error) => {
+            eprintln!(
+                "team: could not write {}'s follow-up audit prompt to {}: {error}",
+                audit.id,
+                file.display()
+            );
+            full
+        }
+    };
+    let instruction =
+        format!("SendMessage to {agent_id} with this message; do not launch a new agent. Mnemo finishes audit {} when that agent ends.", audit.id);
+    let block = json!({
+        "continue_agent": agent_id,
+        "worktree": audit.worktree,
+        "message": message,
+        "instruction": instruction,
+    });
+    let mut reported = worker_status_view(audit, false);
+    without_transcripts(&mut reported);
+    let output = serde_json::to_string(&json!({
+        "action": "team_audit_dispatch",
+        "result": {
+            "worker": reported,
+            "reused": reused,
+            "claude_agent": Value::Null,
+            "continue_agent": block,
+            "continuation": continuation,
+        },
+    }))
+    .unwrap_or_else(|_| "team_audit_dispatch".to_string());
+    let data = serde_json::to_value(audit).unwrap_or(Value::Null);
+    ToolResult::success(format!("{output}\n{instruction}\n\n{message}")).with_data(json!({
+        "worker": data,
+        "reused": reused,
+        "claude_agent": Value::Null,
+        "continue_agent": block,
+        "continuation": continuation,
+    }))
 }
 
 /// The line a call adds when it replaced a call queued for the same worker.

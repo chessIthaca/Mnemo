@@ -309,6 +309,27 @@ fn hold_refusal(
     }
 }
 
+/// Append the advisory spec-drift preview to a plan tool's result.
+///
+/// The preview refuses nothing: it names the spec statements the plan's changes
+/// contradict as they stand when the changes are recorded, so the lead can fix
+/// the spec text before work starts. The close-time drift pass stays the gate.
+fn append_drift_preview(output: &mut String, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    output.push_str(&format!(
+        "\n\nSpec drift preview (advisory; the close gate blocks on these): {} item(s)",
+        items.len()
+    ));
+    for item in items {
+        output.push_str(&format!("\n- {item}"));
+    }
+    output.push_str(
+        "\nFix them now with plan_update spec_edits or a modified requirement; the close checks again.",
+    );
+}
+
 /// `plan_create` — open a new plan on the board.
 pub struct PlanCreateTool {
     board: Arc<PlanBoard>,
@@ -508,17 +529,31 @@ impl Tool for PlanCreateTool {
                 ));
             }
         }
-        // Passive recall rides the result, like create_plan: prior knowledge
-        // arrives with the plan. Best-effort; never blocks creation.
-        if let Some(rider) = crate::tool::steering::recalled_context_block(
+        // Passive recall rides the result, like create_plan, but narrowed
+        // (plan fb2770b8): the rider carries only DECISION/HOW/BUG hits this
+        // plan does not already cite, so the plan's own text is passed with
+        // the query. Best-effort; never blocks creation.
+        let plan_text = std::iter::once(plan.context.as_str())
+            .chain(plan.steps.iter().map(|step| step.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(rider) = crate::tool::steering::plan_recall_block(
             self.board.memory(),
-            Some(&args.title),
+            &args.title,
             &query,
             args.bug.as_deref(),
+            &plan_text,
         )
         .await
         {
             output.push_str(&rider);
+        }
+        // The advisory contradiction preview: what the spec changes this plan
+        // records contradict today, so the lead fixes the spec before any work
+        // starts. It refuses nothing; the close-time pass stays the gate.
+        if !plan.spec_deltas.is_empty() || !plan.spec_edits.is_empty() {
+            let preview = self.board.drift_preview(&plan.id).await;
+            append_drift_preview(&mut output, &preview);
         }
         ToolResult {
             success: true,
@@ -640,6 +675,9 @@ impl Tool for PlanUpdateTool {
             .iter()
             .filter(|s| !s.trim().is_empty())
             .count();
+        // The drift preview runs only when this call records spec changes: a
+        // progress note never costs a model pass.
+        let sent_spec_changes = !args.spec_deltas.is_empty() || !args.spec_edits.is_empty();
         let edit = PlanEdit {
             context_append: args.context_append,
             decision: args.decision,
@@ -683,6 +721,10 @@ impl Tool for PlanUpdateTool {
                         .map(|s| (s.number, s.text.as_str()))
                         .collect();
                     output.push_str(&spec_notes(&step_specs, &plan.context));
+                }
+                if sent_spec_changes {
+                    let preview = self.board.drift_preview(&plan.id).await;
+                    append_drift_preview(&mut output, &preview);
                 }
                 ToolResult {
                     success: true,
@@ -1130,7 +1172,8 @@ impl Tool for PlanAbandonTool {
         ToolSchema::new(
             "plan_abandon",
             "Close a plan WITHOUT review, recording why. Last resort: the plan file stays as \
-             the record. Stop or cancel its workers separately.",
+             the record. Its workers stay: stop running ones with team_stop and remove them with \
+             team_delete.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1157,7 +1200,11 @@ impl Tool for PlanAbandonTool {
         match self.board.abandon(&args.plan_id, &args.reason) {
             Ok(plan) => ToolResult {
                 success: true,
-                output: format!("Abandoned plan {} \"{}\".", plan.id, plan.title),
+                output: format!(
+                    "Abandoned plan {} \"{}\". Its workers and branches stay until you remove them: \
+                     team_status with plan_id lists them, team_delete removes them (preview first).",
+                    plan.id, plan.title
+                ),
                 data: Some(plan_data(&plan)),
             },
             Err(e) => ToolResult::error(format!("plan_abandon failed: {e}")),
@@ -2450,6 +2497,85 @@ mod tests {
         );
     }
 
+    /// A fresh epoch-seconds stamp — the narrow rider gates broad hits on
+    /// recency, so a test record must look recent to production code.
+    fn fresh_created_at() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[tokio::test]
+    async fn plan_create_rides_only_the_typed_uncited_hits() {
+        // Acceptance scenario of plan fb2770b8: a board plan_create whose
+        // query matches a fresh PLAN: record and a DECISION: record returns a
+        // RECALLED CONTEXT block listing the DECISION: only, at most three
+        // lines (the board's rider is the narrow `plan_recall_block`).
+        use crate::memory::{HashEmbedder, Memory, MemoryStore, MemoryStoreTrait, MemoryTier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::open_in_memory(Arc::new(HashEmbedder::new())).unwrap());
+        let created = fresh_created_at();
+        store
+            .write(Memory::new(
+                MemoryTier::Semantic,
+                "PLAN: kettle importer predecessor",
+                "kettle importer rows vanish — a digest of the earlier plan",
+                created,
+            ))
+            .await
+            .unwrap();
+        store
+            .write(Memory::new(
+                MemoryTier::Semantic,
+                "DECISION: kettle importer keeps the CLI flags",
+                "kettle importer rows vanish on empty cells; keep the CLI flags",
+                created,
+            ))
+            .await
+            .unwrap();
+        let board = Arc::new(
+            PlanBoard::new(dir.path().join("plans"), dir.path().join("reviews"))
+                .with_memory(store),
+        );
+
+        let res = PlanCreateTool::new(board)
+            .execute(json!({
+                "title": "Kettle importer",
+                "goal": "Fix the kettle importer rows",
+                "context": "Rows vanish on empty cells; keep the CLI flags for the kettle importer.",
+                "steps": ["Fix src/import.rs", "Test tests/import.rs"]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output.contains("RECALLED CONTEXT (1 hit(s))"),
+            "only the DECISION rides: {}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("DECISION: kettle importer keeps the CLI flags"),
+            "{}",
+            res.output
+        );
+        assert!(
+            !res.output.contains("predecessor"),
+            "a PLAN record never rides: {}",
+            res.output
+        );
+        assert!(
+            res.output
+                .lines()
+                .filter(|line| line.starts_with("- ["))
+                .count()
+                <= 3,
+            "at most three hit lines: {}",
+            res.output
+        );
+    }
+
     #[tokio::test]
     async fn plan_step_done_reports_a_blocked_close_and_abandon_records_why() {
         let dir = tempfile::tempdir().unwrap();
@@ -2791,5 +2917,167 @@ mod tests {
             "{}",
             listed.output
         );
+    }
+
+    use crate::app::openspec::drift::{DriftInput, DriftItem, DriftKind, SpecDriftChecker};
+
+    /// A drift checker that flags one Purpose sentence for every capability it
+    /// is asked about, so a preview always has something to list.
+    struct FlagDrift;
+
+    #[async_trait]
+    impl SpecDriftChecker for FlagDrift {
+        async fn check(&self, input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+            Ok(vec![DriftItem {
+                kind: DriftKind::StaleStatement,
+                capability: input.capability.clone(),
+                excerpt: "Monsters are not built yet.".to_string(),
+                explanation: "the plan adds dens".to_string(),
+            }])
+        }
+    }
+
+    /// Write the monsters spec whose Purpose carries the sentence a dens plan
+    /// contradicts (`dir/openspec`, which the test board treats as the repo).
+    fn write_contradicted_spec(dir: &std::path::Path) {
+        let folder = dir.join("openspec").join("specs").join("monsters");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut spec = crate::openspec::Spec::new("monsters");
+        spec.replace_section("Purpose", "Monsters are not built yet.")
+            .expect("set the purpose");
+        std::fs::write(folder.join("spec.md"), spec.render()).unwrap();
+    }
+
+    /// The board over `dir` with [`FlagDrift`] wired as the drift checker.
+    fn preview_board(dir: &std::path::Path) -> Arc<PlanBoard> {
+        Arc::new(
+            PlanBoard::new(dir.join("plans"), dir.join("reviews"))
+                .with_drift_checker(Arc::new(FlagDrift)),
+        )
+    }
+
+    /// The `monsters` delta both preview tests record.
+    fn dens_delta() -> serde_json::Value {
+        json!([{
+            "capability": "monsters",
+            "added": [{
+                "requirement": "Dens",
+                "text": "Monsters SHALL spawn in dens.",
+                "why": GOOD_WHY,
+                "change": "add the dens requirement",
+                "scenarios": [{
+                    "name": "A den spawns",
+                    "when": ["a new world starts"],
+                    "then": ["one den exists"],
+                    "and": []
+                }]
+            }]
+        }])
+    }
+
+    #[tokio::test]
+    async fn plan_create_previews_a_contradicted_sentence_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        write_contradicted_spec(dir.path());
+        let board = preview_board(dir.path());
+        let created = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Dens",
+                "goal": "Give monsters a home",
+                "context": "Why dens: spawning needs one place to happen; the roster stays as it is.",
+                "steps": ["**Add dens** — edit src/den.rs"],
+                "spec_deltas": dens_delta()
+            }))
+            .await;
+        assert!(created.success, "{}", created.output);
+        assert!(
+            created.output.contains(
+                "Spec drift preview (advisory; the close gate blocks on these): 1 item(s)"
+            ),
+            "{}",
+            created.output
+        );
+        // The heuristic pass names the stale sentence; the wired checker's
+        // duplicate (same kind and excerpt) is dropped behind it.
+        assert!(
+            created.output.contains(
+                "monsters (stale statement): \"Monsters are not built yet.\" — "
+            ),
+            "{}",
+            created.output
+        );
+        assert!(
+            created.output.contains(
+                "Fix them now with plan_update spec_edits or a modified requirement; the close \
+                 checks again."
+            ),
+            "{}",
+            created.output
+        );
+        // The preview records nothing. The plan is created either way.
+        let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+        let plan = board.get(&id).unwrap();
+        assert_eq!(plan.status, BoardStatus::Open);
+        assert!(
+            plan.spec_findings.is_empty(),
+            "the preview never records a finding: {:?}",
+            plan.spec_findings
+        );
+        let raw = std::fs::read_to_string(dir.path().join("plans").join("board.json")).unwrap();
+        assert!(!raw.contains("spec_findings"), "{raw}");
+        assert!(!raw.contains("drift_hash"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn plan_update_previews_only_when_spec_changes_were_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        write_contradicted_spec(dir.path());
+        let board = preview_board(dir.path());
+        let created = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Dens",
+                "goal": "Give monsters a home",
+                "context": "Why dens: spawning needs one place to happen; the roster stays as it is.",
+                "steps": ["**Add dens** — edit src/den.rs"]
+            }))
+            .await;
+        assert!(created.success, "{}", created.output);
+        assert!(
+            !created.output.contains("Spec drift preview"),
+            "{}\n",
+            created.output
+        );
+        let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+
+        // A progress note alone costs no drift pass.
+        let progress = PlanUpdateTool::new(board.clone())
+            .execute(json!({"plan_id": id, "progress": "started on src/den.rs"}))
+            .await;
+        assert!(progress.success, "{}", progress.output);
+        assert!(
+            !progress.output.contains("Spec drift preview"),
+            "{}",
+            progress.output
+        );
+
+        // Recording spec changes does.
+        let recorded = PlanUpdateTool::new(board.clone())
+            .execute(json!({"plan_id": id, "spec_deltas": dens_delta()}))
+            .await;
+        assert!(recorded.success, "{}", recorded.output);
+        assert!(
+            recorded.output.contains(
+                "Spec drift preview (advisory; the close gate blocks on these): 1 item(s)"
+            ),
+            "{}",
+            recorded.output
+        );
+        assert!(
+            recorded.output.contains("monsters (stale statement): \"Monsters are not built yet.\""),
+            "{}",
+            recorded.output
+        );
+        let raw = std::fs::read_to_string(dir.path().join("plans").join("board.json")).unwrap();
+        assert!(!raw.contains("spec_findings"), "{raw}");
     }
 }

@@ -376,7 +376,77 @@ The board SHALL offer a read-only spec_owners tool that names, for each given pa
 - **WHEN** a plan's steps touch the files spec_owners was asked about
 - **THEN** the spec-impact refusal names exactly the capabilities spec_owners named
 
+### Requirement: The close-time drift pass is bounded and incremental
+The drift pass SHALL check the touched specs concurrently, SHALL give each spec's model check at most 90 seconds before falling back to the deterministic check for that spec, and SHALL re-check on a later close attempt only the specs whose merged text or change lines differ from the last successful check. A spec whose model check failed or timed out SHALL be checked again on the next attempt.
+
+**Why:** A sequential, unbounded pass made FactoryGame's 7-spec close take 8–10 minutes per attempt, and every retry after fixing one finding paid for all specs again. Rejected: dropping the model pass (it is what catches stale prose) and a plan-wide cache only (any plan_update invalidated it).
+
+**Decisions:**
+- Findings keep their ids in capability order although the checks run concurrently.
+- The checker runs at the trivial tier's low reasoning effort.
+
+**History:**
+- 2026-12-06 · added · plan 2c211deb "Fast close-time drift pass: parallel per-spec calls, low effort, per-spec reuse, time limit" · [change](../../changes/archive/2026-12-06-2c211deb-fast-close-time-drift-pass-parallel-per-s/)
+
+#### Scenario: A slow model check
+- **WHEN** one spec's drift model call takes longer than 90 seconds
+- **THEN** that spec's deterministic findings stand and the close continues
+
+#### Scenario: A retry after a fix
+- **WHEN** the lead fixes a finding in spec A and retries the close of a plan touching specs A and B
+- **THEN** only spec A is checked again
+
+### Requirement: Spec changes are previewed for contradictions when they are written
+When plan_create or plan_update records spec deltas or spec edits, its result SHALL list the statements of the touched specs that the plan's spec changes contradict, found by the same check the close-time drift pass runs, as an advisory that refuses nothing and records no finding; a spec whose check does not finish within 30 seconds SHALL be named as not checked. The close-time drift pass SHALL still gate the close.
+
+**Why:** Spec contradictions surfaced only when a plan tried to close, which cost the FactoryGame lead three extra rounds and cost this project a blocked close on the keychain plan, although everything the check needs exists as soon as the spec changes are written. Running the same check at write time as an advisory lets the lead fix the spec text before work starts, while keeping the close gate as the authority. Persisting the early findings as blocking d-ids was rejected: it would block closes on findings the lead already fixed through later edits.
+
+**History:**
+- 2026-12-08 · added · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · plan_create/plan_update preview spec drift as an advisory · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+
+#### Scenario: A contradiction is previewed
+- **WHEN** plan_update adds a spec edit that contradicts a sentence in the touched spec
+- **THEN** the result lists that sentence under 'Spec drift preview'
+- **AND** no spec finding is recorded
+- **AND** the close still blocks on it until it is fixed
+
+#### Scenario: No spec changes, no preview
+- **WHEN** plan_update records only progress
+- **THEN** no drift check runs
+
+### Requirement: A passing lead check ticks the Integration check step
+When a lead check passes at a tip that contains every merge commit Mnemo still records for an open plan, at least one, and every other step of that plan is done, Mnemo SHALL tick the plan's undone Integration check step with a Progress line naming the lead check and its tip, SHALL try to close the plan, and SHALL say so in the lead check's notice. A failing lead check, a tip missing one of the plan's merges, or another undone step SHALL leave the step open. When a merge ticks a step and leaves a plan's Integration check step as its only undone step, Mnemo SHALL start that lead check itself and say so in the merge notice; when a lead check is already running, Mnemo SHALL start one more after that check has finished and ticked what it covered, as long as an Integration check step is still open; when the lead check cannot start, the merge notice SHALL say why.
+
+**Why:** Mnemo adds an Integration check step whenever steps run in parallel, and the lead then repeats a full check run that Mnemo already did on the combined tree; the FactoryGame lead and this project both hit this on 2026-12-08. A passing lead check on a tip containing every merge of the plan is exactly the combined-result evidence the step asks for. Ticking from a merge train was rejected because a train runs before its members are merged into the lead branch. Waiting for the lead to start that check still cost a call and a reminder, while the merge that leaves only the Integration check step is exactly when the check is due, so Mnemo starts it then; a check already running is followed by at most one more, so a plan it covered is never checked twice.
+
+**History:**
+- 2026-12-08 · added · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · a passing lead check that covers every merge ticks the Integration check step · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-09 · modified · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · the merge that leaves only the Integration check step starts the lead check · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
+
+#### Scenario: The step ticks itself
+- **WHEN** every step but the Integration check is done
+- **WHEN** a lead check passes at a tip containing every merge of the plan
+- **THEN** the Integration check step is done with a Progress line naming the lead check
+- **AND** the plan closes and the notice says so
+
+#### Scenario: A missing merge keeps it open
+- **WHEN** a lead check passes at a tip that lacks one of the plan's merges
+- **THEN** the Integration check step stays open
+
+#### Scenario: The last merge starts the lead check
+- **WHEN** a merge leaves a plan's Integration check step as its only undone step
+- **THEN** the merge notice says Mnemo started the lead check
+- **AND** the lead check's pass ticks the step and closes the plan
+
+#### Scenario: A running lead check defers it
+- **WHEN** a lead check is already running when that merge lands
+- **THEN** the merge notice says another lead check follows
+- **AND** Mnemo starts one more lead check after the running one has finished its own tick
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Closing a plan commits its spec merge" — close commits its spec files and archive folder (revised during plan); added "Every source file has one owning capability" — ownership lint with globs, warnings at plan_create and strict mode; added "Specs keep a spec-level History and prose edits go through the plan" — spec-level History section and plan-carried prose edits; added "Requirements revised during a plan keep their rejected versions" — revisions inside a plan keep superseded versions with reasons; added "A close-time drift pass gates the close" — close-time drift findings with fix or waive; added "Already-merged plans can be backfilled" — the backfill report counts only plans closed after the capability's spec was first committed (revised during plan); added "Spec changes and spec hygiene are shown in plain words" — plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan f189c640 "plan_create refusals stop costing a full plan rewrite: held drafts, one refusal for every gate, recall run on refusal" · added "A refused plan is held as a draft and resumed by draft_id" — Refused plans are held as drafts and resumed by draft_id.; added "One refusal lists the issues of every plan_create gate" — plan_create reports all failing gates in one refusal.; added "The lead can look up which capabilities govern files before planning" — Added the spec_owners lookup and the plan_create pre-send checklist. · [change](../../changes/archive/2026-12-06-f189c640-plan-create-refusals-stop-costing-a-full/)
+- 2026-12-06 · plan 2c211deb "Fast close-time drift pass: parallel per-spec calls, low effort, per-spec reuse, time limit" · added "The close-time drift pass is bounded and incremental" · [change](../../changes/archive/2026-12-06-2c211deb-fast-close-time-drift-pass-parallel-per-s/)
+- 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "Spec changes are previewed for contradictions when they are written" — plan_create/plan_update preview spec drift as an advisory; added "A passing lead check ticks the Integration check step" — a passing lead check that covers every merge ticks the Integration check step · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "A passing lead check ticks the Integration check step" — the merge that leaves only the Integration check step starts the lead check · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)

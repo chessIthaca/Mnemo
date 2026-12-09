@@ -18,6 +18,11 @@
 //!   in `src/app/worktrees.rs`) runs git only through the `Git` seam, so its
 //!   logic tests can run on the fake; the few files that must run git
 //!   directly are listed with the reason.
+//! - `replace_writers_sync_their_temp_before_the_rename`: a writer that
+//!   replaces a state file by renaming a temp over it syncs the temp's data
+//!   first (and the directory after), so a hard reset cannot leave a
+//!   right-length file of zero bytes. An `fs::write` of a temp and a rename of
+//!   a temp no file ever synced fail the scan.
 //!
 //! The ratchets are plain text scans over the Rust sources of the library and
 //! the app crates (std only, no new dependencies), so they run with every
@@ -152,6 +157,11 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
     (
         "src/browser/mod.rs",
         "Chromium profile tests rely on Windows file locking",
+    ),
+    (
+        "src/config/keychain.rs",
+        "native OS keychain: Windows Credential Manager and macOS Keychain share one cfg \
+         branch; other targets get the unsupported backend",
     ),
     (
         "src/config/keys.rs",
@@ -607,4 +617,128 @@ fn raw_git_scan_skips_tests_and_comments() {
     assert!(is_test_file("src-tauri/src/mnemo2/team/tests.rs"));
     assert!(is_test_file("src-tauri/src/mnemo2/team/remote_testkit.rs"));
     assert!(!is_test_file("src-tauri/src/mnemo2/team/merge.rs"));
+}
+
+/// Temp writes that skip the data sync: `fs::write` of a file named `tmp`,
+/// `temp`, `tmp_path` or `temp_path`, which a few lines later is renamed over a
+/// live file. Each spelling ends at its `,`, so names such as `template_path`
+/// or `templates` never match.
+const UNSYNCED_TEMP_WRITES: &[&str] = &[
+    "fs::write(&tmp,",
+    "fs::write(&temp,",
+    "fs::write(&tmp_path,",
+    "fs::write(&temp_path,",
+];
+
+/// Renames of a temp onto a live file, in the same four spellings. A file with
+/// one of these must sync the temp's data first, or a hard reset leaves the
+/// rename journaled and its bytes lost.
+const TEMP_RENAMES: &[&str] = &[
+    "rename(&tmp,",
+    "rename(&temp,",
+    "rename(&tmp_path,",
+    "rename(&temp_path,",
+];
+
+/// The calls that sync a temp's data before its rename: the durable writer, or
+/// `sync_all` after the last write (a temp created privately, with a restricted
+/// mode before its bytes land, keeps that shape and syncs the open file).
+const DATA_SYNCS: &[&str] = &["write_synced(", ".sync_all()"];
+
+/// The findings of [`replace_writers_sync_their_temp_before_the_rename`] for one
+/// file: first every unsynced temp write (rule a), then one rename finding when
+/// the file renames a temp it never syncs (rule b).
+fn unsynced_temp_findings(path: &str, text: &str) -> Vec<String> {
+    let production = production_lines(text);
+    let mut findings = Vec::new();
+    for (number, line) in &production {
+        for spelling in UNSYNCED_TEMP_WRITES {
+            if line.contains(spelling) {
+                findings.push(format!(
+                    "{path}:{number}: {spelling} — write the temp with \
+                     `mnemo::durable::write_synced` (or `sync_all()` after its last \
+                     write, when the temp must keep a restricted mode), so a hard \
+                     reset cannot leave the renamed file empty."
+                ));
+            }
+        }
+    }
+    let first_rename = production
+        .iter()
+        .find(|(_, line)| TEMP_RENAMES.iter().any(|spelling| line.contains(spelling)));
+    if let Some((number, _)) = first_rename {
+        let synced = production
+            .iter()
+            .any(|(_, line)| DATA_SYNCS.iter().any(|spelling| line.contains(spelling)));
+        if !synced {
+            findings.push(format!("{path}:{number}: renames a temp it never syncs"));
+        }
+    }
+    findings
+}
+
+/// A temp that replaces a live file is synced before the rename.
+///
+/// A rename is journaled metadata, but the renamed file's data may still sit
+/// only in the OS cache: after a hard reset the rename survives and the data
+/// does not, leaving a right-length file of zero bytes. No behaviour test can
+/// see a missing sync (the bytes read back the same), so the shape is frozen
+/// here instead, for every writer of that shape, not a fixed list of sites.
+#[test]
+fn replace_writers_sync_their_temp_before_the_rename() {
+    let files = source_files();
+    assert!(
+        files.iter().any(|(path, text)| {
+            !is_test_file(path)
+                && production_lines(text)
+                    .iter()
+                    .any(|(_, line)| TEMP_RENAMES.iter().any(|spelling| line.contains(spelling)))
+        }),
+        "no temp renames found — the scan is broken"
+    );
+
+    let mut findings = Vec::new();
+    for (path, text) in &files {
+        if is_test_file(path) {
+            continue;
+        }
+        findings.extend(unsynced_temp_findings(path, text));
+    }
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// The scan sees both shapes and ignores comments, non-temp names and the
+/// inline test module.
+#[test]
+fn unsynced_temp_scan_sees_both_shapes() {
+    let both = "fn a() {\n    let _ = fs::write(&tmp, bytes);\n    fs::rename(&tmp, p);\n}\n";
+    let findings = unsynced_temp_findings("x.rs", both);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].starts_with("x.rs:2: fs::write(&tmp,"),
+        "{findings:?}"
+    );
+    assert_eq!(findings[1], "x.rs:3: renames a temp it never syncs");
+
+    let streamed = "fn b() {\n    let mut file = File::create(&temp);\n    file.write_all(bytes);\n    fs::rename(&temp, p);\n}\n";
+    assert_eq!(
+        unsynced_temp_findings("x.rs", streamed),
+        vec!["x.rs:4: renames a temp it never syncs".to_string()]
+    );
+
+    let synced_write =
+        "fn c() {\n    write_synced(&tmp, bytes);\n    fs::rename(&tmp, p);\n}\n";
+    assert!(unsynced_temp_findings("x.rs", synced_write).is_empty());
+
+    let synced_file = "fn d() {\n    let mut file = File::create(&temp);\n    file.write_all(bytes);\n    file.sync_all();\n    fs::rename(&temp_path, p);\n}\n";
+    assert!(unsynced_temp_findings("x.rs", synced_file).is_empty());
+
+    let ignored = concat!(
+        "fn e() {\n",
+        "    // fs::write(&tmp, bytes) in prose\n",
+        "    fs::write(&template_path, bytes);\n",
+        "}\n",
+        "#[cfg(test)]\nmod tests {\n    fs::write(&tmp, bytes);\n}\n",
+    );
+    assert!(unsynced_temp_findings("x.rs", ignored).is_empty());
 }

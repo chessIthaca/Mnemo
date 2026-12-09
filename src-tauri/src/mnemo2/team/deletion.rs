@@ -25,6 +25,7 @@ use crate::mnemo2::workbench::{keep_worker_screenshots, screenshot_archive_dir};
 use super::merge::{landing_worker_name, owns_its_branch};
 use super::nudge::nudge_ignored_row;
 use super::persistence::TeamPersistence;
+use super::proving;
 use super::record::{audit_finished, WorkerRecord, WorkerStatus};
 use super::routing::{logs_label, logs_routing, outcome_row};
 use super::{TeamRuntime, TeamSnapshot};
@@ -948,13 +949,20 @@ impl TeamRuntime {
         // sets its worker's error and never stops the rest of the batch.
         let mut outcomes: Vec<WorkerDeletionResult> = Vec::with_capacity(worker_ids.len());
         for worker_id in worker_ids {
+            let record = self.worker(worker_id).await.ok();
+            // A queued or running check run would otherwise start against the
+            // checkout the deletion is about to remove (plan 9d256baa step 4):
+            // it is cancelled before the per-worker Git checks. A remote
+            // worker's commands run on its node, so its run is left alone.
+            if record
+                .as_ref()
+                .is_some_and(|record| record.remote.is_none())
+            {
+                let _ = self.check_runs.cancel(worker_id);
+            }
             outcomes.push(WorkerDeletionResult {
                 worker_id: worker_id.clone(),
-                name: self
-                    .worker(worker_id)
-                    .await
-                    .map(|record| record.name)
-                    .unwrap_or_else(|_| worker_id.clone()),
+                name: record.map_or_else(|| worker_id.clone(), |record| record.name),
                 error: None,
             });
         }
@@ -963,7 +971,7 @@ impl TeamRuntime {
         let mut stopped: Vec<(usize, WorkerDeletion)> = Vec::new();
         for (position, preview) in previews.into_iter().enumerate() {
             match Self::deletion_decision(&preview, discard_work) {
-                Ok(()) => match self.proving_guard(&preview.worker_id) {
+                Ok(()) => match self.proof_guard(&preview.worker_id) {
                     // A proof is mutating or restoring this worker's
                     // checkout right now: deleting the worker — and its
                     // checkout — under it is refused with the proof's
@@ -1106,6 +1114,17 @@ impl TeamRuntime {
         Ok(())
     }
 
+    /// The refusal while a proof owns the worker's checkout, and nothing
+    /// more: a check run is cancelled by the deletion itself (plan 9d256baa
+    /// step 4), so unlike [`super::TeamRuntime::proving_guard`] its run does
+    /// not keep a worker from being deleted.
+    fn proof_guard(&self, worker_id: &str) -> Result<(), String> {
+        if self.proving.is_active(worker_id) {
+            return Err(proving::proving_error(worker_id));
+        }
+        Ok(())
+    }
+
     /// Inspect every worker of a deletion batch, streaming each preview
     /// as soon as its checks finish. Batch-wide Git facts are gathered
     /// with two Git runs and the per-worker checkout checks run
@@ -1147,11 +1166,22 @@ impl TeamRuntime {
                 ));
             }
             for (index, handle) in handles {
-                let check = handle
+                let checked = handle
                     .await
-                    .map_err(|error| format!("a checkout check task failed: {error}"))??;
-                let preview =
-                    self.finish_preview(&cores[index], Some(check), &facts).await?;
+                    .map_err(|error| format!("a checkout check task failed: {error}"))?;
+                let preview = match checked {
+                    Ok(check) => self.finish_preview(&cores[index], Some(check), &facts).await?,
+                    // A checkout Git will not inspect — a legacy worktree on a
+                    // detached HEAD, for example — fails only its own worker:
+                    // its preview says why, and the rest of the batch is still
+                    // deleted (plan 9d256baa step 4).
+                    Err(error) => {
+                        let mut preview =
+                            self.finish_preview(&cores[index], None, &facts).await?;
+                        preview.blocked = Some(error);
+                        preview
+                    }
+                };
                 on_preview(preview.clone());
                 previews[index] = Some(preview);
             }

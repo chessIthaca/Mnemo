@@ -144,6 +144,36 @@ pub struct GeneralSection {
     /// indexing entirely (the tools and tab report "graph unavailable").
     #[serde(default = "default_codegraph_enabled")]
     pub codegraph: bool,
+    /// **Where endpoint API keys live (plan 0e0f44ec).** `file` (the
+    /// default) keeps them in `keys.toml`; `keychain` keeps each one in the
+    /// OS keychain (Windows Credential Manager, macOS Keychain) with only a
+    /// `keychain:<endpoint>` reference in `keys.toml`. Switched on the
+    /// Settings > Safety page through `Setup::set_key_storage`, which moves
+    /// the keys; a hand edit only decides where NEW keys go. Ignored on other
+    /// platforms. Omitted from the saved config while `file`, so existing
+    /// configs do not change.
+    #[serde(default, skip_serializing_if = "KeyStorage::is_file")]
+    pub key_storage: KeyStorage,
+}
+
+/// Where endpoint API keys are stored (`[general] key_storage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyStorage {
+    /// In `keys.toml` (user-only permissions) — the default.
+    #[default]
+    File,
+    /// In the OS keychain, with `keychain:<endpoint>` references in
+    /// `keys.toml` (Windows and macOS only).
+    Keychain,
+}
+
+impl KeyStorage {
+    /// Whether this is the default, file storage — the
+    /// `skip_serializing_if` guard that keeps `config.toml` unchanged.
+    pub fn is_file(&self) -> bool {
+        matches!(self, KeyStorage::File)
+    }
 }
 
 /// Configuration for a separate vision model used for image-to-text when the
@@ -728,6 +758,7 @@ impl Default for GeneralSection {
             optimizer: OptimizerConfig::default(),
             machine: MachineConfig::default(),
             codegraph: default_codegraph_enabled(),
+            key_storage: KeyStorage::File,
         }
     }
 }
@@ -1645,6 +1676,26 @@ sound_stopped_errors = false
 
 
     #[test]
+    fn key_storage_defaults_to_file_and_is_not_written() {
+        let cfg: GeneralConfig = toml::from_str("[general]\n").unwrap();
+        assert_eq!(cfg.general.key_storage, KeyStorage::File);
+        assert_eq!(GeneralSection::default().key_storage, KeyStorage::File);
+        let text = toml::to_string_pretty(&GeneralConfig::default()).unwrap();
+        assert!(!text.contains("key_storage"), "{text}");
+
+        // `keychain` is written, as the lowercase word, and reads back.
+        let mut keychain = GeneralConfig::default();
+        keychain.general.key_storage = KeyStorage::Keychain;
+        let text = toml::to_string_pretty(&keychain).unwrap();
+        assert!(text.contains("key_storage = \"keychain\""), "{text}");
+        let back: GeneralConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.general.key_storage, KeyStorage::Keychain);
+        let file: GeneralConfig =
+            toml::from_str("[general]\nkey_storage = \"file\"\n").unwrap();
+        assert_eq!(file.general.key_storage, KeyStorage::File);
+    }
+
+    #[test]
     fn save_round_trips_all_sections() {
         use tempfile::tempdir;
         let dir = tempdir().unwrap();
@@ -1675,6 +1726,7 @@ sound_stopped_errors = false
                 },
                 machine: MachineConfig::default(),
                 codegraph: true,
+                key_storage: KeyStorage::Keychain,
             },
             context: ContextConfig {
                 summarize_at_fill_rate: 0.3,
@@ -1733,6 +1785,7 @@ sound_stopped_errors = false
             .expect("embedding_model should round-trip");
         assert_eq!(em.endpoint, "ollama-local");
         assert_eq!(em.model, "nomic-embed-text");
+        assert_eq!(reloaded.general.key_storage, KeyStorage::Keychain);
         assert!((reloaded.context.summarize_at_fill_rate - 0.3).abs() < 1e-9);
         assert_eq!(reloaded.ui.theme, "light");
         assert!(!reloaded.ui.sound_complete);

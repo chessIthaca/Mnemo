@@ -538,13 +538,281 @@ fn interrupted_ledger_replacement_recovers_the_backup() {
             .save(&PersistedTeam::default())
             .expect("replacement save");
         assert!(path.exists());
-        assert!(!backup.exists());
+        // A save never deletes the backup: it holds the previous ledger.
+        let kept: PersistedTeam =
+            serde_json::from_slice(&std::fs::read(&backup).expect("the backup stays"))
+                .expect("the backup decodes");
+        assert!(kept.workers.is_empty());
         assert!(persistence.load().expect("valid replacement").is_some());
+        // With no backup, corruption still fails the load and touches nothing.
+        std::fs::remove_file(&backup).expect("remove the backup");
         std::fs::write(&path, "not json").expect("corrupt replacement");
         assert!(
             persistence.load().is_err(),
             "corruption must not become an empty team"
         );
+        assert_eq!(std::fs::read(&path).expect("the ledger stays"), b"not json");
+    });
+}
+
+#[test]
+fn a_save_keeps_the_previous_ledger_as_backup() {
+    crate::mnemo2::test_budget::within_budget_sync("a_save_keeps_the_previous_ledger_as_backup", move || {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["0000000c0000000000c1"]);
+        let team_b = team_of(root.path(), &["0000000d0000000000d1", "0000000d0000000000d2"]);
+        let backup = dir.path().join("team.json.bak");
+        let backup_ids = || {
+            let kept: PersistedTeam =
+                serde_json::from_slice(&std::fs::read(&backup).expect("the backup"))
+                    .expect("the backup decodes");
+            kept.workers.into_iter().map(|worker| worker.id).collect::<Vec<_>>()
+        };
+
+        persistence.save(&team_a).expect("save team A");
+        assert!(!backup.exists(), "the first save has no ledger to keep");
+        persistence.save(&team_b).expect("save team B");
+        assert_eq!(backup_ids(), worker_ids(&team_a));
+        // The next save replaces the backup with the ledger it replaces.
+        persistence.save(&team_a).expect("save team A again");
+        assert_eq!(backup_ids(), worker_ids(&team_b));
+        let current = persistence.load().expect("load").expect("some ledger");
+        assert_eq!(worker_ids(&current), worker_ids(&team_a));
+
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list the state dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "saves left temps behind: {leftovers:?}");
+    });
+}
+
+#[test]
+fn a_failed_backup_step_does_not_fail_the_save() {
+    crate::mnemo2::test_budget::within_budget_sync("a_failed_backup_step_does_not_fail_the_save", move || {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["0000000e0000000000e1"]);
+        let team_b = team_of(root.path(), &["0000000f0000000000f1", "0000000f0000000000f2"]);
+        persistence.save(&team_a).expect("save team A");
+        // A non-empty directory where the backup goes: no rename can replace it.
+        let backup = dir.path().join("team.json.bak");
+        std::fs::create_dir(&backup).expect("block the backup");
+        std::fs::write(backup.join("keep"), b"x").expect("fill the blocking dir");
+
+        persistence
+            .save(&team_b)
+            .expect("a failed backup step must not fail the save");
+        let loaded = persistence.load().expect("load").expect("some ledger");
+        assert_eq!(worker_ids(&loaded), worker_ids(&team_b));
+        assert!(backup.is_dir(), "the blocking directory is left alone");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list the state dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "the failed backup left temps behind: {leftovers:?}");
+    });
+}
+
+#[test]
+fn no_decodable_backup_refuses_the_load_and_touches_nothing() {
+    crate::mnemo2::test_budget::within_budget_sync("no_decodable_backup_refuses_the_load_and_touches_nothing", move || {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let backup = dir.path().join("team.json.bak");
+        let zeros = vec![0_u8; 64];
+        std::fs::write(&path, &zeros).expect("a zeroed ledger");
+        std::fs::write(&backup, b"not json").expect("a damaged backup");
+
+        let error = TeamPersistence::new(dir.path())
+            .load()
+            .expect_err("neither ledger decodes");
+        assert!(error.contains("could not decode"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("the ledger stays"), zeros);
+        assert_eq!(std::fs::read(&backup).expect("the backup stays"), b"not json");
+        assert!(!dir.path().join("team.json.corrupt").exists());
+    });
+}
+
+#[test]
+fn an_unreadable_ledger_fails_the_load_and_touches_nothing() {
+    crate::mnemo2::test_budget::within_budget_sync("an_unreadable_ledger_fails_the_load_and_touches_nothing", move || {
+        // Review finding ledger-read-error-moved-aside: a team.json that could
+        // not be read may be the newest good ledger. Keeping it aside as
+        // damaged would load the team one save older, and the next save would
+        // drop the newest records.
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let backup = dir.path().join("team.json.bak");
+        // A directory reads as an error on every platform, never as NotFound.
+        std::fs::create_dir(&path).expect("an unreadable ledger");
+        let kept = serde_json::to_vec(&team_of(root.path(), &["000000100000000010a1"]))
+            .expect("encode the backup");
+        std::fs::write(&backup, &kept).expect("a valid backup");
+
+        let error = TeamPersistence::new(dir.path())
+            .load()
+            .expect_err("an unreadable ledger fails the load");
+        assert!(
+            error.contains(&format!("could not read {}", path.display())),
+            "{error}"
+        );
+        assert!(path.is_dir(), "the unreadable ledger is left where it was");
+        assert!(!dir.path().join("team.json.corrupt").exists());
+        assert_eq!(std::fs::read(&backup).expect("the backup stays"), kept);
+    });
+}
+
+/// Run the ledger's `retry_io` over an operation that fails with the raw OS
+/// error `codes` in turn and then succeeds; returns the outcome and the
+/// number of calls.
+fn retried(codes: &[i32]) -> (std::io::Result<usize>, usize) {
+    let calls = std::cell::Cell::new(0_usize);
+    let outcome = super::super::persistence::retry_io(|| {
+        let call = calls.get();
+        calls.set(call + 1);
+        match codes.get(call) {
+            Some(&code) => Err(std::io::Error::from_raw_os_error(code)),
+            None => Ok(call + 1),
+        }
+    });
+    (outcome, calls.get())
+}
+
+#[test]
+fn a_held_ledger_file_is_retried() {
+    crate::mnemo2::test_budget::within_budget_sync("a_held_ledger_file_is_retried", move || {
+        // Review finding ledger-read-error-moved-aside: an on-access scanner or
+        // a second instance can hold team.json for a moment. Windows reports
+        // that as a sharing (32) or lock (33) violation, which std does not map
+        // to PermissionDenied; both are retried like a denied access.
+        let (outcome, calls) = retried(&[32]);
+        assert_eq!(outcome.expect("a sharing violation is waited out"), 2);
+        assert_eq!(calls, 2);
+
+        let (outcome, calls) = retried(&[33, 33]);
+        assert_eq!(outcome.expect("a lock violation is waited out"), 3);
+        assert_eq!(calls, 3);
+
+        // Os error 2 is NotFound everywhere: not a hold, returned at once.
+        let (outcome, calls) = retried(&[2]);
+        assert_eq!(
+            outcome.expect_err("a missing file is not retried").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(calls, 1);
+
+        // A hold that outlasts the retries reports its own error after five
+        // calls; a sixth would have succeeded.
+        let (outcome, calls) = retried(&[32; 5]);
+        assert_eq!(
+            outcome.expect_err("a lasting hold fails").raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(calls, 5);
+    });
+}
+
+#[test]
+fn copy_synced_makes_an_independent_synced_copy() {
+    crate::mnemo2::test_budget::within_budget_sync("copy_synced_makes_an_independent_synced_copy", move || {
+        use super::super::persistence::copy_synced;
+        let dir = tempfile::tempdir().expect("copy dir");
+        let source = dir.path().join("team.json");
+        let copy = dir.path().join("team.json.bak.1.0.tmp");
+        std::fs::write(&source, b"the first ledger").expect("the source");
+        copy_synced(&source, &copy).expect("copy the ledger");
+        assert_eq!(std::fs::read(&copy).expect("the copy"), b"the first ledger");
+        // Not a link: rewriting the source in place leaves the copy alone.
+        std::fs::write(&source, b"a second ledger").expect("rewrite the source in place");
+        assert_eq!(std::fs::read(&copy).expect("the copy"), b"the first ledger");
+
+        // Never into an existing file: its bytes may be shared with a ledger.
+        let error = copy_synced(&source, &copy).expect_err("the target exists");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&copy).expect("the copy"), b"the first ledger");
+
+        // A read-only source still copies: the copy is a fresh file that does
+        // not take the attribute, so its own write handle can sync it.
+        let locked = dir.path().join("locked.json");
+        std::fs::write(&locked, b"a read-only ledger").expect("the read-only source");
+        let writable = std::fs::metadata(&locked).expect("source metadata").permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&locked, read_only).expect("make the source read-only");
+        let locked_copy = dir.path().join("locked.json.bak.1.1.tmp");
+        let copied = copy_synced(&locked, &locked_copy);
+        std::fs::set_permissions(&locked, writable).expect("restore the source");
+        copied.expect("a read-only source copies");
+        assert_eq!(
+            std::fs::read(&locked_copy).expect("the copy"),
+            b"a read-only ledger"
+        );
+        assert!(
+            !std::fs::metadata(&locked_copy)
+                .expect("copy metadata")
+                .permissions()
+                .readonly(),
+            "the copy does not take the read-only attribute"
+        );
+    });
+}
+
+/// A ledger holding exactly these workers, for the backup tests.
+fn team_of(root: &Path, ids: &[&str]) -> PersistedTeam {
+    PersistedTeam {
+        workers: ids.iter().map(|id| worker(root, id)).collect(),
+        slots: Some(4),
+        finished_kept: None,
+        usage: ProjectUsage::default(),
+    }
+}
+
+/// The worker ids of a ledger, in order.
+fn worker_ids(team: &PersistedTeam) -> Vec<&str> {
+    team.workers.iter().map(|worker| worker.id.as_str()).collect()
+}
+
+#[test]
+fn a_zeroed_ledger_loads_from_the_backup() {
+    crate::mnemo2::test_budget::within_budget_sync("a_zeroed_ledger_loads_from_the_backup", move || {
+        // Regression (plan 54aef4be): after a hard reset team.json was all zero
+        // bytes - the rename of an unsynced temp survived, its data did not -
+        // and the save before had deleted team.json.bak, so nothing loaded.
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let root = tempfile::tempdir().expect("workspace");
+        let persistence = TeamPersistence::new(dir.path());
+        let team_a = team_of(root.path(), &["0000000a0000000000a1"]);
+        let team_b = team_of(root.path(), &["0000000b0000000000b1", "0000000b0000000000b2"]);
+        persistence.save(&team_a).expect("save team A");
+        persistence.save(&team_b).expect("save team B");
+
+        let path = dir.path().join(TEAM_STATE_FILE);
+        let length = std::fs::metadata(&path).expect("team.json").len();
+        let zeros = vec![0_u8; usize::try_from(length).expect("ledger length")];
+        std::fs::write(&path, &zeros).expect("zero the ledger");
+
+        let loaded = persistence
+            .load()
+            .expect("the backup loads")
+            .expect("some ledger");
+        assert_eq!(worker_ids(&loaded), worker_ids(&team_a));
+        assert_eq!(
+            std::fs::read(dir.path().join("team.json.corrupt")).expect("the damaged ledger is kept"),
+            zeros
+        );
+
+        persistence.save(&team_b).expect("save team B again");
+        let reloaded = persistence.load().expect("reload").expect("some ledger");
+        assert_eq!(worker_ids(&reloaded), worker_ids(&team_b));
     });
 }
 
@@ -643,8 +911,13 @@ fn a_crash_leftover_temp_is_swept_on_load() {
         let stale = dir.path().join("team.json.123.0.tmp");
         std::fs::write(&stale, b"{\"workers\":[]}").expect("stale temp");
         age_file(&stale, std::time::Duration::from_secs(120));
+        // A crash between the backup's link and its rename leaves one too.
+        let stale_backup = dir.path().join("team.json.bak.123.1.tmp");
+        std::fs::write(&stale_backup, b"{\"workers\":[]}").expect("stale backup temp");
+        age_file(&stale_backup, std::time::Duration::from_secs(120));
         let loaded = persistence.load().expect("load").expect("some ledger");
         assert!(!stale.exists(), "the crash-leftover temp is swept on load");
+        assert!(!stale_backup.exists(), "the backup's crash-leftover temp is swept on load");
         assert_eq!(loaded.workers.len(), 1);
         assert_eq!(loaded.workers[0].id, "00000005000000000005");
     });
@@ -1712,4 +1985,230 @@ fn a_failed_transcript_write_leaves_the_ledger_untouched() {
             "the previous ledger still stands"
         );
     });
+}
+
+/// A worker session the test drives by hand: its events are what the test
+/// sends on `events`, and a snapshot answers with `conversation` as it stands
+/// then, counting the call.
+struct HandDrivenSession {
+    id: SessionId,
+    events: broadcast::Sender<SessionEvent>,
+    conversation: std::sync::Mutex<Vec<mnemo::provider::Message>>,
+    snapshots: std::sync::atomic::AtomicUsize,
+}
+
+impl HandDrivenSession {
+    fn set_conversation(&self, texts: &[(mnemo::provider::Role, &str)]) {
+        *self.conversation.lock().expect("conversation lock") = texts
+            .iter()
+            .map(|(role, text)| mnemo::provider::Message::text(*role, *text))
+            .collect();
+    }
+
+    fn snapshots(&self) -> usize {
+        self.snapshots.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::mnemo2::team::worker_session::WorkerSession for HandDrivenSession {
+    fn id(&self) -> SessionId {
+        self.id
+    }
+
+    fn events(&self) -> mnemo::headless::EventReceiver<SessionEvent> {
+        mnemo::headless::EventReceiver::from_broadcast(self.events.subscribe())
+    }
+
+    async fn is_open(&self) -> bool {
+        true
+    }
+
+    async fn send(&self, _command: SessionCommand) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn snapshot(&self) -> Result<mnemo::headless::SessionSnapshot, String> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(mnemo::headless::SessionSnapshot {
+            transcript: Transcript {
+                messages: self.conversation.lock().expect("conversation lock").clone(),
+            },
+            model: None,
+            used_tokens: 0,
+            max_tokens: 0,
+            pending: None,
+        })
+    }
+
+    async fn set_model(
+        &self,
+        _model: &str,
+        _effort: Option<String>,
+    ) -> Result<mnemo::headless::session::ModelSwitch, String> {
+        Err("not used by this test".to_string())
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn close_and_wait(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The texts of a worker record's transcript, in order.
+async fn record_texts(team: &TeamRuntime, worker_id: &str) -> Vec<String> {
+    team.worker(worker_id)
+        .await
+        .expect("worker")
+        .transcript
+        .messages
+        .iter()
+        .map(|message| message.content.as_text())
+        .collect()
+}
+
+/// A compaction inside a live turn leaves the record's transcript to the turn
+/// end. Mid-turn a session answers a snapshot with its pre-request history,
+/// which lacks the turn's closing answer (or with nothing while a tool runs);
+/// folded into the record it outlived Completed until the turn-end refresh
+/// landed, so a reader saw the turn without its answer (the remote e2e's
+/// "the worker's closing answer reaches the hub record: Some(\"\")"). The turn
+/// end still folds the whole conversation, and a compaction between turns
+/// still refreshes the record.
+#[tokio::test]
+async fn a_mid_turn_compaction_leaves_the_transcript_to_the_turn_end() {
+    crate::mnemo2::test_budget::within_budget("a_mid_turn_compaction_leaves_the_transcript_to_the_turn_end", async move {
+        use mnemo::provider::Role;
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let worker_id = "midcompact01";
+        let generation = 1;
+        let mut record = worker(root.path(), worker_id);
+        record.generation = generation;
+        record.transcript = transcript_of(&["the previous turn"]);
+        let team = Arc::new(open_test_team(&git, root.path(), state.path(), vec![record]).await);
+
+        let agent = 77;
+        let (events, _) = broadcast::channel(64);
+        let session = Arc::new(HandDrivenSession {
+            id: serde_json::from_value(json!(agent)).expect("session id"),
+            events: events.clone(),
+            conversation: std::sync::Mutex::new(Vec::new()),
+            snapshots: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let shared: SharedWorkerSession = session.clone();
+        let receiver = shared.events();
+        let pump = tokio::spawn(pump_worker(
+            worker_id.to_string(),
+            generation,
+            shared,
+            receiver,
+            team.events.clone(),
+            Arc::new(AtomicBool::new(false)),
+            team.messages.clone(),
+            team.records.clone(),
+            team.usage.clone(),
+            team.save_lock.clone(),
+            team.pricing.clone(),
+            team.merge_lock.clone(),
+            Arc::new(Vec::new()),
+            team.persistence.clone(),
+            team.routing_log_path.clone(),
+            team.routing.clone(),
+            team.signals.clone(),
+            Arc::new(Mutex::new(route_question::Strikes::new(NUDGE_STRIKE_LIMIT))),
+            Arc::new(AtomicBool::new(false)),
+            team.models.clone(),
+            team.tiers.clone(),
+            team.live.clone(),
+            team.fail_next_close.clone(),
+            team.board(),
+            team.proof_ctx(),
+            team.usage_limits(),
+        ));
+        let send = |event: SerializableAgentEvent| {
+            events
+                .send(SessionEvent {
+                    agent,
+                    event,
+                    rates: None,
+                })
+                .expect("the pump listens");
+        };
+
+        // The turn runs, and compacts before its next model request: what a
+        // snapshot answers now is the pre-request history.
+        session.set_conversation(&[
+            (Role::User, "the previous turn"),
+            (Role::Assistant, ""),
+            (Role::System, "post-compaction digest"),
+        ]);
+        send(SerializableAgentEvent::Started);
+        send(SerializableAgentEvent::CompactStarted);
+        eventually(|| async {
+            let worker = team.worker(worker_id).await.ok()?;
+            (worker.status == WorkerStatus::Working && worker.compacting).then_some(())
+        })
+        .await;
+        send(SerializableAgentEvent::Compacted {
+            before: 9_600,
+            after: 9_700,
+        });
+        eventually(|| async {
+            let worker = team.worker(worker_id).await.ok()?;
+            (!worker.compacting).then_some(())
+        })
+        .await;
+        // A refresh would snapshot 10 ms after the event: give it far more.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            session.snapshots(),
+            0,
+            "a compaction inside a live turn takes no snapshot"
+        );
+        assert_eq!(
+            record_texts(&team, worker_id).await,
+            vec!["the previous turn".to_string()],
+            "the record keeps its transcript while the turn runs"
+        );
+
+        // The turn ends with its answer: the turn-end refresh folds it.
+        session.set_conversation(&[
+            (Role::User, "the previous turn"),
+            (Role::Assistant, ""),
+            (Role::System, "post-compaction digest"),
+            (Role::Assistant, "done"),
+        ]);
+        send(SerializableAgentEvent::Finished {
+            reason: mnemo::provider::FinishReason::Stop,
+        });
+        eventually(|| async {
+            let worker = team.worker(worker_id).await.ok()?;
+            let last = worker.transcript.messages.last()?.content.as_text();
+            (worker.status == WorkerStatus::Completed && last == "done").then_some(())
+        })
+        .await;
+
+        // A compaction between turns has no turn end after it: it refreshes.
+        session.set_conversation(&[(Role::System, "the compacted conversation")]);
+        send(SerializableAgentEvent::CompactStarted);
+        send(SerializableAgentEvent::Compacted {
+            before: 9_700,
+            after: 120,
+        });
+        eventually(|| async {
+            (record_texts(&team, worker_id).await == vec!["the compacted conversation".to_string()])
+                .then_some(())
+        })
+        .await;
+
+        pump.abort();
+        team.shutdown().await;
+    })
+    .await;
 }

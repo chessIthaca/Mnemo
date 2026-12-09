@@ -1,0 +1,7 @@
++++
+title = "a Mnemo audit's report lives in a TeamMessage, not WorkerRecord.report"
+created = "2026-12-07"
+evidence = "src-tauri/src/mnemo2/team/pump.rs:164-205 (report recorded as a TeamMessage, report_delivered only), src-tauri/src/mnemo2/team/external_lead.rs:1292/1310 (record.report only for agent audits), src-tauri/src/mnemo2/team.rs:473/858 (messages per run), team/tests/audit_followup_tests.rs (5 passing tests) and team/tests/fix_round_tests.rs:442."
++++
+
+A Mnemo-model audit's report is NOT on WorkerRecord.report: pump.rs `worker_host_tool_result` pushes it as a TeamMessage and only sets `report_delivered = true`. `WorkerRecord.report = Some(...)` is written only by the Claude Code agent path (external_lead.rs, the two `worker.report = Some(report)` sites) and by test fixtures. TeamMessages are in-memory per run (TeamRuntime.messages starts empty at every start and is never persisted), so after a restart a Mnemo audit's report text survives only inside its saved transcript (the `message_parent` tool call); per-worker transcript files under the team state dir are persisted. Anything that needs an earlier audit's report text must read `record.report` first, then that audit's last TeamMessage, then point the reader at the transcript. Also: a finished Mnemo audit's transcript is folded into the record only when the pump releases its session, right after the report, so a test reading it must wait for `report_delivered && Completed && !transcript.messages.is_empty()`.

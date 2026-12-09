@@ -85,8 +85,10 @@ notify = "9"
 # Token counting
 tiktoken-rs = "0.12"
 
-# Memory store
-rusqlite = { version = "0.43", features = ["bundled"] }
+# Memory store. `hooks` brings `Connection::progress_handler`, which
+# `src/app/history_db.rs` uses to stop a runaway read-only history query.
+# It pulls in no extra crate.
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 
 # Bundled in-process embeddings (ONNX Runtime, no Python/Ollama/cloud).
 # Curated small models (MiniLM, BGE, nomic) download on first use + cache.
@@ -156,7 +158,7 @@ tree-sitter-html = "0.23.2"
 # CreateJobObjectW/AssignProcessToJobObject sequence for the shell tool's
 # process-tree kill (plan bfe2b09f).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -164,6 +166,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+# Optional OS keychain for endpoint API keys (`[general] key_storage =
+# "keychain"`, plan 0e0f44ec): the `v1` feature selects the native store per
+# target, the Windows Credential Manager here and the macOS Keychain below.
+# Declared for these two targets only, so other platforms pull in no keyring
+# (no dbus or Secret Service on Linux) and report the option as unavailable.
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
 
 [target.'cfg(unix)'.dependencies]
 # Unix-only: `statvfs` for the Machine settings page's free-disk line (plan

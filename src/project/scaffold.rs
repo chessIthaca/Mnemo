@@ -200,7 +200,10 @@ pub fn seed_git_files(root: &Path) -> std::io::Result<()> {
 fn write_preserving(path: &Path, content: &str) -> std::io::Result<()> {
     match temp_sibling(path) {
         Some(tmp) => {
-            if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            if crate::durable::write_synced(&tmp, content.as_bytes()).is_ok()
+                && std::fs::rename(&tmp, path).is_ok()
+            {
+                crate::durable::sync_parent_dir(path);
                 return Ok(());
             }
             let _ = std::fs::remove_file(&tmp);
@@ -284,6 +287,19 @@ mod tests {
         text.lines()
             .filter(|line| normalize_entry(line) == want)
             .count()
+    }
+
+    #[test]
+    fn write_preserving_replaces_and_leaves_no_temp() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".gitignore");
+        write_preserving(&path, "old\n").unwrap();
+        write_preserving(&path, "new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(
+            !dir.path().join(".gitignore.seed-tmp").exists(),
+            "the seed temp is gone"
+        );
     }
 
     #[test]

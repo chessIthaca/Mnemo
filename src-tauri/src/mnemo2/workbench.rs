@@ -843,7 +843,7 @@ fn copy_archived_png(bytes: &[u8], target: &Path) -> Result<(), String> {
     let sequence = SCREENSHOT_COPY_SEQUENCE
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = parent.join(format!(".archive-{}-{sequence}.tmp", std::process::id()));
-    std::fs::write(&temp, bytes)
+    mnemo::durable::write_synced(&temp, bytes)
         .map_err(|err| format!("could not write {}: {err}", temp.display()))?;
     let renamed = std::fs::rename(&temp, target).or_else(|_| {
         // Windows cannot rename over an existing file: drop the stale copy (or
@@ -855,6 +855,7 @@ fn copy_archived_png(bytes: &[u8], target: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         return Err(format!("could not archive {}: {err}", target.display()));
     }
+    mnemo::durable::sync_parent_dir(target);
     Ok(())
 }
 
@@ -1461,6 +1462,31 @@ mod tests {
             .await
             .expect("no screenshot folder")
             .is_empty());
+    }
+
+    #[test]
+    fn copy_archived_png_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().expect("archive folder");
+        let target = dir.path().join("a/shot.png");
+        copy_archived_png(b"\x89PNG\r\n\x1a\nfirst", &target).expect("first copy");
+        // A different length, so the same-size skip does not apply.
+        copy_archived_png(b"\x89PNG\r\n\x1a\nsecond", &target).expect("second copy");
+        assert_eq!(
+            std::fs::read(&target).expect("archived png"),
+            b"\x89PNG\r\n\x1a\nsecond"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(target.parent().expect("archive folder"))
+            .expect("archive folder listing")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with(".archive-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     /// Run one Git command in a test repository, asserting it succeeded.

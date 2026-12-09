@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use crate::config::{Config, Endpoint, EndpointKind, KeyStore, SafetyMode};
+use crate::config::{Config, Endpoint, EndpointKind, KeyLocation, SafetyMode};
 
 // ── Endpoint save ───────────────────────────────────────────────────────
 
@@ -265,14 +265,21 @@ pub fn validate_endpoint_set(
 
 /// Build the new [`Config`] from an endpoint save. Preserves pricing +
 /// projects + non-general sections; sets `general.default_provider`/
-/// `default_model`; builds a [`KeyStore`] keeping only keys for existing
-/// endpoints (dropping empty values).
+/// `default_model`; builds a [`KeyStore`](crate::config::KeyStore) keeping
+/// only keys for existing endpoints (dropping empty values).
+///
+/// `api_keys` maps each endpoint name to its key and that key's
+/// [`KeyLocation`] (as [`crate::config::KeyStore::carry`] returns it), so a keychain-held
+/// key stays in the keychain — under its new name after a rename — and is
+/// never written to `keys.toml` as plain text. For an `Unresolved` entry the
+/// string is its keychain reference, which is kept unchanged. The new store
+/// starts from `current.keys`' default location.
 pub fn apply_endpoints(
     current: &Config,
     mut built: Vec<Endpoint>,
     default_provider: Option<String>,
     default_model: Option<String>,
-    api_keys: &HashMap<String, String>,
+    api_keys: &HashMap<String, (String, KeyLocation)>,
 ) -> Config {
     // Preserve advanced/sampling parameters from existing endpoints not editable in the UI
     for ep in &mut built {
@@ -329,11 +336,13 @@ pub fn apply_endpoints(
     let mut general = current.general.clone();
     general.general.default_provider = default_provider;
     general.general.default_model = default_model;
-    let mut keys = KeyStore::default();
+    // Same default location and keychain knowledge as the current store, so
+    // unchanged keychain values are not written again.
+    let mut keys = current.keys.empty_like();
     for ep in &built {
-        if let Some(k) = api_keys.get(&ep.name) {
-            if !k.is_empty() {
-                keys.insert(ep.name.clone(), k.clone());
+        if let Some((value, location)) = api_keys.get(&ep.name) {
+            if !value.is_empty() {
+                keys.insert_at(ep.name.clone(), value.clone(), *location);
             }
         }
     }
@@ -751,7 +760,7 @@ mod tests {
         current.projects.add("demo", "/demo");
         let built = vec![ep("openai", "openai", "https://x/v1/", vec!["gpt-4o"])];
         let mut keys = HashMap::new();
-        keys.insert("openai".to_string(), "sk-key".to_string());
+        keys.insert("openai".to_string(), ("sk-key".to_string(), KeyLocation::File));
         let new = apply_endpoints(
             &current,
             built,
@@ -771,7 +780,7 @@ mod tests {
         let current = Config::default();
         let built = vec![ep("openai", "openai", "https://x/v1/", vec!["gpt-4o"])];
         let mut keys = HashMap::new();
-        keys.insert("openai".to_string(), "".to_string()); // empty → dropped
+        keys.insert("openai".to_string(), ("".to_string(), KeyLocation::File)); // empty → dropped
         let new = apply_endpoints(&current, built, None, None, &keys);
         assert!(new.keys.get("openai").is_none());
     }
@@ -783,11 +792,107 @@ mod tests {
         let current = Config::default();
         let built = vec![ep("openai", "openai", "https://x/v1/", vec!["gpt-4o"])];
         let mut keys = HashMap::new();
-        keys.insert("openai".to_string(), "sk-key".to_string());
-        keys.insert("deleted".to_string(), "sk-old".to_string()); // not in built → dropped
+        keys.insert("openai".to_string(), ("sk-key".to_string(), KeyLocation::File));
+        keys.insert("deleted".to_string(), ("sk-old".to_string(), KeyLocation::File)); // not in built → dropped
         let new = apply_endpoints(&current, built, None, None, &keys);
         assert_eq!(new.keys.get("openai"), Some("sk-key"));
         assert!(new.keys.get("deleted").is_none());
+    }
+
+    /// An endpoint save is the main way a keychain-held key could leak back
+    /// into keys.toml: a rename, a delete and an untouched key must each keep
+    /// their location, and an unreadable reference must survive unchanged.
+    #[test]
+    fn apply_endpoints_keeps_key_locations_across_rename() {
+        use crate::config::keychain::MemoryKeychain;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[general]\nkey_storage = \"keychain\"\n",
+        )
+        .unwrap();
+        let endpoint = |name: &str| {
+            format!(
+                "[[endpoint]]\nname = \"{name}\"\nkind = \"openai\"\n\
+                 base_url = \"https://x/v1/\"\nmodels = [\"m\"]\n\n"
+            )
+        };
+        std::fs::write(
+            dir.path().join("endpoints.toml"),
+            [endpoint("old"), endpoint("plain"), endpoint("lost")].concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("keys.toml"),
+            "[lost]\napi_key = \"keychain:lost\"\n\n[old]\napi_key = \"keychain:old\"\n\n\
+             [plain]\napi_key = \"sk-plain\"\n",
+        )
+        .unwrap();
+        let backend = MemoryKeychain::with_items([("old", "sk-secret-old")]);
+        let carry = |current: &Config, pairs: &[(&str, &str)]| {
+            let mut api_keys = HashMap::new();
+            for (name, source) in pairs {
+                if let Some(entry) = current.keys.carry(source) {
+                    api_keys.insert(name.to_string(), entry);
+                }
+            }
+            api_keys
+        };
+
+        // Rename `old` → `new`: the key moves with it, still in the keychain.
+        let current = Config::load_with(dir.path(), &backend).unwrap();
+        let mut built = current.endpoints.clone();
+        built[0].name = "new".into();
+        let api_keys = carry(
+            &current,
+            &[("new", "old"), ("plain", "plain"), ("lost", "lost")],
+        );
+        let renamed = apply_endpoints(&current, built, None, None, &api_keys);
+        assert_eq!(renamed.keys.location("new"), Some(KeyLocation::Keychain));
+        assert_eq!(renamed.keys.get("new"), Some("sk-secret-old"));
+        assert_eq!(renamed.keys.location("plain"), Some(KeyLocation::File));
+        assert_eq!(renamed.keys.location("lost"), Some(KeyLocation::Unresolved));
+        // `key_storage = "keychain"` makes the keychain the default for new
+        // keys only where this build has one.
+        let expected_default = if crate::config::keychain_supported() {
+            KeyLocation::Keychain
+        } else {
+            KeyLocation::File
+        };
+        assert_eq!(renamed.keys.default_location(), expected_default);
+        renamed.save_all_with(dir.path(), &backend).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join("keys.toml")).unwrap();
+        assert!(!text.contains("sk-secret-old"), "{text}");
+        assert!(text.contains("[new]\napi_key = \"keychain:new\""), "{text}");
+        assert!(text.contains("[lost]\napi_key = \"keychain:lost\""), "{text}");
+        assert!(text.contains("[plain]\napi_key = \"sk-plain\""), "{text}");
+        assert!(!text.contains("[old]"), "{text}");
+        assert_eq!(
+            backend.accounts(),
+            vec!["new".to_string()],
+            "the new account is written and the old one deleted after the file"
+        );
+        assert_eq!(backend.stored("new").as_deref(), Some("sk-secret-old"));
+
+        // Delete `new`: its keychain item goes once the file no longer
+        // references it; the unreadable `lost` reference is still kept.
+        let current = Config::load_with(dir.path(), &backend).unwrap();
+        let built: Vec<Endpoint> = current
+            .endpoints
+            .iter()
+            .filter(|e| e.name != "new")
+            .cloned()
+            .collect();
+        let api_keys = carry(&current, &[("plain", "plain"), ("lost", "lost")]);
+        apply_endpoints(&current, built, None, None, &api_keys)
+            .save_all_with(dir.path(), &backend)
+            .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("keys.toml")).unwrap();
+        assert!(!text.contains("[new]"), "{text}");
+        assert!(text.contains("[lost]\napi_key = \"keychain:lost\""), "{text}");
+        assert!(backend.accounts().is_empty());
     }
 
     #[test]
@@ -833,7 +938,7 @@ mod tests {
             ..Endpoint::test_default()
         }];
 
-        let keys = HashMap::new();
+        let keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
         let new_cfg = apply_endpoints(&current, built, None, None, &keys);
         let saved_ep = &new_cfg.endpoints[0];
 
@@ -884,7 +989,7 @@ mod tests {
             ..Endpoint::test_default()
         }];
 
-        let keys = HashMap::new();
+        let keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
         let new_cfg = apply_endpoints(&current, built, None, None, &keys);
         let saved_ep = &new_cfg.endpoints[0];
 
@@ -937,7 +1042,7 @@ mod tests {
             ..Endpoint::test_default()
         }];
 
-        let keys = HashMap::new();
+        let keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
         let new_cfg = apply_endpoints(&current, built, None, None, &keys);
         let saved_ep = &new_cfg.endpoints[0];
 

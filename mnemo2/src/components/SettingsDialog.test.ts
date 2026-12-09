@@ -127,6 +127,9 @@ function safetySnapshot() {
     git_approval: ["merge", "push"],
     project_open: true,
     live_lead: false,
+    keyStorage: "file",
+    keychainSupported: true,
+    unresolvedKeys: [],
   };
 }
 
@@ -136,6 +139,7 @@ function makeSafetyTransport() {
     saveMode: vi.fn(async () => safetySnapshot()),
     saveRules: vi.fn(async () => safetySnapshot()),
     saveGitApproval: vi.fn(async () => safetySnapshot()),
+    saveKeyStorage: vi.fn(async () => safetySnapshot()),
   };
 }
 

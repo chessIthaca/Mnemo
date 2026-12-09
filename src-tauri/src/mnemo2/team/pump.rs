@@ -30,6 +30,10 @@ use crate::mnemo2::usage::{ProjectUsage, event_session};
 
 use super::{BoardSignal, LiveWorker, TeamEvent, TeamMessage, now_key};
 use super::escalation::{AutoEscalation, auto_escalate_idle};
+use super::lead_tools::{
+    SESSION_SEARCH_WORKER_MAX_LIMIT, session_search_answer, tier_offers_session_search,
+    worker_tool_tier,
+};
 use super::nudge::{StrikeNudges, note_tool_outcome, try_strike_nudge};
 use super::persistence::{LEDGER_FLUSH_DELAY, PersistedTeam, TeamPersistence};
 use super::record::{
@@ -56,8 +60,42 @@ async fn worker_plan_stamp(
     Some((source.plan_id.clone()?, source.plan_step?))
 }
 
-/// Handle a worker's host-tool call (`message_parent`, `plan_read`) and return
-/// its result.
+/// Whether the worker may call `session_search` (plan 5d3e19ac): its record's
+/// tier offers it, and the worker is no audit.
+async fn worker_may_search_sessions(
+    records: &Arc<Mutex<Vec<WorkerRecord>>>,
+    worker_id: &str,
+    generation: u64,
+) -> bool {
+    let records = records.lock().await;
+    records
+        .iter()
+        .find(|worker| {
+            worker.id == worker_id && (worker.generation == 0 || worker.generation == generation)
+        })
+        .is_some_and(|worker| {
+            tier_offers_session_search(worker_tool_tier(&worker.kind, worker.tier.as_deref()))
+        })
+}
+
+/// Count one `session_search` call on the worker's record (plan 5d3e19ac), so
+/// the lead can measure with `history_query` whether the tool pays for itself
+/// before other tiers get it. A success and an error both count.
+pub(super) async fn count_session_search(
+    records: &Arc<Mutex<Vec<WorkerRecord>>>,
+    worker_id: &str,
+    generation: u64,
+) {
+    let mut records = records.lock().await;
+    if let Some(worker) = records.iter_mut().find(|worker| {
+        worker.id == worker_id && (worker.generation == 0 || worker.generation == generation)
+    }) {
+        worker.session_searches = worker.session_searches.saturating_add(1);
+    }
+}
+
+/// Handle a worker's host-tool call (`message_parent`, `plan_read`, and
+/// `session_search` for a tier that offers it) and return its result.
 ///
 /// `plan_read` with no `capability` returns the worker's current plan view.
 /// With `capability`, it returns that OpenSpec capability's spec; a capability
@@ -72,6 +110,7 @@ pub(super) async fn worker_host_tool_result(
     args: &Value,
     board: Option<&Arc<PlanBoard>>,
     plan_stamp: Option<&(String, usize)>,
+    state_dir: Option<&Path>,
 ) -> ToolResult {
     if name == "plan_read" {
         let Some(board) = board else {
@@ -104,6 +143,20 @@ pub(super) async fn worker_host_tool_result(
             Ok(text) => ToolResult::success(text),
             Err(error) => ToolResult::error(error),
         };
+    }
+    if name == "session_search" {
+        // The pump passes a state directory only when the worker's tier offers
+        // the tool (plan 5d3e19ac): otherwise this is an unknown host tool, the
+        // same answer a worker gets for any name it was never offered.
+        let Some(state_dir) = state_dir else {
+            return ToolResult::error(format!("unknown worker host tool '{name}'"));
+        };
+        return session_search_answer(
+            state_dir.to_path_buf(),
+            args.clone(),
+            SESSION_SEARCH_WORKER_MAX_LIMIT,
+        )
+        .await;
     }
     if name != "message_parent" {
         return ToolResult::error(format!("unknown worker host tool '{name}'"));
@@ -176,7 +229,9 @@ async fn deliver_plain_text_report(
     records: &Arc<Mutex<Vec<WorkerRecord>>>,
 ) -> bool {
     let args = serde_json::json!({ "text": text });
-    let _ = worker_host_tool_result(messages, worker_id, "message_parent", &args, None, None).await;
+    let _ =
+        worker_host_tool_result(messages, worker_id, "message_parent", &args, None, None, None)
+            .await;
     // The same forwarded call a worker's own message_parent makes: the
     // runtime turns it into the lead's report notice.
     let _ = events.send(TeamEvent {
@@ -1005,6 +1060,17 @@ pub(super) async fn pump_worker(
             if name == "plan_read" {
                 plan_stamp = worker_plan_stamp(&records, &worker_id).await;
             }
+            // `session_search` (plan 5d3e19ac) is answered only for a worker
+            // whose tier offers it, and an audit never does. A worker that
+            // calls it anyway gets the unknown-tool error; either way the call
+            // is counted below. The search runs with no record lock held.
+            let session_search_dir: Option<PathBuf> = if name == "session_search"
+                && worker_may_search_sessions(&records, &worker_id, generation).await
+            {
+                persistence.path.parent().map(Path::to_path_buf)
+            } else {
+                None
+            };
             if name == "message_parent" {
                 report_streak += 1;
                 if report_streak == 1 {
@@ -1018,6 +1084,7 @@ pub(super) async fn pump_worker(
                         args,
                         board.as_ref(),
                         plan_stamp.as_ref(),
+                        session_search_dir.as_deref(),
                     )
                     .await;
                     send_worker_host_result(&session, call_id.clone(), result).await;
@@ -1069,9 +1136,13 @@ pub(super) async fn pump_worker(
                     args,
                     board.as_ref(),
                     plan_stamp.as_ref(),
+                    session_search_dir.as_deref(),
                 )
                 .await;
                 send_worker_host_result(&session, call_id.clone(), result).await;
+                if name == "session_search" {
+                    count_session_search(&records, &worker_id, generation).await;
+                }
             }
         }
         // The nudge strike counter (design §4.6): fingerprint every finished
@@ -1441,7 +1512,16 @@ pub(super) async fn pump_worker(
                             worker.error = None;
                             changed = true;
                         }
-                        refresh = true;
+                        // Only a compaction between turns refreshes the
+                        // transcript: no turn end follows it. Inside a live
+                        // turn the session answers a snapshot with its
+                        // pre-request history (no in-flight assistant turn),
+                        // or with an empty one while a tool runs, so a
+                        // refresh would replace the record's transcript with
+                        // a stale one that outlives Completed until the
+                        // turn-end refresh lands. That turn-end refresh
+                        // carries the compacted conversation anyway.
+                        refresh = !turn_active;
                     }
                     SerializableAgentEvent::Finished {
                         reason: mnemo::provider::FinishReason::LimitReached { which },
@@ -1655,7 +1735,9 @@ pub(super) async fn pump_worker(
                                 };
                             }
                             worker.error = (!retrying).then(|| error.clone());
-                            refresh = true;
+                            // As for `Compacted`: a turn that goes on
+                            // refreshes at its own end, never mid-turn.
+                            refresh = !turn_active;
                             changed = true;
                         } else if !retrying {
                             busy.store(false, Ordering::SeqCst);

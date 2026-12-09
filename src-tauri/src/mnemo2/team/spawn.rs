@@ -26,6 +26,7 @@ use tokio::sync::Mutex;
 
 use super::dispatch::PlanRef;
 use super::guardrails::guardrails_for;
+use super::lead_tools::worker_tool_tier;
 use super::nudge::NUDGE_STRIKE_LIMIT;
 use super::record::{
     fresh_launch_token, kickoff_message, note_model, session_model_spec, RemoteCheckout,
@@ -50,6 +51,10 @@ pub(crate) struct WorkerSessionSpec {
     pub(crate) resume: Option<Transcript>,
     /// `implementation` or `audit`, selecting the guardrails.
     pub(crate) kind: String,
+    /// The worker's settled tier, selecting its host tools: a routine worker
+    /// is offered `session_search` (plan 5d3e19ac), and a respawn from a new
+    /// tier recomputes the set.
+    pub(crate) tier: Option<String>,
     /// The trace identity every model call is attributed to.
     pub(crate) trace_identity: TraceIdentity,
     /// The task rendered into the system head for the session's whole life.
@@ -494,11 +499,13 @@ impl TeamRuntime {
             review_turns: None,
             fix_rounds: 0,
             audits: 0,
+            session_searches: 0,
             models_used: Vec::new(),
 
             kind: "implementation".to_string(),
             audit_target: None,
             audit_tip: None,
+            audit_previous: None,
             report_delivered: false,
             report: None,
             findings: Vec::new(),
@@ -516,6 +523,7 @@ impl TeamRuntime {
             claude_agent_id: None,
             claude_agent_transcript: None,
             claude_agent_run_floor: None,
+            claude_agent_cost_floor: None,
             claude_agent_closed_at: None,
             handed_back: None,
             launch_token: None,
@@ -636,6 +644,7 @@ impl TeamRuntime {
                 worktree: record.worktree.clone(),
                 resume: Some((*record.transcript).clone()),
                 kind: record.kind.clone(),
+                tier: record.tier.clone(),
                 trace_identity: Self::worker_trace_identity(&record),
                 pinned_task: Some(
                     record
@@ -767,11 +776,14 @@ impl TeamRuntime {
             worktree,
             resume,
             kind,
+            tier,
             trace_identity,
             pinned_task,
             check_commands,
             remote,
         } = spec;
+        // An audit never gets `session_search`, whatever its tier.
+        let host_tier = worker_tool_tier(&kind, tier.as_deref());
         if let Some(remote) = remote {
             // The session lives in the node's checkout; the hub's shadow
             // checkout is only a place to review and merge from.
@@ -787,7 +799,7 @@ impl TeamRuntime {
                     policy: None,
                     resume,
                     limits: None,
-                    host_tools: self.worker_host_tools(),
+                    host_tools: self.worker_host_tools_for_tier(host_tier),
                     external_policy: None,
                     guardrails: Some(guardrails_for(&kind)),
                     trace_identity: Some(trace_identity),
@@ -816,7 +828,7 @@ impl TeamRuntime {
                 policy: None,
                 resume,
                 limits: None,
-                host_tools: self.worker_host_tools(),
+                host_tools: self.worker_host_tools_for_tier(host_tier),
                 external_policy: None,
                 guardrails: Some(guardrails_for(&kind)),
                 // Plan c3ba2b58 step B: the worker's trace identity, built

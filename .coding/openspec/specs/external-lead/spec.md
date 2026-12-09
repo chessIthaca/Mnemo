@@ -129,18 +129,39 @@ The lead tool team_integrate SHALL merge an existing local branch into a worker'
 - **AND** the worker's tip is unchanged
 
 ### Requirement: The lead sees stale bases and uncommitted lead files
-team_status SHALL report, for an unmerged implementation worker, how many lead-branch commits its branch lacks, and team_check and team_merge SHALL repeat that report without refusing. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.
+team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.coding/plans, reviews, knowledge, openspec, laya and the backlog), how many lead-branch commits its branch lacks and which of those changed files the worker's branch also changes. team_check and team_merge SHALL repeat that report without refusing, but only when one of those files is also changed by the worker's branch or Git could not compare the branches; team_status SHALL name the team_integrate call only in those cases. Lead commits that change only that bookkeeping SHALL NOT be reported, and a Git error SHALL fall back to the plain commit count rather than hide the report. A dispatch SHALL warn when the lead checkout has uncommitted files under .coding/ outside the plans, reviews, knowledge and laya folders.
 
-**Why:** A worker started from an old base, or from a lead branch whose edits are still uncommitted, reviews, checks and merges the wrong tree — the FactoryGame stale-base failure of 2026-11-22. Reporting how many lead commits a worker's branch lacks and which lead files are uncommitted lets the lead see it before the merge instead of after.
+**Why:** Every merge reported 'stale base: N commits' even when the missing commits were Mnemo's own bookkeeping commits or touched files the worker never changes, so the warning became noise the FactoryGame lead learned to ignore. The warning matters when the lead changed a file the worker also changes after the worker branched, so the worker's checks ran without that change; when Git cannot compare the branches the plain count is shown rather than hidden. A softer line for lead changes to other files was kept at first, but it appeared on nearly every check and merge, and the lead check after the merge, which Mnemo now starts itself for a plan's Integration check, covers that combination. The count stays in team_status as status data.
+
+**Decisions:**
+- Superseded during plan 31fa0f84: "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.codin…" — rejected because The why sentence was ambiguous: it read as if a worker untouched by lead changes still got the warning.
+- Superseded during plan 31fa0f84: "team_status SHALL report, for an unmerged implementation worker whose branch lacks lead-branch commits that change files outside Mnemo's own bookkeeping (.codin…" — rejected because The why claimed a single case, but a Git error also shows the plain count.
 
 **History:**
 - 2026-11-22 · added · plan e5d93df3 "Workers start fresh and review rounds run faster" · team_status SHALL report, for an unmerged implementation worker, how many lead-branch commits its branch lacks, and… · [change](../../changes/archive/2026-11-22-e5d93df3-workers-start-fresh-and-review-rounds-run/)
+- 2026-12-08 · modified · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · the stale-base report ignores bookkeeping-only commits and names overlapping files · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-09 · modified · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · the stale-base line and hint appear only when files overlap or Git could not compare (revised during plan) · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 
 #### Scenario: Stale worker
 - **WHEN** a worker has commits
-- **WHEN** the lead branch has two commits the worker lacks
+- **WHEN** the lead branch has two commits changing source files the worker lacks
 - **THEN** team_status shows stale_base 2
 - **AND** team_merge still merges
+
+#### Scenario: Only bookkeeping moved
+- **WHEN** the lead branch's missing commits change only .coding/plans and .coding/reviews
+- **THEN** team_status shows no stale_base
+
+#### Scenario: Overlap is named
+- **WHEN** a missing lead commit changes src/a.rs
+- **WHEN** the worker's branch also changes src/a.rs
+- **THEN** the stale-base line names src/a.rs
+
+#### Scenario: No overlap, no line
+- **WHEN** the missing lead commits change only src/b.rs
+- **WHEN** the worker's branch does not change src/b.rs
+- **THEN** team_check and team_merge add no stale-base line
+- **AND** team_status shows the stale_base count without a hint
 
 #### Scenario: Uncommitted lead notes
 - **WHEN** the lead checkout has an untracked .coding/notes.md
@@ -148,14 +169,19 @@ team_status SHALL report, for an unmerged implementation worker, how many lead-b
 - **THEN** the dispatch result warns and names .coding/notes.md
 
 ### Requirement: Mnemo runs the full checks for the lead
-The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks "lead" SHALL run only on the lead check; a command marked "on_request" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a local worker's cargo test command fails and its failing tests pass on one rerun of just those tests, Mnemo SHALL record the check as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.
+The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead checkout, through the machine heavy-command slots, record each result on the worker's tip and report through a notice. A command the lead's [scope] table marks "lead" SHALL run only on the lead check; a command marked "on_request" SHALL run only on a lead check started with on_request true, which the lead passes only when the human asked; every other command is a worker check and SHALL run on worker runs, merge trains and the lead check. Only worker checks SHALL be required for team_merge. Mnemo SHALL start a worker run itself after a review with no open findings whose tip lacks passing checks, and team_merge SHALL refuse while it runs or waits. For a worker or merge train whose change touches only Markdown files, Mnemo SHALL record every command as passed with a detail saying it was skipped as a documentation-only change, without running it; a worker run or merge train SHALL skip a command whose [paths] globs match none of its changed files, recording it as passed with that reason. When a cargo test command fails in a local worker run or in the lead check and its failing tests pass on one rerun of just those tests, Mnemo SHALL count the command as passed with a detail naming the flaky tests and SHALL record each flaky test as a backlog item; a test that fails again SHALL fail the check. A merge train SHALL NOT rerun: a failed train falls back to single worker runs, which do. At most one full check run of local checkouts SHALL run its commands on a machine at a time; the others SHALL wait in arrival order and say so. Within a local run, commands the [lanes] table puts in different lanes SHALL run at the same time, each non-main lane with its own cargo target directory, and the notice SHALL list results in the configured order within its failing and passing groups. When the run frees and two or more local reviewed workers are waiting, Mnemo SHALL check them together on a merge train built from the lead branch tip and, on a pass, record each command as passed on each member's own tip with a detail naming the train; a member that conflicts SHALL run alone, and a failed train SHALL record nothing and fall back to single runs.
 
-**Why:** Review rounds showed the checks either not run at the end or run inconsistently, while each worker's full run cost about 22 minutes. Mnemo runs them instead: per-worker checks on request, the full set once at the reviewed tip, a flake retried once and told apart from a real failure, and merge trains that skip commands no member's change can touch. The check result then becomes evidence attached to a tip rather than a claim in a summary, and the merge waits for it.
+**Why:** The FactoryGame lead's merge was blocked on 2026-12-08 by a test that timed out once on a busy machine during the lead check, which unlike a worker run never reran it, so the lead had to rerun it by hand. The one-rerun rule already exists for worker runs; extending it to the lead check closes the gap without retrying whole runs. A marker-driven retry setting in checks.toml was rejected: it would be narrower than the existing any-failing-test rerun and project-specific.
+
+**Decisions:**
+- The lead check's flaky backlog item names `worker: lead`; merge trains keep no rerun because their failure already falls back to single runs that rerun.
+- Remote worker runs stay without a rerun: the node's check tool returns no full output to read the failing names from.
 
 **History:**
 - 2026-11-22 · added · plan e5d93df3 "Workers start fresh and review rounds run faster" · The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead… · [change](../../changes/archive/2026-11-22-e5d93df3-workers-start-fresh-and-review-rounds-run/)
 - 2026-11-29 · modified · plan f8088ffd "Mnemo effectiveness: cheaper checks, flake handling, reliable agent hand-off,…" · The lead tool team_run_checks SHALL run every .coding/checks.toml command in a worker's checkout, or in the lead… · [change](../../changes/archive/2026-11-29-f8088ffd-mnemo-effectiveness-cheaper-checks-flake/)
 - 2026-11-29 · modified · plan 45986677 "Faster check runs: per-worker checks only, lead-only and on-request commands,…" · The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a worker's checkout, or in the lead… · [change](../../changes/archive/2026-11-29-45986677-faster-check-runs-per-worker-checks-only/)
+- 2026-12-08 · modified · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · the lead check reruns a failing test once like a worker run · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 
 #### Scenario: Clean review triggers the checks
 - **WHEN** the lead records a review with no open findings
@@ -174,43 +200,11 @@ The lead tool team_run_checks SHALL run the .coding/checks.toml commands in a wo
 - **AND** no check command runs
 - **AND** the notice says the checks were skipped as a documentation-only change
 
-#### Scenario: A test passes on rerun
-- **WHEN** a worker's cargo test check fails on named tests
-- **WHEN** those tests pass on one rerun
-- **THEN** the check is recorded as passed with a detail naming the flaky tests
-- **AND** a backlog item records each flaky test
-
-#### Scenario: A test fails again
-- **WHEN** a worker's cargo test check fails on named tests
-- **WHEN** one of them fails again on the rerun
-- **THEN** the check is recorded as failed
-
-#### Scenario: One check run at a time
-- **WHEN** two local workers' checks start together
-- **THEN** the second runs its commands only after the first finished
-- **AND** its start answer says it is queued behind one check run
-
-#### Scenario: Merge train passes
-- **WHEN** two local reviewed workers wait for their checks when the run frees
-- **THEN** Mnemo checks them in one run on a train from the lead tip
-- **AND** each worker's checks are recorded passed on its own tip naming the train
-- **AND** team_merge succeeds for both
-
-#### Scenario: Lead-only and on-request commands
-- **WHEN** checks.toml marks a command lead and another on_request
-- **THEN** a worker run and a merge train run neither
-- **AND** the lead check runs the lead command and reports the on_request one as not run
-- **AND** a lead check with on_request true runs both
-
-#### Scenario: Train skips by paths
-- **WHEN** a merge train's members changed only files no [paths] entry of a command matches
-- **THEN** that command is recorded passed as skipped on every member without running
-
-#### Scenario: Lanes run together
-- **WHEN** checks.toml puts clippy in lane clippy and cargo test in main
-- **THEN** both run at the same time
-- **AND** clippy builds in <checkout>/target/lane-clippy
-- **AND** the notice lists results in checks.toml order
+#### Scenario: A flaky test on the lead check
+- **WHEN** a lead check's cargo test fails one test
+- **WHEN** that test passes on its single rerun
+- **THEN** the notice reports the command as passed and names the flaky test
+- **AND** a Flaky test backlog item names it
 
 ### Requirement: The lead can read the live tier setup
 The lead tool team_tiers SHALL return every tier's models in order with their health, effort, run as and current resolution. Mnemo SHALL tell the external lead when the tiers changed since it last read them, and its tool descriptions SHALL refresh through a tools/list_changed notification when the tool list changes, including after Mnemo2 restarts.
@@ -351,12 +345,13 @@ When an attached external lead calls plan_create without the required memory_sea
 - **AND** plan_create with only that draft id creates the plan
 
 ### Requirement: Lead tool replies are short by default
-The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and the stale-base report SHALL name the team_integrate call that brings the worker up to date.
+The claude_agent block SHALL hand the agent its full prompt as a file under .coding/tmp/agent-prompts/ with a prompt of at most 1,200 characters pointing to it; team_status detail SHALL omit the opening prompt and brief unless asked with include; and every stale-base line, and team_status's hint where one is given, SHALL name the team_integrate call that brings the worker up to date.
 
-**Why:** Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it).
+**Why:** Dispatch and audit replies carried the whole agent prompt (median 7 kB and 30 kB, 4 MB in total in FactoryGame), filling the lead's context and forcing compactions; and the lead never used team_integrate because the stale-base line did not name it, though the skill did. Hints at the moment of decision work, long documents do not. Rejected: dropping the prompt (the agent needs it). The hint now rides only where a stale-base line is due (overlapping files or a Git error), so a bare stale_base count in team_status carries none.
 
 **History:**
 - 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Short replies: prompt files, include on team_status, team_integrate named at stale base. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-09 · modified · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · the team_integrate hint rides only where a stale-base line is due · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 
 #### Scenario: Audit dispatch
 - **WHEN** the lead calls team_audit_dispatch
@@ -364,7 +359,7 @@ The claude_agent block SHALL hand the agent its full prompt as a file under .cod
 - **AND** the agent prompt names the prompt file
 
 #### Scenario: Stale worker
-- **WHEN** team_merge reports stale_base for a worker
+- **WHEN** team_merge reports a stale-base line for a worker
 - **THEN** the line names team_integrate with that worker id and the lead branch
 
 ### Requirement: team_resume keeps a Mnemo-run worker's runtime
@@ -386,9 +381,72 @@ While Claude Code leads, team_resume of a non-audit Mnemo worker onto a tier tha
 - **WHEN** the lead calls team_resume with tier high and claude_agent true
 - **THEN** the answer carries the claude_agent block and the worker becomes an agent worker
 
+### Requirement: team_audit_dispatch says whether it continued an audit
+team_audit_dispatch SHALL accept a `fresh` boolean and its answer SHALL state either which audit the new one continues or that it is a fresh audit and why; for a continued Claude Code audit agent the answer SHALL ask the lead to SendMessage that agent rather than launch a new one.
+
+**Why:** The lead must know whether to launch a new agent or message an existing one; launching a fresh agent for a continuation would waste the kept context, and messaging a gone agent would stall the audit.
+
+**History:**
+- 2026-12-07 · added · plan cda8cd3c "A second audit of a task continues the first audit's agent" · team_audit_dispatch gains fresh and reports continuation. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+
+#### Scenario: Agent audit continued
+- **WHEN** the earlier audit ran as the lead's Claude Code agent and the new one would too
+- **THEN** the answer carries continue_agent with that agent's id and no launch token
+
+### Requirement: The lead can query Mnemo's history with read-only SQL
+Mnemo SHALL offer the lead a `history_query` tool that answers one read-only SELECT or WITH statement over an in-memory database built from the project's own history files (model calls, routing events, review findings, the live workers and their checks, the plan board and the backlog), SHALL describe the tables when called without a statement, SHALL refuse any statement that writes, attaches, sets a pragma or is a second statement, SHALL stop a query after 5 seconds, and SHALL return at most 200 rows with cells cut to 300 characters, saying when it cut.
+
+**Why:** Questions about Mnemo's own behaviour (slow model calls, failing tests, tier outcomes) meant reading multi-megabyte JSON logs by hand. A query surface over the lossless logs answers them in one call, and research on agent memory found agentic SQL over raw logs beats curated summaries. Rejected: a fixed set of reports (cannot anticipate questions) and writing a persistent database (a second source of truth that drifts from the logs).
+
+**Decisions:**
+- The database is rebuilt in memory from the files, never stored.
+- Every table keeps the source JSON in a raw column for json_extract.
+- Lead-only for now; workers do not get it.
+
+**History:**
+- 2026-12-07 · added · plan 909d1e63 "history_query: read-only SQL over Mnemo's own event history" · history_query gives the lead read-only SQL over Mnemo's history. · [change](../../changes/archive/2026-12-07-909d1e63-history-query-read-only-sql-over-mnemo-s/)
+
+#### Scenario: Describe the history
+- **WHEN** the lead calls history_query without sql
+- **THEN** the answer lists every table with its columns, row count and sample rows
+
+#### Scenario: A write is refused
+- **WHEN** the lead sends DELETE FROM findings
+- **THEN** the call fails with a read-only message and the files are unchanged
+
+#### Scenario: A large result is capped
+- **WHEN** a query returns more than 200 rows
+- **THEN** 200 rows are shown and the total is named
+
+### Requirement: The lead can delete workers it no longer needs
+The lead tool team_delete SHALL delete the named workers through the same deletion Mnemo2's delete dialog uses. With preview true it SHALL report each worker's branch, checkout, unmerged commits, uncommitted work and any reason it cannot be deleted, and SHALL delete nothing. Otherwise it SHALL refuse a worker whose unmerged or uncommitted work would be lost unless discard_work is true, SHALL always refuse a worker with a merge in progress or a running proof, and SHALL report one result per worker. plan_abandon SHALL tell the lead that the plan's workers remain and that team_delete removes them.
+
+**Why:** After abandoning a plan the FactoryGame lead had no tool to remove its stopped workers and branches, so it used raw git, which the lead skill forbids and which bypasses the per-worker checks that keep shared or busy checkouts safe. Exposing the existing dialog deletion as a lead tool, with a preview and an explicit discard flag, gives the lead the safe path. A cleanup built into plan_abandon was rejected: abandoning a plan should not destroy work as a side effect.
+
+**History:**
+- 2026-12-08 · added · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · team_delete lead tool with preview; plan_abandon names it · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+
+#### Scenario: Preview deletes nothing
+- **WHEN** the lead calls team_delete with preview true for a stopped worker
+- **THEN** the result lists its branch, checkout and unmerged commits
+- **AND** the worker still exists
+
+#### Scenario: Unmerged work is protected
+- **WHEN** a worker has unmerged commits
+- **WHEN** the lead calls team_delete without discard_work
+- **THEN** that worker is refused and its branch stays
+
+#### Scenario: A stopped worker is removed
+- **WHEN** the lead calls team_delete for a stopped worker with no unmerged work
+- **THEN** its record, checkout and branch are gone
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan f189c640 "plan_create refusals stop costing a full plan rewrite: held drafts, one refusal for every gate, recall run on refusal" · added "A missed recall is run for the lead and the plan is held" — The recall gate runs the missed search and holds the plan as a draft. · [change](../../changes/archive/2026-12-06-f189c640-plan-create-refusals-stop-costing-a-full/)
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Lead tool replies are short by default" — Short replies: prompt files, include on team_status, team_integrate named at stale base. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-06 · plan 0f861a63 "team_resume keeps a Mnemo-run worker on Mnemo unless the lead asks for an agent" · added "team_resume keeps a Mnemo-run worker's runtime" · [change](../../changes/archive/2026-12-06-0f861a63-team-resume-keeps-a-mnemo-run-worker-on-m/)
+- 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "team_audit_dispatch says whether it continued an audit" — team_audit_dispatch gains fresh and reports continuation. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+- 2026-12-07 · plan 909d1e63 "history_query: read-only SQL over Mnemo's own event history" · added "The lead can query Mnemo's history with read-only SQL" — history_query gives the lead read-only SQL over Mnemo's history. · [change](../../changes/archive/2026-12-07-909d1e63-history-query-read-only-sql-over-mnemo-s/)
+- 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "The lead can delete workers it no longer needs" — team_delete lead tool with preview; plan_abandon names it; modified "Mnemo runs the full checks for the lead" — the lead check reruns a failing test once like a worker run; modified "The lead sees stale bases and uncommitted lead files" — the stale-base report ignores bookkeeping-only commits and names overlapping files · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "The lead sees stale bases and uncommitted lead files" — the stale-base line and hint appear only when files overlap or Git could not compare (revised during plan); modified "Lead tool replies are short by default" — the team_integrate hint rides only where a stale-base line is due · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)

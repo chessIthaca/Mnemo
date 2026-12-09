@@ -577,27 +577,29 @@ mod tests {
         );
     }
 
-    /// The indexer's own writes (`knowledge/INDEX.md`, `memory.db-wal`) must
-    /// not trigger a pass: the live reconcile writes those itself, and
-    /// reacting to them would loop forever.
+    /// The indexer's own writes (`knowledge/INDEX.md`, `knowledge/HEALTH.md`,
+    /// `memory.db-wal`) must not trigger a pass: the live reconcile writes
+    /// those itself, and reacting to them would loop forever.
     ///
-    /// The `plans/p1.md` probe is what makes the assertion real, and it was
-    /// added after a review finding on this exact test: on an EMPTY corpus a
-    /// triggered pass indexes nothing and leaves the state table empty, so the
-    /// test passed even against a filter that accepted everything. Fails when
-    /// [`is_memory_source_path`] is temporarily made to accept every path
-    /// (verified red that way, then reverted).
+    /// The events are injected into the private debounce loop instead of being
+    /// produced by an OS watcher: FSEvents delivers a change made just before a
+    /// stream starts, and the macOS CI leg indexed the probe from its own
+    /// pre-watch creation event. OS delivery is covered by
+    /// [`memory_watcher_indexes_a_new_spec_live`] and the filter by
+    /// [`memory_watcher_source_paths`]. The positive control at the end
+    /// replaces the old manual red check (make [`is_memory_source_path`] accept
+    /// every path and watch this test go red at the assertion below).
     #[tokio::test]
     async fn memory_watcher_ignores_its_own_index_writes() {
+        use notify::event::{CreateKind, DataChange, ModifyKind};
+
         let dir = tempdir().unwrap();
         let state_dir = dir.path().join(".coding");
         std::fs::create_dir_all(state_dir.join("knowledge")).unwrap();
         std::fs::create_dir_all(state_dir.join("plans")).unwrap();
-        // The probe source: written BEFORE the watcher starts, so no event
-        // announces it and it is still UNINDEXED once watching begins. Any
-        // pass the indexer's own writes triggered below would index it and
-        // leave `plan:p1` in the state table — with an empty corpus the
-        // assertion would hold even against a filter that accepts everything.
+        // The probe source, deliberately left UNINDEXED when the loop starts:
+        // any pass triggered below would index it, so an empty state table is
+        // not vacuous.
         std::fs::write(
             state_dir.join("plans/p1.md"),
             "# Plan: unindexed probe\n\n## Goal\nMust stay unindexed.\n\n- [ ] 1. step\n",
@@ -606,18 +608,47 @@ mod tests {
 
         let store = Arc::new(MemoryStore::open_in_memory(hash_embedder()).unwrap());
         let trait_store: Arc<dyn MemoryStoreTrait> = store.clone();
-        let _watcher =
-            MemoryWatcher::spawn(trait_store, state_dir.clone(), None, Duration::from_millis(100))
-                .expect("spawn memory watcher");
 
+        // Drive the loop directly — no OS watcher exists here, so no event can
+        // reach it except through this channel.
+        let (tx, rx) = tokio_mpsc::unbounded_channel::<notify::Result<notify::Event>>();
+        let handle = tokio::spawn(MemoryWatcher::debounce_loop(
+            Arc::downgrade(&trait_store),
+            state_dir.clone(),
+            None,
+            rx,
+            Duration::from_millis(100),
+        ));
+
+        // The indexer's own outputs, written for real.
         std::fs::write(
             state_dir.join("knowledge/INDEX.md"),
             "# Knowledge index\n\n- spec: nothing yet\n",
         )
         .unwrap();
+        std::fs::write(state_dir.join("knowledge/HEALTH.md"), "# Health\n").unwrap();
         std::fs::write(state_dir.join("memory.db-wal"), "wal").unwrap();
 
-        // Well past the 100ms debounce — a pass would have run by then.
+        // Both path forms: FSEvents on macOS reports resolved paths (/var ->
+        // /private/var), and Windows reports the `\\?\` form — the filter must
+        // reject both.
+        let resolved_state_dir = std::fs::canonicalize(&state_dir).unwrap();
+        for rel in ["knowledge/INDEX.md", "knowledge/HEALTH.md", "memory.db-wal"] {
+            for path in [state_dir.join(rel), resolved_state_dir.join(rel)] {
+                tx.send(Ok(
+                    notify::Event::new(EventKind::Create(CreateKind::File))
+                        .add_path(path.clone()),
+                ))
+                .unwrap();
+                tx.send(Ok(notify::Event::new(EventKind::Modify(ModifyKind::Data(
+                    DataChange::Content,
+                )))
+                .add_path(path)))
+                .unwrap();
+            }
+        }
+
+        // 6x the 100ms debounce — a pass would have finished by now.
         tokio::time::sleep(Duration::from_millis(600)).await;
         let keys = store.index_state_keys().await.unwrap();
         assert!(
@@ -625,5 +656,41 @@ mod tests {
             "the indexer's own writes must not trigger a reconcile pass \
              (it indexed {keys:?} — the unindexed plans/p1.md probe proves a pass ran)"
         );
+
+        // Positive control: a real source path must still trigger a pass, or
+        // the assertion above proves nothing. 200 x 50ms = 10s: the maintenance
+        // guard is process-global, so another test holding it makes this wait,
+        // not fail.
+        tx.send(Ok(
+            notify::Event::new(EventKind::Create(CreateKind::File))
+                .add_path(state_dir.join("plans/p1.md")),
+        ))
+        .unwrap();
+        let mut indexed = false;
+        for _ in 0..200 {
+            if store
+                .index_state_keys()
+                .await
+                .unwrap()
+                .iter()
+                .any(|key| key.as_str() == "plan:p1")
+            {
+                indexed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            indexed,
+            "a plans/ event must trigger a pass that indexes plan:p1, otherwise \
+             the negative assertion above proves nothing"
+        );
+
+        // The loop must exit when the channel closes (the watcher was dropped).
+        drop(tx);
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the debounce loop must exit when its channel closes");
+        joined.expect("the debounce loop must not panic");
     }
 }

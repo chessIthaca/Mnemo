@@ -1,0 +1,17 @@
+A plan close's spec drift pass takes about as long as its slowest single spec check (≈1–2 min), not the sum of all specs, and a retry after fixing one finding re-checks only the specs whose merged text changed.
+
+Why: on 2026-12-06 FactoryGame plan 696545c3 (7 touched capabilities) spent 8–10 minutes in plan_step_done per close attempt. The trace log (FactoryGame/.coding/logs/trace-index.jsonl) shows one deepseek-flash call after another, prompts 4–24k tokens, each spending 8k–27k reasoning tokens and taking 35–115 s. Every retry after fixing a finding ran all of them again. Closing Mnemo plan 55ffe93e showed the same loop.
+
+Code today:
+- src/app/plan_board.rs drift_gate (~525-622): prepares one DriftInput per merged capability under the guard, then `for input in &inputs { items.extend(run_drift(self.drift_checker.as_deref(), input).await); }`, sequentially. It skips the whole pass only when the plan-wide drift_hash (sha256 of spec_deltas + spec_edits, fn drift_hash ~2947) is unchanged; any plan_update re-runs every capability. Findings already on the entry, matched by (capability, excerpt), are never re-added. BoardEntry has `drift_hash: Option<String>` (~320).
+- src/app/openspec/drift.rs: run_drift (~192) does heuristic_items plus checker.check, with no time limit. LlmDriftChecker::check (~129) calls client.complete(&messages, &[], None) and collects the text deltas.
+- src-tauri/src/mnemo2/runtime.rs drift_client (~2106) picks the first model of the trivial, then routine, then medium tier and builds ModelRef with `reasoning_effort: None`, so the model's default (high) thinking applies. TierDto (src/headless/setup/endpoint_detail.rs ~115) has `effort: Option<String>`; the trivial tier's effort is "low".
+
+Decisions:
+1. Run the per-capability checks concurrently with futures::future::join_all over the inputs. Order: collect results in input order so finding ids stay deterministic (d1, d2, ... in capability order, as today).
+2. Time limit: run_drift wraps checker.check in tokio::time::timeout(DRIFT_CALL_TIMEOUT), with `pub const DRIFT_CALL_TIMEOUT: Duration = Duration::from_secs(90)` in drift.rs. On timeout, eprintln "spec drift check for capability '<cap>' timed out after 90 s; the deterministic check stands" and keep the heuristic items. That matches the existing rule that a model failure never blocks a close.
+3. Low effort: drift_client sets ModelRef.reasoning_effort to the chosen tier's `effort` (Some("low") for trivial). If the tier has none, use Some("low").
+4. Per-spec reuse: BoardEntry gains `#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] drift_checked: BTreeMap<String, String>`, mapping capability to sha256 hex of (after text + "\n" + change lines joined by "\n"). drift_gate checks only inputs whose hash differs from drift_checked[capability], and after the pass stores the hash of every input it checked. A capability no longer in the inputs is removed from the map. The plan-wide drift_hash early return stays as it is. Old boards without the field check everything once, as today.
+5. A model or timeout failure for a capability does NOT store its hash, so the next attempt tries it again.
+
+Verification: `cargo test -p mnemo --lib openspec::drift` and `cargo test -p mnemo --lib plan_board` (the drift and close tests), plus `cargo test -p mnemo-app --features mnemo2 --lib drift_client` if a test is added there; `cargo clippy --workspace --all-targets`.

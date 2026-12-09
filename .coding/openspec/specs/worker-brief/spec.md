@@ -148,6 +148,30 @@ A worker's plan brief SHALL include the plan's spec_edits (capability, section, 
 - **WHEN** a plan carries a Purpose spec_edit and a worker is dispatched
 - **THEN** the worker's brief names the capability, the section and the change note
 
+### Requirement: Routine-tier workers can search past sessions
+The system SHALL offer session_search to implementation workers on the tiers listed in WORKER_SESSION_SEARCH_TIERS (initially routine only), SHALL NOT offer it to audit workers or other tiers, SHALL cap a worker's search at 10 hits, and SHALL count each worker's session_search calls on its worker record.
+
+**Why:** A worker that hits an error an earlier worker already solved has no way to see that history; session_search over the lossless transcripts answers it. A cheap model that searches too much can cost more than it saves, so the rollout is limited to one tier and every call is counted, so cost per merge can be compared before widening. Rejected: offering it to every tier at once (unmeasured cost) and injecting search results into briefs automatically (noise for steps that need none).
+
+**Decisions:**
+- Routine tier first; the list is a constant so widening it is a one-line change after measurement.
+- Worker hits are capped at 10, default 5; the lead keeps 30/10.
+
+**History:**
+- 2026-12-07 · added · plan 5d3e19ac "session_search for routine-tier workers, with a per-worker call count" · Routine workers get session_search with a per-worker call count. · [change](../../changes/archive/2026-12-07-5d3e19ac-session-search-for-routine-tier-workers-w/)
+
+#### Scenario: Routine worker
+- **WHEN** a routine-tier implementation worker is spawned
+- **THEN** its tools include session_search
+
+#### Scenario: Other tiers and audits
+- **WHEN** a high-tier worker or an audit worker is spawned
+- **THEN** its tools do not include session_search
+
+#### Scenario: Counted
+- **WHEN** a worker calls session_search twice
+- **THEN** its worker record shows session_searches 2
+
 ## Removed Requirements
 
 ### Agent prompts use no Mnemo tools
@@ -162,3 +186,4 @@ Removed 2026-12-01 by plan 4a17b387 "Let Claude Code agent workers use Mnemo's m
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Workers see the plan's spec edits" — spec edits in the worker brief · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+- 2026-12-07 · plan 5d3e19ac "session_search for routine-tier workers, with a per-worker call count" · added "Routine-tier workers can search past sessions" — Routine workers get session_search with a per-worker call count. · [change](../../changes/archive/2026-12-07-5d3e19ac-session-search-for-routine-tier-workers-w/)

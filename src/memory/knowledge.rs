@@ -23,6 +23,8 @@
 //! status = "live"                      # live | superseded
 //! supersedes = "2026-08-23-merge-bundles"
 //! created = "2026-08-23"
+//! sources = ["test:memory_write_records_sources_and_commit", "file:src/memory/knowledge.rs"]
+//! commit = "<40-hex sha>"                # the HEAD it was written against
 //! +++
 //!
 //! Body — the complete record of truth. Wiki-links ([[decision/other]],
@@ -44,6 +46,12 @@
 //!   from it is budgeted and always carries the file path. `PLAN:` and
 //!   `REVIEW:` records have their own file homes (`.coding/plans/`,
 //!   `.coding/reviews/`) and are NOT knowledge files.
+//! - **Provenance is checkable.** `sources` lists what the record came from as
+//!   pointers a reader can CHECK ([`validate_sources`]: `commit:`, `test:`,
+//!   `file:`, `plan:`, `review:`, `transcript:`), and `commit` is the project
+//!   HEAD it was written against — so a later reader can see whether the code
+//!   the record describes has moved on since. Sources never make a record
+//!   plan-scoped: that judgement reads the body only (plan 466cf90e).
 //! - **Wall-clock dates.** New records are stamped with the wall clock
 //!   date; files already on disk never move a new record's date. The
 //!   former `max(wall clock, newest on-disk date)` floor (added for the
@@ -74,6 +82,11 @@ pub fn machine_knowledge_dir(config_dir: &Path) -> PathBuf {
 /// Maximum chars of the title part of a generated slug (the date prefix and
 /// joining hyphen are extra). Keeps filenames a label, not a paragraph.
 const SLUG_TITLE_MAX_CHARS: usize = 48;
+
+/// How long a knowledge write waits for `git rev-parse HEAD` before it gives
+/// up and leaves the `commit` stamp out (plan 466cf90e): a slow or hung git
+/// must never block a write, and a missing stamp is never a write failure.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The publication status carried in a knowledge file's front matter.
 ///
@@ -164,6 +177,17 @@ pub struct KnowledgeRecord {
     /// or that the user said so (plan 373dec00). Optional: records written
     /// before the field existed parse as `None` and keep their exact bytes.
     pub evidence: Option<String>,
+    /// Where the record came from — pointers a reader can CHECK, each one of
+    /// `commit:<sha>`, `test:<name>`, `file:<path>[:line]`, `plan:<id>`,
+    /// `review:<path>`, `transcript:<worker>#<seq>` (see
+    /// [`validate_sources`]). Empty for records written before the field
+    /// existed, and for those whose origin was never stated (plan 466cf90e).
+    /// Sources are NOT plan references: plan-scope judgement reads the body.
+    pub sources: Vec<String>,
+    /// The project HEAD commit the record was written against, when git was
+    /// available at write time. The memory health pass counts commits to the
+    /// cited files since this one (plan 466cf90e).
+    pub commit: Option<String>,
     /// The markdown body after the front matter (unbounded, verbatim).
     pub body: String,
     /// Wiki-links extracted from the body.
@@ -336,6 +360,14 @@ pub fn parse_file(rel_path: &str, contents: &str) -> Option<KnowledgeRecord> {
         let e = f.evidence.as_deref()?.trim();
         (!e.is_empty()).then(|| e.to_string())
     });
+    // Parsing REPAIRS provenance, it never refuses it: a hand-edited file with
+    // a blank or duplicated entry must still load (graceful degradation). The
+    // write path is where an unknown form is refused ([`validate_sources`]).
+    let sources = normalize_sources(front.as_ref().and_then(|f| f.sources.as_deref()));
+    let commit = front.as_ref().and_then(|f| {
+        let c = f.commit.as_deref()?.trim();
+        (!c.is_empty()).then(|| c.to_string())
+    });
 
     Some(KnowledgeRecord {
         record_type,
@@ -347,6 +379,8 @@ pub fn parse_file(rel_path: &str, contents: &str) -> Option<KnowledgeRecord> {
         supersedes,
         created,
         evidence,
+        sources,
+        commit,
         body,
     })
 }
@@ -361,6 +395,11 @@ struct FrontMatter {
     supersedes: Option<String>,
     created: Option<String>,
     evidence: Option<String>,
+    /// Where the record came from (plan 466cf90e) — a TOML array, omitted
+    /// entirely when empty.
+    sources: Option<Vec<String>>,
+    /// The project HEAD the record was written against (plan 466cf90e).
+    commit: Option<String>,
 }
 
 /// Split a file into (optional front-matter TOML text, body). Front matter is
@@ -479,16 +518,100 @@ pub fn replace_unique(body: &str, find: &str, replace_with: &str) -> Result<Stri
     }
 }
 
+/// The source pointer forms a knowledge record may carry, in the order the
+/// refusal message names them (plan 466cf90e). Each is `<prefix>:<value>`
+/// with a non-empty value: `commit:<sha>`, `test:<name>`,
+/// `file:<path>[:line]`, `plan:<id>`, `review:<path>`,
+/// `transcript:<worker>#<seq>`.
+pub const SOURCE_FORMS: [&str; 6] = [
+    "commit:<sha>",
+    "test:<name>",
+    "file:<path>[:line]",
+    "plan:<id>",
+    "review:<path>",
+    "transcript:<worker>#<seq>",
+];
+
+/// Validate and normalize a record's `sources`: trim each entry, drop the
+/// duplicates (order kept), and REFUSE anything that is not one of
+/// [`SOURCE_FORMS`] with a non-empty value after the colon.
+///
+/// A source is a pointer a reader can CHECK — the memory health pass later
+/// resolves it (`test:foo` still in the tree? `file:src/a.rs` still on disk?
+/// `commit:<sha>` still in history?) — so a free-text or URL-shaped entry is a
+/// mistake worth refusing while the writer still knows better, instead of
+/// storing a pointer nothing can follow (plan 466cf90e). An empty entry names
+/// nothing and is refused for the same reason.
+///
+/// The error is a plain `String` (the tool surfaces it verbatim as a
+/// `ToolResult::error`) and always names the accepted forms.
+pub fn validate_sources(sources: &[String]) -> std::result::Result<Vec<String>, String> {
+    let forms = SOURCE_FORMS.join(", ");
+    let mut out: Vec<String> = Vec::new();
+    for raw in sources {
+        let source = raw.trim();
+        if source.is_empty() {
+            return Err(format!(
+                "a source is empty — a source is a pointer a reader can check, one of: {forms}"
+            ));
+        }
+        let Some((prefix, value)) = source.split_once(':') else {
+            return Err(format!(
+                "unknown source \"{source}\" — sources are pointers a reader can check, \
+                 one of: {forms}"
+            ));
+        };
+        let known = SOURCE_FORMS
+            .iter()
+            .any(|form| form.split_once(':').map(|(p, _)| p) == Some(prefix));
+        if !known {
+            return Err(format!(
+                "unknown source \"{source}\" — sources are pointers a reader can check, \
+                 one of: {forms}"
+            ));
+        }
+        if value.trim().is_empty() {
+            return Err(format!(
+                "source \"{source}\" names nothing after the colon — the form is \
+                 <prefix>:<value>, one of: {forms}"
+            ));
+        }
+        if out.iter().any(|kept| kept == source) {
+            continue;
+        }
+        out.push(source.to_string());
+    }
+    Ok(out)
+}
+
+/// Trim, drop blanks and drop duplicates (order kept) from the sources a file
+/// already carries. Parsing repairs — it never refuses — because a hand-edited
+/// or older file must always load (graceful degradation); [`validate_sources`]
+/// is the write-time refusal.
+fn normalize_sources(raw: Option<&[String]>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for source in raw.unwrap_or(&[]).iter().map(|s| s.trim()) {
+        if source.is_empty() || out.iter().any(|kept| kept == source) {
+            continue;
+        }
+        out.push(source.to_string());
+    }
+    out
+}
+
 /// Front matter rendered back to TOML for file rewrites. Only the fields
 /// that apply are emitted, in a stable order (title, supersedes, created,
-/// evidence, then status — the status default `live` is omitted since the
-/// parser defaults to it).
+/// evidence, sources, commit, then status — the status default `live` is
+/// omitted since the parser defaults to it, and `sources`/`commit` are
+/// omitted entirely when empty, so an old record's bytes barely move).
 fn render_front_matter(
     title: &str,
     status: KnowledgeStatus,
     supersedes: Option<&str>,
     created: Option<&str>,
     evidence: Option<&str>,
+    sources: &[String],
+    commit: Option<&str>,
 ) -> String {
     fn escape(s: &str) -> String {
         s.replace('\\', "\\\\")
@@ -505,6 +628,16 @@ fn render_front_matter(
     }
     if let Some(e) = evidence {
         out.push_str(&format!("evidence = \"{}\"\n", escape(e)));
+    }
+    if !sources.is_empty() {
+        let list: Vec<String> = sources
+            .iter()
+            .map(|s| format!("\"{}\"", escape(s)))
+            .collect();
+        out.push_str(&format!("sources = [{}]\n", list.join(", ")));
+    }
+    if let Some(c) = commit {
+        out.push_str(&format!("commit = \"{}\"\n", escape(c)));
     }
     if status == KnowledgeStatus::Superseded {
         out.push_str("status = \"superseded\"\n");
@@ -542,6 +675,65 @@ pub struct KnowledgeStore {
 }
 
 impl KnowledgeStore {
+    /// The project root this store belongs to: a knowledge dir at
+    /// `<root>/.coding/knowledge` resolves to `<root>`. `None` for any other
+    /// home — the machine tier lives under the config dir and belongs to no
+    /// project — so a write there never stamps a commit it cannot know
+    /// (plan 466cf90e).
+    pub fn project_root(&self) -> Option<PathBuf> {
+        let coding = self.knowledge_dir.parent()?;
+        if coding.file_name()? != ".coding" {
+            return None;
+        }
+        coding.parent().map(Path::to_path_buf)
+    }
+
+    /// The project's HEAD commit — the revision a record written now was
+    /// written against (plan 466cf90e).
+    ///
+    /// `None` when git is unavailable, the project root is not a repository
+    /// (a test fixture worth a knowledge file, a plain folder), or git does
+    /// not answer within [`GIT_TIMEOUT`]: a missing stamp is never a write
+    /// failure, only a record without a staleness baseline. Readers of the
+    /// stamp treat `None` as "no baseline", never as "up to date".
+    fn head_commit(&self) -> Option<String> {
+        let root = self.project_root()?;
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + GIT_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let sha = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+    }
+
     /// Create a store rooted at the knowledge dir, with the wall clock.
     pub fn new(knowledge_dir: impl Into<PathBuf>) -> Self {
         Self::with_clock(knowledge_dir, || {
@@ -626,7 +818,7 @@ impl KnowledgeStore {
             std::process::id(),
             Uuid::new_v4().simple()
         ));
-        if let Err(e) = std::fs::write(&tmp, contents) {
+        if let Err(e) = crate::durable::write_synced(&tmp, contents.as_bytes()) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -634,6 +826,7 @@ impl KnowledgeStore {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
+        crate::durable::sync_parent_dir(path);
         Ok(())
     }
 
@@ -727,7 +920,29 @@ impl KnowledgeStore {
         body: &str,
         evidence: Option<&str>,
     ) -> Result<String> {
+        self.write_with_sources(record_type, title, body, evidence, &[])
+    }
+
+    /// [`Self::write_with_evidence`] with the record's SOURCES — the pointers
+    /// back to what it came from (plan 466cf90e). Each source must be one of
+    /// [`SOURCE_FORMS`] with a non-empty value (see [`validate_sources`]) or
+    /// the write is refused. The file also carries the project HEAD `commit`,
+    /// stamped automatically, so the health pass can later count what changed
+    /// since the record was written.
+    ///
+    /// The stamp is taken BEFORE the store lock: a slow git must never
+    /// serialize (or stall) the other writers.
+    pub fn write_with_sources(
+        &self,
+        record_type: MemoryRecordType,
+        title: &str,
+        body: &str,
+        evidence: Option<&str>,
+        sources: &[String],
+    ) -> Result<String> {
         let evidence = evidence.map(str::trim).filter(|e| !e.is_empty());
+        let sources = validate_sources(sources).map_err(Error::Memory)?;
+        let commit = self.head_commit();
         let dir = dir_for_record_type(record_type).ok_or_else(|| {
             Error::Memory(format!(
                 "record type '{record_type}' has no knowledge home (spec/decision/bug/how only)"
@@ -747,7 +962,15 @@ impl KnowledgeStore {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let file = format!(
             "{}\n{}\n",
-            render_front_matter(&title, KnowledgeStatus::Live, None, Some(&date), evidence),
+            render_front_matter(
+                &title,
+                KnowledgeStatus::Live,
+                None,
+                Some(&date),
+                evidence,
+                &sources,
+                commit.as_deref()
+            ),
             body
         );
         self.write_file(&path, file)?;
@@ -773,6 +996,12 @@ impl KnowledgeStore {
         })?;
         // The front-matter title is BARE (no typed prefix) — see `bare_title`.
         let title = Self::bare_title(title, record_type);
+        // A re-finish rewrites the same record: keep the evidence AND the
+        // provenance already on file (a rewrite must not silently un-confirm
+        // the record or drop the pointers back to what it came from). A new
+        // file stamps the current HEAD (plan 466cf90e). The stamp is taken
+        // before the lock, so a slow git never serializes the writers.
+        let head = self.head_commit();
         let _guard = self
             .lock
             .lock()
@@ -783,12 +1012,18 @@ impl KnowledgeStore {
         let created = date_from_slug(slug)
             .map(str::to_string)
             .or_else(|| Some(self.stamped_date()));
-        // An overwrite keeps the evidence already on file: a re-finish
-        // rewrites the same record and must not silently un-confirm it.
-        let evidence = std::fs::read_to_string(&path)
+        let previous = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|text| parse_file(&rel, &text))
-            .and_then(|record| record.evidence);
+            .and_then(|text| parse_file(&rel, &text));
+        let evidence = previous.as_ref().and_then(|record| record.evidence.clone());
+        let sources = previous
+            .as_ref()
+            .map(|record| record.sources.clone())
+            .unwrap_or_default();
+        let commit = previous
+            .as_ref()
+            .and_then(|record| record.commit.clone())
+            .or(head);
         let file = format!(
             "{}\n{}\n",
             render_front_matter(
@@ -796,7 +1031,9 @@ impl KnowledgeStore {
                 KnowledgeStatus::Live,
                 None,
                 created.as_deref(),
-                evidence.as_deref()
+                evidence.as_deref(),
+                &sources,
+                commit.as_deref()
             ),
             body
         );
@@ -820,6 +1057,21 @@ impl KnowledgeStore {
         new_title: Option<&str>,
         new_body: Option<&str>,
         new_evidence: Option<&str>,
+    ) -> Result<String> {
+        self.update_with_sources(rel_path, new_title, new_body, new_evidence, None)
+    }
+
+    /// [`Self::update`] with the record's SOURCES (plan 466cf90e): `Some`
+    /// REPLACES the list (an empty slice clears it), `None` keeps the file's
+    /// current one. The `commit` stamp is untouched either way — it records
+    /// the HEAD the record was WRITTEN against, not when it was last edited.
+    pub fn update_with_sources(
+        &self,
+        rel_path: &str,
+        new_title: Option<&str>,
+        new_body: Option<&str>,
+        new_evidence: Option<&str>,
+        new_sources: Option<&[String]>,
     ) -> Result<String> {
         let _guard = self
             .lock
@@ -863,6 +1115,10 @@ impl KnowledgeStore {
             .filter(|e| !e.is_empty())
             .map(str::to_string)
             .or_else(|| record.evidence.clone());
+        let sources = match new_sources {
+            Some(list) => validate_sources(list).map_err(Error::Memory)?,
+            None => record.sources.clone(),
+        };
         let file = format!(
             "{}\n{}\n",
             render_front_matter(
@@ -870,7 +1126,9 @@ impl KnowledgeStore {
                 record.status,
                 record.supersedes.as_deref(),
                 record.created.as_deref(),
-                evidence.as_deref()
+                evidence.as_deref(),
+                &sources,
+                record.commit.as_deref()
             ),
             body
         );
@@ -923,7 +1181,9 @@ impl KnowledgeStore {
                 record.status,
                 record.supersedes.as_deref(),
                 record.created.as_deref(),
-                record.evidence.as_deref()
+                record.evidence.as_deref(),
+                &record.sources,
+                record.commit.as_deref()
             ),
             body.trim_end()
         );
@@ -1091,7 +1351,9 @@ impl KnowledgeStore {
                 record.status,
                 record.supersedes.as_deref(),
                 record.created.as_deref(),
-                record.evidence.as_deref()
+                record.evidence.as_deref(),
+                &record.sources,
+                record.commit.as_deref()
             ),
             body
         );
@@ -1136,7 +1398,24 @@ impl KnowledgeStore {
         new_body: &str,
         evidence: Option<&str>,
     ) -> Result<String> {
+        self.supersede_with_sources(old_rel, new_title, new_body, evidence, &[])
+    }
+
+    /// [`Self::supersede_with_evidence`] with the SUCCESSOR's sources (plan
+    /// 466cf90e): a successor is a NEW claim written now, so it carries the
+    /// sources it was given and a fresh `commit` stamp — never the old
+    /// record's. The old file keeps its own sources and commit when it flips.
+    pub fn supersede_with_sources(
+        &self,
+        old_rel: &str,
+        new_title: &str,
+        new_body: &str,
+        evidence: Option<&str>,
+        sources: &[String],
+    ) -> Result<String> {
         let evidence = evidence.map(str::trim).filter(|e| !e.is_empty());
+        let sources = validate_sources(sources).map_err(Error::Memory)?;
+        let commit = self.head_commit();
         let _guard = self
             .lock
             .lock()
@@ -1173,7 +1452,9 @@ impl KnowledgeStore {
                 KnowledgeStatus::Live,
                 Some(&old.slug),
                 Some(&date),
-                evidence
+                evidence,
+                &sources,
+                commit.as_deref()
             ),
             new_body
         );
@@ -1186,7 +1467,9 @@ impl KnowledgeStore {
                 KnowledgeStatus::Superseded,
                 old.supersedes.as_deref(),
                 old.created.as_deref(),
-                old.evidence.as_deref()
+                old.evidence.as_deref(),
+                &old.sources,
+                old.commit.as_deref()
             ),
             old.body
         );
@@ -1424,6 +1707,23 @@ mod tests {
 
     fn read_file(rel: &str, dir: &tempfile::TempDir) -> String {
         std::fs::read_to_string(dir.path().join(rel)).unwrap()
+    }
+
+    #[test]
+    fn machine_write_file_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KnowledgeStore::with_clock_machine(dir.path(), || 0);
+        let path = dir.path().join("x.md");
+        store.write_file(&path, "first".to_string()).unwrap();
+        store.write_file(&path, "second".to_string()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
     }
 
     #[test]
@@ -2043,5 +2343,195 @@ mod tests {
             Some(rel)
         );
         assert_eq!(ks.resolve(MemoryRecordType::Bug, "missing"), None);
+    }
+
+    // ── Provenance: sources + the write-time commit (plan 466cf90e) ──────
+
+    /// A temp project that IS a git repository with one commit, plus that
+    /// commit's sha: the stamped `commit` must come from git, never a guess.
+    fn git_project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("f.txt"), "x\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout;
+        (dir, String::from_utf8(head).unwrap().trim().to_string())
+    }
+
+    #[test]
+    fn memory_write_records_sources_and_commit() {
+        let (dir, head) = git_project();
+        let ks = KnowledgeStore::with_clock(dir.path().join(".coding/knowledge"), || CLOCK);
+        let rel = ks
+            .write_with_sources(
+                MemoryRecordType::Decision,
+                "Sources ride along",
+                "Body text.",
+                None,
+                &[
+                    " test:memory_write_records_sources_and_commit ".to_string(),
+                    "commit:0123456789abcdef0123456789abcdef01234567".to_string(),
+                ],
+            )
+            .unwrap();
+        let text = read_file(&format!(".coding/knowledge/{rel}"), &dir);
+        // Both sources land in the front matter, trimmed, order kept, after
+        // `created` — and the write-time HEAD rides along as `commit`.
+        assert!(
+            text.contains(
+                "sources = [\"test:memory_write_records_sources_and_commit\", \
+                 \"commit:0123456789abcdef0123456789abcdef01234567\"]\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(&format!("commit = \"{head}\"\n")), "{text}");
+        let rec = parse_file(&rel, &text).unwrap();
+        assert_eq!(
+            rec.sources,
+            vec![
+                "test:memory_write_records_sources_and_commit".to_string(),
+                "commit:0123456789abcdef0123456789abcdef01234567".to_string()
+            ]
+        );
+        assert_eq!(rec.commit.as_deref(), Some(head.as_str()));
+    }
+
+    #[test]
+    fn memory_write_refuses_an_unknown_source_form() {
+        let (dir, ks) = make_store();
+        for bad in ["http://x", "test:", "   ", "commit"] {
+            let err = ks
+                .write_with_sources(
+                    MemoryRecordType::Spec,
+                    "Bad provenance",
+                    "b",
+                    None,
+                    &[bad.to_string()],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("commit:<sha>") && err.contains("transcript:<worker>#<seq>"),
+                "the refusal for {bad:?} names the accepted forms: {err}"
+            );
+        }
+        // Refused BEFORE the file write: nothing landed.
+        assert!(!dir.path().join(".coding/knowledge/spec").exists());
+    }
+
+    #[test]
+    fn memory_update_keeps_sources_unless_given() {
+        let (dir, ks) = make_store();
+        let rel = ks
+            .write_with_sources(
+                MemoryRecordType::Spec,
+                "Sources on a spec",
+                "Body.",
+                None,
+                &[
+                    "file:src/a.rs".to_string(),
+                    "  test:foo  ".to_string(),
+                    "test:foo".to_string(),
+                ],
+            )
+            .unwrap();
+        let rec = parse_file(&rel, &read_file(&format!(".coding/knowledge/{rel}"), &dir)).unwrap();
+        // Written trimmed, deduped, in order.
+        assert_eq!(
+            rec.sources,
+            vec!["file:src/a.rs".to_string(), "test:foo".to_string()]
+        );
+        // No `sources` argument: the update KEEPS them.
+        let kept = ks.update(&rel, None, Some("New body."), None).unwrap();
+        let text = read_file(&format!(".coding/knowledge/{kept}"), &dir);
+        let rec = parse_file(&kept, &text).unwrap();
+        assert_eq!(
+            rec.sources,
+            vec!["file:src/a.rs".to_string(), "test:foo".to_string()]
+        );
+        // `sources` given: they are REPLACED (not merged).
+        let replaced = ks
+            .update_with_sources(&rel, None, None, None, Some(&["plan:abcd1234".to_string()]))
+            .unwrap();
+        let text = read_file(&format!(".coding/knowledge/{replaced}"), &dir);
+        let rec = parse_file(&replaced, &text).unwrap();
+        assert_eq!(rec.sources, vec!["plan:abcd1234".to_string()]);
+        assert_eq!(rec.body, "New body.");
+        // An empty list clears them entirely (the field is omitted again).
+        ks.update_with_sources(&rel, None, None, None, Some(&[]))
+            .unwrap();
+        let text = read_file(&format!(".coding/knowledge/{rel}"), &dir);
+        assert!(parse_file(&rel, &text).unwrap().sources.is_empty());
+        assert!(!text.contains("sources ="), "{text}");
+    }
+
+    #[test]
+    fn a_record_without_sources_still_parses() {
+        // An old-format file: no `sources`, no `commit` — it loads unchanged.
+        let text = "+++\ntitle = \"Old record\"\ncreated = \"2026-01-02\"\n+++\nold body\n";
+        let rec = parse_file("spec/2026-01-02-old-record.md", text).unwrap();
+        assert!(rec.sources.is_empty());
+        assert_eq!(rec.commit, None);
+        assert_eq!(rec.body, "old body");
+        // A hand-edited file with noise still parses: parsing repairs, it
+        // never refuses — the write path is where a form is refused.
+        let noisy = "+++\ntitle = \"t\"\nsources = [\"test:a\", \" test:a \", \"\", \"  \"]\n\
+                     commit = \"  \"\n+++\nb\n";
+        let rec = parse_file("spec/2026-01-02-t.md", noisy).unwrap();
+        assert_eq!(rec.sources, vec!["test:a".to_string()]);
+        assert_eq!(rec.commit, None);
+    }
+
+    #[test]
+    fn sources_do_not_make_a_record_plan_scoped() {
+        use crate::memory::plan_scope;
+        use crate::memory::types::MemoryTier;
+        let (dir, ks) = make_store();
+        let rel = ks
+            .write_with_sources(
+                MemoryRecordType::Decision,
+                "A durable decision",
+                "The decision stands on its own.",
+                None,
+                &["plan:abcd1234".to_string(), "file:src/a.rs".to_string()],
+            )
+            .unwrap();
+        let text = read_file(&format!(".coding/knowledge/{rel}"), &dir);
+        let rec = parse_file(&rel, &text).unwrap();
+        // The front matter is not the body: the plan-scope detector reads the
+        // title and the body only, so a `plan:` SOURCE never demotes a durable
+        // record to a plan note (plan 466cf90e).
+        assert!(!plan_scope::scoped_tier(
+            MemoryTier::Semantic,
+            &rec.typed_title(),
+            &rec.body
+        )
+        .is_scoped());
+        // Sanity: the same id in the BODY is still a plan reference.
+        assert!(
+            plan_scope::scoped_tier(MemoryTier::Semantic, "DECISION: x", "Plan abcd1234 did it")
+                .is_scoped()
+        );
     }
 }

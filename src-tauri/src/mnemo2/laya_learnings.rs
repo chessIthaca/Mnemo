@@ -339,10 +339,12 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
     }
     let tmp = tmp_path(path);
-    std::fs::write(&tmp, text)
+    mnemo::durable::write_synced(&tmp, text.as_bytes())
         .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
     std::fs::rename(&tmp, path)
-        .map_err(|err| format!("could not replace {}: {err}", path.display()))
+        .map_err(|err| format!("could not replace {}: {err}", path.display()))?;
+    mnemo::durable::sync_parent_dir(path);
+    Ok(())
 }
 
 /// Append rows to the routing log in one write, repairing a missing final
@@ -866,5 +868,15 @@ mod tests {
         let project_only = learnings_sources(None, root.path());
         assert_eq!(project_only.len(), 1);
         assert_eq!(project_only[0].key, sources[1].key);
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let root = tempfile::tempdir().expect("root");
+        let path = root.path().join("learnings.jsonl");
+        write_atomic(&path, "a\n").expect("first write");
+        write_atomic(&path, "b\n").expect("second write");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "b\n");
+        assert!(!tmp_path(&path).exists());
     }
 }

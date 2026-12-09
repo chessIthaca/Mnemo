@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -63,6 +63,10 @@ jobs:
         run: npm ci
       - name: Rust tests (workspace, mnemo + mnemo-app)
         run: cargo test --workspace
+      # The one test that touches the real OS keychain (Windows Credential
+      # Manager) — #[ignore]d in the normal run (plan 0e0f44ec).
+      - name: OS keychain round trip (Windows Credential Manager)
+        run: cargo test -p mnemo --lib os_keychain_round_trip -- --ignored
       - name: Build + test Mnemo2 host (feature-enabled)
         run: |
           cargo build -p mnemo2-app
@@ -142,7 +146,7 @@ jobs:
       APPLE_GROUPS_INCONSISTENT: ${{ (secrets.APPLE_CERTIFICATE != '') != (secrets.APPLE_SIGNING_IDENTITY != '') || (secrets.APPLE_API_ISSUER != '') != (secrets.APPLE_API_KEY_CONTENT != '') || (secrets.APPLE_API_KEY != '') != (secrets.APPLE_API_KEY_CONTENT != '') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -172,6 +176,11 @@ jobs:
           # The gated e2e suites are `required-features = ["slow-e2e"]` targets
           # of mnemo2-app, so the workspace run above skips them.
           cargo test -p mnemo2-app --features slow-e2e --test mcp_cli_e2e --test remote_team_e2e --test remote_agent_e2e 2>&1 | tee -a macos-test-output.txt
+      # The one test that touches the real OS keychain (the macOS login
+      # Keychain) — #[ignore]d in the normal run (plan 0e0f44ec). It runs
+      # before the signing steps switch the default keychain.
+      - name: OS keychain round trip (macOS Keychain)
+        run: cargo test -p mnemo --lib os_keychain_round_trip -- --ignored
       # Re-run the WHOLE workspace with stdout/stderr captured — `--no-capture`
       # surfaces the panics the summary line alone hides. cargo has no
       # "only the failed tests" mode, so this re-runs everything (it only
@@ -354,7 +363,7 @@ jobs:
       - name: Write the auto-update manifest
         run: node scripts/updater-manifest.mjs --tag "${{ github.ref_name }}" --repo "${{ github.repository }}" --dist dist --changelog CHANGELOG.md --out dist/latest.json
       - name: Create GitHub release with installers
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           files: |
             dist/windows/**/*.msi

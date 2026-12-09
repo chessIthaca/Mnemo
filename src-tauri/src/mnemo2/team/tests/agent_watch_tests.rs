@@ -1639,6 +1639,268 @@ async fn a_replaced_transcript_does_not_resume_a_closed_run() {
     .await;
 }
 
+// --- The close point and the resume boundary (plan 39074a3f) ---------------
+
+/// The agent object of `team_status`: `AgentView::to_json` names every field,
+/// each with its own value, and nothing else.
+#[test]
+fn agent_view_json_names_every_field() {
+    crate::mnemo2::test_budget::within_budget_sync("agent_view_json_names_every_field", || {
+        use super::agent_watch::AgentView;
+        use crate::mnemo2::pricing::{AgentCost, TokenSums};
+        let view = AgentView {
+            id: "a1b2c3d4".to_string(),
+            transcript: Some("C:/projects/p1/session1/subagents/agent-a1b2c3d4.jsonl".to_string()),
+            last_activity_ms: Some(1_700_000_000_001),
+            tool_calls: 7,
+            tokens: 1125,
+            usage: TokenSums {
+                input_tokens: 11,
+                output_tokens: 5,
+                cache_read_tokens: 100,
+                cache_write_tokens: 1000,
+                cache_write_1h_tokens: 900,
+            },
+            started_ms: Some(1_700_000_000_002),
+            cost: AgentCost {
+                micros: Some(4321),
+                unpriced: Vec::new(),
+            },
+            finished: true,
+            stalled: true,
+            waiting_on_background: true,
+        };
+        let agent = view.to_json();
+        assert_eq!(agent["id"], "a1b2c3d4", "{agent}");
+        assert_eq!(
+            agent["transcript"], "C:/projects/p1/session1/subagents/agent-a1b2c3d4.jsonl",
+            "{agent}"
+        );
+        assert_eq!(agent["last_activity_ms"], 1_700_000_000_001u64, "{agent}");
+        assert_eq!(agent["tool_calls"], 7, "{agent}");
+        assert_eq!(agent["tokens"], 1125, "{agent}");
+        assert_eq!(agent["input_tokens"], 11, "{agent}");
+        assert_eq!(agent["output_tokens"], 5, "{agent}");
+        assert_eq!(agent["cache_read_tokens"], 100, "{agent}");
+        assert_eq!(agent["cache_write_tokens"], 1000, "{agent}");
+        assert_eq!(agent["started_ms"], 1_700_000_000_002u64, "{agent}");
+        assert_eq!(agent["cost_micros"], 4321, "{agent}");
+        assert_eq!(agent["cost_note"], serde_json::Value::Null, "{agent}");
+        assert_eq!(agent["finished"], true, "{agent}");
+        assert_eq!(agent["stalled"], true, "{agent}");
+        assert_eq!(agent["waiting_on_background"], true, "{agent}");
+        assert_eq!(
+            agent.as_object().expect("the agent object").len(),
+            15,
+            "every field once, none dropped: {agent}"
+        );
+    });
+}
+
+#[tokio::test]
+async fn close_point_takes_the_larger_of_read_and_file() {
+    crate::mnemo2::test_budget::within_budget("close_point_takes_the_larger_of_read_and_file", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentClose01").await;
+        let team = &fixture.team;
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        assert!(start_agent(team, "agentClose01", serde_json::json!({})).await.success);
+        team.agent_watch_tick().await;
+        let read = std::fs::metadata(&transcript).expect("transcript").len();
+        assert!(read > 0, "the pass read the transcript");
+        // Bytes written after the last look: the file's length wins, so what a
+        // closed run had not read yet still counts as its own.
+        append_agent_line(&transcript, "Written, not read yet.");
+        let grown = std::fs::metadata(&transcript).expect("transcript").len();
+        assert!(grown > read);
+        let worker = team.worker("agentClose01").await.expect("worker");
+        assert_eq!(
+            team.agent_watch.close_point(&worker),
+            Some(grown),
+            "the file's length, not the read offset"
+        );
+        // A file shorter than the read (replaced at the same path): the read
+        // offset wins, never the shorter file.
+        write_agent_transcript(
+            &transcript,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"short\"}}\n",
+        );
+        let shrunk = std::fs::metadata(&transcript).expect("transcript").len();
+        assert!(shrunk < read);
+        let worker = team.worker("agentClose01").await.expect("worker");
+        assert_eq!(
+            team.agent_watch.close_point(&worker),
+            Some(read),
+            "the read offset, not the shorter file"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn close_point_of_a_remote_worker_ignores_the_local_file() {
+    crate::mnemo2::test_budget::within_budget("close_point_of_a_remote_worker_ignores_the_local_file", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentClose02").await;
+        let team = &fixture.team;
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        assert!(start_agent(team, "agentClose02", serde_json::json!({})).await.success);
+        team.agent_watch_tick().await;
+        let read = std::fs::metadata(&transcript).expect("transcript").len();
+        append_agent_line(&transcript, "Written on this host, read by nobody.");
+        let grown = std::fs::metadata(&transcript).expect("transcript").len();
+        assert!(grown > read);
+        // A host runs the agent now: its copy of the transcript is the reading,
+        // never this machine's file.
+        team.update_worker("agentClose02", |worker| {
+            worker.remote = Some(super::record::RemoteCheckout {
+                node_id: "a".repeat(32),
+                node_name: "mac-mini".to_string(),
+                os: "macos".to_string(),
+                project: "0123456789ab".to_string(),
+                checkout: "pool-1".to_string(),
+                path: "/Users/mini/mnemo/checkouts/pool-1".to_string(),
+                synced_tip: None,
+                offline_since_ms: None,
+                ssh: None,
+            });
+        })
+        .await;
+        let worker = team.worker("agentClose02").await.expect("worker");
+        assert!(worker.claude_agent_transcript.is_some(), "the local transcript is still recorded");
+        assert_eq!(
+            team.agent_watch.close_point(&worker),
+            Some(read),
+            "the read offset; the local file is another host's run now"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn close_point_is_none_without_an_agent() {
+    crate::mnemo2::test_budget::within_budget("close_point_is_none_without_an_agent", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentClose03").await;
+        let team = &fixture.team;
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        // No agent registered: nothing is known about any transcript.
+        let worker = team.worker("agentClose03").await.expect("worker");
+        assert_eq!(worker.claude_agent_id, None);
+        assert_eq!(team.agent_watch.close_point(&worker), None);
+        // A reading exists, but no agent id names it: still nothing.
+        assert!(start_agent(team, "agentClose03", serde_json::json!({})).await.success);
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentClose03").await.expect("worker");
+        assert!(worker.claude_agent_id.is_some(), "the agent registered");
+        assert!(worker.claude_agent_transcript.is_some(), "and its transcript is recorded");
+        team.update_worker("agentClose03", |worker| worker.claude_agent_id = None).await;
+        let worker = team.worker("agentClose03").await.expect("worker");
+        assert_eq!(
+            team.agent_watch.close_point(&worker),
+            None,
+            "no agent, so no close point even with a file and a reading"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reply_past_the_close_point_counts_as_writing_after_close() {
+    crate::mnemo2::test_budget::within_budget("a_reply_past_the_close_point_counts_as_writing_after_close", async move {
+        let (fixture, _projects, transcript) = auto_finished_agent("agentClose04").await;
+        let team = &fixture.team;
+        let closed_at = team.worker("agentClose04").await.expect("worker").claude_agent_closed_at.expect("close point");
+        // The agent answers: an assistant record ending past the close point.
+        append_agent_line(&transcript, "An answer after the close.");
+        let written = std::fs::metadata(&transcript).expect("transcript").len();
+        assert!(written > closed_at, "the record ends past the close point");
+        // A look reads the record without the watcher following the run.
+        let worker = team.worker("agentClose04").await.expect("worker");
+        assert!(team.agent_view(&worker).await.is_some(), "the look reads the record");
+        assert!(
+            team.resume_agent_run_if_active("agentClose04").await,
+            "a record past the close point moves the worker back to work"
+        );
+        let worker = team.worker("agentClose04").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Working);
+        assert_eq!(worker.claude_agent_run_floor, Some(closed_at), "the resumed run starts at the close point");
+        assert_eq!(worker.claude_agent_closed_at, None);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reply_at_the_close_point_does_not() {
+    crate::mnemo2::test_budget::within_budget("a_reply_at_the_close_point_does_not", async move {
+        let (fixture, _projects, transcript) = auto_finished_agent("agentClose05").await;
+        let team = &fixture.team;
+        let before = team.worker("agentClose05").await.expect("worker").claude_agent_closed_at.expect("close point");
+        append_agent_line(&transcript, "An answer the close point already covers.");
+        let written = std::fs::metadata(&transcript).expect("transcript").len();
+        assert!(written > before);
+        let worker = team.worker("agentClose05").await.expect("worker");
+        assert!(team.agent_view(&worker).await.is_some(), "the look reads the record");
+        // The close point is the record's own end: `end > closed_at` is false,
+        // so a pass at exactly the close point resumes nothing.
+        team.update_worker("agentClose05", |worker| worker.claude_agent_closed_at = Some(written)).await;
+        assert!(
+            !team.resume_agent_run_if_active("agentClose05").await,
+            "a record ending at the close point wrote nothing past it"
+        );
+        let worker = team.worker("agentClose05").await.expect("worker");
+        assert_eq!(worker.status, WorkerStatus::Completed);
+        assert_eq!(worker.claude_agent_closed_at, Some(written));
+        team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_blocked_needs_a_closed_run() {
+    crate::mnemo2::test_budget::within_budget("resume_blocked_needs_a_closed_run", async move {
+        let (fixture, _projects, transcript) = agent_watch_fixture("agentClose06").await;
+        let team = &fixture.team;
+        write_agent_transcript(&transcript, AGENT_TRANSCRIPT);
+        assert!(start_agent(team, "agentClose06", serde_json::json!({})).await.success);
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentClose06").await.expect("worker");
+        assert_eq!(worker.claude_agent_closed_at, None, "no run of it was closed");
+        assert!(
+            !team.agent_watch.resume_blocked(&worker),
+            "an open run has no resume to block"
+        );
+        // Close the run, then replace its transcript with a shorter one: the
+        // close point describes no file any more, so a resume is blocked at it.
+        append_agent_jsonl(&transcript, FINISHED_HANDBACK);
+        std::fs::write(
+            transcript.with_extension("meta.json"),
+            "{\"agentType\":\"general-purpose\",\"finished\":true}",
+        )
+        .expect("meta");
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentClose06").await.expect("worker");
+        let closed_at = worker.claude_agent_closed_at.expect("the close point");
+        assert_eq!(worker.status, WorkerStatus::Completed);
+        assert!(
+            !team.agent_watch.resume_blocked(&worker),
+            "the file still is the closed run's"
+        );
+        write_agent_transcript(
+            &transcript,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"another file\"}}\n",
+        );
+        assert!(std::fs::metadata(&transcript).expect("transcript").len() < closed_at);
+        team.agent_watch_tick().await;
+        let worker = team.worker("agentClose06").await.expect("worker");
+        assert!(team.agent_watch.resume_blocked(&worker), "the closed run's transcript is gone");
+        assert_eq!(worker.status, WorkerStatus::Completed, "a blocked resume follows nothing");
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// A Mnemo2 start with one registered agent worker at work in the saved
 /// ledger, and a projects folder holding (or not) its transcript.
 struct RestartFixture {

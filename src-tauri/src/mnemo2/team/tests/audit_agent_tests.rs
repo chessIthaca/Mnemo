@@ -1205,3 +1205,308 @@ async fn the_launch_sweep_leaves_an_unclaimed_audit_alone() {
     .await;
 }
 
+// --- plan cda8cd3c step 2: a second agent audit continues the same agent ---
+
+/// The first audit agent's report, as its hand-back in
+/// [`FINISHED_HANDBACK`] gives it.
+const FIRST_AGENT_REPORT: &str = "Committed abc1234; the tests pass.";
+
+/// A worker audited once by a Claude Code agent that reported, whose audit was
+/// then closed (used by a review) and whose fix moved its tip: the state a
+/// second audit is dispatched in. Returns the closed first audit, the agent's
+/// transcript and the projects folder that holds it.
+async fn first_agent_audit_then_fix(
+    fixture: &RoutingFixture,
+    target_id: &str,
+    audit_id: &str,
+) -> (WorkerRecord, std::path::PathBuf, tempfile::TempDir) {
+    let (audit, projects) = registered_claude_audit(fixture, target_id, audit_id, true).await;
+    fixture.team.agent_watch_tick().await;
+    let first = fixture.team.worker(audit_id).await.expect("the first audit");
+    assert_eq!(first.status, WorkerStatus::Completed, "{first:?}");
+    assert_eq!(first.report.as_deref(), Some(FIRST_AGENT_REPORT));
+    let transcript = std::path::PathBuf::from(
+        first
+            .claude_agent_transcript
+            .clone()
+            .expect("the watcher recorded the agent's transcript"),
+    );
+    // A review used it: closed, its pool checkout given back.
+    fixture.team.close_used_audit(audit_id).await;
+    let closed = fixture.team.worker(audit_id).await.expect("the first audit");
+    assert_eq!(closed.status, WorkerStatus::Stopped, "{closed:?}");
+    // The fix round moves the target's tip.
+    let target = fixture
+        .team
+        .worker(audit.audit_target.as_deref().expect("the target"))
+        .await
+        .expect("the target");
+    fixture
+        .git
+        .commit_files(&target.worktree, "fix the finding", &[("fix.txt", "fixed\n")]);
+    fixture.team.drain_external_notices();
+    (closed, transcript, projects)
+}
+
+/// A second `team_audit_dispatch` of `first`'s target from the external lead.
+async fn second_audit_answer(fixture: &RoutingFixture, first: &WorkerRecord, audit_id: &str) -> ToolResult {
+    let answer = fixture
+        .team
+        .handle_lead_host_tool_from(
+            "team_audit_dispatch",
+            json!({
+                "worker_id": first.audit_target.clone().expect("the target"),
+                "reviewer_id": audit_id,
+            }),
+            MessageSender::ExternalLead,
+        )
+        .await;
+    assert!(answer.success, "{}", answer.output);
+    answer
+}
+
+#[tokio::test]
+async fn a_second_agent_audit_continues_the_same_agent() {
+    crate::mnemo2::test_budget::within_budget("a_second_agent_audit_continues_the_same_agent", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (first, transcript, _projects) =
+            first_agent_audit_then_fix(&fixture, "conttgt0021", "auditone21").await;
+        let answer = second_audit_answer(&fixture, &first, "audittwo22").await;
+        let data = answer.data.as_ref().expect("the answer data");
+        assert_eq!(data["continuation"], json!("continues audit auditone21"), "{data}");
+        assert!(data["claude_agent"].is_null(), "no launch block: {data}");
+        let block = &data["continue_agent"];
+        assert_eq!(block["continue_agent"], json!("a1b2c3"), "{data}");
+        assert!(!answer.output.contains("Mnemo launch token"), "{}", answer.output);
+        assert!(
+            answer.output.contains("SendMessage to a1b2c3 with this message; do not launch a new agent"),
+            "{}",
+            answer.output
+        );
+        let receipt: Value =
+            serde_json::from_str(answer.output.lines().next().expect("the answer's JSON line"))
+                .expect("the receipt JSON");
+        assert_eq!(receipt.pointer("/result/continue_agent/continue_agent"), Some(&json!("a1b2c3")));
+        assert_eq!(receipt.pointer("/result/continuation"), Some(&json!("continues audit auditone21")));
+
+        let second = fixture.team.worker("audittwo22").await.expect("the follow-up audit");
+        assert_eq!(second.audit_previous.as_deref(), Some("auditone21"), "{second:?}");
+        assert_eq!(second.claude_agent_id.as_deref(), Some("a1b2c3"), "{second:?}");
+        assert_eq!(second.claude_agent.as_deref(), Some("opus"));
+        assert_eq!(second.status, WorkerStatus::Working);
+        assert!(second.launch_token.is_none(), "nothing is launched: {second:?}");
+        assert!(!super::agent_watch::waits_for_local_agent(&second), "{second:?}");
+        let floor = std::fs::metadata(&transcript).expect("the transcript").len();
+        assert_eq!(second.claude_agent_run_floor, Some(floor), "{second:?}");
+        assert_ne!(second.audit_tip, first.audit_tip, "a new record at the new tip");
+
+        // The message names only the new checkout; the brief is in the file.
+        let message = block["message"].as_str().expect("the message");
+        let checkout = second.worktree.display().to_string();
+        assert!(message.contains(&format!("Your checkout for this audit is {checkout}")), "{message}");
+        assert!(message.contains("Ignore your working directory"), "{message}");
+        assert!(message.contains(&format!("Read this project's files only under {checkout}")), "{message}");
+        let file = super::dispatch::agent_prompt_file(&fixture.team.workspace_root, "audittwo22");
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        let full = std::fs::read_to_string(&file).expect("the prompt file");
+        assert!(full.contains("# Follow-up read-only audit"), "{full}");
+        assert!(full.contains(FIRST_AGENT_REPORT), "its own earlier report: {full}");
+        assert!(full.contains(&format!("Read this project's files only under {checkout}")), "{full}");
+        assert!(!full.contains("IMPLEMENTER SUMMARY"), "never the implementer's report: {full}");
+        assert!(!full.contains("message_parent"), "an agent reports in its final message: {full}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_continued_audit_agent_finishes_the_new_record_only() {
+    crate::mnemo2::test_budget::within_budget("a_continued_audit_agent_finishes_the_new_record_only", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (first, transcript, _projects) =
+            first_agent_audit_then_fix(&fixture, "conttgt0023", "auditone23").await;
+        second_audit_answer(&fixture, &first, "audittwo24").await;
+        // The earlier run's hand-back and finished flag are still in the
+        // transcript: they do not finish the follow-up.
+        fixture.team.agent_watch_tick().await;
+        let second = fixture.team.worker("audittwo24").await.expect("the follow-up");
+        assert_eq!(second.status, WorkerStatus::Working, "{second:?}");
+        assert!(!second.report_delivered, "{second:?}");
+
+        // The lead's SendMessage continues the agent; its new report finishes
+        // the follow-up audit.
+        append_agent_line(&transcript, "Checking the earlier findings.");
+        append_agent_jsonl(&transcript, &handback_line("toolu_h2", "Follow-up: the finding is fixed."));
+        fixture.team.agent_watch_tick().await;
+        let second = fixture.team.worker("audittwo24").await.expect("the follow-up");
+        assert_eq!(second.status, WorkerStatus::Completed, "{second:?}");
+        assert!(second.report_delivered, "{second:?}");
+        assert!(second.audit_violation.is_none(), "{second:?}");
+        assert_eq!(second.report.as_deref(), Some("Follow-up: the finding is fixed."));
+
+        // The earlier audit keeps its report and stays closed.
+        for _ in 0..2 {
+            let earlier = fixture.team.worker("auditone23").await.expect("the earlier audit");
+            assert_eq!(earlier.status, WorkerStatus::Stopped, "{earlier:?}");
+            assert_eq!(earlier.report.as_deref(), Some(FIRST_AGENT_REPORT));
+            assert_eq!(earlier.turns, first.turns);
+            fixture.team.agent_watch_tick().await;
+        }
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_missing_agent_transcript_falls_back_to_a_fresh_launch() {
+    crate::mnemo2::test_budget::within_budget("a_missing_agent_transcript_falls_back_to_a_fresh_launch", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (first, transcript, _projects) =
+            first_agent_audit_then_fix(&fixture, "conttgt0025", "auditone25").await;
+        std::fs::remove_file(&transcript).expect("remove the transcript");
+        let answer = second_audit_answer(&fixture, &first, "audittwo26").await;
+        let data = answer.data.as_ref().expect("the answer data");
+        let said = data["continuation"].as_str().expect("the continuation line");
+        assert!(said.starts_with("fresh audit ("), "{said}");
+        assert!(said.contains("transcript is missing"), "{said}");
+        assert!(data.get("continue_agent").is_none(), "{data}");
+        let block = &data["claude_agent"];
+        assert_eq!(block["subagent_type"], json!(super::record::AUDIT_SUBAGENT_TYPE), "{data}");
+        let prompt = block["prompt"].as_str().expect("the launch prompt");
+        assert!(prompt.starts_with("Mnemo launch token: mnemo-launch-"), "{prompt}");
+        let second = fixture.team.worker("audittwo26").await.expect("the audit");
+        assert!(second.audit_previous.is_none(), "{second:?}");
+        assert!(second.claude_agent_id.is_none(), "{second:?}");
+        assert!(super::agent_watch::waits_for_local_agent(&second), "{second:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_continued_audit_checks_its_new_checkout() {
+    crate::mnemo2::test_budget::within_budget("the_continued_audit_checks_its_new_checkout", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (first, transcript, _projects) =
+            first_agent_audit_then_fix(&fixture, "conttgt0027", "auditone27").await;
+        second_audit_answer(&fixture, &first, "audittwo28").await;
+        let second = fixture.team.worker("audittwo28").await.expect("the follow-up");
+        std::fs::write(second.worktree.join("sneaky.txt"), "written by the audit").expect("write");
+        append_agent_jsonl(&transcript, &handback_line("toolu_h2", "No findings."));
+        fixture.team.agent_watch_tick().await;
+        let failed = fixture.team.worker("audittwo28").await.expect("the follow-up");
+        assert_eq!(failed.status, WorkerStatus::Failed, "{failed:?}");
+        let violation = failed.audit_violation.clone().expect("the read-only check failed");
+        assert!(violation.contains("sneaky.txt"), "{violation}");
+        assert!(violation.contains(&second.worktree.display().to_string()), "{violation}");
+        let earlier = fixture.team.worker("auditone27").await.expect("the earlier audit");
+        assert!(earlier.audit_violation.is_none(), "{earlier:?}");
+        assert_eq!(earlier.status, WorkerStatus::Stopped);
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+
+// --- plan 194c2961: a continued audit's cost counts only its own run ---
+
+/// One assistant message carrying `usage`, as Claude Code writes it: a distinct
+/// `id` so the watcher counts it once, on a priced model.
+fn costed_agent_line(id: &str, input: u64, output: u64) -> String {
+    serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "id": id,
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "checking the earlier findings"}],
+            "usage": {"input_tokens": input, "output_tokens": output},
+        },
+    })
+    .to_string()
+        + "\n"
+}
+
+#[tokio::test]
+async fn a_continued_audit_counts_only_its_own_cost() {
+    crate::mnemo2::test_budget::within_budget("a_continued_audit_counts_only_its_own_cost", async move {
+        let fixture =
+            agent_fixture(RoutingMode::Off, None, false, "opus", vec!["test/scripted-difficult".into()]).await;
+        assert!(fixture.team.attach_external_lead());
+        let (first, transcript, _projects) =
+            first_agent_audit_then_fix(&fixture, "costtgt0031", "costone31").await;
+        // The earlier audit's run reported usage of its own: it lies before the
+        // continuation point, so it belongs to the earlier record alone.
+        append_agent_jsonl(&transcript, &costed_agent_line("msg_earlier", 1_000, 2_000));
+        let earlier_before = fixture.team.worker("costone31").await.expect("the earlier audit");
+        second_audit_answer(&fixture, &first, "costtwo32").await;
+        let second = fixture.team.worker("costtwo32").await.expect("the follow-up");
+        assert_eq!(
+            second.claude_agent_run_floor,
+            Some(std::fs::metadata(&transcript).expect("the transcript").len()),
+            "{second:?}"
+        );
+        assert_eq!(
+            second.claude_agent_cost_floor,
+            Some(std::fs::metadata(&transcript).expect("the transcript").len()),
+            "{second:?}"
+        );
+
+        // What the continued agent spent on the follow-up: written past the
+        // continuation point.
+        append_agent_jsonl(&transcript, &costed_agent_line("msg_follow_up", 100, 200));
+        fixture.team.agent_watch_tick().await;
+
+        let second = fixture.team.worker("costtwo32").await.expect("the follow-up");
+        // 100 x 4 + 200 x 20 micro-USD: the appended message alone, never the
+        // earlier audit's 1000 x 4 + 2000 x 20 on top of it.
+        assert_eq!(second.agent_cost_micros, Some(4_400), "{second:?}");
+        let agent = status_agent(&fixture.team, "costtwo32").await;
+        assert_eq!(agent["tokens"], serde_json::json!(300), "{agent}");
+        assert_eq!(agent["tool_calls"], serde_json::json!(0), "{agent}");
+        assert_eq!(agent["cost_micros"], serde_json::json!(4_400), "{agent}");
+
+        // The earlier audit's figures are unchanged.
+        let earlier = fixture.team.worker("costone31").await.expect("the earlier audit");
+        assert_eq!(earlier.status, WorkerStatus::Stopped, "{earlier:?}");
+        assert_eq!(earlier.agent_cost_micros, earlier_before.agent_cost_micros, "{earlier:?}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[test]
+fn an_old_record_loads_without_a_cost_floor() {
+    crate::mnemo2::test_budget::within_budget_sync("an_old_record_loads_without_a_cost_floor", move || {
+        // A record written before plan 194c2961 carries no cost floor: it loads
+        // with the whole transcript counted, as a fix round or a resume needs.
+        let mut record = cleanup_worker(
+            "olditem29",
+            "wt/agent-olditem2",
+            std::path::Path::new("worktree"),
+            WorkerStatus::Stopped,
+        );
+        record.claude_agent_run_floor = Some(4_096);
+        let mut json = serde_json::to_value(&record).expect("a record");
+        assert!(json.get("claude_agent_cost_floor").is_none(), "absent while None: {json}");
+        let old: WorkerRecord = serde_json::from_value(json.clone()).expect("an old record loads");
+        assert!(old.claude_agent_cost_floor.is_none(), "{old:?}");
+        assert_eq!(old.claude_agent_run_floor, Some(4_096), "the run floor is untouched");
+
+        // A continued audit's floor round-trips.
+        record.claude_agent_cost_floor = Some(4_096);
+        json = serde_json::to_value(&record).expect("a record");
+        assert_eq!(json["claude_agent_cost_floor"], serde_json::json!(4_096), "{json}");
+        let continued: WorkerRecord =
+            serde_json::from_value(json).expect("the continued record loads");
+        assert_eq!(continued.claude_agent_cost_floor, Some(4_096), "{continued:?}");
+    });
+}

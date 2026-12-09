@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::Setup;
-use crate::config::keys::Secret;
+use crate::config::keys::{KeyLocation, Secret};
 use crate::config::{Config, Endpoint, ModelSpec, PricingEntry, Tier, TierLadder};
 use crate::headless::error::EngineError;
 
@@ -303,9 +303,7 @@ impl Setup {
         Ok(cfg
             .endpoints
             .iter()
-            .map(|e| {
-                Self::endpoint_detail_dto(&cfg, e, self.key_source.has_key(&keys_path, &e.name))
-            })
+            .map(|e| Self::endpoint_detail_dto(&cfg, e, self.has_key(&keys_path, &e.name)))
             .collect())
     }
 
@@ -449,16 +447,20 @@ impl Setup {
             None => built.push(endpoint.clone()),
         }
 
-        // Keys: the survivors' keys; a renamed endpoint's key moves.
-        let mut api_keys: HashMap<String, String> = HashMap::new();
+        // Keys: the survivors' keys; a renamed endpoint's key moves. Each
+        // keeps its location, so a keychain-held key stays in the keychain
+        // (under the new name after a rename; the save writes the new
+        // account and then deletes the old one) and an unreadable keychain
+        // reference is carried unchanged.
+        let mut api_keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
         for ep in &built {
             let source = if ep.name == new_name {
                 &prev_name
             } else {
                 &ep.name
             };
-            if let Some(k) = current.keys.get(source) {
-                api_keys.insert(ep.name.clone(), k.to_string());
+            if let Some(entry) = current.keys.carry(source) {
+                api_keys.insert(ep.name.clone(), entry);
             }
         }
 
@@ -583,7 +585,7 @@ impl Setup {
             *slot = endpoint;
         }
         new_config
-            .save_all(&self.config_dir)
+            .save_all_with(&self.config_dir, self.backend())
             .map_err(|e| err(e.to_string()))?;
         if tiers != old_tiers {
             crate::config::endpoints::save_tier_ladder(&self.endpoints_path(), &tiers)
@@ -810,7 +812,7 @@ simple = ["a/m2"]
             built,
             Some("a".into()),
             Some("m1".into()),
-            &HashMap::new(),
+            &HashMap::<String, (String, KeyLocation)>::new(),
         );
         new.save_all(dir.path()).unwrap();
         let tiers = crate::config::endpoints::load_tier_ladder(

@@ -31,6 +31,34 @@ use std::sync::Arc;
 /// reuses the same hardened runner (CREATE_NO_WINDOW etc.) instead of
 /// duplicating it.
 pub(crate) fn git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_status(root, args)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(format!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Run a git command in `root` and report its [`std::process::Output`] WITH the
+/// exit code, never treating a non-zero exit as a failure.
+///
+/// [`git_raw`] answers "did it work?"; a question like "does this commit still
+/// exist?" or "does this word still appear in the tree?" gets a non-zero exit
+/// for a perfectly good "no" (`git rev-parse --verify --quiet` exits 1,
+/// `git grep -q` exits 1), so its caller needs the code itself to tell that
+/// "no" from a broken git. `Err` here means only that git could not be spawned
+/// (missing binary, no permission) — the same hardened runner, no console
+/// window on Windows.
+///
+/// `pub(crate)` for the memory health pass' source probes (plan 466cf90e),
+/// which must not duplicate the spawn.
+pub(crate) fn git_status(
+    root: &Path,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(root);
 
@@ -41,17 +69,8 @@ pub(crate) fn git_raw(root: &Path, args: &[&str]) -> Result<String, String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to spawn git {args:?}: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(format!(
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+    cmd.output()
+        .map_err(|e| format!("failed to spawn git {args:?}: {e}"))
 }
 
 /// Where a checkout's HEAD points: the branch it is on (`None` when detached)

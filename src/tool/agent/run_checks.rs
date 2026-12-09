@@ -202,11 +202,43 @@ pub struct RunChecksTool {
 }
 
 /// The most of a failing command's output a [`RunChecksTool::with_full_output`]
-/// entry keeps: its last 256 KiB.
+/// entry keeps: its last 256 KiB, counted after libtest's passing and ignored
+/// test lines are dropped ([`without_passing_test_lines`]).
 pub const FULL_OUTPUT_TAIL_BYTES: usize = 256 * 1024;
+
+/// `text` without libtest's per-test lines for passing and ignored tests.
+///
+/// A line is dropped when its trimmed form starts with `test ` and ends with
+/// ` ... ok` or ` ... ignored`, or contains ` ... ignored, ` (an ignored test's
+/// reason). Everything else stays, in order, with its line ending: the
+/// `... FAILED` lines, the `running N tests` banners, the `Running …` binary
+/// headings, the `---- <name> stdout ----` sections and their panics, both
+/// `failures:` lists, every `test result:` line and cargo's own blocks.
+///
+/// The flake rerun reads failing names and counts from a capped full output,
+/// and a passing line carries neither: this repository's 5,981 tests print
+/// about 483 KiB of them, which alone outgrew [`FULL_OUTPUT_TAIL_BYTES`] and
+/// pushed the failure out of the tail (plan b142f825).
+fn without_passing_test_lines(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let passing = trimmed.starts_with("test ")
+            && (trimmed.ends_with(" ... ok")
+                || trimmed.ends_with(" ... ignored")
+                || trimmed.contains(" ... ignored, "));
+        if !passing {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
 
 /// The last [`FULL_OUTPUT_TAIL_BYTES`] of `text` (cut on a character
 /// boundary), and whether anything before them was cut.
+///
+/// `text` is the command's output without its passing and ignored test lines
+/// ([`without_passing_test_lines`]): they outgrew the cap as the suite grew.
 fn output_tail(text: &str) -> (&str, bool) {
     if text.len() <= FULL_OUTPUT_TAIL_BYTES {
         return (text, false);
@@ -301,11 +333,14 @@ impl RunChecksTool {
         groups
     }
 
-    /// Give each failing command's entry its whole output (both streams, the
-    /// last [`FULL_OUTPUT_TAIL_BYTES`]) as `output_tail`, and whether its head
-    /// was cut as `output_truncated`. The text answer stays capped; Mnemo's
-    /// flake rerun reads the failing test names from this instead (plan
-    /// f8088ffd step 21).
+    /// Give each failing command's entry its output (both streams) without
+    /// libtest's passing and ignored test lines, the last
+    /// [`FULL_OUTPUT_TAIL_BYTES`] of that as `output_tail`, and whether its head
+    /// was cut as `output_truncated`. The dropped lines carry nothing the flake
+    /// rerun reads, and a long passing suite's own `... ok` lines otherwise push
+    /// the failure out of the tail (plan b142f825). The text answer stays
+    /// capped; Mnemo's flake rerun reads the failing test names from this
+    /// instead (plan f8088ffd step 21).
     pub fn with_full_output(mut self) -> Self {
         self.full_output = true;
         self
@@ -878,7 +913,8 @@ impl RunChecksTool {
             "tests": tests_summary(&combined),
         });
         if self.full_output && !passed {
-            let (tail, truncated) = output_tail(&combined);
+            let kept = without_passing_test_lines(&combined);
+            let (tail, truncated) = output_tail(&kept);
             entry["output_tail"] = json!(tail);
             entry["output_truncated"] = json!(truncated);
         }
@@ -1851,6 +1887,124 @@ mod tests {
         assert!(
             data["checks"][0]["exit_code"].is_null(),
             "a killed check never exits: {data}"
+        );
+    }
+
+    /// Regression (plan b142f825): a workspace run's own passing tests print
+    /// about 483 KiB of `test ... ok` lines, so the 256 KiB full-output tail
+    /// held passing lines only, the entry said it was truncated, and Mnemo's
+    /// flake rerun never ran. The tail is taken without those lines now, so a
+    /// long passing suite keeps the failure.
+    #[tokio::test]
+    async fn a_long_passing_suite_keeps_the_failure_in_the_full_output() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Shaped like `cargo test --workspace --no-fail-fast`: one binary with
+        // a 10 s budget overrun, then a second binary whose passing lines alone
+        // outgrow the cap, then cargo's own failure block.
+        let mut suite = String::new();
+        suite.push_str("     Running unittests src/lib.rs (target/debug/deps/mnemo-abc123)\n");
+        suite.push_str("running 4501 tests\n");
+        for index in 0..4500 {
+            suite.push_str(&format!("test tool::agent::passing_{index:05} ... ok\n"));
+        }
+        suite.push_str("test tool::agent::a_slow_test ... FAILED\n");
+        suite.push_str("\nfailures:\n\n---- tool::agent::a_slow_test stdout ----\n");
+        suite.push_str("a_slow_test exceeded the 10 s test budget\n\n");
+        suite.push_str("failures:\n    tool::agent::a_slow_test\n\n");
+        suite.push_str(
+            "test result: FAILED. 4500 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; \
+             finished in 34.56s\n",
+        );
+        suite.push_str("\n     Running unittests src/main.rs (target/debug/deps/mnemo_app-def456)\n");
+        suite.push_str("running 6000 tests\n");
+        for index in 0..6000 {
+            suite.push_str(&format!("test mnemo2::team::check_run::case_{index:05} ... ok\n"));
+        }
+        suite.push_str(
+            "\ntest result: ok. 6000 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; \
+             finished in 12.34s\n",
+        );
+        suite.push_str("\nerror: 1 target failed:\n    `cargo test --workspace --no-fail-fast`\n");
+        assert!(
+            suite.len() > FULL_OUTPUT_TAIL_BYTES,
+            "the fixture must outgrow the cap: {} bytes",
+            suite.len()
+        );
+        std::fs::write(dir.path().join("suite.log"), &suite).expect("fixture");
+        let mut tool = tool_in(dir.path()).with_full_output();
+        // `validated_check_command` refuses the `;` the fixture command needs to
+        // exit 1 after printing, so the command goes in directly.
+        tool.check_commands = vec![crate::tool::agent::shell::test_print_file_and_fail("suite.log")];
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.success, "{}", result.output);
+        let data = result.data.expect("data");
+        let entry = &data["checks"][0];
+        assert!(
+            entry["output_truncated"] == json!(false),
+            "the failure is missing from the full output: it was cut"
+        );
+        let tail = entry["output_tail"].as_str().expect("output_tail");
+        assert!(
+            tail.contains("test tool::agent::a_slow_test ... FAILED"),
+            "the FAILED line is missing from the full output"
+        );
+        assert!(
+            tail.contains("a_slow_test exceeded the 10 s test budget"),
+            "the overrun panic is missing from the full output"
+        );
+        assert!(
+            tail.contains("test result: FAILED. 4500 passed; 1 failed"),
+            "the failing binary's test result line is missing"
+        );
+        assert!(
+            tail.contains("test result: ok. 6000 passed; 0 failed"),
+            "the passing binary's test result line is missing"
+        );
+        assert!(
+            tail.lines().all(|line| !line.trim().ends_with(" ... ok")),
+            "a passing test line survived in the full output"
+        );
+    }
+
+    /// The lines [`without_passing_test_lines`] drops and the ones it keeps
+    /// (plan b142f825): a passing or ignored test line carries nothing the
+    /// flake rerun reads, and every failure line it does read stays.
+    #[test]
+    fn passing_and_ignored_test_lines_are_dropped_and_the_rest_kept() {
+        let text = "     Running unittests src/lib.rs (target/debug/deps/mnemo-abc)\n\
+                    running 3 tests\n\
+                    test a::passing ... ok\n\
+                    test src/lib.rs - a::doctest (line 3) ... ok\n\
+                    test a::skipped ... ignored\n\
+                    test a::skipped_too ... ignored, timing race under load\n\
+                    test a::broken ... FAILED\n\
+                    \n\
+                    ---- a::broken stdout ----\n\
+                    a::broken exceeded the 10 s test budget\n\
+                    \n\
+                    failures:\n\
+                    \x20   a::broken\n\
+                    \n\
+                    test result: FAILED. 1 passed; 1 failed; 2 ignored\n";
+
+        let kept = without_passing_test_lines(text);
+
+        assert_eq!(
+            kept,
+            "     Running unittests src/lib.rs (target/debug/deps/mnemo-abc)\n\
+             running 3 tests\n\
+             test a::broken ... FAILED\n\
+             \n\
+             ---- a::broken stdout ----\n\
+             a::broken exceeded the 10 s test budget\n\
+             \n\
+             failures:\n\
+             \x20   a::broken\n\
+             \n\
+             test result: FAILED. 1 passed; 1 failed; 2 ignored\n",
+            "{kept}"
         );
     }
 }

@@ -137,16 +137,17 @@ The workspace SHALL keep an append-only ledger at `.coding/reviews/findings.json
 - **AND** the other rows still load
 
 ### Requirement: An independent audit is read-only and links to the tip it inspected
-`team_audit_dispatch` SHALL spawn an audit worker with no plan step and with the plan and acceptance context ONLY — never the implementation worker's brief, summary, findings or conclusions — and its record SHALL carry the kind `audit`, the worker it audits and the tip it inspected. The audit worker SHALL be unable to edit, commit, merge, spawn work, ask the user or tick a plan step. Linking the audit on a review SHALL require a completed audit at exactly the reviewed tip with a nonempty lead adjudication, and a fix commit at a new tip SHALL make the previous audit stale.
+`team_audit_dispatch` SHALL spawn an audit worker with no plan step and with the plan and acceptance context ONLY — never the implementation worker's brief, summary, findings or conclusions — except that a follow-up audit that continues the worker's earlier audit SHALL instead carry only that earlier audit's own report and the changes since the tip it inspected. Its record SHALL carry the kind `audit`, the worker it audits and the tip it inspected. The audit worker SHALL be unable to edit, commit, merge, spawn work, ask the user or tick a plan step. Linking the audit on a review SHALL require a completed audit at exactly the reviewed tip with a nonempty lead adjudication, and a fix commit at a new tip SHALL make the previous audit stale.
 
-**Why:** The lead writes the brief and then reviews against it, so a review by the same lead is the least likely place to find that the brief itself was wrong; a fresh context that never saw the worker's claims is the only construction that can disagree with them. Read-only is what keeps the auditor from becoming a second implementation path, and the tip makes independence checkable rather than asserted — an audit of the previous commit says nothing about the one being merged. The adjudication is the lead's half of the bargain: an audit that is linked but not answered is a checkbox.
+**Why:** The lead writes the brief and then reviews against it, so a review by the same lead is the least likely place to find that the brief itself was wrong; a context that never saw the worker's claims is the construction that can disagree with them. A follow-up audit stays independent of the implementer: it adds only its own earlier conclusions and the git delta, never the worker's report, findings or the lead's review. Read-only keeps the auditor from becoming a second implementation path, and the tip makes independence checkable — an audit of the previous commit says nothing about the one being merged.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `validate_audit_linkage` in `src-tauri/src/mnemo2/team/audit.rs:225-300` and the audit worker's read-only construction; the "Independent audit for high risk" and "Adjudication and staleness" rules in `agent.md`
+- 2026-12-07 · modified · plan cda8cd3c "A second audit of a task continues the first audit's agent" · A follow-up audit carries its own earlier report and the delta instead of the whole plan context. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
 
 #### Scenario: An audit is dispatched
 - **WHEN** the lead dispatches an audit for a high-risk worker
-- **THEN** the audit worker's brief carries the plan and acceptance context
+- **THEN** the audit worker's brief carries the plan and acceptance context, or for a follow-up its own earlier report and the delta
 - **AND** it carries none of the implementation worker's summary, findings or conclusions
 
 #### Scenario: An audit is linked
@@ -157,7 +158,7 @@ The workspace SHALL keep an append-only ledger at `.coding/reviews/findings.json
 #### Scenario: A fix commit after the audit
 - **WHEN** a fix commit moves the worker's tip after the audit
 - **THEN** the audit is stale
-- **AND** the review and merge are refused until a fresh audit ran at the new tip
+- **AND** the review and merge are refused until a new audit, fresh or continued, ran at the new tip
 
 #### Scenario: An audit that changed its checkout
 - **WHEN** an audit worker's unchanged-checkout check fails
@@ -185,3 +186,29 @@ The window SHALL show a worker's findings with their severity, close state and j
 - **WHEN** the review has no evidence object
 - **THEN** the Evidence panel says so
 - **AND** it does not present the review as complete
+
+### Requirement: A second audit of a worker continues its first audit
+When a worker that already has a usable audit (reported, read-only check passed) is audited again at a new tip, team_audit_dispatch SHALL continue that audit by default: the new audit record SHALL name the audit it continues, and its brief SHALL carry only the earlier audit's own report and the changes since the tip it inspected, never the implementation worker's report, findings, review or the lead's adjudication. A Claude Code audit agent SHALL be continued with the same agent; a Mnemo audit session SHALL start from the earlier audit's transcript. `fresh: true` SHALL start a blank audit as before.
+
+**Why:** A blank second audit re-reads the whole plan and diff and cannot tell which of its own earlier findings the fix addressed, so it costs more and checks less precisely. Continuing it keeps the audit independent of the implementer, because it only adds the audit's own earlier conclusions and the git delta. Rejected: reusing the same audit record (it would break tip-exact linkage) and passing the implementer's fix report (it anchors the auditor).
+
+**Decisions:**
+- Continuation is the default; fresh: true opts out.
+- A follow-up audit is a new record at the new tip, so linkage and staleness rules are unchanged.
+
+**History:**
+- 2026-12-07 · added · plan cda8cd3c "A second audit of a task continues the first audit's agent" · Second audits continue the first audit's context. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
+
+#### Scenario: Audit after a fix round
+- **WHEN** a worker's first audit reported at tip A and the worker's fix moved it to tip B
+- **WHEN** the lead dispatches an audit with a new reviewer_id
+- **THEN** the new audit continues the first one and names it
+- **AND** its brief holds the first audit's report and the changes from A to B only
+
+#### Scenario: Blank audit on request
+- **WHEN** the lead dispatches the second audit with fresh: true
+- **THEN** a blank audit starts with the full plan and diff, as before
+
+## History
+
+- 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "A second audit of a worker continues its first audit" — Second audits continue the first audit's context.; modified "An independent audit is read-only and links to the tip it inspected" — A follow-up audit carries its own earlier report and the delta instead of the whole plan context. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)

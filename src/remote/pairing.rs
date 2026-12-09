@@ -724,7 +724,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&temp, path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         format!("could not replace {}: {error}", path.display())
-    })
+    })?;
+    crate::durable::sync_parent_dir(path);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -774,6 +776,23 @@ mod tests {
             "{} accepts the user-only restriction",
             path.display()
         );
+    }
+
+    #[test]
+    fn write_private_replaces_and_leaves_no_temp() {
+        let dir = test_dir("private-replaces");
+        let path = dir.join("pairing.json");
+        write_private(&path, b"first").expect("first write");
+        write_private(&path, b"second").expect("replacing write");
+        assert_eq!(std::fs::read(&path).expect("read the file"), b"second");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("test dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

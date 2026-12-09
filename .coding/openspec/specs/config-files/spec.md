@@ -114,6 +114,35 @@ docs/CONFIGURATION.md SHALL document the .coding/openspec/config.yaml keys sourc
 - **WHEN** a user reads docs/CONFIGURATION.md
 - **THEN** each new OpenSpec key is listed with its default and an example
 
+### Requirement: Endpoint API keys can live in the OS keychain
+The system SHALL keep endpoint API keys in keys.toml by default and, when `[general] key_storage = "keychain"` is set on Windows or macOS, SHALL keep each endpoint key in the OS keychain with only a `keychain:<endpoint>` reference in keys.toml. Switching the setting SHALL move every endpoint key to the new place before clearing the old one. A reference the keychain cannot read MUST be kept unchanged and reported, and MUST NOT be dropped or replaced by plain text. MCP OAuth tokens stay in keys.toml.
+
+**Why:** A security review found endpoint API keys stored as plain text at rest in keys.toml. File permissions limit who can read it, but an OS keychain is stronger. It is optional rather than forced because macOS can prompt for keychain access after an unsigned rebuild, and some users copy ~/.mnemo between machines; a forced migration would break both.
+
+**History:**
+- 2026-12-08 · added · plan 0e0f44ec "Optional OS keychain for endpoint API keys (Windows + macOS), switched on the Safety page" · optional OS keychain storage for endpoint API keys · [change](../../changes/archive/2026-12-08-0e0f44ec-optional-os-keychain-for-endpoint-api-key/)
+
+#### Scenario: Switch to the keychain
+- **WHEN** the user switches key storage to the keychain on Windows or macOS
+- **THEN** every endpoint key is written to the OS keychain
+- **AND** keys.toml holds only keychain:<endpoint> references for them
+- **AND** requests to those endpoints still authenticate
+
+#### Scenario: Switch back to the file
+- **WHEN** the user switches key storage back to the file
+- **THEN** keys.toml holds the keys again
+- **AND** the OS keychain items are removed
+
+#### Scenario: Default is unchanged
+- **WHEN** key_storage is not set
+- **THEN** keys.toml and config.toml are written exactly as before
+
+#### Scenario: Unreadable reference
+- **WHEN** a keychain reference cannot be read
+- **THEN** the reference stays in keys.toml unchanged
+- **AND** that endpoint is treated as having no key and its name is reported
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "OpenSpec hygiene keys are documented" — documents the OpenSpec hygiene config keys · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
+- 2026-12-08 · plan 0e0f44ec "Optional OS keychain for endpoint API keys (Windows + macOS), switched on the Safety page" · added "Endpoint API keys can live in the OS keychain" — optional OS keychain storage for endpoint API keys · [change](../../changes/archive/2026-12-08-0e0f44ec-optional-os-keychain-for-endpoint-api-key/)

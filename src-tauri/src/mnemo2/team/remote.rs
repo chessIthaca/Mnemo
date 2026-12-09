@@ -205,10 +205,12 @@ impl HostSuitability {
             .map_err(|error| format!("could not encode the host suitability: {error}"))?;
         let path = state_dir.join(HOSTS_FILE);
         let temp = state_dir.join(format!("{HOSTS_FILE}.tmp"));
-        std::fs::write(&temp, text)
+        mnemo::durable::write_synced(&temp, text.as_bytes())
             .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
         std::fs::rename(&temp, &path)
-            .map_err(|error| format!("could not replace {}: {error}", path.display()))
+            .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
+        mnemo::durable::sync_parent_dir(&path);
+        Ok(())
     }
 }
 
@@ -2017,6 +2019,20 @@ mod tests {
             reloaded.hosts.get("n1").map(|state| state.qualification),
             Some(Qualification::Failed)
         );
+    }
+
+    #[test]
+    fn host_suitability_save_replaces_and_leaves_no_temp() {
+        crate::mnemo2::test_budget::within_budget_sync("host_suitability_save_replaces_and_leaves_no_temp", move || {
+            let state = tempfile::tempdir().expect("state");
+            HostSuitability::save(&HostSuitability::default(), state.path()).expect("first save");
+            let mut hosts = BTreeMap::new();
+            hosts.insert("n1".to_string(), HostProjectState::default());
+            let record = HostSuitability { hosts };
+            HostSuitability::save(&record, state.path()).expect("second save");
+            assert_eq!(HostSuitability::load(state.path()), record);
+            assert!(!state.path().join(format!("{HOSTS_FILE}.tmp")).exists());
+        });
     }
 
     /// A team runtime over one scratch repo, for the slot gate and the host

@@ -161,9 +161,12 @@ impl SavedQueue {
             }
         };
         let temp = file.with_extension("json.tmp");
-        let written = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, file));
+        let written = mnemo::durable::write_synced(&temp, text.as_bytes())
+            .and_then(|()| std::fs::rename(&temp, file));
         if let Err(error) = written {
             eprintln!("team: could not save the check queue to {}: {error}", file.display());
+        } else {
+            mnemo::durable::sync_parent_dir(file);
         }
     }
 }

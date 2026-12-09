@@ -75,9 +75,100 @@ pub(super) struct AuditDispatch<'a> {
     pub(super) reasoning_effort: Option<String>,
     /// The lead's extra audit instructions.
     pub(super) brief: Option<String>,
+    /// Start a blank audit instead of continuing this worker's earlier audit
+    /// (plan cda8cd3c). `false`, the default, continues this worker's newest
+    /// usable earlier audit: the new audit then carries that audit's own
+    /// report and only the change since the tip it inspected.
+    pub(super) fresh: bool,
     /// Who asked: only the attached external lead's audits may run as a
     /// Claude Code agent.
     pub(super) sender: MessageSender,
+}
+
+/// What one audit dispatch produced ([`TeamRuntime::audit_dispatch_from`]).
+pub(super) struct AuditDispatchOutcome {
+    /// The audit worker record.
+    pub(super) record: WorkerRecord,
+    /// Whether an existing audit record at this tip was reused (a retried
+    /// `reviewer_id`) instead of a new record created.
+    pub(super) reused: bool,
+    /// Whether this dispatch continued an earlier audit, and why not when it
+    /// did not.
+    pub(super) continuation: AuditContinuation,
+}
+
+/// What an audit dispatch did about continuing an earlier audit of the same
+/// implementation worker (plan cda8cd3c). A follow-up is a new record at the
+/// new tip, so review linkage and staleness rules apply to it as to any audit.
+pub(super) enum AuditContinuation {
+    /// The new audit continues that earlier audit: its record names it in
+    /// `audit_previous`, and its brief carries the earlier audit's own report
+    /// and only the change since the tip it inspected.
+    Continued(String),
+    /// A blank audit ran; the reason tells the lead why nothing continued.
+    Fresh(String),
+}
+
+impl AuditContinuation {
+    /// The line the dispatch answer carries, so the lead knows which happened.
+    pub(super) fn line(&self) -> String {
+        match self {
+            Self::Continued(id) => format!("continues audit {id}"),
+            Self::Fresh(reason) => format!("fresh audit ({reason})"),
+        }
+    }
+}
+
+/// The earlier audit's Claude Code agent a follow-up audit continues (plan
+/// cda8cd3c decision 5): the lead sends it the follow-up with SendMessage
+/// instead of launching a new agent, so no launch token and no WorktreeCreate
+/// claim register it; the new record is bound to it at dispatch.
+pub(super) struct ContinuedAgent {
+    /// The earlier audit's agent.
+    agent_id: String,
+    /// The Claude Code model that agent runs on: a continued agent keeps it.
+    model: Option<String>,
+    /// That agent's transcript file.
+    transcript: String,
+    /// The transcript's end at dispatch: the new audit's run floor, so only
+    /// what the agent writes after the continuation counts for it.
+    floor: u64,
+}
+
+impl ContinuedAgent {
+    /// Bind the follow-up audit `record` to the continued agent: running as a
+    /// Claude Code agent with its brief handed over, that agent registered, its
+    /// transcript followed from `floor`, and no launch token, since nothing is
+    /// launched. The earlier audit's record is left as it is.
+    fn bind(&self, record: &mut WorkerRecord, agent: &ClaudeAgentDispatch) {
+        let model = self.model.clone().unwrap_or_else(|| agent.model.clone());
+        super::record::note_model(record, &format!("claude-code/{model}"));
+        record.claude_agent = Some(model);
+        record.claude_agent_effort = agent.effort.clone();
+        record.tier = Some(agent.tier.clone());
+        record.status = WorkerStatus::Working;
+        record.brief_sent = true;
+        record.compacting = false;
+        record.launch_token = None;
+        record.claude_session = None;
+        record.claude_agent_id = Some(self.agent_id.clone());
+        record.claude_agent_transcript = Some(self.transcript.clone());
+        record.claude_agent_run_floor = Some(self.floor);
+        // What the agent spent before this point is the earlier audit's cost.
+        record.claude_agent_cost_floor = Some(self.floor);
+        record.claude_agent_closed_at = None;
+    }
+}
+
+/// What a reused audit record tells the lead about continuation.
+fn reuse_continuation(existing: &WorkerRecord) -> AuditContinuation {
+    match existing.audit_previous.clone() {
+        Some(previous) => AuditContinuation::Continued(previous),
+        None => AuditContinuation::Fresh(format!(
+            "audit {} was already dispatched at this tip",
+            existing.id
+        )),
+    }
 }
 
 /// The diff cap of a Mnemo-model audit brief, which the model reads as its
@@ -94,6 +185,15 @@ const AGENT_AUDIT_PROMPT_CHARS: usize = 30_000;
 const AGENT_PROMPT_WRAPPER_BYTES: usize = 3_000;
 /// Room for the visible truncation note of a cut section.
 const TRUNCATION_NOTE_BYTES: usize = 200;
+/// The most of the earlier audit's own report a follow-up brief carries: a
+/// Mnemo-model audit reads it in its session, an agent audit in the dispatch
+/// answer, so the agent gets the smaller cap (plan cda8cd3c).
+const MODEL_AUDIT_REPORT_BYTES: usize = 16_000;
+/// See [`MODEL_AUDIT_REPORT_BYTES`].
+const AGENT_AUDIT_REPORT_BYTES: usize = 8_000;
+/// The most of `git diff --name-status` a follow-up agent audit carries: it
+/// opens the files in its own checkout, so the paths are what it needs.
+const AGENT_AUDIT_NAMES_BYTES: usize = 2_000;
 
 /// Who reads an audit brief: a Mnemo-model audit session, or the lead's
 /// Claude Code agent, whose prompt is capped to fit the lead's tool output.
@@ -219,6 +319,153 @@ async fn audit_brief_text(
     text.push_str(&plan_section(&plan_doc));
     text.push_str(&diff_section);
     text.push_str(task);
+    Ok(text)
+}
+
+/// The newest earlier audit of `target_id` a follow-up may continue (plan
+/// cda8cd3c): an audit of this worker that delivered its report, passed its
+/// read-only check, and inspected a different tip. An audit with no tip can
+/// never be diffed, so it is not continued either.
+fn previous_usable_audit(records: &[WorkerRecord], target_id: &str, tip: &str) -> Option<WorkerRecord> {
+    records
+        .iter()
+        .filter(|record| record.kind == "audit")
+        .filter(|record| record.audit_target.as_deref() == Some(target_id))
+        .filter(|record| record.report_delivered)
+        .filter(|record| record.audit_violation.is_none())
+        .filter(|record| !audit_ended_unusable(record))
+        .filter(|record| {
+            record
+                .audit_tip
+                .as_deref()
+                .is_some_and(|earlier| earlier != tip)
+        })
+        .max_by_key(|record| record.created_at_ms)
+        .cloned()
+}
+
+/// Build a follow-up audit's opening brief (plan cda8cd3c): the earlier
+/// audit's own report and only the change since the tip it inspected. It never
+/// carries the implementation worker's summary, findings, review or the lead's
+/// adjudication — a continued audit stays independent of the implementer — and
+/// it does not repeat the plan document, which the continued context has.
+#[expect(clippy::too_many_arguments, reason = "the git seam joins the follow-up brief inputs")]
+async fn follow_up_audit_brief_text(
+    git: &dyn Git,
+    root: &Path,
+    target: &WorkerRecord,
+    previous: &WorkerRecord,
+    earlier_report: &str,
+    tip: &str,
+    plan_id: &str,
+    lead_instructions: Option<&str>,
+    reasoning_effort: Option<&str>,
+    reader: AuditReader,
+) -> Result<String, String> {
+    let old_tip = previous.audit_tip.as_deref().unwrap_or_default();
+    // A fix round only adds commits, so the earlier tip is normally an ancestor
+    // of the new one and the delta is `old..new`. A rebase or an integrate
+    // breaks that: show the whole change against the lead branch instead, as a
+    // blank audit does, and say so.
+    let (base, ancestry_note) = if git.is_ancestor(root, old_tip, tip).await.unwrap_or(false) {
+        (old_tip.to_string(), String::new())
+    } else {
+        let base = super::review::merge_base_of_head(git, root, tip)
+            .await
+            .map_err(|err| format!("could not compute the follow-up audit's diff base: {err}"))?;
+        (
+            base,
+            format!(
+                "The earlier tip `{old_tip}` is not an ancestor of the new tip (a rebase or an integrate moved the branch), so the change below is the whole change against the lead branch, not only the delta.\n\n"
+            ),
+        )
+    };
+    let log = phase3::run_value(git, root, &["log", "--oneline", &format!("{base}..{tip}")])
+        .await
+        .unwrap_or_default();
+    let stat = phase3::run_value(git, root, &["diff", "--stat", &base, tip])
+        .await
+        .unwrap_or_default();
+    // A Claude Code audit agent cannot run git diff: it gets every changed
+    // file's path to open in its checkout.
+    let changed_files = match reader {
+        AuditReader::MnemoModel => String::new(),
+        AuditReader::ClaudeAgent => {
+            let names = phase3::run_value(git, root, &["diff", "--name-status", &base, tip])
+                .await
+                .unwrap_or_default();
+            format!(
+                "### Changed files (read them in your checkout)\n\n```\n{}\n```\n\n",
+                truncate_with_hint(
+                    &names,
+                    AGENT_AUDIT_NAMES_BYTES,
+                    "read the names in your checkout at the audited tip"
+                )
+            )
+        }
+    };
+    let report_cap = match reader {
+        AuditReader::MnemoModel => MODEL_AUDIT_REPORT_BYTES,
+        AuditReader::ClaudeAgent => AGENT_AUDIT_REPORT_BYTES,
+    };
+    let report_inline = !earlier_report.trim().is_empty();
+    let mut text = String::new();
+    text.push_str("# Follow-up read-only audit\n\n");
+    text.push_str(&format!(
+        "You audited tip `{old_tip}` of worker {} ({}), branch `{}`, earlier; the worker has changed since, and this audit runs at the new tip `{tip}`. This is that audit continued: {} and only what changed since the tip you inspected. You did not implement this change; form your own opinion. You are read-only by construction: you cannot edit files, run shell commands, commit, merge, push, spawn work, ask the user, or tick plan steps. Do not try.\n\n",
+        target.name,
+        target.id,
+        target.branch,
+        if report_inline {
+            "below is your own earlier report"
+        } else {
+            "your own earlier report is in your conversation above"
+        }
+    ));
+    text.push_str(&ancestry_note);
+    if let Some(effort) = reasoning_effort {
+        text.push_str(&format!(
+            "Lead-requested reasoning depth: {effort}. Plan the depth of your audit accordingly.\n\n"
+        ));
+    }
+    if let Some(instructions) = lead_instructions.filter(|value| !value.trim().is_empty()) {
+        text.push_str("## Additional lead audit instructions\n\n");
+        text.push_str(instructions);
+        text.push_str("\n\n");
+    }
+    if report_inline {
+        text.push_str(&format!(
+            "## Your earlier report\n\n```markdown\n{}\n```\n\n",
+            truncate_with_hint(
+                earlier_report,
+                report_cap,
+                "read the full report in your conversation above"
+            )
+        ));
+    }
+    let diff_section = |diff: &str| {
+        format!(
+            "## The change since the tip you inspected (`{base}..{tip}`)\n\n### Commits\n\n```\n{log}\n```\n\n### Stat\n\n```\n{stat}\n```\n\n{changed_files}### Full diff\n\n```diff\n{diff}\n```\n\n"
+        )
+    };
+    let task = format!(
+        "## Your task\n\n1. For every finding in your earlier report, say whether it is fixed, not fixed, or partly fixed, with file/line evidence from your checkout at tip `{tip}`.\n2. Audit the change above for new problems, with the same standard as before: correctness of the real execution path, error handling, integration with neighbouring contracts and persistence, concurrency and security interactions, and whether the tests genuinely exercise the change (a passing count alone is insufficient).\n3. Say whether the change as a whole still meets the plan — read `.coding/plans/{plan_id}.md` in your checkout; this brief does not repeat it.\n\nReport through message_parent, then end your turn. Never merge, never modify files, never tick plan steps; the lead adjudicates your audit on the implementation worker's review.\n"
+    );
+    let fixed = text.len() + diff_section("").len() + task.len();
+    let budget = (AGENT_AUDIT_PROMPT_CHARS - AGENT_PROMPT_WRAPPER_BYTES)
+        .saturating_sub(fixed + TRUNCATION_NOTE_BYTES);
+    let diff_cap = match reader {
+        AuditReader::MnemoModel => MODEL_AUDIT_DIFF_BYTES,
+        AuditReader::ClaudeAgent => AGENT_AUDIT_DIFF_BYTES.min(budget),
+    };
+    let diff = truncate_for_brief(
+        &phase3::run_value(git, root, &["diff", &base, tip])
+            .await
+            .unwrap_or_default(),
+        diff_cap,
+    );
+    text.push_str(&diff_section(&diff));
+    text.push_str(&task);
     Ok(text)
 }
 
@@ -355,9 +602,11 @@ impl TeamRuntime {
             model,
             reasoning_effort,
             brief,
+            fresh: false,
             sender: MessageSender::Lead,
         }))
         .await
+        .map(|outcome| (outcome.record, outcome.reused))
     }
 
     /// [`Self::audit_dispatch_with_tier`] with its caller's identity. Like an
@@ -372,7 +621,7 @@ impl TeamRuntime {
     pub(super) async fn audit_dispatch_from(
         &self,
         request: AuditDispatch<'_>,
-    ) -> Result<(WorkerRecord, bool), String> {
+    ) -> Result<AuditDispatchOutcome, String> {
         let AuditDispatch {
             worker_id,
             reviewer_id,
@@ -380,6 +629,7 @@ impl TeamRuntime {
             model,
             reasoning_effort,
             brief,
+            fresh,
             sender,
         } = request;
         let _guard = self.merge_lock.lock().await;
@@ -456,12 +706,19 @@ impl TeamRuntime {
                             "audit worker '{reviewer_id}' has no recoverable worktree"
                         ));
                     }
-                    return self
-                        .start_worker(existing)
-                        .await
-                        .map(|worker| (worker, true));
+                    let continuation = reuse_continuation(&existing);
+                    let worker = self.start_worker(existing).await?;
+                    return Ok(AuditDispatchOutcome {
+                        record: worker,
+                        reused: true,
+                        continuation,
+                    });
                 }
-                return Ok((existing, true));
+                return Ok(AuditDispatchOutcome {
+                    continuation: reuse_continuation(&existing),
+                    record: existing,
+                    reused: true,
+                });
             }
         }
         let requested_tier = tier.unwrap_or("high");
@@ -525,23 +782,129 @@ impl TeamRuntime {
                 "worker '{worker_id}' was not dispatched on a board plan; audits review a plan step's change, so only workers dispatched with plan_id and step can be audited"
             )
         })?;
-        let plan_doc = self.plan_document(&plan_id)?;
-        let audit_brief = audit_brief_text(
-            &*self.git,
-            &self.workspace_root,
-            &target,
-            &tip,
-            &plan_id,
-            &plan_doc,
-            brief.as_deref(),
-            depth_hint.as_deref(),
-            if agent.is_some() {
-                AuditReader::ClaudeAgent
-            } else {
-                AuditReader::MnemoModel
+        let audit_reader = if agent.is_some() {
+            AuditReader::ClaudeAgent
+        } else {
+            AuditReader::MnemoModel
+        };
+        // A follow-up is the default (plan cda8cd3c): continue this worker's
+        // newest usable earlier audit instead of re-reading the whole plan and
+        // diff, so that audit's own findings are checked one by one. `fresh`
+        // opts out, and anything a continuation needs and its record does not
+        // have starts a blank audit instead.
+        let (candidate, earlier_audits) = if fresh {
+            (None, false)
+        } else {
+            let records = self.records.lock().await;
+            (
+                previous_usable_audit(&records, worker_id, &tip),
+                records.iter().any(|record| {
+                    record.kind == "audit" && record.audit_target.as_deref() == Some(worker_id)
+                }),
+            )
+        };
+        // The transcript floor of a continued Claude Code audit agent: set only
+        // when this audit continues the earlier audit's own agent.
+        let mut continued_agent: Option<ContinuedAgent> = None;
+        let (previous, earlier_report, blank_reason) = match candidate {
+            Some(previous) if agent.is_some() => match self.continuable_audit_agent(&previous) {
+                Err(reason) => (None, String::new(), reason),
+                Ok(continued) => {
+                    let report = self.audit_report_text(&previous).await;
+                    if report.trim().is_empty() {
+                        (
+                            None,
+                            String::new(),
+                            "the earlier audit's report is not available".to_string(),
+                        )
+                    } else {
+                        continued_agent = Some(continued);
+                        (Some(previous), report, String::new())
+                    }
+                }
             },
-        )
-        .await?;
+            Some(previous)
+                if previous.claude_agent.is_some() || previous.claude_agent_id.is_some() =>
+            {
+                (
+                    None,
+                    String::new(),
+                    "the earlier audit ran as a Claude Code agent, which a Mnemo audit session cannot continue"
+                        .to_string(),
+                )
+            }
+            Some(previous) if previous.transcript.messages.is_empty() => (
+                None,
+                String::new(),
+                "the earlier audit's transcript was not saved, so its context cannot be continued"
+                    .to_string(),
+            ),
+            Some(previous) => {
+                // The report is where the ledger keeps it: `report` for an
+                // agent audit, the audit's last team message for a Mnemo one.
+                // Team messages do not survive a restart, so a Mnemo follow-up
+                // whose report is gone points at the seeded transcript, which
+                // still holds the report's `message_parent` call; an agent
+                // audit cannot read a transcript that way and starts blank.
+                let report = self.audit_report_text(&previous).await;
+                if report.trim().is_empty() && audit_reader == AuditReader::ClaudeAgent {
+                    (
+                        None,
+                        String::new(),
+                        "the earlier audit's report is not available".to_string(),
+                    )
+                } else {
+                    (Some(previous), report, String::new())
+                }
+            }
+            None if fresh => (
+                None,
+                String::new(),
+                "a blank audit was requested (fresh: true)".to_string(),
+            ),
+            None if !earlier_audits => (
+                None,
+                String::new(),
+                "this worker has no earlier audit".to_string(),
+            ),
+            None => (
+                None,
+                String::new(),
+                "no earlier audit of this worker can be continued (each never reported, failed its read-only check, or inspected this same tip)".to_string(),
+            ),
+        };
+        let audit_brief = match &previous {
+            Some(previous) => {
+                follow_up_audit_brief_text(
+                    &*self.git,
+                    &self.workspace_root,
+                    &target,
+                    previous,
+                    &earlier_report,
+                    &tip,
+                    &plan_id,
+                    brief.as_deref(),
+                    depth_hint.as_deref(),
+                    audit_reader,
+                )
+                .await?
+            }
+            None => {
+                let plan_doc = self.plan_document(&plan_id)?;
+                audit_brief_text(
+                    &*self.git,
+                    &self.workspace_root,
+                    &target,
+                    &tip,
+                    &plan_id,
+                    &plan_doc,
+                    brief.as_deref(),
+                    depth_hint.as_deref(),
+                    audit_reader,
+                )
+                .await?
+            }
+        };
         // Audits follow the same placement as implementation workers; only
         // the local computer counts against its own slots.
         let placement = if agent.is_some() {
@@ -562,8 +925,13 @@ impl TeamRuntime {
         }
         if agent.is_some() {
             // The same launch rules as an agent implementation worker: one
-            // waiting for its agent at a time, and the agent cap.
-            if let Some(refusal) = self.agent_launch_refusal_for(None, false).await {
+            // waiting for its agent at a time, and the agent cap. A continued
+            // agent is not launched, so no WorktreeCreate claim can mistake it
+            // for a waiting worker's launch: only the cap applies.
+            if let Some(refusal) = self
+                .agent_launch_refusal_for(None, continued_agent.is_some())
+                .await
+            {
                 return Err(refusal);
             }
         }
@@ -614,7 +982,13 @@ impl TeamRuntime {
             remote: None,
             status: WorkerStatus::Dispatching,
             generation: 0,
-            transcript: Arc::default(),
+            // A continued audit starts from the earlier audit's saved
+            // transcript: the new session resumes that conversation and the
+            // follow-up brief becomes its next task (plan cda8cd3c).
+            transcript: previous
+                .as_ref()
+                .map(|previous| Arc::new((*previous.transcript).clone()))
+                .unwrap_or_default(),
             saved_messages: 0,
             pending: None,
             used_tokens: 0,
@@ -639,6 +1013,7 @@ impl TeamRuntime {
             kind: "audit".to_string(),
             audit_target: Some(worker_id.to_string()),
             audit_tip: Some(tip),
+            audit_previous: previous.as_ref().map(|previous| previous.id.clone()),
             report_delivered: false,
             claude_agent: None,
             finish_dirty: Vec::new(),
@@ -646,6 +1021,7 @@ impl TeamRuntime {
             claude_agent_id: None,
             claude_agent_transcript: None,
             claude_agent_run_floor: None,
+            claude_agent_cost_floor: None,
             claude_agent_closed_at: None,
             handed_back: None,
             launch_token: None,
@@ -659,6 +1035,7 @@ impl TeamRuntime {
             review_turns: None,
             fix_rounds: 0,
             audits: 0,
+            session_searches: 0,
             models_used: Vec::new(),
             findings: Vec::new(),
             review: None,
@@ -675,6 +1052,9 @@ impl TeamRuntime {
             spec_warnings: Vec::new(),
             audit_violation: None,
         };
+        if let (Some(continued), Some(agent)) = (continued_agent.as_ref(), agent.as_ref()) {
+            continued.bind(&mut record, agent);
+        }
         // The checkout stays reserved until the audit record is stored, which
         // is what names it to the reconciler.
         let mut reserved: Option<(String, String)> = None;
@@ -700,7 +1080,9 @@ impl TeamRuntime {
                 }
             }
         }
-        let started = self.start_audit_worker(record, base_tip, agent).await;
+        let started = self
+            .start_audit_worker(record, base_tip, agent, continued_agent.is_some())
+            .await;
         if let Some((node_id, branch)) = reserved {
             self.remote.release_reservation(&node_id, &branch);
         }
@@ -710,7 +1092,35 @@ impl TeamRuntime {
         self.update_worker(worker_id, |worker| worker.audits += 1)
             .await;
         self.persist().await?;
-        Ok((audit, false))
+        let continuation = match previous {
+            Some(previous) => AuditContinuation::Continued(previous.id),
+            None => AuditContinuation::Fresh(blank_reason),
+        };
+        Ok(AuditDispatchOutcome {
+            record: audit,
+            reused: false,
+            continuation,
+        })
+    }
+
+    /// The report text an earlier audit delivered, where the ledger keeps it:
+    /// `WorkerRecord.report` for a Claude Code agent audit, and the audit's
+    /// last `<id> reports:` team message for a Mnemo-model one, whose report
+    /// the pump records as a team message and only marks `report_delivered`.
+    /// Team messages are per-run, so after a restart this is empty; the caller
+    /// then points a Mnemo follow-up at the seeded transcript instead.
+    async fn audit_report_text(&self, audit: &WorkerRecord) -> String {
+        if let Some(report) = audit.report.as_deref().filter(|text| !text.trim().is_empty()) {
+            return report.to_string();
+        }
+        self.messages
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .find(|message| message.worker_id == audit.id)
+            .map(|message| message.text.clone())
+            .unwrap_or_default()
     }
 
     /// Why a Claude Code audit agent that just ended may not be used, if it
@@ -841,11 +1251,16 @@ impl TeamRuntime {
     ///
     /// With `agent` the audit is handed to the lead's own read-only Claude
     /// Code agent instead of a Mnemo session.
+    ///
+    /// With `continued` the record already carries the earlier audit's agent
+    /// ([`ContinuedAgent::bind`]): no launch is prepared, and the watcher
+    /// follows that agent's transcript past the record's run floor.
     async fn start_audit_worker(
         &self,
         record: WorkerRecord,
         base_tip: String,
         agent: Option<ClaudeAgentDispatch>,
+        continued: bool,
     ) -> Result<WorkerRecord, String> {
         let id = record.id.clone();
         self.records.lock().await.push(record.clone());
@@ -876,9 +1291,63 @@ impl TeamRuntime {
             });
         }
         match agent {
+            Some(_) if continued => {
+                // The run starts now, at the record's floor: only what the
+                // agent writes past it counts for this audit, and its silence
+                // counts from now, not from the earlier audit's last write.
+                if let Some(floor) = record.claude_agent_run_floor {
+                    self.agent_watch.forget(&id);
+                    self.agent_watch
+                        .note_run_start_at(&record, phase3::now_ms(), floor);
+                }
+                self.ensure_agent_watch().await;
+                Ok(record)
+            }
             Some(agent) => self.start_agent_worker(record, agent).await,
             None => self.start_worker(record).await,
         }
+    }
+
+    /// Whether this audit, running as a Claude Code agent, can continue the
+    /// earlier audit `previous` with that audit's own agent (plan cda8cd3c
+    /// decision 5): `previous` must have run as a local agent whose
+    /// transcript is still there. The transcript's end now is the new
+    /// audit's run floor, so the earlier audit's report, already in that
+    /// transcript, can never finish the new one. `Err` names why a blank
+    /// audit runs instead.
+    fn continuable_audit_agent(&self, previous: &WorkerRecord) -> Result<ContinuedAgent, String> {
+        let Some(agent_id) = previous.claude_agent_id.clone() else {
+            return Err(
+                "the earlier audit ran as a Mnemo audit session, which a Claude Code agent cannot continue"
+                    .to_string(),
+            );
+        };
+        if previous.remote.is_some() {
+            return Err(
+                "the earlier audit agent ran on a host, where Mnemo cannot follow a continuation"
+                    .to_string(),
+            );
+        }
+        let transcript = previous
+            .claude_agent_transcript
+            .clone()
+            .or_else(|| super::agent_watch::find_transcript(&self.agent_watch, &agent_id, None).path);
+        let length = transcript
+            .as_deref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|meta| meta.len());
+        let (Some(transcript), Some(length)) = (transcript, length) else {
+            return Err(format!(
+                "the earlier audit agent {agent_id}'s transcript is missing, so that agent cannot be continued"
+            ));
+        };
+        Ok(ContinuedAgent {
+            agent_id,
+            model: previous.claude_agent.clone(),
+            transcript,
+            floor: length.max(previous.claude_agent_closed_at.unwrap_or(0)),
+        })
     }
 
     /// Close an audit whose verdict is used (plan aa4903ac): end its session

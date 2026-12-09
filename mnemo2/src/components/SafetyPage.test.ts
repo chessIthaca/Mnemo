@@ -13,7 +13,7 @@ import SafetyPage from "./SafetyPage.svelte";
  * keeps the edited rules for a retry).
  */
 
-/** The stored snapshot the page opens on: asking mode, no rules, the default git list. */
+/** The stored snapshot the page opens on: asking mode, no rules, the default git list, file key storage. */
 function snapshot(overrides: Partial<SafetySettings> = {}): SafetySettings {
   return {
     mode: "approve-each-action",
@@ -21,6 +21,9 @@ function snapshot(overrides: Partial<SafetySettings> = {}): SafetySettings {
     git_approval: ["merge", "push"],
     project_open: true,
     live_lead: true,
+    keyStorage: "file",
+    keychainSupported: true,
+    unresolvedKeys: [],
     ...overrides,
   };
 }
@@ -41,8 +44,12 @@ function makeTransport(overrides: Partial<SafetySettings> = {}) {
     stored = { ...stored, git_approval: [...operations] };
     return structuredClone(stored);
   });
-  const transport = { get, saveMode, saveRules, saveGitApproval } as SafetyTransport;
-  return { transport, get, saveMode, saveRules, saveGitApproval, stored: () => stored };
+  const saveKeyStorage = vi.fn(async (storage: SafetySettings["keyStorage"]) => {
+    stored = { ...stored, keyStorage: storage };
+    return structuredClone(stored);
+  });
+  const transport = { get, saveMode, saveRules, saveGitApproval, saveKeyStorage } as SafetyTransport;
+  return { transport, get, saveMode, saveRules, saveGitApproval, saveKeyStorage, stored: () => stored };
 }
 
 /** Render the page and wait for the snapshot to land. */
@@ -71,6 +78,17 @@ function modeSection(): HTMLElement {
 /** The rules section, so its Save and Discard are not confused with the others'. */
 function rulesSection(): HTMLElement {
   return screen.getByRole("region", { name: "Safety rules" });
+}
+
+/** The API-keys section, so its Save and Discard are not confused with the others'. */
+function keysSection(): HTMLElement {
+  return screen.getByRole("region", { name: "API keys" });
+}
+
+/** The key-storage radio for a choice, matched by the start of its label. */
+function storageOption(section: HTMLElement, choice: "keys.toml" | "the OS keychain"): HTMLInputElement {
+  const start = choice === "keys.toml" ? "keys\\.toml" : "the OS keychain";
+  return within(section).getByRole("radio", { name: new RegExp(`^In ${start}`) }) as HTMLInputElement;
 }
 
 describe("SafetyPage git approval list", () => {
@@ -243,5 +261,58 @@ describe("SafetyPage auto-approve rules", () => {
 
     await waitFor(() => expect(made.saveRules).toHaveBeenCalledTimes(2));
     expect(made.stored().rules).toEqual([{ tool: "shell", pattern: "cargo test *", kind: "command_class" }]);
+  });
+});
+
+describe("SafetyPage key storage", () => {
+  it("shows the saved key storage", async () => {
+    await page({ keyStorage: "keychain" });
+    const section = keysSection();
+
+    expect(storageOption(section, "the OS keychain").checked, "the saved choice is the keychain").toBe(true);
+    expect(storageOption(section, "keys.toml").checked).toBe(false);
+    expect((within(section).getByRole("button", { name: "Save key storage" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("saving the keychain option calls saveKeyStorage", async () => {
+    const made = await page();
+    const section = keysSection();
+
+    await fireEvent.click(storageOption(section, "the OS keychain"));
+    expect((within(section).getByRole("button", { name: "Save key storage" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    await fireEvent.click(within(section).getByRole("button", { name: "Save key storage" }));
+
+    await waitFor(() => expect(made.saveKeyStorage).toHaveBeenCalledWith("keychain"));
+    expect(made.stored().keyStorage, "the moved keys are the saved choice").toBe("keychain");
+    expect(storageOption(section, "the OS keychain").checked).toBe(true);
+    expect((await within(section).findByText(/Saved\./)).textContent).toContain("in the OS keychain");
+    expect((within(section).getByRole("button", { name: "Save key storage" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(made.saveMode, "the key move does not ride on a mode save").not.toHaveBeenCalled();
+    expect(made.saveGitApproval).not.toHaveBeenCalled();
+  });
+
+  it("the keychain option is disabled where unsupported", async () => {
+    await page({ keychainSupported: false });
+    const section = keysSection();
+
+    expect(storageOption(section, "the OS keychain").disabled, "no OS keychain on this platform").toBe(true);
+    expect(within(section).getByText("Only available on Windows and macOS.")).toBeTruthy();
+    expect(storageOption(section, "keys.toml").checked, "file storage stays the choice").toBe(true);
+  });
+
+  it("unreadable keys are listed", async () => {
+    await page({ keyStorage: "keychain", unresolvedKeys: ["ollama", "work"] });
+    const note = within(keysSection()).getByRole("note");
+    // Svelte wraps the sentence across lines; compare the words, not the wrapping.
+    const text = (note.textContent ?? "").replace(/\s+/g, " ");
+
+    expect(text).toContain("could not be read: ollama, work");
+    expect(text).toContain("Enter them again on the Endpoints page.");
   });
 });

@@ -6,9 +6,9 @@ How to configure Mnemo2: the global files in `~/.mnemo/` (or `$MNEMO_HOME`), end
 
 | File | What it holds |
 | --- | --- |
-| `config.toml` | shared settings: safety mode, `[memory]`, `[context]`, `[general.optimizer]`, `[general.machine]`, `[shell_filter]`, `[claude_lead]` |
+| `config.toml` | shared settings: safety mode, where API keys are stored (`[general] key_storage`), `[memory]`, `[context]`, `[general.optimizer]`, `[general.machine]`, `[shell_filter]`, `[claude_lead]` |
 | `endpoints.toml` | endpoints, their models and pricing, and the five tiers |
-| `keys.toml` | API keys and OAuth tokens, user-only permissions |
+| `keys.toml` | API keys (or `keychain:<endpoint>` references, see [keys.toml](#keystoml)) and OAuth tokens, user-only permissions |
 | `mcp.toml` | MCP servers |
 | `projects.toml` | registered projects |
 | `mnemo2.toml` | Mnemo2-only settings: `[routing]` and `[window]` |
@@ -90,6 +90,24 @@ Strict tool schemas are capability-gated per endpoint: `supports_strict_schema` 
 `endpoints.toml` holds five `[[tier]]` entries in fixed order: `trivial`, `routine`, `medium`, `high`, `escalate`. Each has an id, a name, a definition and an ordered list of models. A worker runs on its tier's first available model; an empty tier falls back to the nearest cheaper tier that has one; `escalate` is only for moving a worker that keeps failing, never a first pick. Edit them in Settings → Tiers.
 
 A tier except `escalate` may also carry `claude_agent = "opus" | "sonnet" | "haiku" | "fable"` (omitted by default, set in Settings → Tiers with the "Run as" choice). While an external Claude Code lead leads the team, a dispatch that settles on such a tier is handed to the lead's own Claude Code agent on that model instead of a Mnemo worker session: Mnemo still prepares the worktree and branch, gates and routes the step, and the agent gate allows the lead's Agent calls without asking, but no Mnemo session starts — Mnemo finishes the worker when the agent ends (its last message becomes the report; the lead calls `team_agent_done` only to mark a run failed or give a fuller report), and review and merge stay the normal Mnemo flow. If the lead leaves while such a worker waits for its agent or its agent has stalled, the worker is handed back as an interrupted Mnemo worker that `team_resume` restarts on the tier's models. Without an external lead attached the tier resolves to its models exactly as before; `escalate` rejects the key at validation ("the escalate tier cannot run as a Claude Code agent").
+
+## keys.toml
+
+`keys.toml` holds one `[<endpoint>]` table per endpoint with an `api_key`, plus the MCP OAuth tokens under `[mcp-<server>]`. It is written atomically and restricted to the current user (a user-only DACL on Windows, mode `0600` on Unix).
+
+### Where API keys are stored
+
+`[general] key_storage` in `config.toml` says where endpoint API keys live: `file` (the default) keeps them as plain text in `keys.toml`; `keychain` keeps each one in the OS keychain — the Windows Credential Manager (a generic credential named `<endpoint>.mnemo`) or the macOS login Keychain (service `mnemo`, account the endpoint name). In keychain mode `keys.toml` still lists every endpoint that has a key, but its value is only a reference, `api_key = "keychain:<endpoint>"`, so a hand edit can see which keys exist without seeing them. The key is off by default and omitted from `config.toml` while it is `file`, so existing setups write exactly what they always did.
+
+Switch it on **Settings → Safety**, which has its own Save button. Switching moves every endpoint key to the new place, and back again when switched off, and never loses one: the new place is written first (the keychain items, or the plain-text file), and only then is the old place cleared. If a save fails part-way, no file changes and the keychain items it already wrote are put back as they were (a new item is deleted, a replaced one gets its old key back). Hand-editing `key_storage` does not move anything; it only decides where keys added later go. The option is available on Windows and macOS only: elsewhere the Safety page shows it disabled with a note, and Mnemo builds without a keychain library.
+
+**Names that differ only in letter case.** The Windows Credential Manager does not tell `OpenAI` and `openai` apart, so two endpoints whose names differ only in letter case cannot both keep their key in the keychain: such a save is refused with a message naming both; rename one of them. Renaming one endpoint to a different letter case (`OpenAI` → `openai`) is fine and keeps its key.
+
+**MCP OAuth tokens stay in `keys.toml`** in both modes: they are rewritten on every token refresh and are not endpoint keys.
+
+**An unreadable reference.** A `keychain:<endpoint>` reference the keychain cannot answer — the item was deleted outside Mnemo, access was denied, or `~/.mnemo` was copied to another computer or OS — is never dropped and never replaced: it stays in `keys.toml` unchanged, that endpoint is treated as having no key, and the Safety page lists its name. Enter the key again on the Endpoints page to fix it: it goes into the keychain on Windows and macOS, and into `keys.toml` as plain text on other systems, which have no keychain to put it in. Switching back to `file` is refused while such references exist (`These keys are in the OS keychain but cannot be read: <names>. Enter them again on the Endpoints page, then switch.`), because their keys could not be moved.
+
+**macOS access prompts.** macOS may ask whether Mnemo may use a keychain item, especially after an unsigned or rebuilt binary (the item's access list names the build that created it). Mnemo remembers every keychain answer for the rest of the process (a key it read or wrote, a missing item, a refused access), so it asks at most once per key per run; choose **Always Allow** to stop the prompt for that build. A key restored or allowed outside Mnemo while it runs is therefore seen after a restart, or at once when it is entered again on the Endpoints page.
 
 ## mnemo2.toml
 

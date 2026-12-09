@@ -5,7 +5,7 @@
 //! Worker records and their small helpers: the durable ledger shape,
 //! the inbox, routing and status types, and the kickoff text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mnemo::app::plan_board::PLAN_READ_TOOL_GUIDANCE;
@@ -376,6 +376,14 @@ pub struct WorkerRecord {
     /// commit moves the tip and makes this audit stale for the new tip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_tip: Option<String>,
+    /// The audit this one continues: for a follow-up audit of the same
+    /// implementation worker at a newer tip (plan cda8cd3c), the earlier
+    /// audit's id; `None` for a blank audit. Kept so Mission Control, the
+    /// watcher and later reviews can find the earlier report instead of
+    /// guessing it from timestamps. Ledgers written before this field load
+    /// with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_previous: Option<String>,
     /// An audit worker delivered its read-only report; its job is over.
     #[serde(default)]
     pub report_delivered: bool,
@@ -414,6 +422,12 @@ pub struct WorkerRecord {
     /// Independent audits dispatched against this worker.
     #[serde(default)]
     pub audits: u32,
+    /// `session_search` calls this worker made, successes and errors alike
+    /// (plan 5d3e19ac), kept so the lead can measure with `history_query`
+    /// whether the searches pay for themselves before other tiers get the
+    /// tool. Ledgers written before this field load with 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub session_searches: u32,
     /// The model specs this worker's sessions ran on, in order, with no
     /// consecutive duplicates.
     #[serde(default)]
@@ -468,6 +482,15 @@ pub struct WorkerRecord {
     /// counting the whole transcript (plan 3a8c46ab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_run_floor: Option<u64>,
+    /// The transcript offset before which the agent's usage belongs to an
+    /// earlier record: a follow-up audit that continues the earlier audit's
+    /// agent counts only what that agent spent after the continuation point
+    /// (plan 194c2961). [`Self::claude_agent_run_floor`] cannot carry it, since
+    /// a fix round or a resume of the same worker sets that floor while the
+    /// worker's cost stays its agent's whole cost. `None` counts the whole
+    /// transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent_cost_floor: Option<u64>,
     /// The transcript's length in bytes when Mnemo closed the agent's last run
     /// (an auto-finish or `team_agent_done`): an assistant record ending past
     /// it means the lead continued the same agent (SendMessage), so a
@@ -655,6 +678,49 @@ pub(super) fn audit_agent_prompt(record: &WorkerRecord) -> String {
         branch = record.branch,
         checkout = record.worktree.display(),
         read_tools = agent_read_tools_line(record),
+    )
+}
+
+/// The opening of a continued audit agent's message (plan cda8cd3c decision
+/// 5): which audit it now runs and the only folder it may read. The agent's
+/// own working directory is the checkout of its earlier audit, which went back
+/// to the pool when that audit closed and may now hold another worker's
+/// change, so the message never names it and tells the agent to ignore it.
+fn continued_audit_agent_rules(record: &WorkerRecord) -> String {
+    format!(
+        "Mnemo continues you as the follow-up read-only audit {id}. Your checkout for this audit is {checkout}, on branch {branch} at the audited tip. Ignore your working directory and any checkout path from your earlier audit: that folder may now belong to another worker. Read this project's files only under {checkout}, by absolute path. Change no file, create no file, commit nothing, never switch branches.",
+        id = record.id,
+        checkout = record.worktree.display(),
+        branch = record.branch,
+    )
+}
+
+/// The full message a follow-up audit sends the earlier audit's Claude Code
+/// agent with SendMessage: the follow-up brief (its own earlier report and the
+/// change since, never the implementer's), with its report sent as the agent's
+/// final message, plus the rules of a read-only agent in its NEW checkout.
+pub(super) fn continued_audit_agent_prompt(record: &WorkerRecord) -> String {
+    let brief = record.brief.replace(
+        "Report through message_parent, then end your turn",
+        "Report in your final message, which ends your turn",
+    );
+    format!(
+        "{rules}\n\n{brief}\n\nThis follow-up audit runs as a Claude Code agent:\n- Your checkout is {checkout}; read the code there, not in any other folder.\n- You are read-only: change no file, create no file, commit nothing, never switch branches.\n- Mnemo checks this checkout when you end: a changed or new file, or a moved HEAD, fails the audit and its findings are not used.\n- {read_tools}\n- Use no other Mnemo tool: no team_*, plan_*, memory_write or other writing Mnemo tool.\n- End your turn with your findings, each with file and line evidence, or with \"No findings.\" and what you checked.",
+        rules = continued_audit_agent_rules(record),
+        checkout = record.worktree.display(),
+        read_tools = agent_read_tools_line(record),
+    )
+}
+
+/// The short message a `continue_agent` block carries in place of
+/// [`continued_audit_agent_prompt`] once that is written to `file`: the rules
+/// and the file holding the whole follow-up brief.
+pub(super) fn continued_audit_agent_pointer(record: &WorkerRecord, file: &Path) -> String {
+    format!(
+        "{rules}\n{read_tools}\n\nRead {file} with the Read tool before anything else: it is your complete follow-up brief.",
+        rules = continued_audit_agent_rules(record),
+        read_tools = agent_read_tools_line(record),
+        file = file.display(),
     )
 }
 
@@ -971,6 +1037,12 @@ pub(super) const WORKER_INBOX_LIMIT: usize = 200;
 /// Serde helper: `saved_messages` is omitted from the ledger at 0, which is
 /// every in-memory record and every worker that never saved a conversation.
 fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Serde helper: a counter that is omitted from the ledger at 0, so a worker
+/// that never searched keeps its old shape.
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 

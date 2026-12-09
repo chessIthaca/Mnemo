@@ -42,16 +42,28 @@ The system SHALL run a dispatch at the tier or model the lead names, and the kNN
 - **THEN** the worker runs on the fallback tier
 
 ### Requirement: kNN overlay over the routing log
-The system SHALL answer routing questions only from a kNN index over labelled rows of `dispatch_routing.jsonl`, within a 500 ms budget, and SHALL use its vote only when at least `knn_min_rows` (30) labelled workers exist and the top label share is at least `knn_min_share` (0.80). Each route row SHALL record the hint's label and share when one cleared.
+The system SHALL answer routing questions only from a kNN index over labelled rows of `dispatch_routing.jsonl`, within a 500 ms budget, and SHALL use its vote only when at least `knn_min_rows` (30) workers carry a real label and the top label's weighted share is at least `knn_min_share` (0.80). Real labels (outcome, lead or user reroute, lead override) SHALL weigh 1.0 and imported `label_import` rows 0.5, and an imported label whose text already has a real label MUST NOT vote. Each route row SHALL record the hint's label and share when one cleared.
 
-**Why:** The tier decision used to be a classifier's judgement, which on 515 proven tiers scored 27.3% exact, while Mnemo was already recording every dispatch and its outcome as a labelled dataset nobody read. Answering from the k nearest labelled rows within a 500 ms budget is cheap and explainable — the answer names the hint and the rows behind it — and with fewer than 30 labelled workers, or a top share under 0.80, it says nothing rather than guessing.
+**Why:** Answering from the k nearest labelled rows is cheap and explainable, and with too few real labels or a weak share it says nothing rather than guessing. Imported judged or synthetic labels are weaker evidence than a proven outcome, so they count half and never warm a cold log on their own.
+
+**Decisions:**
+- Superseded during plan d4d7605c: "The system SHALL first ask a kNN index over labelled rows of `dispatch_routing.jsonl` within a 500 ms sub-budget, using its answer only when at least `knn_min_r…" — rejected because Laya was removed from the product (plan d834ee41) after this delta was written; the overlay is now the only router and falls back to the fallback tier, not Laya.
 
 **History:**
 - 2026-12-03 · modified · plan d834ee41 "Remove Laya from Mnemo: the lead picks the tier, kNN over past outcomes is a…" · The system SHALL answer routing questions only from a kNN index over labelled rows of `dispatch_routing.jsonl`, within… · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)
+- 2026-12-08 · modified · plan d4d7605c "More tier-routing training data: imported judged/synthetic labels and an honest proven-tier eval" · imported label_import rows vote at half weight and never count toward knn_min_rows (revised during plan) · [change](../../changes/archive/2026-12-08-d4d7605c-more-tier-routing-training-data-imported/)
 
 #### Scenario: Too few labels
-- **WHEN** fewer than 30 workers carry a label
+- **WHEN** fewer than 30 workers carry a real label, however many label_import rows exist
 - **THEN** no hint is given and tier auto uses the fallback tier
+
+#### Scenario: Imported labels count half
+- **WHEN** the five nearest neighbours are two real routine labels and three imported high labels
+- **THEN** the overlay votes routine with a share of 2/3.5
+
+#### Scenario: Real label wins over an import
+- **WHEN** a label_import row and a really-labelled route row share the same text
+- **THEN** only the real label is indexed
 
 ### Requirement: Model changes are training labels
 The system SHALL append a reroute row to `dispatch_routing.jsonl` for every user or lead model change on a worker, in every routing mode, after provisioning succeeded and stamped with the real worker id.
@@ -79,12 +91,13 @@ The system SHALL escalate a worker one tier up on a second failed review round o
 - **THEN** the lead gets a notice suggesting team_resume with the next tier up
 
 ### Requirement: Routing decisions travel with the repository and the installer
-A project that keeps a `.coding/laya/` folder SHALL carry its own routing decisions in `.coding/laya/dispatch_routing.jsonl`, as verbatim rows of the routing log whose plan belongs to that project, and the Mnemo2 installer SHALL ship that file. When a project opens, the system SHALL import a shipped copy by appending only, SHALL import silently when this computer has no decisions the copy lacks, and SHALL ask the user before importing when it has.
+A project that keeps a `.coding/laya/` folder SHALL carry its own routing decisions in `.coding/laya/dispatch_routing.jsonl`, as verbatim rows of the routing log whose plan belongs to that project, and the Mnemo2 installer SHALL ship that file. A `label_import` row, which carries no plan field, SHALL travel with that project only when its `source_ref` names one of that project's plans (`plan:<plan_id>#<step>`); imported labels sourced from `route:` rows or `synthetic` specs SHALL stay machine-local. When a project opens, the system SHALL import a shipped copy by appending only, SHALL import silently when this computer has no decisions the copy lacks, and SHALL ask the user before importing when it has.
 
 **Why:** The routing log is per project and lives inside `.coding/`, the folder that travels with the repository, so a project keeps its own labelled decisions and a fresh clone or a new computer starts from the same history instead of relearning from nothing. Import appends rather than replaces and asks before overwriting a conflicting copy, because two people's routing decisions are both real evidence.
 
 **History:**
 - 2026-11-08 · added · plan cf3ce043 "Laya's routing decisions travel in git and the installer; a conflicting copy…" · A project that keeps a `.coding/laya/` folder SHALL carry its own routing decisions in… · [change](../../changes/archive/2026-11-08-cf3ce043-laya-s-routing-decisions-travel-in-git-an/)
+- 2026-12-08 · modified · plan d4d7605c "More tier-routing training data: imported judged/synthetic labels and an honest proven-tier eval" · text and scenarios replaced · [change](../../changes/archive/2026-12-08-d4d7605c-more-tier-routing-training-data-imported/)
 
 #### Scenario: A fresh computer imports silently
 - **WHEN** a project opens on a computer whose routing log lacks the shipped rows and has none of its own
@@ -99,6 +112,12 @@ A project that keeps a `.coding/laya/` folder SHALL carry its own routing decisi
 #### Scenario: Only opted-in projects export
 - **WHEN** a worker merges in a project without a .coding/laya folder
 - **THEN** no decision rows are written into that project
+
+#### Scenario: Imported labels travel only with their plan
+- **WHEN** a learnings export runs for a project that keeps .coding/laya
+- **WHEN** a label_import row's source_ref is plan:<plan_id>#<step> for one of that project's plans
+- **THEN** that row is written verbatim into the project's .coding/laya/dispatch_routing.jsonl
+- **AND** a label_import row sourced from route: or synthetic stays out of the project's copy
 
 ### Requirement: Stale-read redirects are not strikes
 The system SHALL NOT count a failed tool result that is a stale-read gate redirect (EDIT INTERCEPTED) or an unknown read receipt error toward a worker's strike streak, and SHALL NOT let it reset the streak either. An exact repeat of the previous call SHALL still count as a strike.
@@ -287,6 +306,21 @@ When a dispatch has tier auto (or no tier in auto mode) and no kNN hint clears, 
 - **THEN** the worker runs on the high tier
 - **AND** the answer says there was no clear routing hint and names the high tier as the fallback
 
+### Requirement: Imported routing labels
+The system SHALL accept judged or synthetic tier labels only as `label_import` rows in the routing log, each carrying a case id recomputed from its text, a ladder tier other than escalate, its origin and its judge, and MUST NOT count them as evaluation cases or as real labels.
+
+**History:**
+- 2026-12-08 · added · plan d4d7605c "More tier-routing training data: imported judged/synthetic labels and an honest proven-tier eval" · [change](../../changes/archive/2026-12-08-d4d7605c-more-tier-routing-training-data-imported/)
+
+#### Scenario: Dry-run import
+- **WHEN** the lead imports a label file without --write
+- **THEN** nothing is appended
+- **AND** per-tier counts and per-line rejects are printed
+
+#### Scenario: Escalate is rejected
+- **WHEN** an import line names the escalate or custom tier
+- **THEN** that line is rejected with a reason and the other lines still import
+
 ## Removed Requirements
 
 ### One classification per dispatch
@@ -333,3 +367,7 @@ Removed 2026-12-03 by plan d834ee41 "Remove Laya from Mnemo: the lead picks the 
 **History:**
 - 2026-12-02 · added · plan d8810c85 "Hosted Jev-compatible classifier in Settings (URL + API key)" · The system SHALL let the user point the Laya classifier at a hosted Jev-compatible service by saving its base URL in… · [change](../../changes/archive/2026-12-02-d8810c85-hosted-jev-compatible-classifier-in-setti/)
 - 2026-12-03 · removed · plan d834ee41 "Remove Laya from Mnemo: the lead picks the tier, kNN over past outcomes is a…" · Laya, including its hosted Jev mode, is removed from the product. · [change](../../changes/archive/2026-12-03-d834ee41-remove-laya-from-mnemo-the-lead-picks-the/)
+
+## History
+
+- 2026-12-08 · plan d4d7605c "More tier-routing training data: imported judged/synthetic labels and an honest proven-tier eval" · added "Imported routing labels"; modified "kNN overlay over the routing log" — imported label_import rows vote at half weight and never count toward knn_min_rows (revised during plan); modified "Routing decisions travel with the repository and the installer" · [change](../../changes/archive/2026-12-08-d4d7605c-more-tier-routing-training-data-imported/)

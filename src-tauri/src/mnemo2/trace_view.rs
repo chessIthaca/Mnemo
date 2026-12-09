@@ -1258,9 +1258,12 @@ fn write_export(
             writeln!(file, "{line}")
                 .map_err(|error| format!("could not write a call line: {error}"))?;
         }
+        file.sync_all()
+            .map_err(|error| format!("could not write the export file: {error}"))?;
     }
     fs::rename(&tmp_path, &final_path)
         .map_err(|error| format!("could not finish the export: {error}"))?;
+    mnemo::durable::sync_parent_dir(&final_path);
     Ok(final_path)
 }
 
@@ -2773,6 +2776,43 @@ mod tests {
                 .is_err(),
             "a nonexistent file cannot reveal"
         );
+    }
+
+    #[test]
+    fn write_export_leaves_no_temp() {
+        let dir = tempfile::tempdir().expect("logs dir");
+        let manifest = TraceExportManifest {
+            format: "mnemo-trace-v1",
+            exported_at_ms: 0,
+            run_id: "r-run-1".to_string(),
+            scope: "call",
+            count: 0,
+            includes_bodies: false,
+            pricing: TracePricingRule {
+                source: "endpoints.toml + vendor defaults",
+                vendor_table: 1,
+            },
+        };
+        let path = write_export(dir.path(), &manifest, &[]).expect("the export bundle");
+        assert!(path.exists(), "the export file exists");
+        let text = std::fs::read_to_string(&path).expect("the export text");
+        let first: serde_json::Value = serde_json::from_str(
+            text.lines().next().expect("the manifest line"),
+        )
+        .expect("the first line parses as the manifest");
+        assert_eq!(first["format"], "mnemo-trace-v1");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().expect("exports folder"))
+            .expect("exports folder listing")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     /// The Insights steering table reads these exact keys off the wire; a

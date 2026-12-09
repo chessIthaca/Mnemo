@@ -2105,7 +2105,7 @@ fn write_mirror_atomically(path: &Path, content: &str) {
         .and_then(|n| n.to_str())
         .unwrap_or("traces.jsonl");
     let tmp = dir.join(format!("{file_name}.tmp{}", std::process::id()));
-    if std::fs::write(&tmp, content).is_err() {
+    if crate::durable::write_synced(&tmp, content.as_bytes()).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return;
     }
@@ -2115,6 +2115,8 @@ fn write_mirror_atomically(path: &Path, content: &str) {
     restrict_log_file(&tmp);
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        crate::durable::sync_parent_dir(path);
     }
 }
 
@@ -2256,6 +2258,22 @@ mod tests {
 
     fn json_body() -> serde_json::Value {
         serde_json::json!({ "model": "test-model", "messages": [{ "role": "user", "content": "hi" }] })
+    }
+
+    #[test]
+    fn mirror_write_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traces.jsonl");
+        write_mirror_atomically(&path, "a\n");
+        write_mirror_atomically(&path, "b\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
     }
 
     /// A remote node relays its trace attribution alongside the model call, so

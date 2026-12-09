@@ -148,12 +148,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             );
         }
         file.write_all(bytes)?;
-        file.flush()?;
+        file.sync_all()?;
     }
     if let Err(err) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(err);
     }
+    crate::durable::sync_parent_dir(path);
     if let Err(err) = crate::config::keys::restrict_permissions(path) {
         eprintln!(
             "warning: could not restrict '{}' to the current user: {err}",
@@ -597,6 +598,22 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.json");
+        write_atomic(&path, b"first").expect("first write");
+        write_atomic(&path, b"second").expect("replacing write");
+        assert_eq!(std::fs::read(&path).expect("read the service file"), b"second");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
     }
 
     #[test]

@@ -9704,6 +9704,67 @@
       ],
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "2936814b",
+      "status": "open",
+      "created_at_ms": 1796802079434,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "regression-proof",
+          "added": [
+            {
+              "requirement": "A temp that replaces a live file is synced before the rename",
+              "text": "Every writer that replaces a state file by renaming a temp file over it SHALL sync the temp's data to disk before the rename, and SHALL sync the parent directory after a successful rename where the platform supports it. The policy ratchet in tests/integration/policy.rs MUST fail on a production line that writes a temp named tmp, temp, tmp_path or temp_path with fs::write, and on a production file that renames such a temp without any write_synced or sync_all call.",
+              "why": "A rename is journaled metadata, but the renamed file's data may still sit only in the OS cache, so after a hard reset the rename survives and the data does not, leaving a right-length file of zero bytes. This zeroed team.json on 2026-12-08, and twelve more writers had the same shape. A behaviour test cannot see a missing sync, so the rule is held by a source ratchet that fails on the pattern; a fixed list of sites was rejected because it would miss the next writer of the same shape.",
+              "decisions": [
+                "Writers that open their temp privately (mode 0o600, restricted before the bytes land) keep that code and call sync_all after the last write instead of mnemo::durable::write_synced, which would drop the mode.",
+                "sync_parent_dir is best effort and does nothing on Windows, where NTFS journals the rename itself."
+              ],
+              "change": "added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it",
+              "scenarios": [
+                {
+                  "name": "An unsynced temp write fails the ratchet",
+                  "when": [
+                    "a production file writes `fs::write(&tmp, ...)` and renames the temp over a live file"
+                  ],
+                  "then": [
+                    "replace_writers_sync_their_temp_before_the_rename fails and names the file and line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A synced writer passes",
+                  "when": [
+                    "the temp is written with mnemo::durable::write_synced, or with sync_all after its last write, before the rename"
+                  ],
+                  "then": [
+                    "the ratchet passes"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "regression-proof",
+          "section": "Purpose",
+          "text": "What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, the warning-free build that makes a green run mean what it says, and the source ratchets in tests/integration/policy.rs that hold rules no behaviour test can observe, such as syncing a temp before it replaces a live file. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves, where that proof is kept, and the policy ratchets that guard the code itself.",
+          "change": "Purpose names the policy ratchets, now that the synced-temp rule joins the warning-free build there"
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The integration check step is verification only: it runs the existing checks and changes no file or behaviour."
     }
   ]
 }

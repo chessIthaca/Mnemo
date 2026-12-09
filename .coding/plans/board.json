@@ -10130,10 +10130,10 @@
     },
     {
       "id": "9bc34d1b",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796817345368,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796819914911,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-9bc34d1b-20261209-123834.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},

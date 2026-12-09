@@ -1,7 +1,7 @@
 # Regression proof
 
 ## Purpose
-What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, and the warning-free build that makes a green run mean what it says. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves and where that proof is kept.
+What a change must be able to show before it is called done: the regression test a defect fix carries and the red check that proves it fails without the fix, the check runs a review relies on being recorded against the exact tip, how a flaky failure is told apart from a real one, the mutation run and the post-merge sweep, the warning-free build that makes a green run mean what it says, and the source ratchets in tests/integration/policy.rs that hold rules no behaviour test can observe, such as syncing a temp before it replaces a live file. `check-runs` owns how a command is executed, `review-findings` owns what a review records and `merge-gate` owns the merge decision; this capability owns what a test proves, where that proof is kept, and the policy ratchets that guard the code itself.
 
 ## Requirements
 
@@ -153,6 +153,27 @@ With `[general.verify]` enabled and a non-empty test command, the harness SHALL 
 - **WHEN** the verify command passes at a step boundary
 - **THEN** the step's tool result carries the pass and the run's output
 
+### Requirement: A temp that replaces a live file is synced before the rename
+Every writer that replaces a state file by renaming a temp file over it SHALL sync the temp's data to disk before the rename, and SHALL sync the parent directory after a successful rename where the platform supports it. The policy ratchet in tests/integration/policy.rs MUST fail on a production line that writes a temp named tmp, temp, tmp_path or temp_path with fs::write, and on a production file that renames such a temp without any write_synced or sync_all call.
+
+**Why:** A rename is journaled metadata, but the renamed file's data may still sit only in the OS cache, so after a hard reset the rename survives and the data does not, leaving a right-length file of zero bytes. This zeroed team.json on 2026-12-08, and twelve more writers had the same shape. A behaviour test cannot see a missing sync, so the rule is held by a source ratchet that fails on the pattern; a fixed list of sites was rejected because it would miss the next writer of the same shape.
+
+**Decisions:**
+- Writers that open their temp privately (mode 0o600, restricted before the bytes land) keep that code and call sync_all after the last write instead of mnemo::durable::write_synced, which would drop the mode.
+- sync_parent_dir is best effort and does nothing on Windows, where NTFS journals the rename itself.
+
+**History:**
+- 2026-12-09 · added · plan 2936814b "A hard reset must not zero the remaining state files: every temp is synced before it replaces a live file" · added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it · [change](../../changes/archive/2026-12-09-2936814b-a-hard-reset-must-not-zero-the-remaining/)
+
+#### Scenario: An unsynced temp write fails the ratchet
+- **WHEN** a production file writes `fs::write(&tmp, ...)` and renames the temp over a live file
+- **THEN** replace_writers_sync_their_temp_before_the_rename fails and names the file and line
+
+#### Scenario: A synced writer passes
+- **WHEN** the temp is written with mnemo::durable::write_synced, or with sync_all after its last write, before the rename
+- **THEN** the ratchet passes
+
 ## History
 
 - 2026-12-09 · plan c251a8ea "The regression proof counts a build failure as red" · modified "A defect fix carries a test that fails without the fix" — a failing run counts as red only when it shows the regression test ran; a build failure is inconclusive · [change](../../changes/archive/2026-12-09-c251a8ea-the-regression-proof-counts-a-build-failu/)
+- 2026-12-09 · plan 2936814b "A hard reset must not zero the remaining state files: every temp is synced before it replaces a live file" · added "A temp that replaces a live file is synced before the rename" — added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it; Purpose: Purpose names the policy ratchets, now that the synced-temp rule joins the warning-free build there · [change](../../changes/archive/2026-12-09-2936814b-a-hard-reset-must-not-zero-the-remaining/)

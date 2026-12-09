@@ -1440,10 +1440,9 @@ async fn worker_with_commits_is_flagged_stale_not_rewritten() {
             .await;
         let status: Value = serde_json::from_str(&status.output).expect("status json");
         assert_eq!(status["result"][0]["stale_base"], 1, "{status}");
-        assert_eq!(
-            status["result"][0]["hint"],
-            "team_integrate {\"worker_id\":\"routingworker\",\"branch\":\"main\"}",
-            "the stale count names the call that fixes it: {status}"
+        assert!(
+            status["result"][0].get("hint").is_none(),
+            "the lead changed no file of the worker's, so no hint: {status}"
         );
 
         let check = fixture
@@ -1455,10 +1454,8 @@ async fn worker_with_commits_is_flagged_stale_not_rewritten() {
             .await;
         assert!(check.success, "{}", check.output);
         assert!(
-            check.output.contains(
-                "stale base: the lead branch has 1 commit(s) this branch lacks, in 1 file(s) it does not change; the lead check after the merge covers the combination. If they matter, run team_integrate {\"worker_id\":\"routingworker\",\"branch\":\"main\"}."
-            ),
-            "{}",
+            !check.output.contains("stale base:"),
+            "the lead's file is not the worker's, so no line: {}",
             check.output
         );
         fixture.team.shutdown().await;
@@ -1481,7 +1478,8 @@ async fn stale_base_note_names_team_integrate() {
         fixture
             .git
             .commit_paths(&settled.worktree, "worker commit", &["work.txt"]);
-        lead_commit(&fixture.git, root, "lead.txt", "lead moves on");
+        // The lead moves the worker's own file, so a stale-base line is due.
+        lead_commit(&fixture.git, root, "work.txt", "lead moves the shared file");
         let lead = fixture
             .git
             .as_git()
@@ -1677,8 +1675,8 @@ async fn stale_base_names_overlapping_files() {
 }
 
 #[tokio::test]
-async fn stale_base_without_overlap_says_the_files_are_untouched() {
-    crate::mnemo2::test_budget::within_budget("stale_base_without_overlap_says_the_files_are_untouched", async move {
+async fn stale_base_without_overlap_reports_only_the_count() {
+    crate::mnemo2::test_budget::within_budget("stale_base_without_overlap_reports_only_the_count", async move {
         let fixture = stale_base_fixture().await;
         fixture.git.commit_files(
             &fixture.checkout,
@@ -1700,15 +1698,67 @@ async fn stale_base_without_overlap_says_the_files_are_untouched() {
         let status = fixture.status().await;
         assert_eq!(status["stale_base"], 1, "{status}");
         assert!(status.get("stale_overlap").is_none(), "{status}");
+        assert!(status.get("hint").is_none(), "{status}");
 
         let line = fixture.check_line().await;
-        assert!(
-            line.contains(
-                "stale base: the lead branch has 1 commit(s) this branch lacks, in 1 file(s) it does not change; the lead check after the merge covers the combination. If they matter, run team_integrate {\"worker_id\":\"stalework01\",\"branch\":\"main\"}."
-            ),
-            "{line}"
+        assert!(!line.contains("stale base:"), "{line}");
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stale_base_without_overlap_adds_no_line_and_no_hint() {
+    crate::mnemo2::test_budget::within_budget("a_stale_base_without_overlap_adds_no_line_and_no_hint", async move {
+        let fixture = stale_base_fixture().await;
+        // The lead works on its own branch, as it does for real: `main` is
+        // never merged into, so the merge below runs instead of refusing.
+        fixture.git.create_branch(fixture.root.path(), "wt/mnemo");
+        fixture.git.commit_files(
+            &fixture.checkout,
+            "worker change",
+            &[("src/worker.rs", "worker\n")],
         );
-        assert!(!line.contains("also changes"), "{line}");
+        lead_commit(
+            &fixture.git,
+            fixture.root.path(),
+            "src/only_lead.rs",
+            "lead moves its own file",
+        );
+        let call = "team_integrate {\"worker_id\":\"stalework01\",\"branch\":\"wt/mnemo\"}";
+
+        // The count stays as status data, without the hint that names the call.
+        let status = fixture.status().await;
+        assert_eq!(status["stale_base"], 1, "{status}");
+        assert!(status.get("stale_overlap").is_none(), "{status}");
+        assert!(status.get("hint").is_none(), "{status}");
+
+        let line = fixture.check_line().await;
+        assert!(!line.contains("stale base:"), "{line}");
+        assert!(!line.contains(call), "{line}");
+
+        // A merge that runs is the answer that used to carry the line.
+        let tip = fixture.git.tip(&fixture.checkout);
+        fixture
+            .team
+            .update_worker(STALE_WORKER, |worker| {
+                worker.status = WorkerStatus::InReview;
+                worker.review = Some(ReviewRecord {
+                    summary: "reviewed".into(),
+                    tip,
+                    reviewed_at_ms: 1,
+                    evidence: Some(evidence()),
+                    lane: None,
+                });
+            })
+            .await;
+        let merged = fixture
+            .team
+            .handle_lead_host_tool("team_merge", json!({"worker_id": STALE_WORKER}))
+            .await;
+        assert!(merged.success, "{}", merged.output);
+        assert!(!merged.output.contains("stale base:"), "{}", merged.output);
+        assert!(!merged.output.contains(call), "{}", merged.output);
         fixture.team.shutdown().await;
     })
     .await;

@@ -1401,6 +1401,46 @@ async fn a_released_audit_pool_is_reused_warm() {
     fixture.team.shutdown().await;
 }
 
+#[tokio::test]
+#[ignore = "real-git tier: the gated git check runs it"]
+async fn a_dirty_orphan_pool_is_named_to_the_lead_once() {
+    let (fixture, pool) = stopped_pool_worker_on(TestGit::Real).await;
+    let branch = git_stdout(&pool, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    // The record is lost (a zeroed ledger): nothing holds the pool any more, so
+    // it stays checked out on the stopped worker's agent branch.
+    fixture
+        .team
+        .update_worker("routingworker", |worker| worker.worktree = std::path::PathBuf::new())
+        .await;
+    std::fs::write(pool.join("unsaved.txt"), "work nobody saved elsewhere\n").expect("write");
+    let mut notices = fixture.team.subscribe_board();
+    // A trim runs after every dispatch, so the same cleanly-listed pool is seen
+    // again and again: it is named to the lead once.
+    fixture.team.trim_idle_pools().await;
+    fixture.team.trim_idle_pools().await;
+    let mut named = Vec::new();
+    while let Ok(signal) = notices.try_recv() {
+        if let BoardSignal::Notice { key, text } = signal {
+            if key.starts_with("pool-orphan:") {
+                named.push((key, text));
+            }
+        }
+    }
+    assert_eq!(named.len(), 1, "one notice per pool and branch: {named:?}");
+    let (_, text) = &named[0];
+    assert!(text.contains(&pool.display().to_string()), "{text}");
+    assert!(text.contains(&branch), "{text}");
+    // Left exactly as it is: neither reclaimed nor cleaned.
+    assert!(pool.is_dir(), "the pool with work stays");
+    assert_eq!(
+        git_stdout(&pool, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "the pool stays on its branch"
+    );
+    assert!(pool.join("unsaved.txt").exists(), "the work stays");
+    fixture.team.shutdown().await;
+}
+
 // --- plan aa4903ac step 1: Mnemo closes an audit once its verdict is used ---
 
 /// Whether the board told its subscribers it changed since the last drain.

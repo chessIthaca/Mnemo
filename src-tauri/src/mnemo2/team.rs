@@ -520,6 +520,10 @@ pub struct TeamRuntime {
     /// `team_status` is called constantly and the line walks the source tree
     /// and runs `git status`, so it is reused for a minute (decision D10).
     spec_hygiene: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
+    /// The orphan pools already named to the lead, keyed
+    /// `<pool path>|<branch>`: a pool a lost record left on an agent branch
+    /// WITH uncommitted work is named once per runtime, never once per trim.
+    orphan_pool_notices: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The workers whose proofs are running. Every entry point that would move
     /// a proved checkout refuses while the worker's id is in here.
     proving: proving::Proving,
@@ -718,6 +722,26 @@ impl TeamRuntime {
                 }
                 Err(error) => eprintln!("team: could not trim the idle pool checkouts: {error}"),
             }
+            // A pool a lost record left on an agent branch WITH work is never
+            // reclaimed (the work is never discarded), so the lead is named it
+            // once per pool and branch. Read-only, and under the same lock as
+            // the trim: no pool is claimed for it.
+            match mnemo::app::worktrees::orphan_pools_with_work(
+                &*self.git,
+                self.workspace_root.clone(),
+                held.clone(),
+            )
+            .await
+            {
+                Ok(orphans) => {
+                    for (pool, branch) in orphans {
+                        self.name_orphan_pool_with_work(&pool, &branch);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("team: could not list the orphaned pool checkouts: {error}")
+                }
+            }
             held
         };
         // The pool lock guard is dropped: the target-cache scan of every free
@@ -725,6 +749,44 @@ impl TeamRuntime {
         // it calls this) waits on the scan. The task claims each pool and
         // re-checks it free right before trimming.
         mnemo::app::worktrees::spawn_pool_target_cache_trim(self.workspace_root.clone(), held);
+    }
+
+    /// Name a pool a lost record left on an agent branch WITH uncommitted work
+    /// to the lead — once per pool and branch per runtime, so a trim that runs
+    /// after every dispatch does not repeat itself.
+    ///
+    /// Such a pool is never reclaimed: the work is never discarded without the
+    /// lead. The notice tells the lead how to give the pool back. The notice
+    /// set is a `std::sync::Mutex` held only for the insert, never across an
+    /// await.
+    fn name_orphan_pool_with_work(&self, pool: &Path, branch: &str) {
+        let key = format!("{}|{branch}", pool.display());
+        let fresh = {
+            let mut notices = self
+                .orphan_pool_notices
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            notices.insert(key)
+        };
+        if !fresh {
+            return;
+        }
+        let folder = pool
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.notify_lead(
+            format!("pool-orphan:{folder}"),
+            format!(
+                "Pool checkout {pool} is still on {branch}, which no worker holds, and has \
+                 uncommitted changes, so Mnemo cannot reuse it. If those changes are saved \
+                 elsewhere or not needed, run git -C \"{pool}\" stash --include-untracked (or \
+                 discard them) and then git -C \"{pool}\" switch --detach; the next dispatch \
+                 then reuses the pool.",
+                pool = pool.display(),
+                branch = branch
+            ),
+        );
     }
 
     /// Every checkout held by a record other than `worker_id`.
@@ -878,6 +940,7 @@ impl TeamRuntime {
             transcript_revs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             board: std::sync::Mutex::new(None),
         spec_hygiene: std::sync::Mutex::new(None),
+            orphan_pool_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             proving: proving::Proving::default(),
             check_runs,
             agent_watch,

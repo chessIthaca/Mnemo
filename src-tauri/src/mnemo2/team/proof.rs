@@ -1514,6 +1514,13 @@ fn vitest_package(checkout: &Path, file: &str) -> bool {
 /// root, and a test no runner can run is inconclusive before anything
 /// executes.
 ///
+/// The test must pass at `tip` and then fail with the change's source hunks
+/// reversed — but a failing run is red only when its output shows the test
+/// itself ran. A run that fails without running it, because the build broke on
+/// code the removed hunks added or the test was no longer found, is
+/// [`RedOutcome::Inconclusive`]: a failure that skipped the test proves nothing
+/// about the fix.
+///
 /// The checkout must sit at `tip` with a clean status when the proof starts;
 /// anything else is [`RedOutcome::Inconclusive`] and the checkout is untouched.
 /// From the reverse-apply on, every path restores the checkout and verifies it
@@ -1641,29 +1648,39 @@ pub async fn prove_regression(
         }
     };
     let outcome: Result<RedOutcome, String> = if applied.status.success() {
-        // 4. The test must now fail. A non-zero exit is the proof; a passing
-        //    run is the finding; a passing run that no longer reports the test
-        //    proves nothing either way.
+        // 4. The test must now fail, and the output must show it ran: a bare
+        //    non-zero exit can be a build that breaks on the removed hunks —
+        //    the test never ran, so it proves nothing. A passing run is the
+        //    finding; a run that does not report the test proves nothing
+        //    either way.
         match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false).await {
             Err(error) => Err(error),
             Ok(ShellRun::TimedOut) => Ok(RedOutcome::Inconclusive {
                 reason: "the regression test did not finish within 20 minutes without the fix"
                     .to_string(),
             }),
-            Ok(ShellRun::Finished { success, output }) => Ok(if !success {
-                RedOutcome::Red {
-                    output: tail(&output, OUTPUT_TAIL),
-                }
-            } else if run.ran.proved(&output) {
-                RedOutcome::NotRed {
-                    output: tail(&output, OUTPUT_TAIL),
-                }
-            } else {
-                RedOutcome::Inconclusive {
-                    reason: "the test did not run without the change (it may live in a file the change adds)"
-                        .to_string(),
-                }
-            }),
+            Ok(ShellRun::Finished { success, output }) => {
+                Ok(match (success, run.ran.proved(&output)) {
+                    (false, true) => RedOutcome::Red {
+                        output: tail(&output, OUTPUT_TAIL),
+                    },
+                    (false, false) => RedOutcome::Inconclusive {
+                        reason: format!(
+                            "the regression test did not run without the change's source hunks, so its \
+                             failure proves nothing: the run probably did not build — often because the \
+                             test calls code the change adds — or the test was not found: {}",
+                            tail(&output, OUTPUT_TAIL)
+                        ),
+                    },
+                    (true, true) => RedOutcome::NotRed {
+                        output: tail(&output, OUTPUT_TAIL),
+                    },
+                    (true, false) => RedOutcome::Inconclusive {
+                        reason: "the test did not run without the change (it may live in a file the change adds)"
+                            .to_string(),
+                    },
+                })
+            }
         }
     } else {
         Ok(RedOutcome::Inconclusive {
@@ -2714,6 +2731,99 @@ mod tests {
         );
         match outcome.expect("proof") {
             RedOutcome::Red { .. } => {}
+            other => panic!("expected Red, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_failing_run_that_never_ran_the_test_is_inconclusive() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let rust_test = "#[test]\nfn renders() {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let (base, tip) = vitest_repo(&root, &[("tests/render.rs", rust_test)]);
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(|_script: &str, cwd: &Path| {
+                let fixed = std::fs::read_to_string(cwd.join("mnemo2/src/source.ts"))
+                    .is_ok_and(|text| text == "fixed\n");
+                ShellRun::Finished {
+                    success: fixed,
+                    output: if fixed {
+                        "test renders ... ok\n".to_string()
+                    } else {
+                        // Without the fix's source hunk the build fails on a
+                        // helper the fix adds: the test never runs, so its
+                        // non-zero exit proves nothing.
+                        "error[E0425]: cannot find function `helper` in this scope\n\
+                         error: could not compile `demo` (lib test) due to 1 previous error\n"
+                            .to_string()
+                    },
+                }
+            }));
+        });
+        let cfg = cfg_for("cargo test --workspace -- {name}".to_string());
+        let outcome = prove_regression(
+            &CliGit,
+            root.clone(),
+            base,
+            tip,
+            Some(cfg),
+            None,
+            "renders".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        match outcome.expect("proof") {
+            RedOutcome::Inconclusive { reason } => assert!(
+                reason.contains("did not run without the change's source hunks"),
+                "{reason}"
+            ),
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_failing_run_that_ran_the_test_is_red() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let rust_test = "#[test]\nfn renders() {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let (base, tip) = vitest_repo(&root, &[("tests/render.rs", rust_test)]);
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(|_script: &str, cwd: &Path| {
+                let fixed = std::fs::read_to_string(cwd.join("mnemo2/src/source.ts"))
+                    .is_ok_and(|text| text == "fixed\n");
+                ShellRun::Finished {
+                    success: fixed,
+                    output: if fixed {
+                        "test renders ... ok\n".to_string()
+                    } else {
+                        // The test itself runs and fails: its failure is the proof.
+                        "test renders ... FAILED\n\
+                         failures:\n\n---- renders ----\nassertion failed: left == right\n"
+                            .to_string()
+                    },
+                }
+            }));
+        });
+        let cfg = cfg_for("cargo test --workspace -- {name}".to_string());
+        let outcome = prove_regression(
+            &CliGit,
+            root.clone(),
+            base,
+            tip,
+            Some(cfg),
+            None,
+            "renders".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        match outcome.expect("proof") {
+            RedOutcome::Red { output } => {
+                assert!(output.contains("renders ... FAILED"), "{output}")
+            }
             other => panic!("expected Red, got {other:?}"),
         }
     }

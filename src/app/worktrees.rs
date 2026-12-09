@@ -2612,13 +2612,10 @@ mod tests {
             "work nobody saved elsewhere\n",
             "the uncommitted change stays intact"
         );
-        // The team can name exactly this pool to the lead.
-        let orphans = orphan_pools_with_work(&CliGit, main, vec![])
-            .await
-            .expect("orphan pools with work");
-        assert_eq!(orphans.len(), 1, "only the dirty orphan is reported");
-        assert!(same_checkout_path(&orphans[0].0, &pool));
-        assert_eq!(orphans[0].1, branch);
+        // That the team names this pool to the lead is proven in the team's
+        // a_dirty_orphan_pool_is_named_to_the_lead_once. This module calls no
+        // function the fix adds, so the regression proof can build it with the
+        // fix's source hunks reverted.
     }
 
     #[tokio::test]

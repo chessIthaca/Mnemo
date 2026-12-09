@@ -107,7 +107,9 @@ pub fn write(config_dir: &Path, file: &RunFile) -> Result<(), String> {
     std::fs::rename(&temp, &path).map_err(|err| {
         let _ = std::fs::remove_file(&temp);
         format!("could not replace the run file: {err}")
-    })
+    })?;
+    mnemo::durable::sync_parent_dir(&path);
+    Ok(())
 }
 
 /// Create the file, restrict it to the current user, and only then put the
@@ -127,6 +129,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|err| format!("could not write the run file: {err}"))?;
     restrict_to_user(path);
     file.write_all(bytes)
+        .map_err(|err| format!("could not write the run file: {err}"))?;
+    file.sync_all()
         .map_err(|err| format!("could not write the run file: {err}"))
 }
 
@@ -295,6 +299,22 @@ mod tests {
         remove(dir.path(), 111);
         assert!(list(dir.path()).is_empty());
         remove(dir.path(), 111); // removing twice is fine
+    }
+
+    #[test]
+    fn run_file_write_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let mut file = sample(111, 5);
+        write(dir.path(), &file).expect("write");
+        file.project = Some("C:/work/app".into());
+        write(dir.path(), &file).expect("rewrite");
+        let path = run_path(dir.path(), 111);
+        assert_eq!(read(&path).expect("read"), file);
+        assert_eq!(
+            read(&path).expect("read").project.as_deref(),
+            Some("C:/work/app")
+        );
+        assert!(!path.with_extension("json.tmp").exists());
     }
 
     #[test]

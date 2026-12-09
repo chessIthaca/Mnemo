@@ -186,10 +186,11 @@ pub fn save(config_dir: &Path, geometry: &SavedGeometry) -> Result<(), String> {
     let tmp = config_dir.join(format!("{FILE_NAME}.tmp"));
     let text = serde_json::to_string_pretty(geometry)
         .map_err(|err| format!("could not encode the window geometry: {err}"))?;
-    std::fs::write(&tmp, text)
+    mnemo::durable::write_synced(&tmp, text.as_bytes())
         .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
     std::fs::rename(&tmp, &file)
         .map_err(|err| format!("could not replace {}: {err}", file.display()))?;
+    mnemo::durable::sync_parent_dir(&file);
     Ok(())
 }
 
@@ -417,6 +418,16 @@ mod tests {
         assert_eq!(load(dir.path()), Some(geometry));
         assert!(path(dir.path()).ends_with(FILE_NAME));
         // The temporary file is gone: the rename left only the real one.
+        assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
+    }
+
+    #[test]
+    fn save_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &saved(100, 50, 1200, 800)).unwrap();
+        let second = saved(10, 20, 900, 700);
+        save(dir.path(), &second).unwrap();
+        assert_eq!(load(dir.path()), Some(second));
         assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
     }
 

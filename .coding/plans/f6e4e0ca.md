@@ -45,3 +45,4 @@ COMMANDS (from the worker checkout root).
 
 ## Decisions
 - 2026-12-09: no spec impact: Dependency and CI-pin updates plus at most a Windows feature flag; no specified behaviour changes, and none of the files is governed by a capability.
+- 2026-12-09: #177 (windows-sys 0.101) is applied by hand, not merged as a branch. Workers cannot run git merge, and team_integrate would hit a Cargo.lock conflict, because wt/mnemo changed the lock since main. So #177 is closed with a comment like #175 and #176. #173 and #174 are still merged with team_integrate, so GitHub marks them merged with #178.

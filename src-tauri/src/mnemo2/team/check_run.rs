@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use mnemo::app::worktrees::current_branch;
@@ -77,6 +77,10 @@ pub(super) const LEAD_SNAPSHOT_DIR: &str = "check-lead";
 /// What the tool says when the project configured no checks.
 const NO_CHECKS: &str = "no checks configured: add commands to .coding/checks.toml";
 
+/// What the lead check says when the lead branch already has a run in flight.
+const LEAD_CHECK_RUNNING: &str =
+    "Mnemo is already running the checks on the lead branch; wait for its notice.";
+
 /// The tip a claimed run checks and the commands it records there.
 type RunAt = (String, Vec<String>);
 
@@ -116,6 +120,11 @@ pub(super) struct CheckRuns {
     /// Woken whenever a claim is released, so a queued lead call runs as soon
     /// as the run ends.
     released: Arc<tokio::sync::Notify>,
+    /// A lead check a merge asked for while another one was running
+    /// ([`TeamRuntime::start_integration_check`]): the running run starts it
+    /// once it has ticked what it covered, so a plan it already ticked is
+    /// never checked twice. At most one is pending.
+    pub(super) lead_check_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Tests only: the next spawned worker run panics at its start.
     #[cfg(test)]
     pub(super) panic_next: Arc<std::sync::atomic::AtomicBool>,
@@ -133,6 +142,7 @@ impl Default for CheckRuns {
             activity: CheckActivity::default(),
             runs_at: Arc::default(),
             released: Arc::default(),
+            lead_check_pending: Arc::default(),
             #[cfg(test)]
             panic_next: Arc::default(),
         }
@@ -1972,6 +1982,9 @@ pub(super) struct CheckCtx {
     /// The lock a merge's board update takes (`after_merge`): the lead check
     /// holds it only around its tick and close.
     merge_lock: Arc<Mutex<()>>,
+    /// The runtime a deferred lead check starts on (plan 31fa0f84 step 2): a
+    /// weak handle, so a run's context never keeps the team alive.
+    team: Option<Weak<TeamRuntime>>,
     /// Tests only: this run panics at its start.
     #[cfg(test)]
     pub(super) inject_panic: bool,
@@ -2567,6 +2580,17 @@ impl CheckCtx {
             }
         }
         self.notice(format!("checks:lead:{}", now_key()), text);
+        // A merge that found this run in flight asked for one more, now that
+        // this one has ticked whatever it covered (plan 31fa0f84 step 2).
+        if self
+            .check_runs
+            .lead_check_pending
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(team) = self.team.as_ref().and_then(Weak::upgrade) {
+                team.start_pending_integration_check().await;
+            }
+        }
     }
 
     /// After a passing lead check at `tip` on `branch` (plan 9d256baa step 6):
@@ -2687,6 +2711,7 @@ impl TeamRuntime {
             git: self.git.clone(),
             board: self.board(),
             merge_lock: self.merge_lock.clone(),
+            team: self.usage_limits.team().as_ref().map(Arc::downgrade),
             #[cfg(test)]
             inject_panic: self
                 .check_runs
@@ -2745,6 +2770,79 @@ impl TeamRuntime {
         self.worker_tip(&worker).await.is_ok_and(|tip| tip == reviewed)
     }
 
+    /// After a merge that leaves a plan's Integration check step as its only
+    /// undone step: start the lead check that ticks it (plan 31fa0f84 step 2).
+    /// `None` when the plan has no open Integration check step, so a merge that
+    /// leaves another step undone starts nothing; a pass ticks the step and
+    /// tries to close the plan ([`CheckCtx::tick_integration_steps`]).
+    ///
+    /// The answer is the merge notice's line. When a lead check is already
+    /// running it says so and that check starts one more once it has ticked
+    /// what it covered ([`TeamRuntime::start_pending_integration_check`]).
+    pub(super) async fn start_integration_check(&self, plan_id: &str) -> Option<String> {
+        let board = self.board()?;
+        if !board
+            .open_integration_steps()
+            .iter()
+            .any(|(id, _step)| id == plan_id)
+        {
+            return None;
+        }
+        match self.start_checks(None, false, false).await {
+            Ok((answer, _ahead)) => Some(format!(
+                "Plan {plan_id}: only the Integration check step is left, so Mnemo started the lead check. {answer}"
+            )),
+            Err(error) if error == LEAD_CHECK_RUNNING => {
+                self.check_runs
+                    .lead_check_pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(format!(
+                    "Plan {plan_id}: only the Integration check step is left; a lead check is already running, so Mnemo starts another when it ends."
+                ))
+            }
+            Err(error) => Some(format!(
+                "Plan {plan_id}: only the Integration check step is left, but Mnemo could not start the lead check: {error}. Run team_run_checks, or verify the combined result and plan_step_done."
+            )),
+        }
+    }
+
+    /// Start the lead check a merge deferred because another one was running
+    /// (plan 31fa0f84 step 2). Called at the end of a lead run, after it ticked
+    /// whatever it covered, so a plan that run already ticked is not checked
+    /// twice; nothing happens when no plan still has an open Integration check
+    /// step. A second refusal sets the flag again, so one more run follows.
+    pub(super) async fn start_pending_integration_check(&self) {
+        let Some(board) = self.board() else {
+            return;
+        };
+        let open = board.open_integration_steps();
+        if open.is_empty() {
+            return;
+        }
+        let plans = open
+            .iter()
+            .map(|(plan_id, _step)| plan_id.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let subject = format!("Only the Integration check step is left in plan(s) {plans}");
+        match self.start_checks(None, false, false).await {
+            Ok((answer, _ahead)) => self.notify_lead(
+                format!("integration-check:{}", now_key()),
+                format!("{subject}, so Mnemo started another lead check. {answer}"),
+            ),
+            Err(error) if error == LEAD_CHECK_RUNNING => self
+                .check_runs
+                .lead_check_pending
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(error) => self.notify_lead(
+                format!("integration-check:{}", now_key()),
+                format!(
+                    "{subject}, but Mnemo could not start another lead check: {error}. Run team_run_checks, or verify the combined result and plan_step_done."
+                ),
+            ),
+        }
+    }
+
     /// Start the run and answer with the tool's text and the number of local
     /// check runs ahead of it in the machine's line. The run waits for its
     /// turn inside the spawned task, so this answers at once; the worker's
@@ -2779,7 +2877,7 @@ impl TeamRuntime {
                     return Err(NO_CHECKS.to_string());
                 }
                 let Some(guard) = self.check_runs.claim(LEAD_KEY) else {
-                    return Err("Mnemo is already running the checks on the lead branch; wait for its notice.".to_string());
+                    return Err(LEAD_CHECK_RUNNING.to_string());
                 };
                 let tip = phase3::tip(&*self.git, &self.workspace_root).await?;
                 let branch = current_branch(&*self.git, &self.workspace_root).await
@@ -4117,10 +4215,15 @@ mod tests {
 
     /// The next notice of the lead's check run.
     async fn lead_notice(signals: &mut broadcast::Receiver<BoardSignal>) -> String {
+        next_notice(signals, "checks:lead:").await
+    }
+
+    /// The next notice whose key starts with `prefix`, skipping the others.
+    async fn next_notice(signals: &mut broadcast::Receiver<BoardSignal>, prefix: &str) -> String {
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 match signals.recv().await {
-                    Ok(BoardSignal::Notice { key, text }) if key.starts_with("checks:lead:") => {
+                    Ok(BoardSignal::Notice { key, text }) if key.starts_with(prefix) => {
                         return text;
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -4129,7 +4232,51 @@ mod tests {
             }
         })
         .await
-        .expect("the lead run posts its notice")
+        .unwrap_or_else(|_| panic!("a notice with the key prefix {prefix} arrives"))
+    }
+
+    /// The next notice a merge's board update posts (plan 31fa0f84 step 2).
+    async fn board_notice(signals: &mut broadcast::Receiver<BoardSignal>) -> String {
+        next_notice(signals, "board:").await
+    }
+
+    /// The next notice of a lead check Mnemo started itself after a merge left
+    /// only the Integration check step.
+    async fn integration_notice(signals: &mut broadcast::Receiver<BoardSignal>) -> String {
+        next_notice(signals, "integration-check:").await
+    }
+
+    /// Collect notices until one for each prefix has arrived, in any order; the
+    /// result is in `prefixes` order.
+    async fn notices(
+        signals: &mut broadcast::Receiver<BoardSignal>,
+        prefixes: &[&str],
+    ) -> Vec<String> {
+        let mut found: Vec<Option<String>> = vec![None; prefixes.len()];
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while found.iter().any(|slot| slot.is_none()) {
+                match signals.recv().await {
+                    Ok(BoardSignal::Notice { key, text }) => {
+                        let matched = prefixes
+                            .iter()
+                            .position(|prefix| key.starts_with(prefix));
+                        if let Some(index) = matched {
+                            if found[index].is_none() {
+                                found[index] = Some(text);
+                            }
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(error) => panic!("the board signal channel closed: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("a notice for each of {prefixes:?} arrives"));
+        found
+            .into_iter()
+            .map(|slot| slot.expect("a notice for each prefix"))
+            .collect()
     }
 
     /// A merge moves the lead branch while the lead's run is under way: the run
@@ -4437,16 +4584,33 @@ mod tests {
         (dirs, root, team, board, plan.id)
     }
 
-    /// Land plan step `step` (0-based) as a merge would: a commit on the lead
-    /// branch, a merged worker record naming it, and the step ticked. Returns
-    /// the merge commit.
-    async fn merge_plan_step(
+    /// [`integration_fixture`] with the runtime in an `Arc` and the handle a
+    /// deferred lead check upgrades from it (`usage_limits.team`), as the
+    /// production runtime sets it.
+    async fn integration_fixture_shared(
+        commands: &[&str],
+    ) -> (
+        Vec<tempfile::TempDir>,
+        PathBuf,
+        Arc<TeamRuntime>,
+        Arc<PlanBoard>,
+        String,
+    ) {
+        let (dirs, root, team, board, plan_id) = integration_fixture(commands).await;
+        let team = Arc::new(team);
+        let _ = team.usage_limits.team.set(Arc::downgrade(&team));
+        (dirs, root, team, board, plan_id)
+    }
+
+    /// Land plan step `step` (0-based) as a merge would, without ticking it: a
+    /// commit on the lead branch and a merged worker record naming it. The
+    /// record is what `after_merge` reads.
+    async fn land_plan_step(
         root: &Path,
         team: &TeamRuntime,
-        board: &PlanBoard,
         plan_id: &str,
         step: usize,
-    ) -> String {
+    ) -> (WorkerRecord, String) {
         let number = step + 1;
         write(root, &format!("src/step{number}.rs"), "// landed\n");
         git_in(root, &["add", "-A"]);
@@ -4475,7 +4639,22 @@ mod tests {
             merged_at_ms: phase3::now_ms(),
             revert_commit: None,
         });
-        team.records.lock().await.push(worker);
+        team.records.lock().await.push(worker.clone());
+        (worker, commit)
+    }
+
+    /// Land plan step `step` (0-based) as a merge would: a commit on the lead
+    /// branch, a merged worker record naming it, and the step ticked. Returns
+    /// the merge commit.
+    async fn merge_plan_step(
+        root: &Path,
+        team: &TeamRuntime,
+        board: &PlanBoard,
+        plan_id: &str,
+        step: usize,
+    ) -> String {
+        let (_, commit) = land_plan_step(root, team, plan_id, step).await;
+        let number = step + 1;
         assert!(board
             .tick(plan_id, step, &format!("step {number} merged"))
             .expect("tick the merged step"));
@@ -4612,6 +4791,156 @@ mod tests {
         assert!(!notice.contains("Integration check"), "{notice}");
         let plan = board.get(&plan_id).expect("the plan");
         assert!(!plan.steps[1].done && !plan.steps[2].done, "{:?}", plan.steps);
+        assert_eq!(plan.status.as_str(), "open");
+        team.shutdown().await;
+    }
+
+    /// The merge that leaves only the Integration check step starts the lead
+    /// check itself: its notice says so ahead of the Review line, and the
+    /// check's pass ticks the step and closes the plan (plan 31fa0f84 step 2).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn the_last_merge_starts_the_lead_check_that_ticks_the_integration_step() {
+        let (_dirs, root, team, board, plan_id) =
+            integration_fixture_shared(&["git rev-parse HEAD"]).await;
+        merge_plan_step(&root, &team, &board, &plan_id, 0).await;
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 1).await;
+        let mut signals = team.signals.subscribe();
+        team.after_merge(&worker).await;
+        let mut collected = notices(&mut signals, &["board:", "checks:lead:"]).await;
+        let lead = collected.remove(1);
+        let merge_notice = collected.remove(0);
+
+        assert!(
+            merge_notice.contains(&format!("Plan {plan_id} step 2 is done")),
+            "{merge_notice}"
+        );
+        let started_line = format!(
+            "Plan {plan_id}: only the Integration check step is left, so Mnemo started the lead check."
+        );
+        let started_at = merge_notice
+            .find(&started_line)
+            .unwrap_or_else(|| panic!("the lead-check line: {merge_notice}"));
+        let review_at = merge_notice
+            .find("Review:")
+            .unwrap_or_else(|| panic!("the Review line: {merge_notice}"));
+        assert!(started_at < review_at, "{merge_notice}");
+
+        assert!(lead.contains(&ticked_line(&plan_id)), "{lead}");
+        assert!(
+            lead.contains(&format!("Plan {plan_id} is closed. Review report: .coding/reviews/")),
+            "{lead}"
+        );
+        let plan = board.get(&plan_id).expect("the plan");
+        assert!(plan.steps.iter().all(|step| step.done), "{:?}", plan.steps);
+        assert_eq!(plan.status.as_str(), "closed");
+        team.shutdown().await;
+    }
+
+    /// A merge that leaves another step undone starts no lead check (plan
+    /// 31fa0f84 step 2).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_merge_that_leaves_another_step_starts_no_lead_check() {
+        let (_dirs, root, team, board, plan_id) =
+            integration_fixture_shared(&["git rev-parse HEAD"]).await;
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 0).await;
+        let mut signals = team.signals.subscribe();
+        team.after_merge(&worker).await;
+        let merge_notice = board_notice(&mut signals).await;
+
+        assert!(
+            merge_notice.contains(&format!("Plan {plan_id} step 1 is done")),
+            "{merge_notice}"
+        );
+        assert!(!merge_notice.contains("lead check"), "{merge_notice}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!team.check_runs.is_active(LEAD_KEY), "no lead check starts");
+        let plan = board.get(&plan_id).expect("the plan");
+        assert!(!plan.steps[2].done, "{:?}", plan.steps);
+        assert_eq!(plan.status.as_str(), "open");
+        team.shutdown().await;
+    }
+
+    /// A merge that lands while a lead check runs starts one more once that
+    /// check has ticked what it covered; the second check ticks the step and
+    /// closes the plan (plan 31fa0f84 step 2).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_running_lead_check_defers_the_integration_check() {
+        let (_dirs, root, team, board, plan_id) =
+            integration_fixture_shared(&["git rev-parse HEAD"]).await;
+        merge_plan_step(&root, &team, &board, &plan_id, 0).await;
+        // A local run holds the machine, so the lead run has taken its tip and
+        // waits for its turn while the second merge lands.
+        let (mut blocker, _) = team.check_runs.enqueue("@blocker");
+        blocker.wait(&team.config_dir).await;
+        let mut signals = team.signals.subscribe();
+        team.run_checks_tool(None).await.expect("the lead run starts");
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 1).await;
+        team.after_merge(&worker).await;
+        let merge_notice = board_notice(&mut signals).await;
+
+        let deferred_line = format!(
+            "Plan {plan_id}: only the Integration check step is left; a lead check is already running, so Mnemo starts another when it ends."
+        );
+        let deferred_at = merge_notice
+            .find(&deferred_line)
+            .unwrap_or_else(|| panic!("the deferred line: {merge_notice}"));
+        let review_at = merge_notice
+            .find("Review:")
+            .unwrap_or_else(|| panic!("the Review line: {merge_notice}"));
+        assert!(deferred_at < review_at, "{merge_notice}");
+
+        drop(blocker);
+        // The running check was taken before the second merge, so it ticks
+        // nothing and starts the deferred one.
+        let first = lead_notice(&mut signals).await;
+        assert!(!first.contains(&ticked_line(&plan_id)), "{first}");
+        let started = integration_notice(&mut signals).await;
+        assert!(
+            started.contains(&format!(
+                "Only the Integration check step is left in plan(s) {plan_id}, so Mnemo started another lead check."
+            )),
+            "{started}"
+        );
+        let second = lead_notice(&mut signals).await;
+        assert!(second.contains(&ticked_line(&plan_id)), "{second}");
+        assert!(
+            second.contains(&format!("Plan {plan_id} is closed.")),
+            "{second}"
+        );
+        let plan = board.get(&plan_id).expect("the plan");
+        assert!(plan.steps.iter().all(|step| step.done), "{:?}", plan.steps);
+        assert_eq!(plan.status.as_str(), "closed");
+        team.shutdown().await;
+    }
+
+    /// No configured checks leave the Integration check step to the lead, and
+    /// the merge notice says why the check could not start (plan 31fa0f84 step
+    /// 2).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn no_checks_leave_the_integration_step_to_the_lead() {
+        let (_dirs, root, team, board, plan_id) = integration_fixture_shared(&[]).await;
+        merge_plan_step(&root, &team, &board, &plan_id, 0).await;
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 1).await;
+        let mut signals = team.signals.subscribe();
+        team.after_merge(&worker).await;
+        let merge_notice = board_notice(&mut signals).await;
+
+        assert!(
+            merge_notice.contains(&format!(
+                "Plan {plan_id}: only the Integration check step is left, but Mnemo could not start the lead check: {NO_CHECKS}. Run team_run_checks"
+            )),
+            "{merge_notice}"
+        );
+        let plan = board.get(&plan_id).expect("the plan");
+        assert!(!plan.steps[2].done, "{:?}", plan.steps);
         assert_eq!(plan.status.as_str(), "open");
         team.shutdown().await;
     }

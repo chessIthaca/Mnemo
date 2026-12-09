@@ -63,7 +63,9 @@ with plan_update `interface`; dispatch refuses shared files without one. \
 Dispatching a step while another runs adds a final \"Integration check\" step \
 that must be done before the plan closes. Once every other step is done, a \
 passing lead check (team_run_checks without worker_id) whose tip holds every \
-merge of the plan ticks it and tries to close the plan.
+merge of the plan ticks it and tries to close the plan. Mnemo also starts that \
+lead check itself after the merge that leaves a plan's Integration check step \
+as its only undone step.
 - STEPS TICK ON MERGE: a step is checked off once its tasks merged and none is \
 open. Act on notices: review (team_review, team_check), then team_merge. Tick \
 a step you did yourself with plan_step_done.

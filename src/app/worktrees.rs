@@ -23,7 +23,15 @@
 //! hands out the lowest free pool — registered, on a detached HEAD, clean
 //! and held by no live record — and [`release_pool_checkout`] detaches a
 //! finished worker's checkout instead of deleting it: the folder and its
-//! caches survive, and the branch becomes deletable. A free pool whose
+//! caches survive, and the branch becomes deletable. A pool whose record was
+//! LOST (a zeroed ledger, a crash between a merge and its release) used to sit
+//! on its old `wt/agent-` branch forever: [`provision_pool_checkout`] skipped it
+//! and [`trim_pool_checkouts`] never trimmed it. Such a pool is now RECLAIMED —
+//! [`reclaim_orphan_pool`] detaches it, keeping the branch and every commit on
+//! it — once it has had no Git activity for [`ORPHAN_POOL_MIN_IDLE`] and carries
+//! no uncommitted work, so the next dispatch reuses it warm. One that is dirty
+//! is left exactly as it is and [`orphan_pools_with_work`] names it to the lead
+//! once. A free pool whose
 //! `target/` outgrows [`POOL_TARGET_TRIM_CAP_BYTES`] loses only the caches
 //! cargo cannot reuse for the next worker — incremental state, stale coverage
 //! output and killed tests' temp dirs ([`spawn_pool_target_cache_trim`]) — so
@@ -545,6 +553,10 @@ fn existing_pool_entries(main_root: &Path) -> Result<Vec<(u32, PathBuf, bool)>, 
 /// its HEAD is detached, and it carries no uncommitted or untracked work.
 /// Ignored build caches — the point of a pool — do not count as work. `Err`
 /// names the first precondition that failed.
+///
+/// A pool still on an agent branch because no worker record held it is NOT
+/// free, but it is not lost either: [`reclaim_orphan_pool`] detaches exactly
+/// that case before the free test runs.
 async fn pool_is_free(git: &dyn Git, main_root: &Path, pool: &Path) -> Result<(), String> {
     ensure_registered_pool_checkout(git, main_root, pool).await?;
     if let Some(branch) = git.current_branch(pool).await? {
@@ -554,6 +566,135 @@ async fn pool_is_free(git: &dyn Git, main_root: &Path, pool: &Path) -> Result<()
         return Err("pool has uncommitted work".to_string());
     }
     Ok(())
+}
+
+/// How long a pool checkout that no worker record holds must have had no Git
+/// activity before Mnemo gives it back from the agent branch it sits on.
+///
+/// A pool loses its record through a zeroed ledger, a crash between a merge and
+/// its release, or a release that failed — and an agent worker left on that
+/// branch can outlive the record. An hour of Git silence is what proves it is
+/// gone before HEAD is moved.
+pub const ORPHAN_POOL_MIN_IDLE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// When a pool checkout last saw Git activity: the newer modified time of
+/// `HEAD` and `logs/HEAD` in the worktree's ADMIN directory, the path on the
+/// `gitdir:` line of the pool's `.git` file. A commit or a checkout in the pool
+/// appends to that reflog and rewrites HEAD.
+///
+/// `index` is deliberately NOT read: Mnemo's own `git status` calls rewrite it,
+/// which would keep resetting the clock. A missing file is skipped; `None` when
+/// `.git` is unreadable or neither file can be read — callers treat that as
+/// recent.
+fn pool_last_git_activity(pool: &Path) -> Option<std::time::SystemTime> {
+    let text = std::fs::read_to_string(pool.join(".git")).ok()?;
+    // Windows may write the gitdir with forward slashes; `PathBuf` normalizes
+    // the separators and joins a relative path under the pool.
+    let admin = PathBuf::from(
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim(),
+    );
+    let admin = if admin.is_absolute() {
+        admin
+    } else {
+        pool.join(admin)
+    };
+    let mut newest: Option<std::time::SystemTime> = None;
+    for path in [admin.join("HEAD"), admin.join("logs").join("HEAD")] {
+        if let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) {
+            newest = Some(newest.map_or(modified, |newest| newest.max(modified)));
+        }
+    }
+    newest
+}
+
+/// Take a pool checkout back from the agent branch it was left on, so the next
+/// dispatch reuses it warm (or the trim removes it). The caller has already
+/// established that no worker record holds the pool.
+///
+/// It reclaims ONLY a pool whose HEAD is on a `wt/agent-` branch, that has had
+/// no Git activity for [`ORPHAN_POOL_MIN_IDLE`], and that carries no uncommitted
+/// or untracked work. Nothing is deleted, moved, reset or cleaned: the branch
+/// keeps its commits, so a reclaim loses nothing. Returns the branch it was
+/// taken from; `Err` names why the pool was left alone.
+async fn reclaim_orphan_pool(
+    git: &dyn Git,
+    main_root: &Path,
+    pool: &Path,
+) -> Result<String, String> {
+    ensure_registered_pool_checkout(git, main_root, pool).await?;
+    let branch = match git.current_branch(pool).await? {
+        Some(branch) => branch,
+        None => return Err("pool is detached".to_string()),
+    };
+    if !branch.starts_with("wt/agent-") {
+        return Err(format!("pool is on {branch}, not an agent branch"));
+    }
+    match pool_last_git_activity(pool) {
+        Some(last) => match last.elapsed() {
+            Ok(idle) if idle >= ORPHAN_POOL_MIN_IDLE => {}
+            _ => {
+                return Err(format!(
+                    "pool on {branch} had Git activity within the last hour"
+                ))
+            }
+        },
+        None => {
+            return Err(format!(
+                "pool on {branch} has no readable Git activity time"
+            ))
+        }
+    }
+    // Checked AFTER the clock: a live worker of a lost record is more likely
+    // to be writing files than to show up in the reflog.
+    if is_dirty(git, pool, Untracked::All).await? {
+        return Err(format!("pool is on {branch} with uncommitted work"));
+    }
+    git.switch_detach(pool, None)
+        .await
+        .map_err(|error| format!("could not detach the pool: {error}"))?;
+    Ok(branch)
+}
+
+/// Every pool checkout stuck on an agent branch WITH uncommitted or untracked
+/// work, as `(path, branch)` pairs ascending by pool index. Read-only.
+///
+/// Such a pool is never reclaimed — work is never discarded — so the team names
+/// it to the lead once instead. A pool counts when it is a directory under
+/// `<main_root>/.worktrees`, no path in `held` is it, it is a registered pool,
+/// its HEAD is on a `wt/agent-` branch and [`is_dirty`] with
+/// [`Untracked::All`] says so. A per-pool Git error skips that pool; only a
+/// failure to LIST the pools is an error.
+pub async fn orphan_pools_with_work(
+    git: &dyn Git,
+    main_root: PathBuf,
+    held: Vec<PathBuf>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut orphans = Vec::new();
+    for (_, pool, is_dir) in existing_pool_entries(&main_root)? {
+        if !is_dir
+            || held
+                .iter()
+                .any(|held_path| same_checkout_path(held_path, &pool))
+        {
+            continue;
+        }
+        if ensure_registered_pool_checkout(git, &main_root, &pool)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let branch = match git.current_branch(&pool).await {
+            Ok(Some(branch)) if branch.starts_with("wt/agent-") => branch,
+            _ => continue,
+        };
+        if let Ok(true) = is_dirty(git, &pool, Untracked::All).await {
+            orphans.push((pool, branch));
+        }
+    }
+    Ok(orphans)
 }
 
 /// Provision a POOL checkout for a new worker on `branch`, forked from
@@ -572,6 +713,11 @@ async fn pool_is_free(git: &dyn Git, main_root: &Path, pool: &Path) -> Result<()
 /// (`.coding/tmp/`, logs, nested `target/` folders) is removed. A pool that
 /// fails any of the reuse commands is left detached, reported on stderr and
 /// skipped — the next free pool, or a new one, is used instead.
+///
+/// A pool that no worker record holds is not simply skipped: when it still sits
+/// on an agent branch (`wt/agent-…`) [`reclaim_orphan_pool`] gives it back —
+/// detaching it, never touching the branch or its work — once it has been quiet
+/// in Git for [`ORPHAN_POOL_MIN_IDLE`] and carries no uncommitted work.
 pub async fn provision_pool_checkout(
     git: &dyn Git,
     main_root: PathBuf,
@@ -618,11 +764,22 @@ async fn provision_pool_checkout_impl(
             continue; // held by a live worker record — the expected case
         }
         if let Err(error) = pool_is_free(git, main_root, pool).await {
-            eprintln!(
-                "mnemo: pool checkout {} is not free: {error}; skipped",
-                pool.display()
-            );
-            continue;
+            // No record holds this pool: one a lost record left on an agent
+            // branch is reclaimed (never cleaned), then claimed and reused
+            // below with its warm caches.
+            match reclaim_orphan_pool(git, main_root, pool).await {
+                Ok(branch) => eprintln!(
+                    "mnemo: reclaimed pool checkout {} from {branch}: no worker record held it",
+                    pool.display()
+                ),
+                Err(why) => {
+                    eprintln!(
+                        "mnemo: pool checkout {} is not free: {error}; not reclaimed: {why}; skipped",
+                        pool.display()
+                    );
+                    continue;
+                }
+            }
         }
         let _claim = match acquire_pool_claim(pool) {
             Ok(Some(claim)) => claim,
@@ -707,7 +864,11 @@ async fn provision_pool_checkout_impl(
 /// no path in `held` is it (the checkouts of unmerged worker records);
 /// [`pool_is_free`] passes (registered with git, detached HEAD, no uncommitted
 /// or untracked work); and the cross-instance claim [`acquire_pool_claim`] is
-/// obtained and the free test still passes with the claim held. Anything else
+/// obtained and the free test still passes with the claim held. A pool that no
+/// record holds and that still sits on an agent branch is reclaimed first
+/// ([`reclaim_orphan_pool`]) when it has been quiet in Git for
+/// [`ORPHAN_POOL_MIN_IDLE`] and is clean — its branch is kept — so it is trimmed
+/// like any other free pool. Anything else
 /// is reported on stderr and left untouched: uncommitted work is never
 /// discarded, another instance's pool is never raced, and a pool at or below
 /// `keep` stays as a warm cache.
@@ -772,11 +933,22 @@ async fn trim_pool_checkouts_impl(
             continue;
         }
         if let Err(error) = pool_is_free(git, main_root, pool).await {
-            eprintln!(
-                "mnemo: idle pool checkout {} stays: it is not free: {error}",
-                pool.display()
-            );
-            continue;
+            // An idle, clean pool a lost record left on an agent branch goes
+            // like a free one: reclaim it (its branch stays), then claim and
+            // remove it through the path below.
+            match reclaim_orphan_pool(git, main_root, pool).await {
+                Ok(branch) => eprintln!(
+                    "mnemo: idle pool checkout {} was reclaimed from {branch}: no worker record held it",
+                    pool.display()
+                ),
+                Err(why) => {
+                    eprintln!(
+                        "mnemo: idle pool checkout {} stays: it is not free: {error}; not reclaimed: {why}",
+                        pool.display()
+                    );
+                    continue;
+                }
+            }
         }
         let _claim = match acquire_pool_claim(pool) {
             Ok(Some(claim)) => claim,
@@ -2266,6 +2438,186 @@ mod tests {
         assert_eq!(current_branch(&CliGit, &pool_c).await.expect("branch c"), branch_c);
     }
 
+    /// The linked worktree's ADMIN directory: the path on the `gitdir:` line of
+    /// the pool's `.git` file, where git keeps `HEAD` and the `logs/` reflog.
+    /// Windows may write the path with forward slashes and either absolute
+    /// (`<main>/.git/worktrees/pool-1`) or relative to the pool.
+    fn pool_admin_dir(pool: &Path) -> PathBuf {
+        let text = std::fs::read_to_string(pool.join(".git")).expect("the pool's .git file");
+        let raw = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+            .expect("a gitdir line in the pool's .git file")
+            .trim()
+            .to_string();
+        let admin = PathBuf::from(raw);
+        if admin.is_absolute() {
+            admin
+        } else {
+            pool.join(admin)
+        }
+    }
+
+    /// Backdate a pool's Git activity clock by `by`: both files a commit or a
+    /// checkout touches — the admin `HEAD` and the `HEAD` reflog.
+    fn age_pool_git_files(pool: &Path, by: std::time::Duration) {
+        let admin = pool_admin_dir(pool);
+        let when = std::time::SystemTime::now() - by;
+        for path in [admin.join("HEAD"), admin.join("logs").join("HEAD")] {
+            // `set_modified` needs the file opened for writing.
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap_or_else(|error| panic!("cannot open {}: {error}", path.display()));
+            file.set_modified(when)
+                .unwrap_or_else(|error| panic!("cannot age {}: {error}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_pool_left_on_its_branch_is_reclaimed_and_reused() {
+        let repo = init_repo();
+        let main = repo.path().to_path_buf();
+        let (pool, branch) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "aaaaaaaa1111".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("first provision");
+        assert_eq!(pool_index(&pool), Some(1));
+        assert_eq!(current_branch(&CliGit, &pool).await.expect("branch"), branch);
+        // The worker commits on its branch and its record is then LOST (a
+        // zeroed ledger, a crash before the release): nothing ever releases
+        // the pool, so it stays checked out on wt/agent-aaaaaaaa.
+        std::fs::write(pool.join("worker.txt"), "the lost worker's commit\n").expect("write");
+        git_raw(&pool, &["add", "-A"]).expect("add");
+        git_raw(&pool, &["commit", "-m", "worker commit"]).expect("commit in the pool");
+        let worker_tip = git_raw(&pool, &["rev-parse", "HEAD"])
+            .expect("worker tip")
+            .trim()
+            .to_string();
+        // No Git activity for two hours: the worker is long gone.
+        age_pool_git_files(&pool, std::time::Duration::from_secs(2 * 60 * 60));
+        let (reused, reused_branch) = provision_agent_checkout(
+            &CliGit,
+            main,
+            "bbbbbbbb2222".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("second provision");
+        assert_eq!(
+            pool_index(&reused),
+            Some(1),
+            "the orphaned pool is reclaimed and reused, not skipped for pool-2"
+        );
+        assert_eq!(reused, pool);
+        assert_eq!(reused_branch, "wt/agent-bbbbbbbb");
+        assert_eq!(
+            current_branch(&CliGit, &reused).await.expect("branch"),
+            reused_branch
+        );
+        // Reclaiming never deletes or moves the old branch: its commit stays
+        // reachable.
+        assert_eq!(
+            git_raw(repo.path(), &["rev-parse", &branch])
+                .expect("old branch")
+                .trim(),
+            worker_tip,
+            "the old agent branch still resolves to the lost worker's commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recently_used_orphan_pool_is_not_reclaimed() {
+        let repo = init_repo();
+        let main = repo.path().to_path_buf();
+        let (pool, branch) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "aaaaaaaa1111".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("first provision");
+        std::fs::write(pool.join("worker.txt"), "a live worker's work\n").expect("write");
+        git_raw(&pool, &["add", "-A"]).expect("add");
+        git_raw(&pool, &["commit", "-m", "recent commit"]).expect("commit in the pool");
+        // No backdating: that commit is Git activity from a moment ago, and an
+        // agent worker on the branch could still be running after a lost record.
+        let (second, second_branch) = provision_agent_checkout(
+            &CliGit,
+            main,
+            "bbbbbbbb2222".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("second provision");
+        assert_eq!(
+            pool_index(&second),
+            Some(2),
+            "a pool with Git activity within the hour is not reclaimed"
+        );
+        assert_eq!(second_branch, "wt/agent-bbbbbbbb");
+        assert_eq!(
+            current_branch(&CliGit, &pool).await.expect("branch"),
+            branch,
+            "the recently used pool stays on its branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_orphan_pool_with_uncommitted_work_is_left_alone() {
+        let repo = init_repo();
+        let main = repo.path().to_path_buf();
+        let (pool, branch) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "aaaaaaaa1111".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("first provision");
+        // Idle for two hours, but with an uncommitted change to a tracked file.
+        std::fs::write(pool.join("a.txt"), "work nobody saved elsewhere\n").expect("write");
+        age_pool_git_files(&pool, std::time::Duration::from_secs(2 * 60 * 60));
+        let (second, _) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "bbbbbbbb2222".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("second provision");
+        assert_eq!(
+            pool_index(&second),
+            Some(2),
+            "uncommitted work is never discarded: the pool is skipped"
+        );
+        assert_eq!(
+            current_branch(&CliGit, &pool).await.expect("branch"),
+            branch,
+            "the dirty orphan stays on its branch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pool.join("a.txt")).expect("the change"),
+            "work nobody saved elsewhere\n",
+            "the uncommitted change stays intact"
+        );
+        // That the team names this pool to the lead is proven in the team's
+        // a_dirty_orphan_pool_is_named_to_the_lead_once. This module calls no
+        // function the fix adds, so the regression proof can build it with the
+        // fix's source hunks reverted.
+    }
+
     #[tokio::test]
     async fn a_linked_pool_is_skipped_without_touching_its_target() {
         let repo = init_repo();
@@ -2804,6 +3156,60 @@ mod tests {
         // detached thread, so wait for it here.
         wait_for_trash_removal(&main, 2).await;
         wait_for_trash_removal(&main, 3).await;
+    }
+
+    #[tokio::test]
+    async fn trim_reclaims_an_idle_orphan_pool_above_the_cap() {
+        let repo = init_repo_ignoring_pool_caches();
+        let main = repo.path().to_path_buf();
+        // pool-1 is held while pool-2 is provisioned, so pool-2 is the one above
+        // the slot count by the time pool-1 is released.
+        let (pool_one, branch_one) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "aaaaaaaa1111".to_string(),
+            "main".to_string(),
+            vec![],
+        )
+        .await
+        .expect("first provision");
+        assert_eq!(pool_index(&pool_one), Some(1));
+        let (pool_two, branch_two) = provision_agent_checkout(
+            &CliGit,
+            main.clone(),
+            "bbbbbbbb2222".to_string(),
+            "main".to_string(),
+            vec![pool_one.clone()],
+        )
+        .await
+        .expect("second provision");
+        assert_eq!(pool_index(&pool_two), Some(2));
+        // pool-2's worker committed and its record was lost: the pool sits on
+        // wt/agent-bbbbbbbb, idle for two hours and clean.
+        std::fs::write(pool_two.join("worker.txt"), "the lost worker's commit\n").expect("write");
+        git_raw(&pool_two, &["add", "-A"]).expect("add");
+        git_raw(&pool_two, &["commit", "-m", "worker commit"]).expect("commit in the pool");
+        age_pool_git_files(&pool_two, std::time::Duration::from_secs(2 * 60 * 60));
+        release_pool_checkout(&CliGit, main.clone(), pool_one.clone(), branch_one)
+            .await
+            .expect("release pool-1");
+        let removed = trim_pool_checkouts(&CliGit, main.clone(), 1, vec![])
+            .await
+            .expect("trim");
+        assert_eq!(removed.len(), 1, "the idle orphan pool above the cap is trimmed");
+        assert!(same_checkout_path(&removed[0], &pool_two));
+        assert!(
+            !worktrees_dir(&main).join("pool-2").exists(),
+            "pool-2 is renamed away"
+        );
+        assert!(pool_one.is_dir(), "the free pool at the cap stays");
+        assert!(
+            git_raw(&main, &["rev-parse", "--verify", &branch_two]).is_ok(),
+            "the orphan's branch is kept, so its commits stay reachable"
+        );
+        // The folder is renamed away at once; the caches go on a detached
+        // thread, so wait for it here.
+        wait_for_trash_removal(&main, 2).await;
     }
 
     #[tokio::test]

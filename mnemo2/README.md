@@ -156,7 +156,13 @@ only the app.
   workers dispatched before pool checkouts were introduced. Cross-instance
   reuse is coordinated with `.worktrees/pool-<n>.claim`: a fresh claim skips
   that pool, while a claim older than ten minutes is stale only when its
-  recorded owner process is no longer alive and may then be reclaimed.
+  recorded owner process is no longer alive and may then be reclaimed. A pool
+  that no worker record holds but that still sits on a `wt/agent-*` branch (a
+  lost or zeroed ledger, a crash between a merge and the release) is given back
+  before the next dispatch and when idle pools are trimmed: Mnemo detaches it —
+  the branch and its commits are kept — once it has had no Git activity for an
+  hour and carries no uncommitted work, so it is reused warm or trimmed. One
+  with uncommitted work is left exactly as it is and named to the lead once.
 - **Executor surface.** Workers use a dedicated Mnemo2 executor prompt, not the
   original Mnemo workflow's read-only reviewer profile. They run with
   `ToolSelection::all()` minus `create_plan`, `update_plan`, `finish`,

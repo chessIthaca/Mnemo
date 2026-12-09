@@ -818,7 +818,7 @@ impl KnowledgeStore {
             std::process::id(),
             Uuid::new_v4().simple()
         ));
-        if let Err(e) = std::fs::write(&tmp, contents) {
+        if let Err(e) = crate::durable::write_synced(&tmp, contents.as_bytes()) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -826,6 +826,7 @@ impl KnowledgeStore {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
+        crate::durable::sync_parent_dir(path);
         Ok(())
     }
 
@@ -1706,6 +1707,23 @@ mod tests {
 
     fn read_file(rel: &str, dir: &tempfile::TempDir) -> String {
         std::fs::read_to_string(dir.path().join(rel)).unwrap()
+    }
+
+    #[test]
+    fn machine_write_file_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KnowledgeStore::with_clock_machine(dir.path(), || 0);
+        let path = dir.path().join("x.md");
+        store.write_file(&path, "first".to_string()).unwrap();
+        store.write_file(&path, "second".to_string()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
     }
 
     #[test]

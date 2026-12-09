@@ -145,8 +145,9 @@ pub fn regenerate(knowledge_dir: &Path) -> std::io::Result<bool> {
     }
     std::fs::create_dir_all(knowledge_dir)?;
     let temp = knowledge_dir.join(format!("{INDEX_FILE_NAME}.tmp"));
-    std::fs::write(&temp, rendered.as_bytes())?;
+    crate::durable::write_synced(&temp, rendered.as_bytes())?;
     std::fs::rename(&temp, &path)?;
+    crate::durable::sync_parent_dir(&path);
     Ok(true)
 }
 
@@ -375,6 +376,31 @@ cites src/agent/one.rs
         assert!(!regenerate(&dir).unwrap(), "a settled pass writes nothing");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regenerate_replaces_the_index_and_leaves_no_temp() {
+        let dir = temp_dir("replaces");
+        std::fs::create_dir_all(dir.join("spec")).unwrap();
+        std::fs::write(
+            dir.join("spec/2026-01-01-one.md"),
+            "+++\ntitle = \"SPEC: one\"\ncreated = \"2026-01-01\"\n+++\n\ncites src/agent/one.rs\n",
+        )
+        .unwrap();
+        assert!(regenerate(&dir).unwrap(), "the first pass writes");
+        std::fs::write(
+            dir.join("spec/2026-01-02-two.md"),
+            "+++\ntitle = \"SPEC: two\"\ncreated = \"2026-01-02\"\n+++\n\ncites src/agent/two.rs\n",
+        )
+        .unwrap();
+        assert!(regenerate(&dir).unwrap(), "the second pass writes");
+        let index = std::fs::read_to_string(dir.join(INDEX_FILE_NAME)).unwrap();
+        assert!(index.contains("SPEC: two"), "{index}");
+        assert!(
+            !dir.join(format!("{INDEX_FILE_NAME}.tmp")).exists(),
+            "the index temp is gone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -214,7 +214,10 @@ fn write_lane_backup(path: &Path, original: &str) -> Result<()> {
         drop(file);
         if !path.exists() {
             match fs::rename(&tmp, path) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    crate::durable::sync_parent_dir(path);
+                    return Ok(());
+                }
                 Err(error) if !path.exists() => return Err(error.into()),
                 Err(_) => {}
             }
@@ -801,7 +804,7 @@ fn write_atomic_staged(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&tmp, contents)?;
+    crate::durable::write_synced(&tmp, contents.as_bytes())?;
     Ok(())
 }
 
@@ -819,10 +822,14 @@ fn commit_atomic_rename(path: &Path) -> Result<()> {
     let tmp = staging_path(path);
     // Fast path: replace in one rename when the OS allows it.
     match fs::rename(&tmp, path) {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            crate::durable::sync_parent_dir(path);
+            return Ok(());
+        }
         Err(_) if !path.exists() => {
             // Target missing — retry plain rename (tmp should still be there).
             fs::rename(&tmp, path)?;
+            crate::durable::sync_parent_dir(path);
             return Ok(());
         }
         Err(_) => {}
@@ -845,6 +852,7 @@ fn commit_atomic_rename(path: &Path) -> Result<()> {
     match fs::rename(&tmp, path) {
         Ok(()) => {
             let _ = fs::remove_file(&aside);
+            crate::durable::sync_parent_dir(path);
             Ok(())
         }
         Err(e) => {
@@ -1866,6 +1874,18 @@ api_key = "sk-seed"
         write_atomic(&path, "a = 2\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
         assert!(!staging_path(&path).exists());
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_atomic(&path, "a = 1\n").unwrap();
+        write_atomic(&path, "a = 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
+        assert!(!staging_path(&path).exists(), "the staging temp is gone");
+        let aside = path.with_file_name("config.toml.bak.commit");
+        assert!(!aside.exists(), "the commit pivot aside is gone");
     }
 
     #[test]

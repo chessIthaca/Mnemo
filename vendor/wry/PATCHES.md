@@ -8,12 +8,12 @@ succeeds the 0.57.2 copy (0.57.0 renumbered) — see "What changed vs the
 
 ## Why this exists
 
-The app's Browser tab is a native child WebView2 (see
-`src-tauri/src/ipc/browser_webview.rs`). Signing in to Microsoft/AAD
-properties (e.g. `forms.cloud.microsoft`) from that webview demanded an
-interactive login that the org's Conditional Access then rejected,
-because the embedded WebView2 — unlike Edge — does not use the Windows
-primary account for silent single sign-on.
+Mnemo2's Browser pane is a native child WebView2 (the `mnemo2-browser`
+webview, see `src-tauri/src/mnemo2/browser.rs`). Signing in to
+Microsoft/AAD properties (e.g. `forms.cloud.microsoft`) from that webview
+demanded an interactive login that the org's Conditional Access then
+rejected, because the embedded WebView2 — unlike Edge — does not use the
+Windows primary account for silent single sign-on.
 
 WebView2 exposes exactly this switch:
 `ICoreWebView2EnvironmentOptions::AllowSingleSignOnUsingOSPrimaryAccount`
@@ -34,18 +34,17 @@ droppable.)
 options.set_allow_single_sign_on_using_os_primary_account(true);
 ```
 
-This applies to every WebView2 environment wry creates in-process (main
-app webview, agent-chat child, Browser tab child). The first two only
-ever load local app content, so SSO there is inert; the Browser tab is
-the beneficiary. The app's CDP remote-debugging port is injected via the
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` env var (`src/webview_args.rs`,
-set in `src-tauri/src/main.rs` before the Tauri builder), which the
-WebView2 loader applies independently of the options object — unaffected
-by this patch.
+This applies to every WebView2 environment wry creates in-process (the
+`mnemo2-shell` webview and the `mnemo2-browser` child). The shell only
+ever loads local app content, so SSO there is inert; the Browser pane is
+the beneficiary. Mnemo2 clears the `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+env var at startup (`run()` in `src-tauri/src/mnemo2/mod.rs`); whatever
+that variable carries, the WebView2 loader applies independently of the
+options object, so the patch does not interact with it.
 
 ## Patch 2: hard reload
 
-The Browser tab's Reload button performed a normal WebView2 reload —
+The Browser pane's Reload button performed a normal WebView2 reload —
 `ICoreWebView2::Reload()` serves cached subresources, so pages came
 back out of sync with their server state (stale JS/CSS after a
 redeploy; only devtools could force a real refresh). WebView2 has no
@@ -60,9 +59,9 @@ below; MS Learn's own example for the API is `Runtime.evaluate`). Tauri's
 — the completion handler discards both the error code and the JSON
 result) and falls back to plain `Reload()` when the call itself fails.
 Every in-process webview2 reload goes through this path, and only the
-Browser tab's Reload button ever calls it (the main + agent-chat
-webviews are never reloaded), so the blast radius is exactly that
-button.
+Browser pane's Reload button ever calls it (`browser_reload` in
+`src-tauri/src/mnemo2/browser.rs`; the `mnemo2-shell` webview is never
+reloaded), so the blast radius is exactly that button.
 
 ## What changed vs the 0.57 port
 

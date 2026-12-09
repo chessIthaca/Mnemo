@@ -10141,10 +10141,10 @@
     },
     {
       "id": "319d02dd",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796818058579,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796820420352,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-319d02dd-20261209-124700.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -10213,9 +10213,24 @@
           "renamed": []
         }
       ],
+      "drift_hash": "d15f6441073b0f4a0696e9c9fb61c5a443122907e8e5853b4a9410c91db624a5",
+      "drift_checked": {
+        "tier-ladder": "af67128d26689b5e7ac2496d1174d825b931cba42c920b2d3e44300e3672628e"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "worktrees.rs (project-lifecycle) and team.rs (external-lead) only implement the tier-ladder pool requirement this plan modifies. No project-lifecycle behaviour (opening, scaffolding, the instance claim, checkpoints) and no external-lead tool contract changes. The lead only gains one notice, which the tier-ladder delta specifies."
+    },
+    {
+      "id": "c3bdfd7d",
+      "status": "open",
+      "created_at_ms": 1796848941686,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump, two patch-level dependency updates and a changelog section; no behaviour changes."
     }
   ]
 }

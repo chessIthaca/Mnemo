@@ -9,6 +9,34 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.13.0] — 2026-12-09
+
+OS keychain storage for endpoint API keys, lead checks that close plans, and pool checkouts left behind after a crash that are now reclaimed.
+
+### Added
+
+- **OS keychain storage for endpoint API keys.** An optional switch on the Safety page keeps API keys in Windows Credential Manager or the macOS Keychain. The keys file then holds `keychain:<endpoint>` references instead of the keys themselves.
+- **Lead checks close plans.** A passing lead check whose tip holds every merge of a plan ticks the plan's Integration check step and closes the plan. Mnemo starts that check itself after the merge that leaves it as the only undone step.
+- **New lead tools.** `team_delete` removes a finished worker (`plan_abandon` now points to it), and `history_query` runs read-only SQL over Mnemo's own event history.
+- **Knowledge records name their sources** and the commit they were written at. Memory health flags a record whose sources are gone or whose cited files have changed since.
+- **Spec contradiction preview.** `plan_create` and `plan_update` show spec contradictions before a plan is written.
+- Routine-tier workers can use `session_search`.
+
+### Changed
+
+- tauri 2.13 (tauri-plugin-dialog 2.9, tauri-build 2.8, @tauri-apps/api and cli 2.13) on a re-vendored wry 0.58.2 that keeps the Browser pane's OS-account single sign-on and hard-reload patches.
+- The stale-base warning shows only when the lead changed a file the worker also changes, or Git could not compare the branches. Mnemo's own bookkeeping commits no longer count.
+- Lead checks rerun a failing test once. A test that passes on the rerun is recorded as a flake with a backlog item, and failing tests are named at the top of the notice.
+- Merge notices lead with the board outcome. A follow-up audit continues the first audit's agent and reviews only the delta.
+- The spec drift pass at plan close runs in parallel, at low effort, with a time limit, and reuses its results per spec. The `plan_create` recall rider is trimmed to 3 typed hits.
+- Dependencies: serde_json 1.0.155, which 8.0.7, sha2 0.11.3, windows-sys 0.101, svelte 5.60.2, vite 8.4.1, dompurify 3.5.1, @lucide/svelte 1.88.0, the Inter and Source Serif 4 fonts, actions/setup-node 7.2.0 and softprops/action-gh-release 3.0.5.
+
+### Fixed
+
+- Pool checkouts left on a merged worker's branch with no worker record (for example after a crash) are reclaimed and reused instead of piling up. A pool that holds uncommitted work is named to the lead instead.
+- Durability after a hard reset: the team ledger syncs before it replaces `team.json` and keeps the previous ledger as a backup, and every replace-writer syncs its temp file before the rename and the directory after it.
+- The regression proof counts a failing run as red only if the test actually ran; a build failure is reported as inconclusive.
+
 ## [2.12.0] — 2026-12-06
 
 lead round trips, held plan drafts and Endpoints context warnings, plus leaner lead tool replies.

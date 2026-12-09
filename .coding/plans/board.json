@@ -9627,10 +9627,10 @@
     },
     {
       "id": "c251a8ea",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796801801491,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796804644548,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c251a8ea-20261209-082404.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -9702,6 +9702,10 @@
           "renamed": []
         }
       ],
+      "drift_hash": "374929fd1d1510c1210541e67960680dc39419e49b687e9b97c53ea5b1a97eb2",
+      "drift_checked": {
+        "regression-proof": "19fdcc63507f51248cdc1944f1aa1b5d762585b9db81727eb3a263eb66537883"
+      },
       "schema": "spec-driven@1",
       "sections": {}
     },

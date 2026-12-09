@@ -4,6 +4,7 @@ created = "2026-12-08"
 evidence = "The flakeCap01 proof detail showed E0425 for without_passing_test_lines and test_print_file_and_fail. A manual call-site-only revert made a_long_passing_suite_keeps_the_failure_in_the_full_output panic with \"the failure is missing from the full output: it was cut\"."
 sources = ["file:src-tauri/src/mnemo2/team/proof.rs:1653", "test:a_long_passing_suite_keeps_the_failure_in_the_full_output"]
 commit = "30e568762691eb72a336e17df9b18742bf5f4a5a"
+status = "superseded"
 +++
 
 Mnemo's automatic regression proof (src-tauri/src/mnemo2/team/proof.rs, around the "A non-zero exit is the proof" match) reverse-applies the change's source hunks and counts ANY non-zero exit as red. That includes a build failure.

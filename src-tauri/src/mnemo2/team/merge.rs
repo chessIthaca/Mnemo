@@ -979,8 +979,10 @@ impl TeamRuntime {
 
     /// After a merge: tick the worker's plan step once its tasks are all
     /// closed with at least one merged, then try to close the plan. Board
-    /// errors never fail the merge; they go to the lead in the notice.
-    async fn after_merge(&self, worker: &WorkerRecord) {
+    /// errors never fail the merge; they go to the lead in the notice. A tick
+    /// that leaves only the plan's Integration check step undone starts the
+    /// lead check that ticks it (plan 31fa0f84 step 2).
+    pub(super) async fn after_merge(&self, worker: &WorkerRecord) {
         let (Some(plan_id), Some(step)) = (worker.plan_id.as_deref(), worker.plan_step) else {
             return;
         };
@@ -1006,8 +1008,10 @@ impl TeamRuntime {
         }
         let outcome = merge_outcome_line(number, worker);
         let mut notice = None;
+        let mut ticked = false;
         match board.tick(plan_id, step, &outcome) {
             Ok(true) => {
+                ticked = true;
                 lines.push(format!(
                     "Plan {plan_id} step {number} is done: {}.",
                     merge_done_line(number, worker)
@@ -1071,6 +1075,16 @@ impl TeamRuntime {
                 notice = Some(format!("blocked:{plan_id}:{}", reasons.join("|")));
             }
             CloseOutcome::NotReady { .. } => {}
+        }
+        // The merge that leaves the Integration check step as the plan's only
+        // undone step is when the lead check that ticks it is due (plan
+        // 31fa0f84 step 2): Mnemo starts it instead of asking the lead. The
+        // line goes ahead of the Review line, inside the ~500 characters a
+        // Monitor event line shows.
+        if ticked {
+            if let Some(line) = self.start_integration_check(plan_id).await {
+                lines.push(line);
+            }
         }
         let Some(key) = notice else {
             return;

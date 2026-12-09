@@ -28,6 +28,6 @@ Fix:
 
 Regression test: a_zeroed_ledger_loads_from_the_backup (src-tauri/src/mnemo2/team/tests/ledger_tests.rs). It saves team A and then team B, zeroes team.json, and expects load() to return team A, with team.json.corrupt holding the zeros. Before the fix, load returned "could not decode".
 
-Still open: about 12 more temp+rename writers do not sync (config, knowledge records/index, remote pairing, shared service, run_file, workbench, window_geometry, laya_learnings, trace, scaffold). They are recorded in the BUG "12 replace writers rename unsynced temps".
+The about 12 further temp+rename writers that did not sync (config, knowledge records/index, remote pairing, shared service, run_file, workbench, window_geometry, laya_learnings, trace, trace_view, scaffold) were fixed on 2026-12-09 by plan 2936814b. A policy ratchet, replace_writers_sync_their_temp_before_the_rename, now guards that class; see the BUG "A hard reset must not zero the remaining state files".
 
 Plan file: .coding/plans/54aef4be.md.

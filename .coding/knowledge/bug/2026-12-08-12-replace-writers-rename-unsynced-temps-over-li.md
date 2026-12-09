@@ -1,5 +1,5 @@
 +++
-title = "~12 replace writers rename unsynced temps over live files (hard-reset zeroing hazard)"
+title = "~12 replace writers rename unsynced temps over live files (hard-reset zeroing hazard) — FIXED"
 created = "2026-12-08"
 evidence = "Literal searches over **/*.rs on 2026-12-08 cross-referencing temp-write and temp-rename pairs per file; findings checked against the merged lead tree at 60211ad0."
 sources = ["file:src/config/mod.rs:804", "file:src/memory/knowledge.rs:821", "file:src/memory/knowledge_index.rs:148", "file:src-tauri/src/mnemo2/workbench.rs:846"]
@@ -7,3 +7,5 @@ commit = "60211ad0168704c1697053ac2e3b6b7af0e319c0"
 +++
 
 Symptom: any of these state files can come back as a right-length file of zero bytes after a hard reset, because their writer renames an unsynced temp over the live file — NTFS journals the rename, not the still-cached data. Sites (lead tree, 2026-12-08): src/config/mod.rs (several writers, incl. its own documented .bak.commit recovery protocol to preserve), src/memory/knowledge.rs, src/memory/knowledge_index.rs, src/remote/pairing.rs, src/host/shared_service.rs, src/project/scaffold.rs, src/provider/trace.rs, src-tauri/src/mnemo2/workbench.rs, src-tauri/src/mnemo2/team/remote.rs, src-tauri/src/mnemo2/run_file.rs, src-tauri/src/mnemo2/window_geometry.rs, src-tauri/src/mnemo2/laya_learnings.rs, plus trace_view.rs renaming a tmp_path. Find them by literal search: "fs::write(&temp" / "fs::write(&tmp" cross-referenced with "rename(&temp" / "rename(&tmp". Fix: swap each temp write for crate::durable::write_synced (mnemo crate) or mnemo::durable::write_synced (src-tauri) and call sync_parent_dir after each rename, keeping every backup rule and error message byte-identical; both helpers are always-compiled in mnemo::durable (src/durable.rs). Already synced (2026-12-08): team/persistence.rs, write_transcripts, project.rs write_json, team/check_queue.rs, team/mutation_sweep.rs, app/plan_board.rs, app/backlog.rs.
+
+Amended 2026-12-09: Fixed by plan 2936814b, merges 5bf7e64b and 0cdfc58b on wt/mnemo. Every site listed above now syncs its temp before the rename and syncs the directory after it. The policy ratchet replace_writers_sync_their_temp_before_the_rename (tests/integration/policy.rs) now fails on any new unsynced temp writer. The full record is the BUG "A hard reset must not zero the remaining state files: every temp is synced before it replaces a live file".

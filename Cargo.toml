@@ -158,7 +158,7 @@ tree-sitter-html = "0.23.2"
 # CreateJobObjectW/AssignProcessToJobObject sequence for the shell tool's
 # process-tree kill (plan bfe2b09f).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

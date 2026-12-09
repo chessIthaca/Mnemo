@@ -3,6 +3,7 @@ title = "land Dependabot PRs as one locally tested batch; mnemo2 tests assert to
 supersedes = "2026-11-11-land-dependabot-prs-as-one-locally-tested-batch"
 created = "2026-11-11"
 evidence = "PR #116 merged 44f92686. Plan a659d5ad, worker jsdom31Tests01, tip 95fb9c5b: mnemo2 vitest 117 files / 1254 tests pass, svelte-check 0/0. Standalone jsdom 30.1.3 vs 31.0.0 runs showed the var() and blockification differences."
+status = "superseded"
 +++
 
 PR CI on chessIthaca/Mnemo runs only CodeQL (build.yml runs only on tags or manually), so a green Dependabot PR says nothing about the build or tests. The Cargo PRs share Cargo.lock and the npm PRs share package-lock.json, so once one merges the rest conflict.

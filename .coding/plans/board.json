@@ -10119,14 +10119,25 @@
     },
     {
       "id": "f6e4e0ca",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796813483882,
+      "closed_at_ms": 1796815487967,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-f6e4e0ca-20261209-112447.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Dependency and CI-pin updates plus at most a Windows feature flag; no specified behaviour changes, and none of the files is governed by a capability."
+    },
+    {
+      "id": "9bc34d1b",
+      "status": "open",
+      "created_at_ms": 1796817345368,
       "closed_at_ms": null,
       "report_path": null,
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Dependency and CI-pin updates plus at most a Windows feature flag; no specified behaviour changes, and none of the files is governed by a capability."
+      "no_spec_impact": "Dependency update with a re-vendored wry that carries the same two patches verbatim; no specified behaviour changes and none of the touched files is governed by a capability (spec_owners: all not governed)."
     }
   ]
 }

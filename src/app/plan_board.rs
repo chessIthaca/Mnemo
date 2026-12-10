@@ -1298,6 +1298,10 @@ impl PlanBoard {
         if let Some(reason) = &no_spec_impact {
             entry.no_spec_impact = Some(reason.clone());
         }
+        // A revision sent as `added` for a requirement this plan already
+        // added or modified applies as `modified`: left as `added` it would
+        // collide with the plan's own delta and be refused as existing.
+        self.fold_plan_revisions(&entry.spec_deltas, &mut edit.spec_deltas);
         let combined_deltas = {
             let mut combined = entry.spec_deltas.clone();
             combined.extend(edit.spec_deltas.iter().cloned());
@@ -2403,6 +2407,40 @@ impl PlanBoard {
             }
         }
         Ok(())
+    }
+
+    /// Move an `added` entry this plan already added or modified into the
+    /// delta's `modified` list.
+    ///
+    /// A plan_update that revises a requirement the same plan wrote sends it
+    /// under `added` as often as under `modified`. As `added` the second entry
+    /// collides with the plan's own delta — `apply` refuses it as "already
+    /// exists" — which is not a conflict with the merged spec at all. Moving
+    /// it to `modified` applies it exactly as a revision sent under
+    /// `modified`: [`revision_gate`](Self::revision_gate) still demands
+    /// `revised_because`, and close still folds the versions with the first
+    /// operation winning. A requirement this plan never touched keeps its
+    /// `added` entry, so a name the merged spec already has is still refused.
+    fn fold_plan_revisions(&self, stored: &[Delta], new: &mut [Delta]) {
+        let mut changed: BTreeSet<(String, String)> = BTreeSet::new();
+        for delta in stored {
+            let capability = delta.capability.trim().to_lowercase();
+            for requirement in delta.added.iter().chain(&delta.modified) {
+                changed.insert((capability.clone(), requirement.name.clone()));
+            }
+        }
+        for delta in new.iter_mut() {
+            let capability = delta.capability.trim().to_lowercase();
+            let mut added = Vec::with_capacity(delta.added.len());
+            for requirement in std::mem::take(&mut delta.added) {
+                if changed.contains(&(capability.clone(), requirement.name.clone())) {
+                    delta.modified.push(requirement);
+                } else {
+                    added.push(requirement);
+                }
+            }
+            delta.added = added;
+        }
     }
 
     /// Refuse a revision of a requirement this plan already changed unless the
@@ -6008,6 +6046,118 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn added_revision_of_a_plan_added_requirement_supersedes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let mut first = added_delta("importer", "Rows survive");
+        first.added[0].text = "The system SHALL keep every imported row.".to_string();
+        first.added[0].change = "keep rows".to_string();
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["Every imported row is kept.".to_string()],
+                spec_deltas: vec![first],
+                ..draft("Revision sent as added")
+            })
+            .unwrap();
+        let mut revision = Delta {
+            capability: "importer".to_string(),
+            ..Delta::default()
+        };
+        let mut changed = requirement("Rows survive");
+        changed.text = "The system SHALL keep every row and its order.".to_string();
+        changed.change = "keep rows and order".to_string();
+        changed.revised_because = "the earlier rule lost the row order".to_string();
+        revision.added.push(changed);
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("keep every row and its order"), "{spec}");
+        assert_eq!(
+            spec.matches("Superseded during plan").count(),
+            1,
+            "one superseded version: {spec}"
+        );
+        assert!(
+            spec.contains(&format!(
+                "Superseded during plan {}: \"The system SHALL keep every imported row.\" — \
+                 rejected because the earlier rule lost the row order",
+                plan.id
+            )),
+            "{spec}"
+        );
+        let history: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.contains(&format!("· added · plan {} ", plan.id)))
+            .collect();
+        assert_eq!(history.len(), 1, "one History line for the plan: {spec}");
+        assert!(
+            history[0].contains("(revised during plan) · [change]("),
+            "{spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn added_revision_without_a_reason_names_revised_because() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_deltas: vec![added_delta("importer", "Rows survive")],
+                ..draft("Revision without a reason")
+            })
+            .unwrap();
+        let mut revision = Delta {
+            capability: "importer".to_string(),
+            ..Delta::default()
+        };
+        revision.added.push(requirement("Rows survive"));
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("revised_because"), "{error}");
+        assert!(!error.contains("already exists"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn adding_a_requirement_the_spec_already_has_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Rows survive"]);
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board.create(draft("Requirement the spec has")).unwrap();
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![added_delta("importer", "Rows survive")],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
     }
 
     #[tokio::test]

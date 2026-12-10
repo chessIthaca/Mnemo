@@ -1289,6 +1289,18 @@ fn short_tip(tip: &str) -> &str {
     tip.get(..8).unwrap_or(tip)
 }
 
+/// Whether the lead still acts on a worker's check results in this status.
+///
+/// A worker's own `run_checks` records its checks during its turn, with no
+/// "checks" notice queued for them, so recovering a finished run is the safety
+/// net for a lead that missed it. That is only useful while the lead still has
+/// something to do with the result — reviewing and merging (`completed`,
+/// `in_review`). A merged (or merging, or still working) worker needs no
+/// checks or proof line.
+fn acts_on_check_results(status: &str) -> bool {
+    matches!(status, "completed" | "in_review")
+}
+
 /// What changed between two reads that the lead must act on (a worker became
 /// completed, failed or interrupted; a check run on a tip finished; a
 /// regression proof finished) and that no notice added since `before`
@@ -1337,68 +1349,73 @@ fn recover_changes(before: &Baseline, now: &Baseline) -> Vec<Recovered> {
                 found.push(Recovered { line, key: format!("{id}|{kind}|{detail}") });
             }
         }
-        // The newest project check on the worker is the run that just ended.
-        let new_checks = worker.get("checks").and_then(Value::as_array);
-        let latest_tip = new_checks
-            .into_iter()
-            .flatten()
-            .rev()
-            .find(|check| {
-                check
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| !is_proof_check(name))
-            })
-            .and_then(|check| check.get("tip").and_then(Value::as_str));
-        if let Some(tip) = latest_tip {
-            let results = results_at(Some(worker), tip);
-            if results != results_at(old, tip) && !covered(format!("{id}|checks|{}", short_tip(tip))) {
-                let failed = results.values().filter(|status| *status != "passed").count();
-                let passed = results.len() - failed;
-                let next = if failed == 0 {
-                    "Merge it with team_merge."
-                } else {
-                    "Route the failures with team_route_fix."
-                };
-                found.push(Recovered {
-                    line: format!(
-                        "worker_id={id} Mnemo's checks for {id} at {} finished: {passed} passed, {failed} failed (recovered). {next}",
-                        short_tip(tip)
-                    ),
-                    key: format!("{id}|checks|{}", short_tip(tip)),
-                });
-            }
-        }
-        // A proof is a check named PROOF_CHECK that the earlier read lacked.
-        let proofs = |worker: Option<&Value>| -> Vec<(String, String)> {
-            worker
-                .and_then(|worker| worker.get("checks"))
-                .and_then(Value::as_array)
+        // Only a worker the lead still acts on gets a recovered checks or proof
+        // line: a worker records its own run_checks during its turn (no checks
+        // notice exists to recover) and a merged one needs nothing.
+        if acts_on_check_results(&new_status) {
+            // The newest project check on the worker is the run that just ended.
+            let new_checks = worker.get("checks").and_then(Value::as_array);
+            let latest_tip = new_checks
                 .into_iter()
                 .flatten()
-                .filter(|check| check.get("name").and_then(Value::as_str) == Some(PROOF_CHECK))
-                .map(|check| {
-                    (
-                        check.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
-                        check.get("tip").and_then(Value::as_str).unwrap_or("").to_string(),
-                    )
+                .rev()
+                .find(|check| {
+                    check
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !is_proof_check(name))
                 })
-                .collect()
-        };
-        let old_proofs = proofs(old);
-        if let Some((status, tip)) = proofs(Some(worker))
-            .into_iter()
-            .rev()
-            .find(|proof| !old_proofs.contains(proof))
-        {
-            if !covered(format!("{id}|proof|")) {
-                found.push(Recovered {
-                    line: format!(
-                        "worker_id={id} regression proof for {id} finished at {}: {status} (recovered).",
-                        short_tip(&tip)
-                    ),
-                    key: format!("{id}|proof|*"),
-                });
+                .and_then(|check| check.get("tip").and_then(Value::as_str));
+            if let Some(tip) = latest_tip {
+                let results = results_at(Some(worker), tip);
+                if results != results_at(old, tip) && !covered(format!("{id}|checks|{}", short_tip(tip))) {
+                    let failed = results.values().filter(|status| *status != "passed").count();
+                    let passed = results.len() - failed;
+                    let next = if failed == 0 {
+                        "Merge it with team_merge."
+                    } else {
+                        "Route the failures with team_route_fix."
+                    };
+                    found.push(Recovered {
+                        line: format!(
+                            "worker_id={id} Mnemo's checks for {id} at {} finished: {passed} passed, {failed} failed (recovered). {next}",
+                            short_tip(tip)
+                        ),
+                        key: format!("{id}|checks|{}", short_tip(tip)),
+                    });
+                }
+            }
+            // A proof is a check named PROOF_CHECK that the earlier read lacked.
+            let proofs = |worker: Option<&Value>| -> Vec<(String, String)> {
+                worker
+                    .and_then(|worker| worker.get("checks"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|check| check.get("name").and_then(Value::as_str) == Some(PROOF_CHECK))
+                    .map(|check| {
+                        (
+                            check.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                            check.get("tip").and_then(Value::as_str).unwrap_or("").to_string(),
+                        )
+                    })
+                    .collect()
+            };
+            let old_proofs = proofs(old);
+            if let Some((status, tip)) = proofs(Some(worker))
+                .into_iter()
+                .rev()
+                .find(|proof| !old_proofs.contains(proof))
+            {
+                if !covered(format!("{id}|proof|")) {
+                    found.push(Recovered {
+                        line: format!(
+                            "worker_id={id} regression proof for {id} finished at {}: {status} (recovered).",
+                            short_tip(&tip)
+                        ),
+                        key: format!("{id}|proof|*"),
+                    });
+                }
             }
         }
     }

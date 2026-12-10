@@ -1469,6 +1469,51 @@ fn the_waiter_does_not_repeat_a_delivered_notice() {
 }
 
 #[test]
+fn a_merged_worker_gets_no_recovered_checks_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // The lead reviews and merges inside one waiter window: the worker is
+    // merged by the next check, and no checks notice was queued for its own
+    // run_checks. There is nothing left for the lead to do with them.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("merged", json!({ "checks": four_passed_checks(TIP) }))];
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+}
+
+#[test]
+fn checks_recorded_while_working_get_no_recovered_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("working", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // The worker's own run_checks records results mid-turn; the lead has no
+    // review or merge to do with them yet.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("working", json!({ "checks": four_passed_checks(TIP) }))];
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+}
+
+#[test]
+fn an_in_review_worker_still_gets_a_missed_checks_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("in_review", json!({})));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("in_review", json!({ "checks": four_passed_checks(TIP) }))];
+    });
+    assert_eq!(
+        wait(&quick_env(&sandbox), 30, None),
+        format!(
+            "{RECOVERED_PREFIX}\nworker_id=w1 Mnemo's checks for w1 at abcdef01 finished: 4 passed, 0 failed (recovered). Merge it with team_merge."
+        )
+    );
+    let announced = board.lock().expect("board").announced.clone();
+    assert_eq!(announced, vec![(1, "w1|checks|abcdef01".to_string())]);
+}
+
+#[test]
 fn the_waiter_ignores_changes_that_need_no_lead_action() {
     let sandbox = Sandbox::new();
     let board = board_with(board_worker("working", json!({})));

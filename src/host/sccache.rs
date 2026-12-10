@@ -56,6 +56,12 @@ const RECHECK_AFTER: Duration = Duration::from_secs(60);
 /// `rustc` directly, which is always correct.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long one detached `sccache --stop-server` may run before it is killed
+/// and the restart counts as failed.
+///
+/// A wedged stop takes about 15 s before `sccache` gives up on its own server,
+/// so this cap leaves it room to finish while still bounding the heal.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The poll interval while waiting for a detached helper to exit.
 const PROBE_POLL: Duration = Duration::from_millis(10);
@@ -292,14 +298,61 @@ fn start_server(binary: &Path) -> bool {
         || run_probe(binary, &["--show-stats"]).unwrap_or(false)
 }
 
-/// Run one short-lived `sccache` helper detached and report whether it exited
-/// zero.
+/// Stop the shared build-cache server and start a fresh one, both detached.
 ///
-/// `None` when it could not be spawned or did not finish within
-/// [`PROBE_TIMEOUT`] — the helper is killed then, so a wedged probe cannot hold
-/// a command up. The server it may have started is untouched: it is not in our
-/// process tree.
+/// Only the heal of a broken incremental build cache calls this, and only after
+/// it saw a `rustc` child of the server run for more than
+/// [`crate::tool::agent::cache_heal::STUCK_RUSTC_AGE`]: one server serves every
+/// project, worktree and parallel check run on the machine, so stopping a
+/// healthy one fails other builds in flight. The stop goes through
+/// `sccache --stop-server` — never a kill by process name — because only the
+/// server knows how to shut its own children down; any exit counts as stopped,
+/// because `--stop-server` exits non-zero when no server was running.
+///
+/// The new server is started detached from every command tree, exactly like the
+/// one the first command of the session starts, so it outlives this heal. When
+/// it does not come up the shared state turns [`ServerState::Down`], which keeps
+/// `RUSTC_WRAPPER` unset until a Settings read re-probes.
+pub fn restart_server() -> Result<(), String> {
+    let binary = current().ok_or_else(|| "sccache is not on PATH".to_string())?;
+    if run_probe_within(&binary, &["--stop-server"], STOP_TIMEOUT).is_none() {
+        return Err(format!(
+            "sccache --stop-server did not finish within {} s",
+            STOP_TIMEOUT.as_secs()
+        ));
+    }
+    let state = if start_server(&binary) {
+        ServerState::Up {
+            at: Instant::now(),
+        }
+    } else {
+        ServerState::Down
+    };
+    *SERVER
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
+    if matches!(state, ServerState::Up { .. }) {
+        Ok(())
+    } else {
+        Err("a new sccache build server did not start; RUSTC_WRAPPER stays unset \
+             until a Settings read re-checks"
+            .to_string())
+    }
+}
+
+/// Run one short-lived `sccache` helper detached and report whether it exited
+/// zero within [`PROBE_TIMEOUT`].
 fn run_probe(binary: &Path, args: &[&str]) -> Option<bool> {
+    run_probe_within(binary, args, PROBE_TIMEOUT)
+}
+
+/// Run one `sccache` helper detached and report whether it exited zero within
+/// `limit`.
+///
+/// `None` when it could not be spawned or did not finish within `limit` — the
+/// helper is killed then, so a wedged probe cannot hold a command up. The
+/// server it may have started is untouched: it is not in our process tree.
+fn run_probe_within(binary: &Path, args: &[&str], limit: Duration) -> Option<bool> {
     let mut child = crate::process_tree::detached_command(binary)
         .args(args)
         .stdin(Stdio::null())
@@ -307,7 +360,7 @@ fn run_probe(binary: &Path, args: &[&str]) -> Option<bool> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + limit;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status.success()),

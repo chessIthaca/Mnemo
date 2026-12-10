@@ -250,44 +250,7 @@ pub fn pid_alive(pid: u32) -> bool {
 pub fn process_creation_id(pid: u32) -> Option<String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-        use windows_sys::Win32::System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-
-        // SAFETY: fixed flags, no handle inheritance; the handle is
-        // closed on every path below.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut kernel = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut user = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        // SAFETY: the handle comes from OpenProcess above and outlives this
-        // call; the four FILETIMEs are valid out-parameters.
-        let probed = unsafe {
-            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
-        };
-        // SAFETY: the handle is no longer used.
-        unsafe { CloseHandle(handle) };
-        (probed != 0).then(|| {
-            ((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
-                .to_string()
-        })
+        creation_filetime(pid).map(|filetime| filetime.to_string())
     }
     #[cfg(not(windows))]
     {
@@ -298,6 +261,241 @@ pub fn process_creation_id(pid: u32) -> Option<String> {
         (output.status.success() && !output.stdout.is_empty()).then(|| {
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         })
+    }
+}
+
+/// The Windows creation `FILETIME` of `pid` — 100 ns intervals since 1601 — or
+/// `None` when the process cannot be opened or queried.
+///
+/// Factored out of [`process_creation_id`] so that the process list can turn
+/// the same timestamp into a [`std::time::SystemTime`].
+#[cfg(windows)]
+fn creation_filetime(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: fixed flags, no handle inheritance; the handle is closed on every
+    // path below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: the handle comes from OpenProcess above and outlives this call;
+    // the four FILETIMEs are valid out-parameters.
+    let probed = unsafe {
+        GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+    };
+    // SAFETY: the handle is no longer used.
+    unsafe { CloseHandle(handle) };
+    (probed != 0)
+        .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+/// One entry of the machine's process list: what a caller needs to tell the
+/// shared build cache's own `rustc` children from everything else, without
+/// touching the processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// The process id.
+    pub pid: u32,
+    /// The id of the process that started it (`0` when unknown).
+    pub parent_pid: u32,
+    /// The executable's name (`rustc.exe`, `sccache`, …), never the full path.
+    pub name: String,
+    /// When the process was created, when that could be read.
+    pub started: Option<std::time::SystemTime>,
+}
+
+/// Every process on the machine, as one snapshot.
+///
+/// The reader behind the broken-cache heal's stuck-server check
+/// (`mnemo::tool::agent::cache_heal::stuck_sccache`): it needs each process's
+/// name, its parent and how long it has run, and nothing that could be mistaken
+/// for authority over it — this function never signals a process.
+///
+/// Windows uses a Toolhelp process snapshot plus `GetProcessTimes`; Unix reads
+/// `ps -A -o pid=,ppid=,etime=,comm=` and turns `etime` back into a start time
+/// (macOS has no `etimes`). A process whose start time cannot be read is still
+/// listed, with `started: None`. An error yields an empty vector — never a
+/// panic — because the caller only ever uses this as a hint.
+pub fn list_processes() -> Vec<ProcessInfo> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: TH32CS_SNAPPROCESS takes no process id; the snapshot handle is
+        // closed on every path below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return Vec::new();
+        }
+        let mut processes = Vec::new();
+        // SAFETY: the handle comes from CreateToolhelp32Snapshot above and
+        // outlives this loop; `entry` is a valid out-parameter whose dwSize is
+        // set.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while more {
+            processes.push(ProcessInfo {
+                pid: entry.th32ProcessID,
+                parent_pid: entry.th32ParentProcessID,
+                name: exe_name(&entry.szExeFile),
+                started: creation_system_time(entry.th32ProcessID),
+            });
+            // SAFETY: same live handle, same valid out-parameter.
+            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: the snapshot handle is no longer used.
+        unsafe { CloseHandle(snapshot) };
+        processes
+    }
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,etime=,comm="])
+            .output();
+        let output = match output {
+            Ok(output) if output.status.success() => output,
+            _ => return Vec::new(),
+        };
+        let now = std::time::SystemTime::now();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| parse_ps_line(line, now))
+            .collect()
+    }
+}
+
+/// The executable name from a `PROCESSENTRY32W` `szExeFile` field: UTF-16 up to
+/// the first NUL.
+#[cfg(windows)]
+fn exe_name(raw: &[u16]) -> String {
+    let len = raw
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(raw.len());
+    String::from_utf16_lossy(&raw[..len])
+}
+
+/// [`creation_filetime`] as a wall-clock [`std::time::SystemTime`].
+///
+/// `FILETIME` counts 100 ns intervals from 1601-01-01 while `SystemTime` counts
+/// from the Unix epoch, so the offset is subtracted and the rest multiplied by
+/// 100. A timestamp that cannot be converted yields `None` rather than a wrong
+/// instant.
+#[cfg(windows)]
+fn creation_system_time(pid: u32) -> Option<std::time::SystemTime> {
+    /// 100 ns intervals between 1601-01-01 and 1970-01-01.
+    const UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let since_epoch = creation_filetime(pid)?.checked_sub(UNIX_EPOCH_100NS)?;
+    let nanos = since_epoch.checked_mul(100)?;
+    std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(nanos))
+}
+
+/// One `ps -A -o pid=,ppid=,etime=,comm=` line, or `None` when it cannot be read
+/// (a header, a truncated line, an unparsable elapsed time).
+#[cfg(not(windows))]
+fn parse_ps_line(line: &str, now: std::time::SystemTime) -> Option<ProcessInfo> {
+    let mut fields = line.split_whitespace();
+    let pid = fields.next()?.parse().ok()?;
+    let parent_pid = fields.next()?.parse().ok()?;
+    let elapsed = parse_etime(fields.next()?)?;
+    let comm = fields.next()?;
+    let name = std::path::Path::new(comm)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(comm)
+        .to_string();
+    Some(ProcessInfo {
+        pid,
+        parent_pid,
+        name,
+        started: now.checked_sub(elapsed),
+    })
+}
+
+/// `ps`'s elapsed-time field (`[[dd-]hh:]mm:ss`) as a duration.
+#[cfg(not(windows))]
+fn parse_etime(text: &str) -> Option<std::time::Duration> {
+    let (days, rest) = match text.split_once('-') {
+        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
+        None => (0, text),
+    };
+    let parts = rest
+        .split(':')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    let seconds = match parts.as_slice() {
+        [seconds] => *seconds,
+        [minutes, seconds] => minutes * 60 + seconds,
+        [hours, minutes, seconds] => hours * 3600 + minutes * 60 + seconds,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_secs(days * 86_400 + seconds))
+}
+
+/// The machine's process list is real: it contains this very test process, with
+/// its own pid, the pid of the process that started it, and a start time that
+/// is not in the future. The stuck-server check reads all three, so a
+/// regression in either platform's reader shows up here.
+#[cfg(test)]
+mod process_list_tests {
+    use std::time::SystemTime;
+
+    use super::list_processes;
+
+    #[test]
+    fn list_processes_includes_this_process() {
+        let me = std::process::id();
+        let processes = list_processes();
+        assert!(
+            !processes.is_empty(),
+            "a running machine always has processes"
+        );
+        let found = processes
+            .iter()
+            .find(|process| process.pid == me)
+            .expect("this process must be listed");
+        assert!(!found.name.is_empty(), "the executable name is read");
+        assert_ne!(found.parent_pid, 0, "a live process knows its parent");
+        assert!(
+            processes
+                .iter()
+                .any(|process| process.pid == found.parent_pid),
+            "the parent process is listed too"
+        );
+        let started = found
+            .started
+            .expect("this process's start time is readable");
+        assert!(
+            started <= SystemTime::now(),
+            "a start time is never in the future"
+        );
     }
 }
 

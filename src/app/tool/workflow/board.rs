@@ -92,7 +92,7 @@ fn spec_deltas_schema() -> serde_json::Value {
             "why": {"type": "string", "description": "Why the rule exists: the problem it solves and the alternatives rejected. Required for an added or modified requirement, at least 40 characters."},
             "decisions": {"type": "array", "items": {"type": "string"}, "description": "The decisions that shaped the rule, one per entry. Kept in the requirement's Decisions block."},
             "change": {"type": "string", "description": "A one-line note for the requirement's History entry when the plan closes: what this plan changed. Not rendered anywhere else."},
-            "revised_because": {"type": "string", "description": "Required when this call adds or modifies a requirement this same plan already added or modified: why the earlier version was rejected (at least 10 characters). It is archived as a 'Superseded during plan' Decisions line."},
+            "revised_because": {"type": "string", "description": "Required when this call adds or modifies a requirement this same plan already added or modified: why the earlier version was rejected (at least 10 characters). Either `added` or `modified` may carry the revision; it is archived as a 'Superseded during plan' Decisions line."},
             "scenarios": {"type": "array", "items": scenario}
         },
         "required": ["requirement", "text", "scenarios"]

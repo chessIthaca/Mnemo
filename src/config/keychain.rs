@@ -435,7 +435,7 @@ mod tests {
     fn failing_memory_keychain_refuses_set_without_the_secret() {
         let store = MemoryKeychain::failing();
         let error = store.set("a", "sk-secret").unwrap_err();
-        assert!(!error.contains("sk-secret"), "{error}");
+        assert!(!error.contains("sk-secret"), "the error text names the secret");
         assert_eq!(store.stored("a"), None);
     }
 

@@ -1558,14 +1558,14 @@ api_key = "sk-super-secret"
     struct Untouchable;
 
     impl SecretBackend for Untouchable {
-        fn get(&self, account: &str) -> std::result::Result<Option<String>, String> {
-            panic!("file storage read the keychain for '{account}'")
+        fn get(&self, _account: &str) -> std::result::Result<Option<String>, String> {
+            panic!("file storage read the keychain")
         }
-        fn set(&self, account: &str, _: &str) -> std::result::Result<(), String> {
-            panic!("file storage wrote the keychain for '{account}'")
+        fn set(&self, _account: &str, _: &str) -> std::result::Result<(), String> {
+            panic!("file storage wrote the keychain")
         }
-        fn delete(&self, account: &str) -> std::result::Result<(), String> {
-            panic!("file storage deleted the keychain item '{account}'")
+        fn delete(&self, _account: &str) -> std::result::Result<(), String> {
+            panic!("file storage deleted a keychain item")
         }
     }
 

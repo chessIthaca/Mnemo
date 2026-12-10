@@ -24,6 +24,7 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use std::mem::MaybeUninit;
 
 /// The frame-MAC direction byte of a node→hub frame.
 pub const DIR_NODE_TO_HUB: u8 = b'N';
@@ -107,21 +108,18 @@ pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
 /// Parse a 64-hex string into its 32 bytes.
 pub fn parse_32_hex(text: &str) -> Option<Bytes32> {
     let bytes = hex_decode(text)?;
-    let mut out = [0u8; 32];
-    if bytes.len() != 32 {
-        return None;
-    }
-    out.copy_from_slice(&bytes);
-    Some(out)
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
 }
 
-/// 32 random bytes for a token or nonce: two UUID v4 values (each carries 122
-/// bits from the OS CSPRNG through `getrandom`).
+/// 32 random bytes for a token or nonce, drawn straight from the OS CSPRNG.
+///
+/// All 256 bits are random. The buffer is filled uninitialized, so no constant
+/// array literal ever flows into a key; a failing OS random source is fatal,
+/// as it is for `Uuid::new_v4`.
 pub fn random_32() -> Bytes32 {
-    let mut out = [0u8; 32];
-    out[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    out[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    out
+    let mut slots = [MaybeUninit::<u8>::uninit(); 32];
+    let filled: &[u8] = getrandom::fill_uninit(&mut slots).expect("the OS random source failed");
+    <[u8; 32]>::try_from(filled).expect("fill_uninit fills the whole buffer")
 }
 
 /// A fresh 32-byte handshake nonce.
@@ -183,95 +181,5 @@ fn frame_mac_bytes(session_key: &[u8], dir: u8, seq: u64, json: &[u8]) -> Bytes3
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hmac_matches_rfc_4231_case_1() {
-        // HMAC-SHA-256(key=0x0b * 20, "Hi There").
-        let mac = hmac_sha256(&[0x0b; 20], &[b"Hi There"]);
-        assert_eq!(
-            hex_encode(&mac),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
-    }
-
-    #[test]
-    fn hex_round_trips_and_rejects_junk() {
-        let bytes = [0x00u8, 0x0f, 0xa5, 0xff];
-        assert_eq!(hex_encode(&bytes), "000fa5ff");
-        assert_eq!(hex_decode("000fa5ff"), Some(bytes.to_vec()));
-        assert_eq!(hex_decode("000FA5FF"), Some(bytes.to_vec()));
-        assert_eq!(hex_decode("abc"), None);
-        assert_eq!(hex_decode("zz"), None);
-        assert!(parse_32_hex(&"a".repeat(62)).is_none());
-        assert!(parse_32_hex(&"a".repeat(64)).is_some());
-    }
-
-    #[test]
-    fn constant_time_eq_is_an_equality() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secreT"));
-        assert!(!constant_time_eq(b"secret", b"secre"));
-        assert!(constant_time_eq(b"", b""));
-    }
-
-    #[test]
-    fn proofs_are_role_separated_and_nonce_bound() {
-        let token = [7u8; 32];
-        let node_nonce = [1u8; 32];
-        let hub_nonce = [2u8; 32];
-        let node = node_proof(&token, &node_nonce, &hub_nonce);
-        let hub = hub_proof(&token, &node_nonce, &hub_nonce);
-        assert_ne!(node, hub);
-        assert_eq!(node.len(), 64);
-        assert!(verify_proof(&node, &node));
-        assert!(!verify_proof(&node, &hub));
-        // A reflected proof is not accepted as the other role, and the nonce
-        // order is part of the transcript.
-        assert!(!verify_proof(
-            &node,
-            &node_proof(&token, &hub_nonce, &node_nonce)
-        ));
-        assert!(!verify_proof(
-            &node,
-            &node_proof(&[8u8; 32], &node_nonce, &hub_nonce)
-        ));
-        assert!(!verify_proof("zz", &node));
-    }
-
-    #[test]
-    fn frame_macs_bind_direction_and_sequence() {
-        let key = [3u8; 32];
-        let json = br#"{"t":"cancel","id":1}"#;
-        let mac = frame_mac(&key, DIR_NODE_TO_HUB, 1, json);
-        assert!(verify_frame_mac(&key, DIR_NODE_TO_HUB, 1, json, &mac));
-        // Wrong direction, sequence or body: no match.
-        assert!(!verify_frame_mac(&key, DIR_HUB_TO_NODE, 1, json, &mac));
-        assert!(!verify_frame_mac(&key, DIR_NODE_TO_HUB, 2, json, &mac));
-        assert!(!verify_frame_mac(
-            &key,
-            DIR_NODE_TO_HUB,
-            1,
-            br#"{"t":"cancel","id":2}"#,
-            &mac
-        ));
-        assert!(!verify_frame_mac(&key, DIR_NODE_TO_HUB, 1, json, "nope"));
-    }
-
-    #[test]
-    fn session_key_differs_from_the_proofs() {
-        let token = [9u8; 32];
-        let pair = ([4u8; 32], [5u8; 32]);
-        let key = session_key(&token, &pair.0, &pair.1);
-        assert_ne!(key, [0u8; 32]);
-        assert_ne!(hex_encode(&key), node_proof(&token, &pair.0, &pair.1));
-        assert_ne!(hex_encode(&key), hub_proof(&token, &pair.0, &pair.1));
-        assert_eq!(key, session_key(&token, &pair.0, &pair.1));
-    }
-
-    #[test]
-    fn random_32_draws_distinct_values() {
-        assert_ne!(random_32(), random_32());
-    }
-}
+#[path = "auth_tests.rs"]
+mod tests;

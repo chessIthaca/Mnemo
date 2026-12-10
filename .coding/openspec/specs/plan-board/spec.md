@@ -329,15 +329,17 @@ plan_show and the plan's close notice SHALL list each spec change in plain words
 - **THEN** plan_list ends with a warning naming the count
 
 ### Requirement: A refused plan is held as a draft and resumed by draft_id
-When plan_create refuses a plan it SHALL hold the submitted arguments as a draft and name the draft id in the refusal. A plan_create call carrying that draft_id MUST take the draft's fields for every field it does not send, and step_edits MUST replace single steps of the draft. A successful create SHALL delete its draft, and drafts older than seven days SHALL be discarded.
+When plan_create refuses a plan it SHALL hold the submitted arguments as a draft, with the fields a from_file draft supplied filled in, and name the draft id in the refusal. A plan_create call carrying that draft_id MUST take the draft's fields for every field it does not send, and step_edits MUST replace single steps of the draft. A successful create SHALL delete its draft, and drafts older than seven days SHALL be discarded.
 
-**Why:** Plans are written as full step specs (7-19 kB), so a refusal that forces the lead to resend the whole plan costs 15-40s of model output per retry; in FactoryGame half the creates hit a refusal and one took 150s. Rejected alternatives: weakening the gates (they catch real gaps), and a separate validate tool (the lead would still write the plan twice).
+**Why:** Plans are written as full step specs (7-19 kB), so a refusal that forces the lead to resend the whole plan costs 15-40s of model output per retry; in FactoryGame half the creates hit a refusal and one took 150s. Rejected alternatives: weakening the gates (they catch real gaps), and a separate validate tool (the lead would still write the plan twice). The from_file fields are held filled in so that a retry by draft_id never depends on the Markdown file still being there or unchanged.
 
 **Decisions:**
 - Drafts are raw argument JSON under the git-ignored .coding/tmp/plan-drafts/, not board rows, so a refusal still writes no plan.
+- A draft holds the expanded fields, not the from_file path, so the held plan is exactly what was checked.
 
 **History:**
 - 2026-12-06 · added · plan f189c640 "plan_create refusals stop costing a full plan rewrite: held drafts, one refusal for every gate, recall run on refusal" · Refused plans are held as drafts and resumed by draft_id. · [change](../../changes/archive/2026-12-06-f189c640-plan-create-refusals-stop-costing-a-full/)
+- 2026-12-10 · modified · plan 0b24b59d "Plan tools: revise via added, plan prose from a Markdown file, agent launches always found" · a draft holds the fields a from_file draft supplied · [change](../../changes/archive/2026-12-10-0b24b59d-plan-tools-revise-via-added-plan-prose-fr/)
 
 #### Scenario: Retry only the missing step
 - **WHEN** plan_create is refused because step 2 names no file
@@ -347,6 +349,11 @@ When plan_create refuses a plan it SHALL hold the submitted arguments as a draft
 #### Scenario: Unknown draft
 - **WHEN** plan_create names a draft id that does not exist
 - **THEN** it is refused with a message asking for the whole plan
+
+#### Scenario: A refused plan from a file is held expanded
+- **WHEN** plan_create with from_file is refused
+- **THEN** the held draft carries the file's title, goal, context and steps
+- **AND** a retry by draft_id succeeds after the file was deleted
 
 ### Requirement: One refusal lists the issues of every plan_create gate
 plan_create SHALL check the resumability, spec-delta, spec-edit, spec-impact and strict-ownership gates together and MUST report every failing gate's issues in one refusal, skipping only a gate whose input an earlier failure makes meaningless.
@@ -479,6 +486,27 @@ Each spec's model drift check SHALL send the model the spec without its History 
 - **WHEN** a spec holds a 'Superseded during plan' Decisions line and requirement History lists
 - **THEN** no drift prompt contains them
 
+### Requirement: Plan prose can come from a Markdown draft file
+plan_create and plan_update SHALL accept from_file, a project-relative path to a Markdown file under .coding/tmp/plan-drafts, whose fixed sections (title line, Goal, Context, Steps, Interfaces, Acceptance scenarios) supply the plan's prose fields; fields given explicitly in the call SHALL win over the file, the file SHALL be used verbatim and never changed, and a path outside that folder or not ending in .md SHALL be refused. Every gate SHALL apply to the resulting plan exactly as to one sent inline.
+
+**Why:** Step specs carry quotes, backticks and code, and a plan_create of about 20 KB sent as one JSON tool call broke twice in the client before Mnemo saw it. A file written with a file tool needs no JSON escaping, and editing one step becomes a small file edit instead of re-sending the whole plan. Splitting a plan into many small calls was rejected: the thin-plan and spec-impact gates are right to see the whole plan at once.
+
+**Decisions:**
+- Structured fields (spec deltas, spec edits, spec impact) stay JSON; only prose moves to the file.
+- A refused create holds the expanded fields as its draft, so a draft_id retry needs no file.
+
+**History:**
+- 2026-12-10 · added · plan 0b24b59d "Plan tools: revise via added, plan prose from a Markdown file, agent launches always found" · plan prose can be read from a Markdown draft file · [change](../../changes/archive/2026-12-10-0b24b59d-plan-tools-revise-via-added-plan-prose-fr/)
+
+#### Scenario: A plan is created from a file
+- **WHEN** plan_create names a Markdown draft under .coding/tmp/plan-drafts with title, goal, context and steps
+- **THEN** the plan is created with those fields verbatim
+- **AND** a step holding quotes, backticks and a fenced code block is unchanged
+
+#### Scenario: A path outside the drafts folder is refused
+- **WHEN** from_file points outside .coding/tmp/plan-drafts or at a non-.md file
+- **THEN** the call is refused with a message naming the path
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Closing a plan commits its spec merge" — close commits its spec files and archive folder (revised during plan); added "Every source file has one owning capability" — ownership lint with globs, warnings at plan_create and strict mode; added "Specs keep a spec-level History and prose edits go through the plan" — spec-level History section and plan-carried prose edits; added "Requirements revised during a plan keep their rejected versions" — revisions inside a plan keep superseded versions with reasons; added "A close-time drift pass gates the close" — close-time drift findings with fix or waive; added "Already-merged plans can be backfilled" — the backfill report counts only plans closed after the capability's spec was first committed (revised during plan); added "Spec changes and spec hygiene are shown in plain words" — plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -487,3 +515,4 @@ Each spec's model drift check SHALL send the model the spec without its History 
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "Spec changes are previewed for contradictions when they are written" — plan_create/plan_update preview spec drift as an advisory; added "A passing lead check ticks the Integration check step" — a passing lead check that covers every merge ticks the Integration check step · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 - 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "A passing lead check ticks the Integration check step" — the merge that leaves only the Integration check step starts the lead check · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 - 2026-12-10 · plan dc48fb30 "Spec drift preview off the lead's path: background notice, spec parts, current text only, traced calls" · added "A drift check reads current text, in parts" — drift checks read current text only and check long specs in parallel parts; modified "Spec changes are previewed for contradictions when they are written" — the preview runs in the background and arrives as a lead notice · [change](../../changes/archive/2026-12-10-dc48fb30-spec-drift-preview-off-the-lead-s-path-ba/)
+- 2026-12-10 · plan 0b24b59d "Plan tools: revise via added, plan prose from a Markdown file, agent launches always found" · added "Plan prose can come from a Markdown draft file" — plan prose can be read from a Markdown draft file; modified "A refused plan is held as a draft and resumed by draft_id" — a draft holds the fields a from_file draft supplied · [change](../../changes/archive/2026-12-10-0b24b59d-plan-tools-revise-via-added-plan-prose-fr/)

@@ -252,7 +252,10 @@ impl HealHost for SystemHealHost {
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // A helper past HELPER_TIMEOUT is dropped; without this it would
+            // keep running and hold the target folder's build lock.
+            .kill_on_drop(true);
         for (key, value) in env {
             command.env(key, value);
         }

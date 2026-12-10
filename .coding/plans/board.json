@@ -10860,10 +10860,10 @@
     },
     {
       "id": "a9b243e5",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796909683367,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796910508898,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a9b243e5-20261210-134828.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},

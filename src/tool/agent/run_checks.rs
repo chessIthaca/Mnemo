@@ -48,8 +48,23 @@
 //! `CARGO_TARGET_DIR` (`<checkout>/target/lane-<name>`), so cargo's target lock
 //! never makes one lane wait for another. The tree probe then brackets the
 //! whole lane phase, and a head move in any lane stops every lane.
+//!
+//! # Healing a broken Rust build cache
+//!
+//! A cargo command that fails with both halves of a broken incremental cache
+//! (rustc's "did not finalize incremental compilation session directory" and a
+//! link failure) is healed by [`super::cache_heal`] and run exactly once more,
+//! inside its own lane: the same `CARGO_TARGET_DIR`, the same live output, and a
+//! heavy slot again only when the command holds its own. The retry's result is
+//! the command's result, and its headline says what was healed
+//! (`exit 0, 512.3s; healed a broken incremental cache (cleaned 3 crates) and
+//! retried`), so the notice, the recorded check detail and the Checks view show
+//! it without a field of their own; the entry also carries it as `healed`.
+//! [`RunChecksTool::with_cache_heal`] or `[heal] incremental_cache = false` in
+//! the checkout's `.coding/checks.toml` switches it off.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -57,6 +72,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::cache_heal::{
+    load_heal_setting, run_with_heal, HealHost, HealTarget, HealedAttempt, SystemHealHost,
+};
 use super::cap_tool_output;
 use super::sandbox::Sandbox;
 use super::shell::{
@@ -123,6 +141,10 @@ struct CommandMode<'a> {
     slotted: bool,
     /// The lane's environment additions (its `CARGO_TARGET_DIR`).
     env: &'a [(&'static str, PathBuf)],
+    /// Whether a cargo command that failed with a broken incremental cache is
+    /// healed and run once more (plan ebcbdbef): `[heal] incremental_cache`
+    /// of the checkout, unless [`RunChecksTool::with_cache_heal`] decided.
+    heal: bool,
 }
 
 /// What running one command left, before its block and entry are written.
@@ -138,6 +160,9 @@ enum CommandRun {
         /// The content tree before and after this command alone; `None` in a
         /// lane run, whose probe brackets the whole lane phase.
         trees: Option<(String, String)>,
+        /// What the heal did, when it ran: the sentence that joins the
+        /// command's headline.
+        heal_note: Option<String>,
     },
 }
 
@@ -199,7 +224,17 @@ pub struct RunChecksTool {
     /// unless [`Self::with_git`] hands it another (Mnemo's own seam, or the
     /// fake in tests).
     git: Arc<dyn Git>,
+    /// Whether the broken-incremental-cache heal is on; `None` reads
+    /// `[heal] incremental_cache` of the checkout's `.coding/checks.toml` when
+    /// the call runs: see [`Self::with_cache_heal`].
+    heal: Option<bool>,
+    /// The machine the heal talks to: [`SystemHealHost`] unless
+    /// [`Self::with_heal_host`] hands it another (the fake in tests).
+    heal_host: Arc<dyn HealHost>,
 }
+
+/// What the live view hears before a healed command's second run.
+const HEAL_RETRY_PROGRESS: &str = "Mnemo found a broken incremental build cache: cleaning this workspace's crates and running the command once more.\n";
 
 /// The most of a failing command's output a [`RunChecksTool::with_full_output`]
 /// entry keeps: its last 256 KiB, counted after libtest's passing and ignored
@@ -290,7 +325,24 @@ impl RunChecksTool {
             full_output: false,
             lanes: Vec::new(),
             git: cli_git(),
+            heal: None,
+            heal_host: Arc::new(SystemHealHost),
         }
+    }
+
+    /// Switch the broken-incremental-cache heal on or off for this tool.
+    /// Without it the setting is read from the checkout the commands run in
+    /// (`[heal] incremental_cache` in `.coding/checks.toml`, default on), so a
+    /// worker session's own `run_checks` and Mnemo's runs agree.
+    pub fn with_cache_heal(mut self, enabled: bool) -> Self {
+        self.heal = Some(enabled);
+        self
+    }
+
+    /// Heal through `host` instead of the real machine (tests).
+    pub fn with_heal_host(mut self, host: Arc<dyn HealHost>) -> Self {
+        self.heal_host = host;
+        self
     }
 
     /// Run the head guard ([`Self::with_head_guard`]) through `git`.
@@ -612,10 +664,13 @@ impl Tool for RunChecksTool {
                 return ToolResult::error(error);
             }
         }
+        // Read once per call: every command of the run heals under the same
+        // switch, whichever lane it is in.
+        let heal = self.heal.unwrap_or_else(|| load_heal_setting(&cwd));
         let groups = self.lane_groups();
         let reports = if groups.len() > 1 {
             match self
-                .run_lanes(&groups, &cwd, &cwd_text, head_before.as_ref())
+                .run_lanes(&groups, &cwd, &cwd_text, head_before.as_ref(), heal)
                 .await
             {
                 Ok(reports) => reports,
@@ -629,6 +684,7 @@ impl Tool for RunChecksTool {
                     probe: true,
                     slotted: true,
                     env: &env,
+                    heal,
                 };
                 let run = match self
                     .run_one(index, command, &cwd, head_before.as_ref(), mode)
@@ -699,7 +755,7 @@ impl RunChecksTool {
             None
         };
         let started = Instant::now();
-        let (outcome, waited) = run_command_with_env(
+        let first = run_command_with_env(
             command,
             cwd,
             self.limits,
@@ -709,15 +765,77 @@ impl RunChecksTool {
             mode.env,
         )
         .await;
-        let elapsed = started.elapsed();
+        let first_elapsed = started.elapsed();
+        let first_waited = first.1;
+        // The guard looks after the first attempt, before anything is healed
+        // or run again: a command that moved HEAD fails the run as it always
+        // did.
+        if let Some(error) = self.head_guard_error(cwd, head_before, command).await {
+            self.report(CheckProgress::CommandFinished {
+                index,
+                command,
+                passed: matches!(first.0, RunOutcome::Exited { code: 0, .. }),
+                elapsed: first_elapsed,
+            });
+            return Err(error);
+        }
+        // A cargo command that failed with a broken incremental cache is
+        // cleaned and run once more (plan ebcbdbef). The retry runs in this
+        // command's own lane and slot handling: the same environment, the same
+        // live output, and a slot of its own only when this command holds one
+        // (a lane run's phase slot stays held through the heal's own cargo
+        // calls, which take none).
+        let retried = AtomicBool::new(false);
+        let HealedAttempt {
+            result: (outcome, last_waited),
+            note,
+        } = run_with_heal(
+            HealTarget {
+                host: self.heal_host.as_ref(),
+                enabled: mode.heal,
+                command,
+                cwd,
+                env: mode.env,
+            },
+            first,
+            outcome_view,
+            || async {
+                retried.store(true, Ordering::SeqCst);
+                self.report(CheckProgress::Output {
+                    index: Some(index),
+                    text: HEAL_RETRY_PROGRESS,
+                });
+                run_command_with_env(
+                    command,
+                    cwd,
+                    self.limits,
+                    self.output_sink(Some(index)),
+                    None,
+                    slots.as_ref(),
+                    mode.env,
+                )
+                .await
+            },
+        )
+        .await;
+        let retried = retried.load(Ordering::SeqCst);
+        // The run counts from the first start to the end of the retry, and
+        // waited for a slot once per attempt.
+        let (elapsed, waited) = if retried {
+            (started.elapsed(), first_waited + last_waited)
+        } else {
+            (first_elapsed, last_waited)
+        };
         self.report(CheckProgress::CommandFinished {
             index,
             command,
             passed: matches!(outcome, RunOutcome::Exited { code: 0, .. }),
             elapsed,
         });
-        if let Some(error) = self.head_guard_error(cwd, head_before, command).await {
-            return Err(error);
+        if retried {
+            if let Some(error) = self.head_guard_error(cwd, head_before, command).await {
+                return Err(error);
+            }
         }
         let trees = match tree_before {
             Some(before) => Some((before, content_tree(cwd).await.unwrap_or_default())),
@@ -728,6 +846,7 @@ impl RunChecksTool {
             elapsed,
             waited,
             trees,
+            heal_note: note.map(|note| one_line(&note)),
         })
     }
 
@@ -741,6 +860,7 @@ impl RunChecksTool {
         cwd: &Path,
         cwd_text: &str,
         head_before: Option<&HeadState>,
+        heal: bool,
     ) -> Result<Vec<CommandReport>, String> {
         // ONE slot for the whole phase: per-command slots would serialize the
         // lanes again, and waiting for a slot inside a lane could deadlock
@@ -776,6 +896,7 @@ impl RunChecksTool {
                         probe: false,
                         slotted: false,
                         env: &env,
+                        heal,
                     };
                     let command = &self.check_commands[index];
                     let run = self.run_one(index, command, cwd, head_before, mode).await?;
@@ -818,7 +939,7 @@ impl RunChecksTool {
         run: CommandRun,
         lane_trees: Option<(&str, &str)>,
     ) -> CommandReport {
-        let (outcome, elapsed, waited, trees) = match run {
+        let (outcome, elapsed, waited, trees, heal_note) = match run {
             CommandRun::Refused => {
                 return CommandReport {
                     block: format!("FAIL {command} (refused: core git operation)"),
@@ -837,14 +958,15 @@ impl RunChecksTool {
                 elapsed,
                 waited,
                 trees,
-            } => (outcome, elapsed, waited, trees),
+                heal_note,
+            } => (outcome, elapsed, waited, trees, heal_note),
         };
         let (tree_before, tree_after) = match (trees, lane_trees) {
             (Some(trees), _) => trees,
             (None, Some((before, after))) => (before.to_string(), after.to_string()),
             (None, None) => (String::new(), String::new()),
         };
-        let (exit_code, headline, combined) = match outcome {
+        let (exit_code, mut headline, combined) = match outcome {
             RunOutcome::Exited {
                 code,
                 stdout,
@@ -881,6 +1003,12 @@ impl RunChecksTool {
                 (None, format!("could not start: {message}"), String::new())
             }
         };
+        // What the heal did rides in the headline, so the notice, the recorded
+        // check detail and the Checks view say so without a field of their own.
+        if let Some(note) = &heal_note {
+            headline.push_str("; ");
+            headline.push_str(note);
+        }
         let passed = exit_code == Some(0);
         let mut block = if passed {
             format!("PASS {command} ({headline})")
@@ -918,12 +1046,43 @@ impl RunChecksTool {
             entry["output_tail"] = json!(tail);
             entry["output_truncated"] = json!(truncated);
         }
+        if let Some(note) = heal_note {
+            entry["healed"] = json!(note);
+        }
         CommandReport {
             block,
             entry,
             passed,
         }
     }
+}
+
+/// An attempt's exit code and combined output, as the heal reads them: the
+/// WHOLE output of both streams, because the incremental-session marker is
+/// printed early and the link error late. A timeout and a command that could
+/// not start have no exit code, so they never heal.
+fn outcome_view(attempt: &(RunOutcome, Duration)) -> (Option<i32>, String) {
+    match &attempt.0 {
+        RunOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+            ..
+        } => (
+            Some(*code),
+            combine_streams(
+                &String::from_utf8_lossy(stdout),
+                &String::from_utf8_lossy(stderr),
+            ),
+        ),
+        _ => (None, String::new()),
+    }
+}
+
+/// `text` on one line: a headline never spans lines, so a heal failure that
+/// quotes cargo's multi-line error is folded before it joins one.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The environment a command of `lane` adds: nothing for [`MAIN_LANE`],
@@ -2006,5 +2165,258 @@ mod tests {
              test result: FAILED. 1 passed; 1 failed; 2 ignored\n",
             "{kept}"
         );
+    }
+
+    /// A heal host that records what it was asked and answers like a healthy
+    /// machine: `cargo metadata` lists one package, `cargo clean` succeeds, no
+    /// sccache runs. Nothing here runs cargo, scans processes or sleeps.
+    #[derive(Default)]
+    struct RecordingHealHost {
+        /// Every cargo helper call: its arguments, then its environment.
+        calls: std::sync::Mutex<Vec<HelperCall>>,
+    }
+
+    /// One helper call: its arguments, then its environment.
+    type HelperCall = (String, Vec<(String, PathBuf)>);
+
+    impl RecordingHealHost {
+        /// The helper calls' arguments, in order.
+        fn arguments(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .map(|(args, _)| args.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl HealHost for RecordingHealHost {
+        async fn run_cargo(
+            &self,
+            args: &[String],
+            _cwd: &Path,
+            env: &[(&'static str, PathBuf)],
+        ) -> Result<crate::tool::agent::cache_heal::HelperOutput, String> {
+            self.calls.lock().expect("calls").push((
+                args.join(" "),
+                env.iter()
+                    .map(|(key, value)| (key.to_string(), value.clone()))
+                    .collect(),
+            ));
+            let stdout = if args.first().map(String::as_str) == Some("metadata") {
+                json!({ "packages": [{ "name": "healme" }] }).to_string()
+            } else {
+                String::new()
+            };
+            Ok(crate::tool::agent::cache_heal::HelperOutput {
+                success: true,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn processes(&self) -> Vec<crate::process_tree::ProcessInfo> {
+            Vec::new()
+        }
+
+        fn now(&self) -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH
+        }
+
+        fn rustc_wrapper(&self, _cwd: &Path) -> Option<String> {
+            None
+        }
+
+        async fn restart_sccache(&self) -> Result<(), String> {
+            Err("a healthy machine never restarts sccache".to_string())
+        }
+    }
+
+    /// A temp cargo crate (`healme`, its own workspace) with one test whose body
+    /// is `body`, where `@MARKER@` stands for the incremental-session marker.
+    fn heal_crate(root: &Path, body: &str) {
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"healme\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("manifest");
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        let body = body.replace(
+            "@MARKER@",
+            crate::tool::agent::cache_heal::INCREMENTAL_MARKER,
+        );
+        std::fs::write(
+            root.join("src/lib.rs"),
+            format!("#[test]\nfn links() {{\n{body}\n}}\n"),
+        )
+        .expect("library");
+    }
+
+    /// Prints both halves of the broken-cache signature and panics on its first
+    /// run only (it makes `counter.txt`); it passes from then on.
+    const BROKEN_ONCE: &str = r#"
+    let counter = std::path::Path::new("counter.txt");
+    if !counter.exists() {
+        std::fs::write(counter, "1").unwrap();
+        println!("note: @MARKER@ `x-working`: Access is denied. (os error 5)");
+        println!("rust-lld: error: undefined symbol: anon.1");
+        panic!("first run");
+    }
+"#;
+
+    /// Prints the signature and panics on EVERY run, and counts its runs in
+    /// `runs.txt`.
+    const BROKEN_ALWAYS: &str = r#"
+    use std::io::Write;
+    let mut runs = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("runs.txt")
+        .unwrap();
+    writeln!(runs, "run").unwrap();
+    println!("note: @MARKER@ `x-working`: Access is denied. (os error 5)");
+    println!("rust-lld: error: undefined symbol: anon.1");
+    panic!("still broken");
+"#;
+
+    /// A cargo check that fails with both markers is cleaned for every
+    /// workspace package, in its own lane's target folder, and run once more;
+    /// the retry's result is the check's, and the headline and the entry say so
+    /// (plan ebcbdbef).
+    #[tokio::test]
+    async fn a_broken_incremental_cache_is_healed_and_the_command_retried_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        heal_crate(dir.path(), BROKEN_ONCE);
+        let host = Arc::new(RecordingHealHost::default());
+        let (heard, progress) = output_recorder();
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec!["cargo test".to_string()])
+            .with_lanes(lanes(&["heal"]))
+            .with_heal_host(host.clone())
+            .with_progress(progress);
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        let note = "healed a broken incremental cache (cleaned 1 crate) and retried";
+        assert!(result.output.contains("1 passed, 0 failed"), "{}", result.output);
+        assert!(
+            result.output.contains("PASS cargo test (exit 0, "),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains(&format!("; {note})")),
+            "the headline keeps the note whole: {}",
+            result.output
+        );
+        let data = result.data.expect("data");
+        let entry = &data["checks"][0];
+        assert_eq!(entry["healed"], json!(note), "{entry}");
+        assert_eq!(entry["exit_code"], json!(0), "{entry}");
+        assert_eq!(
+            host.arguments(),
+            vec![
+                "metadata --no-deps --format-version 1".to_string(),
+                "clean -p healme".to_string(),
+            ],
+            "metadata, then one clean for the package it listed"
+        );
+        let lane_dir = lane_target_dir(&checkout(&dir), "heal");
+        for (args, env) in host.calls.lock().expect("calls").iter() {
+            assert_eq!(
+                env,
+                &vec![("CARGO_TARGET_DIR".to_string(), lane_dir.clone())],
+                "{args} runs in the command's own target folder"
+            );
+        }
+        let said = printed(&heard, Some(0));
+        assert!(
+            said.contains("Mnemo found a broken incremental build cache"),
+            "the live view says why the command runs again: {said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("counter.txt")).expect("counter"),
+            "1"
+        );
+    }
+
+    /// The heal is exactly one retry: a retry that fails the same way is a
+    /// failure that names the cleaned crates and says sccache was not restarted,
+    /// and the command ran twice, not three times.
+    #[tokio::test]
+    async fn a_heal_that_does_not_help_fails_after_exactly_one_retry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        heal_crate(dir.path(), BROKEN_ALWAYS);
+        let host = Arc::new(RecordingHealHost::default());
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec!["cargo test".to_string()])
+            .with_lanes(lanes(&["heal"]))
+            .with_heal_host(host.clone());
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("0 passed, 1 failed"), "{}", result.output);
+        assert!(
+            result.output.contains(
+                "(cleaned 1 crate: healme; sccache not restarted) and retried, but the heal did not help)"
+            ),
+            "{}",
+            result.output
+        );
+        assert_eq!(host.arguments().len(), 2, "{:?}", host.arguments());
+        let runs = std::fs::read_to_string(dir.path().join("runs.txt")).expect("runs");
+        assert_eq!(runs.lines().count(), 2, "the command ran once, then once more");
+    }
+
+    /// `with_cache_heal(false)` leaves the failure as it was: nothing is
+    /// cleaned and the command is not run again.
+    #[tokio::test]
+    async fn a_switched_off_heal_leaves_the_failure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        heal_crate(dir.path(), BROKEN_ONCE);
+        let host = Arc::new(RecordingHealHost::default());
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec!["cargo test".to_string()])
+            .with_lanes(lanes(&["heal"]))
+            .with_cache_heal(false)
+            .with_heal_host(host.clone());
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("0 passed, 1 failed"), "{}", result.output);
+        assert!(!result.output.contains("healed"), "{}", result.output);
+        assert!(host.arguments().is_empty(), "{:?}", host.arguments());
+        let data = result.data.expect("data");
+        assert!(data["checks"][0].get("healed").is_none(), "{data}");
+        assert_eq!(data["checks"][0]["tests"]["failed"], json!(1), "the test panicked: {data}");
+    }
+
+    /// Without `with_cache_heal` the setting is read from the checkout's own
+    /// `.coding/checks.toml`: `[heal] incremental_cache = false` switches the
+    /// heal off for a worker session's `run_checks` as for Mnemo's runs.
+    #[tokio::test]
+    async fn the_checkouts_heal_setting_switches_the_heal_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        heal_crate(dir.path(), BROKEN_ONCE);
+        std::fs::create_dir_all(dir.path().join(".coding")).expect("coding dir");
+        std::fs::write(
+            dir.path().join(".coding").join("checks.toml"),
+            "[heal]\nincremental_cache = false\n",
+        )
+        .expect("checks.toml");
+        let host = Arc::new(RecordingHealHost::default());
+        let tool = tool_in(dir.path())
+            .with_check_commands(vec!["cargo test".to_string()])
+            .with_lanes(lanes(&["heal"]))
+            .with_heal_host(host.clone());
+
+        let result = tool.execute(json!({ "purpose": "run the checks" })).await;
+
+        assert!(result.output.contains("0 passed, 1 failed"), "{}", result.output);
+        assert!(host.arguments().is_empty(), "{:?}", host.arguments());
+        let data = result.data.expect("data");
+        assert_eq!(data["checks"][0]["tests"]["failed"], json!(1), "the test panicked: {data}");
     }
 }

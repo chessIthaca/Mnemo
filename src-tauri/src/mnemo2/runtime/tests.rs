@@ -9404,3 +9404,61 @@ fn trivial_effort(tiers: &mut mnemo::headless::TiersDto, effort: Option<&str>) {
         .expect("trivial rung")
         .effort = effort.map(str::to_string);
 }
+
+/// The plan board's background spec drift preview reaches the lead on the same
+/// notice channel the check-run notices use: `TeamDriftNotice` over the lead's
+/// current team sends one `BoardSignal::Notice` with the key and text it is
+/// given, and a missing team drops the notice without failing.
+#[tokio::test]
+async fn a_drift_notice_reaches_the_lead_notice_channel() {
+    crate::mnemo2::test_budget::within_budget("a_drift_notice_reaches_the_lead_notice_channel", async move {
+            use mnemo::app::plan_board::DriftNoticeSink;
+
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let config = tempfile::tempdir().expect("config");
+            let state = tempfile::tempdir().expect("state");
+            let (lead, team) = open_git_team(
+                &git,
+                &root,
+                &config,
+                &state,
+                Arc::new(ScriptedLlm::new(Vec::new())),
+            )
+            .await;
+            let mut signals = team.subscribe_board();
+
+            // No team in the slot: the notice is dropped, nothing panics.
+            let empty = TeamDriftNotice {
+                team: Arc::new(Mutex::new(None)),
+            };
+            empty
+                .notice("spec-drift-preview:p1:1".into(), "dropped".into())
+                .await;
+
+            let sink = TeamDriftNotice {
+                team: Arc::new(Mutex::new(Some(Arc::clone(&team)))),
+            };
+            sink.notice(
+                "spec-drift-preview:p1:2".into(),
+                "Spec drift preview for plan p1 (advisory; the close gate blocks on these): 1 item(s)"
+                    .into(),
+            )
+            .await;
+            let (key, text) = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(BoardSignal::Notice { key, text }) = signals.recv().await {
+                        break (key, text);
+                    }
+                }
+            })
+            .await
+            .expect("the lead notice channel carries the drift notice");
+            assert_eq!(key, "spec-drift-preview:p1:2", "the dropped notice sent nothing");
+            assert!(text.starts_with("Spec drift preview for plan p1"), "{text}");
+
+            team.shutdown().await;
+            lead.shutdown().await;
+    })
+    .await;
+}

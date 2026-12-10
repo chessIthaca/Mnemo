@@ -1639,9 +1639,14 @@ impl Shared {
         // A `plan_create` retry may name a held draft; merge it before
         // anything reads the plan, so the recall check and every board gate
         // see the whole plan while the retry names only what changes (plan
-        // f189c640).
+        // f189c640). A `from_file` plan is expanded right after, for the same
+        // reason: the recall gate reads `kind` and a refusal holds the
+        // arguments, so both must see the file's fields, not its path.
         let (args, draft_error) = if name == "plan_create" {
-            match mnemo::app::plan_drafts::resolve_draft(&target.root, args) {
+            match mnemo::app::plan_drafts::resolve_draft(&target.root, args).and_then(|merged| {
+                mnemo::app::plan_drafts::resolve_plan_file(&target.root, merged, false)
+                    .map_err(|error| format!("plan_create failed: {error}"))
+            }) {
                 Ok(merged) => (merged, None),
                 Err(error) => (json!({}), Some(error)),
             }
@@ -4214,6 +4219,84 @@ mod tests {
                 .exists(),
             "a successful create removes its draft"
         );
+        fixture.shutdown().await;
+    }
+
+    /// A Markdown plan file expands before the recall gate: a plan sent as
+    /// `from_file` alone is held with the file's fields filled in (so the retry
+    /// needs no file), and creates directly once recall has run.
+    #[tokio::test]
+    async fn plan_create_from_a_file_passes_the_mcp_layer() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let folder = fixture.root.join(".coding/tmp/plan-drafts");
+        std::fs::create_dir_all(&folder).unwrap();
+        let plan_file = |title: &str| {
+            format!(
+                "# {title}\n\n## Goal\nProve a plan file passes the MCP layer\n\n## Context\n\
+                 The server expands the file before the recall gate; src/lib.rs is the anchor \
+                 and cargo test is the verification.\n\n## Steps\n### Edit the library\n\
+                 Edit src/lib.rs so the \"gate\" holds, with `cargo test` green.\n"
+            )
+        };
+        std::fs::write(folder.join("held.md"), plan_file("Held file plan")).unwrap();
+        std::fs::write(folder.join("direct.md"), plan_file("Direct file plan")).unwrap();
+
+        // No recall yet: the plan is held, and the draft carries the fields.
+        let refused = fixture
+            .call(
+                "plan_create",
+                json!({"from_file": ".coding/tmp/plan-drafts/held.md"}),
+            )
+            .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(text.contains("plan_create held"), "{text}");
+        let id = held_draft_id(&text);
+        let held: Value = serde_json::from_str(
+            &std::fs::read_to_string(folder.join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(held["title"], "Held file plan", "{held}");
+        assert_eq!(held["steps"].as_array().map(Vec::len), Some(1), "{held}");
+        assert!(held.get("from_file").is_none(), "{held}");
+
+        // The retry is the draft id alone, with the file gone.
+        std::fs::remove_file(folder.join("held.md")).unwrap();
+        let created = ok_text(&fixture.call("plan_create", json!({"draft_id": id})).await);
+        assert!(created.contains("Created plan"), "{created}");
+        assert!(created.contains("Held file plan"), "{created}");
+
+        // After a search, the file alone creates the plan.
+        let searched = fixture
+            .call("memory_search", json!({"query": "direct file plan"}))
+            .await;
+        ok_text(&searched);
+        let created = ok_text(
+            &fixture
+                .call(
+                    "plan_create",
+                    json!({"from_file": ".coding/tmp/plan-drafts/direct.md"}),
+                )
+                .await,
+        );
+        assert!(created.contains("Created plan"), "{created}");
+        assert!(created.contains("Direct file plan"), "{created}");
+        assert!(
+            folder.join("direct.md").is_file(),
+            "the file is never deleted"
+        );
+
+        // A path outside the drafts folder is refused before anything is held.
+        std::fs::write(fixture.root.join("elsewhere.md"), plan_file("Elsewhere")).unwrap();
+        let refused = fixture
+            .call("plan_create", json!({"from_file": "elsewhere.md"}))
+            .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("'elsewhere.md'"), "{text}");
         fixture.shutdown().await;
     }
 

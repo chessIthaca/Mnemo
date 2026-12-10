@@ -1,0 +1,12 @@
+## Decisions
+
+- 2026-12-10: no spec impact: Steps 1 and 2 fix defects against requirements the specs already state: plan-board's 'Requirements revised during a plan keep their rejected versions' (a plan_update that adds or modifies one carries revised_because) and agent-workers' 'Launched agents register themselves'. external-lead, tool-suite, worker-brief and agent-workers files get wiring only (the call_tool expansion and one ensure_agent_watch call).
+- 2026-12-10: Draft file parser: only the FIRST `# ` line is the title. Any later `# ` line belongs to the current section verbatim. The board's escape_section_markers already keeps such lines from replacing the plan title (see the recalled bug "A '# ' heading inside a plan section replaces the plan's title"), and step 3 adds a test that a `# ` line inside Context neither changes the title nor is lost.
+- 2026-12-10: added step 5 (Integration check) because steps 1 and 2 ran in parallel
+- 2026-12-10: spec drift d1 waived: This plan did not change what the sentence covers. "A refusal writes nothing" refers to the plan file and the board, and it is still true: held drafts are argument JSON under the git-ignored .coding/tmp/plan-drafts, which the held-draft requirement's Decisions already describe as "a refusal still writes no plan".
+- 2026-12-10: spec drift d2 waived: There is no conflict. A from_file path that is refused (outside the folder, not .md, unreadable) fails the call before any gate runs, and nothing is held. The decision covers plans refused by the board's gates, which are only ever checked after the file has been expanded.
+
+## Interfaces
+
+- 2026-12-10: File ownership: - Step 1 owns src/app/plan_board.rs and, in src/app/tool/workflow/board.rs, only the revised_because description in spec_deltas_schema. - Step 2 owns src-tauri/src/mnemo2/team/spawn.rs and team/tests/agent_dispatch_tests.rs (plus a cfg(test) accessor in agent_watch.rs if needed). - Step 3 owns src/app/plan_drafts.rs, the rest of board.rs, and src-tauri/src/mnemo2/mcp_server.rs. Steps 1 and 2 run in parallel. Step 3 is dispatched after step 1 merges, because both edit board.rs.
+- 2026-12-10: plan_drafts::resolve_plan_file(root: &Path, args: serde_json::Value, update: bool) -> Result<serde_json::Value, String> is called: - by PlanCreateTool after resolve_draft; - by PlanUpdateTool first; - by mcp_server.rs call_tool for plan_create after its resolve_draft. Explicit JSON fields win over the file. from_file is removed from the returned args.

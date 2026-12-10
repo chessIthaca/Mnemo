@@ -15,7 +15,7 @@
 //! records and the [`TeamLedger`] use them (`tick`, `untick`); each method
 //! says which.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -389,6 +389,33 @@ struct SpecClose {
 
 type EditObserver = dyn Fn(&str, &[&'static str]) + Send + Sync;
 
+/// Where a background spec drift preview delivers its findings.
+///
+/// The Mnemo2 runtime wires one that sends a team lead notice. A board without
+/// a sink keeps the synchronous preview in the plan tool's result.
+#[async_trait::async_trait]
+pub trait DriftNoticeSink: Send + Sync {
+    /// Deliver `text` as one notice. `key` is unique per preview run: a notice
+    /// loop that already delivered a key drops a repeat of it.
+    async fn notice(&self, key: String, text: String);
+}
+
+/// The lead notice a background drift preview delivers: the same lines the
+/// synchronous preview appends to a plan tool's result.
+pub fn drift_preview_notice(id: &str, lines: &[String]) -> String {
+    let mut text = format!(
+        "Spec drift preview for plan {id} (advisory; the close gate blocks on these): {} item(s)",
+        lines.len()
+    );
+    for line in lines {
+        text.push_str(&format!("\n- {line}"));
+    }
+    text.push_str(
+        "\nFix them with plan_update spec_edits or a modified requirement; the close checks again.",
+    );
+    text
+}
+
 /// The plans of one project. Every call takes the interior lock, so
 /// concurrent tool calls and host commands serialize on the files.
 pub struct PlanBoard {
@@ -407,6 +434,12 @@ pub struct PlanBoard {
     /// The optional cheap-model half of the close-time drift pass; `None`
     /// leaves the deterministic heuristic alone, which is the rule in tests.
     drift_checker: Option<Arc<dyn SpecDriftChecker>>,
+    /// Where a background drift preview sends its findings; `None` keeps the
+    /// preview synchronous, which is the rule in tests and the headless engine.
+    drift_notice: Option<Arc<dyn DriftNoticeSink>>,
+    /// The newest background preview of each plan, by plan id: an older run
+    /// that finds a larger number here delivers nothing.
+    preview_generation: Mutex<HashMap<String, u64>>,
     lock: Mutex<()>,
 }
 
@@ -424,6 +457,8 @@ impl PlanBoard {
             edit_observer: Mutex::new(None),
             committer: None,
             drift_checker: None,
+            drift_notice: None,
+            preview_generation: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
         }
     }
@@ -445,6 +480,16 @@ impl PlanBoard {
     /// blocks a close either way.
     pub fn with_drift_checker(mut self, checker: Arc<dyn SpecDriftChecker>) -> Self {
         self.drift_checker = Some(checker);
+        self
+    }
+
+    /// Wire where a background spec drift preview delivers its findings.
+    ///
+    /// With a sink, `plan_create` and `plan_update` start the preview with
+    /// [`PlanBoard::start_drift_preview`] and return without waiting for it;
+    /// without one they run the synchronous [`PlanBoard::drift_preview`].
+    pub fn with_drift_notice(mut self, sink: Arc<dyn DriftNoticeSink>) -> Self {
+        self.drift_notice = Some(sink);
         self
     }
 
@@ -724,6 +769,61 @@ impl PlanBoard {
     pub async fn drift_preview(&self, id: &str) -> Vec<String> {
         self.drift_preview_with_timeout(id, DRIFT_PREVIEW_TIMEOUT)
             .await
+    }
+
+    /// Start the advisory drift preview in the background and return at once.
+    ///
+    /// Returns `false` — and starts nothing — when no notice sink is wired or
+    /// there is no tokio runtime to run it on; the caller then runs the
+    /// synchronous [`PlanBoard::drift_preview`]. Otherwise the plan's preview
+    /// generation moves up by one and a task runs the same preview with the
+    /// close's [`DRIFT_CALL_TIMEOUT`]: nobody waits for it, so it gets the
+    /// longer limit. When the task finishes it delivers one notice, keyed
+    /// `spec-drift-preview:{id}:{generation}` so every run's key is new to a
+    /// notice loop that drops a key it already delivered — unless a newer
+    /// preview of the same plan started meanwhile (the older one stays
+    /// silent) or the preview found nothing (silence means nothing was found).
+    ///
+    /// Like the synchronous preview it persists nothing. Neither the
+    /// generation lock nor the board guard is held across an await.
+    pub fn start_drift_preview(self: &Arc<Self>, id: &str) -> bool {
+        let Some(sink) = self.drift_notice.clone() else {
+            return false;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let generation = {
+            let mut generations = self
+                .preview_generation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = generations.entry(id.to_string()).or_insert(0);
+            *next += 1;
+            *next
+        };
+        let board = Arc::clone(self);
+        let id = id.to_string();
+        runtime.spawn(async move {
+            let lines = board
+                .drift_preview_with_timeout(&id, DRIFT_CALL_TIMEOUT)
+                .await;
+            let newest = board
+                .preview_generation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&id)
+                .copied();
+            if newest != Some(generation) || lines.is_empty() {
+                return;
+            }
+            sink.notice(
+                format!("spec-drift-preview:{id}:{generation}"),
+                drift_preview_notice(&id, &lines),
+            )
+            .await;
+        });
+        true
     }
 
     /// [`PlanBoard::drift_preview`] with the per-spec time limit supplied by the
@@ -1198,6 +1298,10 @@ impl PlanBoard {
         if let Some(reason) = &no_spec_impact {
             entry.no_spec_impact = Some(reason.clone());
         }
+        // A revision sent as `added` for a requirement this plan already
+        // added or modified applies as `modified`: left as `added` it would
+        // collide with the plan's own delta and be refused as existing.
+        self.fold_plan_revisions(&entry.spec_deltas, &mut edit.spec_deltas);
         let combined_deltas = {
             let mut combined = entry.spec_deltas.clone();
             combined.extend(edit.spec_deltas.iter().cloned());
@@ -2303,6 +2407,40 @@ impl PlanBoard {
             }
         }
         Ok(())
+    }
+
+    /// Move an `added` entry this plan already added or modified into the
+    /// delta's `modified` list.
+    ///
+    /// A plan_update that revises a requirement the same plan wrote sends it
+    /// under `added` as often as under `modified`. As `added` the second entry
+    /// collides with the plan's own delta — `apply` refuses it as "already
+    /// exists" — which is not a conflict with the merged spec at all. Moving
+    /// it to `modified` applies it exactly as a revision sent under
+    /// `modified`: [`revision_gate`](Self::revision_gate) still demands
+    /// `revised_because`, and close still folds the versions with the first
+    /// operation winning. A requirement this plan never touched keeps its
+    /// `added` entry, so a name the merged spec already has is still refused.
+    fn fold_plan_revisions(&self, stored: &[Delta], new: &mut [Delta]) {
+        let mut changed: BTreeSet<(String, String)> = BTreeSet::new();
+        for delta in stored {
+            let capability = delta.capability.trim().to_lowercase();
+            for requirement in delta.added.iter().chain(&delta.modified) {
+                changed.insert((capability.clone(), requirement.name.clone()));
+            }
+        }
+        for delta in new.iter_mut() {
+            let capability = delta.capability.trim().to_lowercase();
+            let mut added = Vec::with_capacity(delta.added.len());
+            for requirement in std::mem::take(&mut delta.added) {
+                if changed.contains(&(capability.clone(), requirement.name.clone())) {
+                    delta.modified.push(requirement);
+                } else {
+                    added.push(requirement);
+                }
+            }
+            delta.added = added;
+        }
     }
 
     /// Refuse a revision of a requirement this plan already changed unless the
@@ -5911,6 +6049,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn added_revision_of_a_plan_added_requirement_supersedes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let mut first = added_delta("importer", "Rows survive");
+        first.added[0].text = "The system SHALL keep every imported row.".to_string();
+        first.added[0].change = "keep rows".to_string();
+        let plan = board
+            .create(PlanDraft {
+                acceptance: vec!["Every imported row is kept.".to_string()],
+                spec_deltas: vec![first],
+                ..draft("Revision sent as added")
+            })
+            .unwrap();
+        let mut revision = Delta {
+            capability: "importer".to_string(),
+            ..Delta::default()
+        };
+        let mut changed = requirement("Rows survive");
+        changed.text = "The system SHALL keep every row and its order.".to_string();
+        changed.change = "keep rows and order".to_string();
+        changed.revised_because = "the earlier rule lost the row order".to_string();
+        revision.added.push(changed);
+        board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap();
+        complete_steps(&board, &plan.id);
+        assert!(matches!(
+            board.try_close(&plan.id, &FakeLedger::passing()).await,
+            CloseOutcome::Closed { .. }
+        ));
+        let spec = read_spec(dir.path(), "importer");
+        assert!(spec.contains("keep every row and its order"), "{spec}");
+        assert_eq!(
+            spec.matches("Superseded during plan").count(),
+            1,
+            "one superseded version: {spec}"
+        );
+        assert!(
+            spec.contains(&format!(
+                "Superseded during plan {}: \"The system SHALL keep every imported row.\" — \
+                 rejected because the earlier rule lost the row order",
+                plan.id
+            )),
+            "{spec}"
+        );
+        let history: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.contains(&format!("· added · plan {} ", plan.id)))
+            .collect();
+        assert_eq!(history.len(), 1, "one History line for the plan: {spec}");
+        assert!(
+            history[0].contains("(revised during plan) · [change]("),
+            "{spec}"
+        );
+    }
+
+    #[tokio::test]
+    async fn added_revision_without_a_reason_names_revised_because() {
+        let dir = tempfile::tempdir().unwrap();
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board
+            .create(PlanDraft {
+                spec_deltas: vec![added_delta("importer", "Rows survive")],
+                ..draft("Revision without a reason")
+            })
+            .unwrap();
+        let mut revision = Delta {
+            capability: "importer".to_string(),
+            ..Delta::default()
+        };
+        revision.added.push(requirement("Rows survive"));
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![revision],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("revised_because"), "{error}");
+        assert!(!error.contains("already exists"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn adding_a_requirement_the_spec_already_has_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_repo_spec(dir.path(), "importer", &["Rows survive"]);
+        declare_governed_for(dir.path(), &["importer"]);
+        let board = repo_board(dir.path());
+        let plan = board.create(draft("Requirement the spec has")).unwrap();
+        let error = board
+            .update(
+                &plan.id,
+                PlanEdit {
+                    spec_deltas: vec![added_delta("importer", "Rows survive")],
+                    ..PlanEdit::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[tokio::test]
     async fn revised_requirement_closes_with_superseded_decisions_and_one_history_line() {
         let dir = tempfile::tempdir().unwrap();
         declare_governed_for(dir.path(), &["importer"]);
@@ -6697,6 +6947,192 @@ mod tests {
             // The preview remembered nothing, so the close checks both again.
             let row = board_row(dir.path(), &plan.id);
             assert!(row.get("drift_hash").is_none(), "{row}");
+        }
+
+        /// A notice sink that records every notice it is sent.
+        #[derive(Default)]
+        struct RecordingNotices {
+            sent: Mutex<Vec<(String, String)>>,
+        }
+
+        impl RecordingNotices {
+            fn sent(&self) -> Vec<(String, String)> {
+                self.sent.lock().expect("notice log lock").clone()
+            }
+        }
+
+        #[async_trait]
+        impl DriftNoticeSink for RecordingNotices {
+            async fn notice(&self, key: String, text: String) {
+                self.sent.lock().expect("notice log lock").push((key, text));
+            }
+        }
+
+        /// Poll `ready` until it holds, yielding to the background preview
+        /// task in between. Bounded by a timeout, never a fixed sleep.
+        async fn eventually_within(what: &str, mut ready: impl FnMut() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !ready() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+
+        /// Wait until every background preview task has ended: a running task
+        /// holds its own handle to the board.
+        async fn previews_ended(board: &Arc<PlanBoard>) {
+            eventually_within("the background previews to end", || {
+                Arc::strong_count(board) == 1
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_background_preview_notices_its_findings_once() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = ScriptedDrift::flagging("monsters");
+            let sink = Arc::new(RecordingNotices::default());
+            let board = Arc::new(
+                repo_board(dir.path())
+                    .with_drift_checker(checker.clone())
+                    .with_drift_notice(sink.clone()),
+            );
+            let plan = two_spec_plan(&board);
+
+            assert!(board.start_drift_preview(&plan.id), "a sink is wired");
+            eventually_within("the preview notice", || !sink.sent().is_empty()).await;
+            previews_ended(&board).await;
+
+            let sent = sink.sent();
+            assert_eq!(sent.len(), 1, "one notice per preview run: {sent:?}");
+            let (key, text) = &sent[0];
+            assert_eq!(key, &format!("spec-drift-preview:{}:1", plan.id));
+            assert!(text.contains("Should monsters hunt in packs?"), "{text}");
+            assert!(text.contains("item(s)"), "{text}");
+            assert_eq!(
+                text,
+                &format!(
+                    "Spec drift preview for plan {} (advisory; the close gate blocks on these): \
+                     1 item(s)\n- monsters (answered question): \"Should monsters hunt in \
+                     packs?\" — the plan answered it\nFix them with plan_update spec_edits or a \
+                     modified requirement; the close checks again.",
+                    plan.id
+                )
+            );
+            assert_eq!(checker.count("monsters"), 1);
+            assert_eq!(checker.count("roster"), 1, "every touched spec is checked");
+
+            // Like the synchronous preview it persists nothing.
+            let row = board_row(dir.path(), &plan.id);
+            assert!(row.get("spec_findings").is_none(), "{row}");
+            assert!(row.get("drift_hash").is_none(), "{row}");
+            assert!(row.get("drift_checked").is_none(), "{row}");
+        }
+
+        /// A drift checker that holds every call until the test lets it go,
+        /// and counts the calls that have started.
+        struct GatedDrift {
+            entered: AtomicUsize,
+            gate: tokio::sync::Semaphore,
+        }
+
+        #[async_trait]
+        impl SpecDriftChecker for GatedDrift {
+            async fn check(&self, input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                self.gate
+                    .acquire()
+                    .await
+                    .expect("the gate stays open")
+                    .forget();
+                Ok(vec![DriftItem {
+                    kind: DriftKind::AnsweredQuestion,
+                    capability: input.capability.clone(),
+                    excerpt: "Should monsters hunt in packs?".to_string(),
+                    explanation: "the plan answered it".to_string(),
+                }])
+            }
+        }
+
+        #[tokio::test]
+        async fn a_newer_preview_supersedes_an_older_one() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = Arc::new(GatedDrift {
+                entered: AtomicUsize::new(0),
+                gate: tokio::sync::Semaphore::new(0),
+            });
+            let sink = Arc::new(RecordingNotices::default());
+            let board = Arc::new(
+                repo_board(dir.path())
+                    .with_drift_checker(checker.clone())
+                    .with_drift_notice(sink.clone()),
+            );
+            let plan = two_spec_plan(&board);
+
+            // The first preview is still checking (both specs are in flight,
+            // held at the gate) when the second one starts.
+            assert!(board.start_drift_preview(&plan.id));
+            eventually_within("the first preview to be checking", || {
+                checker.entered.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            assert!(board.start_drift_preview(&plan.id));
+            eventually_within("the second preview to be checking", || {
+                checker.entered.load(Ordering::SeqCst) == 4
+            })
+            .await;
+            assert!(sink.sent().is_empty(), "nothing finished while gated");
+
+            // Release both: both finish, and only the newer one delivers.
+            checker.gate.add_permits(4);
+            eventually_within("the newer preview's notice", || !sink.sent().is_empty()).await;
+            previews_ended(&board).await;
+            let sent = sink.sent();
+            assert_eq!(sent.len(), 1, "only the newer preview delivers: {sent:?}");
+            assert_eq!(sent[0].0, format!("spec-drift-preview:{}:2", plan.id));
+        }
+
+        #[tokio::test]
+        async fn a_clean_preview_sends_no_notice() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = CountingDrift::silent();
+            let sink = Arc::new(RecordingNotices::default());
+            let board = Arc::new(
+                repo_board(dir.path())
+                    .with_drift_checker(checker.clone())
+                    .with_drift_notice(sink.clone()),
+            );
+            let plan = two_spec_plan(&board);
+
+            assert!(board.start_drift_preview(&plan.id));
+            previews_ended(&board).await;
+            assert_eq!(checker.calls(), 2, "the preview did check both specs");
+            assert!(
+                sink.sent().is_empty(),
+                "silence means nothing was found: {:?}",
+                sink.sent()
+            );
+        }
+
+        #[tokio::test]
+        async fn without_a_sink_no_background_preview_starts() {
+            let dir = tempfile::tempdir().unwrap();
+            two_specs(dir.path());
+            let checker = CountingDrift::silent();
+            let board = Arc::new(repo_board(dir.path()).with_drift_checker(checker.clone()));
+            let plan = two_spec_plan(&board);
+
+            assert!(!board.start_drift_preview(&plan.id));
+            previews_ended(&board).await;
+            assert_eq!(checker.calls(), 0, "nothing ran in the background");
+            // The synchronous preview is still there for the plan tools.
+            assert!(board.drift_preview(&plan.id).await.is_empty());
+            assert_eq!(checker.calls(), 2);
         }
     }
 

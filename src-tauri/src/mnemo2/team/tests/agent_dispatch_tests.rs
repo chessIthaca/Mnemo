@@ -2136,3 +2136,73 @@ async fn an_unfound_agent_is_reported_once_after_three_minutes() {
     .await;
 }
 
+/// An agent dispatch starts the watcher: nothing else does when the lead
+/// launches the agent without `isolation`, so the launch sweep would never
+/// run and the agent would stay unregistered (plan 0b24b59d, step 2).
+#[tokio::test]
+async fn a_dispatched_agent_worker_starts_the_watch() {
+    crate::mnemo2::test_budget::within_budget("a_dispatched_agent_worker_starts_the_watch", async move {
+        let fixture = agent_fixture(
+            RoutingMode::Off,
+            None,
+            false,
+            "opus",
+            vec!["test/scripted-difficult".into()],
+        )
+        .await;
+        let team = &fixture.team;
+        assert!(team.attach_external_lead());
+        assert!(
+            !team.agent_watch.running_for_test(),
+            "no watcher runs before the dispatch"
+        );
+        let (worker, _) = team
+            .dispatch_request(agent_dispatch_request(
+                &fixture.plan_id,
+                "implement the agent-tier handling",
+                "watchStart01",
+            ))
+            .await
+            .expect("the agent dispatch");
+        assert!(worker.claude_agent.is_some(), "the dispatch took the agent tier");
+        assert!(
+            team.agent_watch.running_for_test(),
+            "the agent dispatch started the watcher"
+        );
+        team.shutdown().await;
+        assert!(
+            !team.agent_watch.running_for_test(),
+            "shutdown stops the watcher"
+        );
+    })
+    .await;
+}
+
+/// An agent launched without `isolation` leaves no WorktreeCreate claim
+/// behind: the launch sweep still finds it by the "on branch" line of its
+/// prompt and registers it, so the worker never stalls awaiting its launch
+/// (plan 0b24b59d, step 2).
+#[tokio::test]
+async fn an_agent_launched_without_isolation_is_found_by_the_sweep() {
+    crate::mnemo2::test_budget::within_budget("an_agent_launched_without_isolation_is_found_by_the_sweep", async move {
+        let (fixture, projects, _transcript) = agent_watch_fixture("noIso0001").await;
+        let team = &fixture.team;
+        assert!(
+            team.agent_watch.running_for_test(),
+            "the agent dispatch started the watcher"
+        );
+        let worker = team.worker("noIso0001").await.expect("worker");
+        // No worktree claim registered it: only the prompt names its branch.
+        let transcript = write_launched_transcript(&projects, &worker, "noIso77");
+        team.sweep_launched_agents().await;
+        let worker = team.worker("noIso0001").await.expect("worker");
+        assert_eq!(worker.claude_agent_id.as_deref(), Some("noIso77"));
+        assert_eq!(
+            worker.claude_agent_transcript.as_deref(),
+            Some(transcript.to_string_lossy().as_ref())
+        );
+        assert_eq!(worker.status, WorkerStatus::Working);
+        team.shutdown().await;
+    })
+    .await;
+}

@@ -314,7 +314,13 @@ export function responseText(detail: TraceDetail): string {
 // ---------------------------------------------------------------------------
 
 /** The purpose a call was made for, as the kernel stamps it. */
-export type TracePurpose = "turn" | "compaction" | "memory_consolidation" | "routing" | "other";
+export type TracePurpose =
+  | "turn"
+  | "compaction"
+  | "memory_consolidation"
+  | "routing"
+  | "spec_drift"
+  | "other";
 
 /** The actor kinds attribution can name. */
 export type TraceActorKind = "lead" | "worker" | "subagent" | "system";
@@ -552,6 +558,8 @@ export function purposeLabel(purpose: TracePurpose): string {
       return "Memory consolidation";
     case "routing":
       return "Routing";
+    case "spec_drift":
+      return "Spec drift check";
     default:
       return "Other";
   }
@@ -563,6 +571,7 @@ export const TRACE_PURPOSE_OPTIONS: { value: TracePurpose; label: string }[] = [
   { value: "compaction", label: "Compaction" },
   { value: "memory_consolidation", label: "Memory consolidation" },
   { value: "routing", label: "Routing" },
+  { value: "spec_drift", label: "Spec drift check" },
   { value: "other", label: "Other" },
 ];
 

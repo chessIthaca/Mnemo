@@ -1304,6 +1304,11 @@ impl LeadRuntime {
             .unwrap_or_else(mnemo::project::git_seam::cli_git);
         let mut board = PlanBoard::new(plans_dir.clone(), reviews_dir)
             .with_committer(Arc::new(mnemo::app::openspec::GitSpecCommitter(git)));
+        // The spec drift preview a plan tool starts runs in the background and
+        // reaches the lead as one notice instead of holding the tool call.
+        board = board.with_drift_notice(Arc::new(TeamDriftNotice {
+            team: Arc::clone(&self.team),
+        }));
         // The cheap half of the close-time drift pass: the first tier model
         // from `trivial` down that resolves to a client on this host. Without
         // that the close runs the deterministic stale-status check alone.
@@ -1497,6 +1502,25 @@ async fn send_lead_host_result(
                     error: None,
                 })
                 .await;
+        }
+    }
+}
+
+/// Delivers a plan board's background spec drift preview as a lead notice.
+///
+/// Resolves the lead's *current* team per call: the lead replaces its
+/// `TeamRuntime` when the project changes, so the board must not hold one.
+struct TeamDriftNotice {
+    team: crate::mnemo2::ledger::TeamSlot,
+}
+
+#[async_trait::async_trait]
+impl mnemo::app::plan_board::DriftNoticeSink for TeamDriftNotice {
+    async fn notice(&self, key: String, text: String) {
+        let team = self.team.lock().await.clone();
+        match team {
+            Some(team) => team.lead_notice(key, text),
+            None => eprintln!("spec drift preview notice dropped: no team"),
         }
     }
 }

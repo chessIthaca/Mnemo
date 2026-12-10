@@ -92,7 +92,7 @@ fn spec_deltas_schema() -> serde_json::Value {
             "why": {"type": "string", "description": "Why the rule exists: the problem it solves and the alternatives rejected. Required for an added or modified requirement, at least 40 characters."},
             "decisions": {"type": "array", "items": {"type": "string"}, "description": "The decisions that shaped the rule, one per entry. Kept in the requirement's Decisions block."},
             "change": {"type": "string", "description": "A one-line note for the requirement's History entry when the plan closes: what this plan changed. Not rendered anywhere else."},
-            "revised_because": {"type": "string", "description": "Required when this call adds or modifies a requirement this same plan already added or modified: why the earlier version was rejected (at least 10 characters). It is archived as a 'Superseded during plan' Decisions line."},
+            "revised_because": {"type": "string", "description": "Required when this call adds or modifies a requirement this same plan already added or modified: why the earlier version was rejected (at least 10 characters). Either `added` or `modified` may carry the revision; it is archived as a 'Superseded during plan' Decisions line."},
             "scenarios": {"type": "array", "items": scenario}
         },
         "required": ["requirement", "text", "scenarios"]
@@ -167,6 +167,38 @@ fn spec_impact_schema() -> serde_json::Value {
         },
         "required": ["none", "reason"],
         "description": "Explicit no-spec-impact declaration: exempts the steps this call adds from the spec-impact gate that otherwise requires a spec delta for every capability whose governed files they touch."
+    })
+}
+
+/// JSON schema for `from_file`, shared by `plan_create` and `plan_update`: the
+/// Markdown plan file the prose fields can come from.
+fn from_file_schema(update: bool) -> serde_json::Value {
+    let (fields, headings) = if update {
+        (
+            "context_append (Context), add_steps (Steps), add_acceptance_scenarios (Acceptance \
+             scenarios) and interface (Interfaces, entries joined by a blank line); the file \
+             must have no title line and no Goal section",
+            "`## Context`, `## Steps`, `## Interfaces`, `## Acceptance scenarios`",
+        )
+    } else {
+        (
+            "title, goal, context, steps, interfaces and acceptance_scenarios",
+            "`## Goal`, `## Context`, `## Steps`, `## Interfaces`, `## Acceptance scenarios`",
+        )
+    };
+    json!({
+        "type": "string",
+        "description": format!(
+            "Project-relative path to a Markdown file under .coding/tmp/plan-drafts/ (write it \
+             with a file tool: no JSON escaping) that supplies the prose fields {fields}. A field \
+             sent in the call wins over the file; the file is never changed. Format: a first \
+             `# <title>` line, then any of {headings} (exact headings; every other line, \
+             including `##`/`###` lines and fenced code, stays in its section). Under Steps each \
+             `### <header>` line starts a step (it becomes `**<header>** <text>`); under \
+             Interfaces and Acceptance scenarios each top-level `- ` bullet is one entry, and \
+             indented lines continue it. Structured fields (spec_deltas, spec_edits, \
+             spec_impact, kind, bug) stay JSON."
+        )
     })
 }
 
@@ -330,6 +362,23 @@ fn append_drift_preview(output: &mut String, items: &[String]) {
     );
 }
 
+/// Run the advisory spec-drift preview for a plan tool's result.
+///
+/// With a lead notice channel wired the check starts in the background and the
+/// result only says so; the findings follow as one lead notice. Without one the
+/// preview runs now and rides the result.
+async fn run_drift_preview(board: &Arc<PlanBoard>, plan_id: &str, output: &mut String) {
+    if board.start_drift_preview(plan_id) {
+        output.push_str(
+            "\n\nSpec drift preview: checking the touched specs in the background; a notice \
+             follows only if it finds a contradiction or a spec does not finish.",
+        );
+        return;
+    }
+    let preview = board.drift_preview(plan_id).await;
+    append_drift_preview(output, &preview);
+}
+
 /// `plan_create` — open a new plan on the board.
 pub struct PlanCreateTool {
     board: Arc<PlanBoard>,
@@ -380,7 +429,9 @@ impl Tool for PlanCreateTool {
              `backlog_id` to mark the item done with this plan (an unknown id only warns). \
              A refused plan is held as a draft: title, goal, context and steps are required \
              unless draft_id names one. Delegate each step with team_dispatch(plan_id, step, \
-             ...). The plan stays on disk after it closes.",
+             ...). The plan stays on disk after it closes. A plan of several KB is easier to \
+             write as a Markdown file than as one JSON string: write it with a file tool \
+             under .coding/tmp/plan-drafts/ and pass `from_file`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -399,6 +450,7 @@ impl Tool for PlanCreateTool {
                     "draft_id": {"type": "string", "description": "The id of a plan held as a draft by an earlier refusal. Send it with only the fields to change; a retry of the held plan sends the draft id alone and it is created. A successful create removes the draft."},
                     "step_edits": {"type": "array", "items": {"type": "object", "properties": {"step": {"type": "integer", "minimum": 1, "description": "1-based step number in the held draft."}, "text": {"type": "string", "description": "The step's new full text."}}, "required": ["step", "text"]}, "description": "Patch single steps of a draft named by draft_id. A step past the end is refused — send `steps` whole to add steps."},
                     "spec_impact": spec_impact_schema(),
+                    "from_file": from_file_schema(false),
                 },
                 "required": []
             }),
@@ -417,6 +469,13 @@ impl Tool for PlanCreateTool {
             Ok(args) => args,
             Err(error) => return ToolResult::error(format!("plan_create failed: {error}")),
         };
+        // Prose can come from a Markdown draft file; expand it before the
+        // missing-field check and before a refusal holds the arguments, so a
+        // held draft carries the file's fields and needs no file to retry.
+        let args = match crate::app::plan_drafts::resolve_plan_file(root, args, false) {
+            Ok(args) => args,
+            Err(error) => return ToolResult::error(format!("plan_create failed: {error}")),
+        };
         if args
             .get("draft_id")
             .and_then(serde_json::Value::as_str)
@@ -429,7 +488,7 @@ impl Tool for PlanCreateTool {
             if !missing.is_empty() {
                 return ToolResult::error(format!(
                     "plan_create needs title, goal, context and steps (or draft_id of a held \
-                     draft); missing: {}",
+                     draft, or from_file naming a Markdown plan file); missing: {}",
                     missing.join(", ")
                 ));
             }
@@ -552,8 +611,7 @@ impl Tool for PlanCreateTool {
         // records contradict today, so the lead fixes the spec before any work
         // starts. It refuses nothing; the close-time pass stays the gate.
         if !plan.spec_deltas.is_empty() || !plan.spec_edits.is_empty() {
-            let preview = self.board.drift_preview(&plan.id).await;
-            append_drift_preview(&mut output, &preview);
+            run_drift_preview(&self.board, &plan.id, &mut output).await;
         }
         ToolResult {
             success: true,
@@ -649,6 +707,7 @@ impl Tool for PlanUpdateTool {
                     "spec_deltas": spec_deltas_schema(),
                     "spec_edits": spec_edits_schema(),
                     "spec_impact": spec_impact_schema(),
+                    "from_file": from_file_schema(true),
                     "sections": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Additional OpenSpec artifact markdown keyed by artifact id; an empty string removes an optional section."}
                 },
                 "required": ["plan_id"]
@@ -661,6 +720,14 @@ impl Tool for PlanUpdateTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> ToolResult {
+        // Prose can come from a Markdown draft file (context, steps, scenarios,
+        // interfaces); explicit fields win over the file.
+        let args =
+            match crate::app::plan_drafts::resolve_plan_file(self.board.project_root(), args, true)
+            {
+                Ok(args) => args,
+                Err(error) => return ToolResult::error(format!("plan_update failed: {error}")),
+            };
         let args: UpdateArgs = match parse_args(self.name(), args) {
             Ok(a) => a,
             Err(e) => return e,
@@ -723,8 +790,7 @@ impl Tool for PlanUpdateTool {
                     output.push_str(&spec_notes(&step_specs, &plan.context));
                 }
                 if sent_spec_changes {
-                    let preview = self.board.drift_preview(&plan.id).await;
-                    append_drift_preview(&mut output, &preview);
+                    run_drift_preview(&self.board, &plan.id, &mut output).await;
                 }
                 ToolResult {
                     success: true,
@@ -1873,6 +1939,246 @@ mod tests {
             "{}",
             shown.output
         );
+    }
+
+    /// Write a Markdown plan file into the drafts folder under a test
+    /// board's project root; returns its project-relative path.
+    fn write_plan_file(dir: &std::path::Path, name: &str, text: &str) -> String {
+        let folder = dir.join(crate::app::plan_drafts::DRAFTS_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), text).unwrap();
+        format!("{}/{name}", crate::app::plan_drafts::DRAFTS_DIR)
+    }
+
+    /// A plan file whose Context holds a `# ` line, and whose first step holds
+    /// quotes, backticks and a fenced code block.
+    const IMPORTER_PLAN_FILE: &str = r###"# Importer fix
+
+## Goal
+Fix the importer so empty cells keep their rows.
+
+## Context
+Rows vanish in `src/import.rs` when a cell is empty; keep the CLI flags.
+
+# Findings
+The importer drops "empty" cells.
+
+## Steps
+### Fix the importer
+Edit src/import.rs so `read_row` keeps "blank" cells:
+
+```rust
+let kept = row.iter().map(|c| c.trim_matches('"')).collect::<Vec<_>>();
+```
+
+Done: cargo test --lib import.
+
+### Test the importer
+Add tests/import.rs with `blank_cells_keep_their_rows`.
+
+## Interfaces
+- `src/import.rs` exports `read_row` as `pub fn`.
+
+## Acceptance scenarios
+- A file with a blank cell imports every row.
+"###;
+
+    #[tokio::test]
+    async fn plan_create_from_a_file_creates_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let path = write_plan_file(dir.path(), "importer.md", IMPORTER_PLAN_FILE);
+
+        let created = PlanCreateTool::new(board.clone())
+            .execute(json!({"from_file": path}))
+            .await;
+        assert!(created.success, "{}", created.output);
+        let id = created.data.as_ref().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let plan = board.get(&id).unwrap();
+        assert_eq!(
+            plan.title, "Importer fix",
+            "a `# ` line in Context is not the title"
+        );
+        assert_eq!(
+            plan.goal,
+            "Fix the importer so empty cells keep their rows."
+        );
+        assert!(
+            plan.context.starts_with("Rows vanish in `src/import.rs`"),
+            "{}",
+            plan.context
+        );
+        assert!(
+            plan.context.contains("# Findings") && plan.context.contains("drops \"empty\" cells"),
+            "the `# ` line and its text stay in the context: {}",
+            plan.context
+        );
+        assert_eq!(plan.steps.len(), 2, "{:?}", plan.steps);
+        // The board joins a step's lines; quotes, backticks and the fenced
+        // block come through unchanged.
+        assert_eq!(
+            plan.steps[0].text,
+            "**Fix the importer** Edit src/import.rs so `read_row` keeps \"blank\" cells: \
+             ```rust let kept = row.iter().map(|c| c.trim_matches('\"')).collect::<Vec<_>>(); \
+             ``` Done: cargo test --lib import."
+        );
+        assert_eq!(
+            plan.steps[1].text,
+            "**Test the importer** Add tests/import.rs with `blank_cells_keep_their_rows`."
+        );
+        let markdown = board.read_markdown(&id).unwrap();
+        assert!(
+            markdown.contains("`src/import.rs` exports `read_row` as `pub fn`."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("A file with a blank cell imports every row."),
+            "{markdown}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&path)).unwrap(),
+            IMPORTER_PLAN_FILE,
+            "the file is never changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_create_refuses_a_file_outside_the_drafts_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        std::fs::write(dir.path().join("plan.md"), IMPORTER_PLAN_FILE).unwrap();
+        let refused = PlanCreateTool::new(board.clone())
+            .execute(json!({"from_file": "plan.md"}))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(refused.output.contains("'plan.md'"), "{}", refused.output);
+        assert!(
+            refused.output.contains(".coding/tmp/plan-drafts"),
+            "{}",
+            refused.output
+        );
+        assert!(
+            board.list().unwrap().is_empty(),
+            "a refused path creates no plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_update_from_a_file_appends_steps_and_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let path = write_plan_file(
+            dir.path(),
+            "update.md",
+            "## Context\nThe docs must say \"empty\" cells are kept.\n\n\
+             ## Steps\n### Document it\nEdit docs/import.md with `keep_blank` and run `cargo test`.\n\n\
+             ## Interfaces\n- `docs/import.md` is owned by the docs step.\n\n\
+             ## Acceptance scenarios\n- The docs name the blank-cell rule.\n",
+        );
+
+        let updated = PlanUpdateTool::new(board.clone())
+            .execute(json!({"plan_id": id, "from_file": path, "progress": "docs next"}))
+            .await;
+        assert!(updated.success, "{}", updated.output);
+        let plan = board.get(&id).unwrap();
+        assert_eq!(plan.steps.len(), 3, "{:?}", plan.steps);
+        assert_eq!(
+            plan.steps[2].text,
+            "**Document it** Edit docs/import.md with `keep_blank` and run `cargo test`."
+        );
+        assert!(
+            plan.context
+                .contains("The docs must say \"empty\" cells are kept."),
+            "{}",
+            plan.context
+        );
+        let markdown = board.read_markdown(&id).unwrap();
+        assert!(
+            markdown.contains("`docs/import.md` is owned by the docs step."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("The docs name the blank-cell rule."),
+            "{markdown}"
+        );
+        assert!(markdown.contains("docs next"), "{markdown}");
+
+        // A title or goal cannot change through plan_update.
+        let with_goal = write_plan_file(dir.path(), "goal.md", "## Goal\nChange it.\n");
+        let refused = PlanUpdateTool::new(board)
+            .execute(json!({"plan_id": id, "from_file": with_goal}))
+            .await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("cannot change the title or goal"),
+            "{}",
+            refused.output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_plan_is_held_expanded() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let tool = PlanCreateTool::new(board.clone());
+        let path = write_plan_file(
+            dir.path(),
+            "held.md",
+            "# Importer\n\n## Goal\nFix the importer\n\n## Context\nRows vanish on empty cells; \
+             keep the CLI flags. Verify with cargo test --lib import.\n\n## Steps\n\
+             ### Fix it\nEdit src/import.rs.\n\n### Test it\nRun the importer tests.\n",
+        );
+
+        let refused = tool.execute(json!({"from_file": path.clone()})).await;
+        assert!(!refused.success, "{}", refused.output);
+        assert!(
+            refused.output.contains("names no file path"),
+            "{}",
+            refused.output
+        );
+        let id = refused
+            .output
+            .split("Held as draft ")
+            .nth(1)
+            .and_then(|tail| tail.split(':').next())
+            .expect("the refusal names the held draft")
+            .to_string();
+        let held_path = dir
+            .path()
+            .join(crate::app::plan_drafts::DRAFTS_DIR)
+            .join(format!("{id}.json"));
+        let held: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&held_path).unwrap()).unwrap();
+        assert_eq!(held["title"], "Importer");
+        assert_eq!(held["goal"], "Fix the importer");
+        assert!(
+            held["context"].as_str().unwrap().starts_with("Rows vanish"),
+            "{held}"
+        );
+        assert_eq!(held["steps"].as_array().unwrap().len(), 2, "{held}");
+        assert!(
+            held.get("from_file").is_none(),
+            "the draft holds fields, not the path: {held}"
+        );
+
+        // The retry needs no file: the draft holds the expanded plan.
+        std::fs::remove_file(dir.path().join(&path)).unwrap();
+        let retried = tool
+            .execute(json!({
+                "draft_id": id,
+                "step_edits": [{"step": 2, "text": "Test tests/import.rs"}]
+            }))
+            .await;
+        assert!(retried.success, "{}", retried.output);
+        assert!(!held_path.exists(), "a successful create removes its draft");
+        let created = retried.data.as_ref().unwrap()["id"].as_str().unwrap();
+        let plan = board.get(created).unwrap();
+        assert_eq!(plan.title, "Importer");
+        assert_eq!(plan.steps[1].text, "Test tests/import.rs");
     }
 
     #[tokio::test]
@@ -3079,5 +3385,70 @@ mod tests {
         );
         let raw = std::fs::read_to_string(dir.path().join("plans").join("board.json")).unwrap();
         assert!(!raw.contains("spec_findings"), "{raw}");
+    }
+
+    /// A drift checker slower than the test: a tool that waited for it would
+    /// never return.
+    struct SleepyDrift;
+
+    #[async_trait]
+    impl SpecDriftChecker for SleepyDrift {
+        async fn check(&self, _input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(Vec::new())
+        }
+    }
+
+    /// A notice sink that throws the notice away.
+    struct DiscardNotices;
+
+    #[async_trait]
+    impl crate::app::plan_board::DriftNoticeSink for DiscardNotices {
+        async fn notice(&self, _key: String, _text: String) {}
+    }
+
+    #[tokio::test]
+    async fn plan_update_returns_before_a_slow_background_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        write_contradicted_spec(dir.path());
+        let board = Arc::new(
+            PlanBoard::new(dir.path().join("plans"), dir.path().join("reviews"))
+                .with_drift_checker(Arc::new(SleepyDrift))
+                .with_drift_notice(Arc::new(DiscardNotices)),
+        );
+        let created = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Dens",
+                "goal": "Give monsters a home",
+                "context": "Why dens: spawning needs one place to happen; the roster stays as it is.",
+                "steps": ["**Add dens** — edit src/den.rs"]
+            }))
+            .await;
+        assert!(created.success, "{}", created.output);
+        let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+
+        let recorded = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            PlanUpdateTool::new(board.clone())
+                .execute(json!({"plan_id": id, "spec_deltas": dens_delta()})),
+        )
+        .await
+        .expect("plan_update does not wait for the drift model");
+        assert!(recorded.success, "{}", recorded.output);
+        assert!(
+            recorded.output.contains(
+                "Spec drift preview: checking the touched specs in the background; a notice \
+                 follows only if it finds a contradiction or a spec does not finish."
+            ),
+            "{}",
+            recorded.output
+        );
+        assert!(
+            !recorded.output.contains("Spec drift preview (advisory"),
+            "{}",
+            recorded.output
+        );
+        // The spec changes are recorded; only the advisory moved off the path.
+        assert_eq!(board.get(&id).unwrap().spec_deltas.len(), 1);
     }
 }

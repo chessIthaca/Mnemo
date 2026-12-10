@@ -310,6 +310,7 @@ describe("trace page contract helpers", () => {
     it("translates purposes and shortens turn ids", () => {
       expect(purposeLabel("turn")).toBe("Conversation turn");
       expect(purposeLabel("memory_consolidation")).toBe("Memory consolidation");
+      expect(purposeLabel("spec_drift")).toBe("Spec drift check");
       expect(purposeLabel("other")).toBe("Other");
       expect(shortTurnId("178d91f2-42")).toBe("178d…2-42");
       expect(shortTurnId("short")).toBe("short");

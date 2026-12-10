@@ -1493,6 +1493,26 @@ struct Block {
     failing: String,
 }
 
+/// The headline of a block's first line: `tail` is the text after the command,
+/// `" (exit 0, 5.0s; healed ... (cleaned 3 crates) and retried) - changed ..."`.
+/// It runs from after the opening `" ("` to the `)` that closes it, counting
+/// nested parentheses, so a heal note that carries its own parentheses stays
+/// whole (plan ebcbdbef). Text whose parentheses never balance runs to the end
+/// of the line.
+fn headline_of(tail: &str) -> &str {
+    let inner = tail.strip_prefix(" (").unwrap_or(tail);
+    let mut depth = 0usize;
+    for (offset, character) in inner.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' if depth == 0 => return &inner[..offset],
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    inner
+}
+
 /// Find each command's block in the `run_checks` answer, aligned with
 /// `commands`: `None` for a command whose block is not in the text (the text
 /// is capped, so a long run can lose its tail). The tool prints one block per
@@ -1542,14 +1562,8 @@ fn parse_blocks(commands: &[String], text: &str) -> Vec<Option<Block>> {
         while body.last().is_some_and(|line| line.trim().is_empty()) {
             body.pop();
         }
-        let headline = tail
-            .trim_start_matches(" (")
-            .split(')')
-            .next()
-            .unwrap_or("")
-            .to_string();
         blocks.push(Some(Block {
-            headline,
+            headline: headline_of(tail).to_string(),
             failing: body.join("\n"),
         }));
     }
@@ -3379,6 +3393,46 @@ mod tests {
             assert_eq!(fake.calls_to("switch_branch").len(), 1, "the guard switched back");
         })
         .await;
+    }
+
+    /// A heal note rides in the headline with parentheses of its own (plan
+    /// ebcbdbef): the headline ends at the `)` that closes the opening one, not
+    /// at the first `)`.
+    #[test]
+    fn a_headline_with_inner_parentheses_is_kept_whole() {
+        crate::mnemo2::test_budget::within_budget_sync("a_headline_with_inner_parentheses_is_kept_whole", move || {
+            let note = "healed a broken incremental cache (cleaned 3 crates, restarted sccache) and retried";
+            let commands = vec!["cargo test".to_string(), "cargo clippy".to_string()];
+            let text = format!(
+                "PASS cargo test (exit 0, 512.3s; {note}) - changed files; not recorded\n\n\
+                 FAIL cargo clippy (exit 101, 9.0s; healed a broken incremental cache (cleaned 2 crates: a, b; sccache not restarted) and retried, but the heal did not help)\nerror: boom\n\n\
+                 1 passed, 1 failed"
+            );
+            let blocks = parse_blocks(&commands, &text);
+            let first = blocks[0].as_ref().expect("the first block");
+            assert_eq!(first.headline, format!("exit 0, 512.3s; {note}"));
+            let second = blocks[1].as_ref().expect("the second block");
+            assert_eq!(
+                second.headline,
+                "exit 101, 9.0s; healed a broken incremental cache (cleaned 2 crates: a, b; sccache not restarted) and retried, but the heal did not help"
+            );
+            assert_eq!(second.failing, "error: boom");
+            // A plain headline is unchanged, and parentheses that never close
+            // run to the end of the line.
+            let plain = parse_blocks(
+                &["cargo test".to_string()],
+                "FAIL cargo test (exit 1, 2.0s)\nerror: x\n\n0 passed, 1 failed",
+            );
+            assert_eq!(plain[0].as_ref().expect("plain").headline, "exit 1, 2.0s");
+            let unbalanced = parse_blocks(
+                &["cargo test".to_string()],
+                "FAIL cargo test (exit 1, 2.0s; healed (cleaned 1 crate and retried\nerror: x\n\n0 passed, 1 failed",
+            );
+            assert_eq!(
+                unbalanced[0].as_ref().expect("unbalanced").headline,
+                "exit 1, 2.0s; healed (cleaned 1 crate and retried"
+            );
+        })
     }
 
     /// An outcome per data entry, a cut-off block never reads as a clean run,

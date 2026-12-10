@@ -34,6 +34,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -46,6 +47,9 @@ use serde_json::Value;
 use mnemo::machine_slots::{HeavySlots, SlotGuard};
 use mnemo::remote::node::{checkout_path, NodeCallCtx, NodeExtension};
 use mnemo::remote::RemoteError;
+use mnemo::tool::agent::cache_heal::{
+    load_heal_setting, run_with_heal, HealHost, HealTarget, SystemHealHost,
+};
 
 #[cfg(windows)]
 use mnemo::process_tree::KillOnCloseJob;
@@ -628,6 +632,76 @@ async fn run_shell(
     }
 }
 
+/// The machine a proof's heal talks to: the real one, or a test's fake.
+fn heal_host() -> Arc<dyn HealHost> {
+    #[cfg(test)]
+    if let Some(host) = HEAL_SEAM.with(|seam| seam.borrow().clone()) {
+        return host;
+    }
+    Arc::new(SystemHealHost)
+}
+
+/// Run one regression command through [`run_shell`], and when it failed with a
+/// broken incremental build cache (plan ebcbdbef) clean the checkout's own
+/// crates and run it exactly once more.
+///
+/// The retry's run is the run: the proof judges it by its own rules, as it
+/// would a first run. The note says what the heal did, when it ran. The proof's
+/// commands build in the checkout's main target folder, so the heal adds no
+/// environment of its own.
+async fn run_proof_command(
+    run: &RegressionRun,
+    slots: Option<&HeavySlots>,
+    heal: bool,
+) -> Result<(ShellRun, Option<String>), String> {
+    let first = run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false).await;
+    let host = heal_host();
+    let attempt = run_with_heal(
+        HealTarget {
+            host: host.as_ref(),
+            enabled: heal,
+            command: &run.command,
+            cwd: &run.cwd,
+            env: &[],
+        },
+        first,
+        |attempt: &Result<ShellRun, String>| match attempt {
+            Ok(ShellRun::Finished {
+                success: true,
+                output,
+            }) => (Some(0), output.clone()),
+            Ok(ShellRun::Finished {
+                success: false,
+                output,
+            }) => (Some(1), output.clone()),
+            _ => (None, String::new()),
+        },
+        || run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false),
+    )
+    .await;
+    Ok((attempt.result?, attempt.note))
+}
+
+/// `outcome` with what the heal did on its first lines: one line per heal that
+/// ran, ahead of the output or reason the outcome carries. No heal, no change.
+fn with_heal_notes(outcome: RedOutcome, notes: &[String]) -> RedOutcome {
+    if notes.is_empty() {
+        return outcome;
+    }
+    let head = notes.join("\n");
+    match outcome {
+        RedOutcome::Red { output } => RedOutcome::Red {
+            output: format!("{head}\n{output}"),
+        },
+        RedOutcome::NotRed { output } => RedOutcome::NotRed {
+            output: format!("{head}\n{output}"),
+        },
+        RedOutcome::Inconclusive { reason } => RedOutcome::Inconclusive {
+            reason: format!("{head}\n{reason}"),
+        },
+    }
+}
+
 /// The last `limit` characters of `text`, cut on a character boundary.
 fn tail(text: &str, limit: usize) -> String {
     let count = text.chars().count();
@@ -719,6 +793,15 @@ type ShellSeam = std::sync::Arc<dyn Fn(&str, &Path) -> ShellRun + Send + Sync>;
 thread_local! {
     /// Replaces every proof command while a test has it installed.
     static SHELL_SEAM: std::cell::RefCell<Option<ShellSeam>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Test seam: the fake machine a proof's heal talks to, so a unit test heals
+// without running cargo, scanning processes or sleeping.
+#[cfg(test)]
+thread_local! {
+    /// Replaces the real heal host while a test has it installed.
+    static HEAL_SEAM: std::cell::RefCell<Option<Arc<dyn HealHost>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1568,23 +1651,35 @@ pub async fn prove_regression(
         RegressionChoice::Run(run) => run,
         RegressionChoice::Inconclusive(reason) => return Ok(RedOutcome::Inconclusive { reason }),
     };
+    // What each run's heal did (plan ebcbdbef), said on the outcome's first
+    // lines. The setting is the checkout's own `[heal] incremental_cache`.
+    let heal = load_heal_setting(&checkout);
+    let mut notes: Vec<String> = Vec::new();
 
     // 2. The test must pass at the tip, or there is nothing to prove.
-    match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false).await? {
+    let (tip_run, note) = run_proof_command(&run, slots, heal).await?;
+    notes.extend(note);
+    match tip_run {
         ShellRun::TimedOut => {
-            return Ok(RedOutcome::Inconclusive {
-                reason: "the regression test did not finish within 20 minutes at the tip"
-                    .to_string(),
-            });
+            return Ok(with_heal_notes(
+                RedOutcome::Inconclusive {
+                    reason: "the regression test did not finish within 20 minutes at the tip"
+                        .to_string(),
+                },
+                &notes,
+            ));
         }
         ShellRun::Finished { success, output } => {
             if !success || !run.ran.proved(&output) {
-                return Ok(RedOutcome::Inconclusive {
-                    reason: format!(
-                        "the regression test does not pass at the tip, or was not found: {}",
-                        tail(&output, OUTPUT_TAIL)
-                    ),
-                });
+                return Ok(with_heal_notes(
+                    RedOutcome::Inconclusive {
+                        reason: format!(
+                            "the regression test does not pass at the tip, or was not found: {}",
+                            tail(&output, OUTPUT_TAIL)
+                        ),
+                    },
+                    &notes,
+                ));
             }
         }
     }
@@ -1607,9 +1702,12 @@ pub async fn prove_regression(
     .await
     .map_err(|error| format!("the source-hunk split failed: {error}"))?;
     if patch.trim().is_empty() {
-        return Ok(RedOutcome::Inconclusive {
-            reason: "the change has no source hunks".to_string(),
-        });
+        return Ok(with_heal_notes(
+            RedOutcome::Inconclusive {
+                reason: "the change has no source hunks".to_string(),
+            },
+            &notes,
+        ));
     }
     let patch_dir = tempfile::tempdir()
         .map_err(|error| format!("could not create the source patch file: {error}"))?;
@@ -1641,7 +1739,7 @@ pub async fn prove_regression(
             return match guard.restore().await {
                 Ok(()) => {
                     guard.disarm();
-                    Ok(RedOutcome::Inconclusive { reason })
+                    Ok(with_heal_notes(RedOutcome::Inconclusive { reason }, &notes))
                 }
                 Err(error) => Err(format!("checkout could not be restored: {error}")),
             };
@@ -1653,13 +1751,17 @@ pub async fn prove_regression(
         //    the test never ran, so it proves nothing. A passing run is the
         //    finding; a run that does not report the test proves nothing
         //    either way.
-        match run_shell(&run.command, &run.cwd, REGRESSION_LIMIT, slots, false).await {
+        match run_proof_command(&run, slots, heal).await {
             Err(error) => Err(error),
-            Ok(ShellRun::TimedOut) => Ok(RedOutcome::Inconclusive {
-                reason: "the regression test did not finish within 20 minutes without the fix"
-                    .to_string(),
-            }),
-            Ok(ShellRun::Finished { success, output }) => {
+            Ok((ShellRun::TimedOut, note)) => {
+                notes.extend(note);
+                Ok(RedOutcome::Inconclusive {
+                    reason: "the regression test did not finish within 20 minutes without the fix"
+                        .to_string(),
+                })
+            }
+            Ok((ShellRun::Finished { success, output }, note)) => {
+                notes.extend(note);
                 Ok(match (success, run.ran.proved(&output)) {
                     (false, true) => RedOutcome::Red {
                         output: tail(&output, OUTPUT_TAIL),
@@ -1696,7 +1798,7 @@ pub async fn prove_regression(
     match guard.restore().await {
         Ok(()) => {
             guard.disarm();
-            outcome
+            outcome.map(|outcome| with_heal_notes(outcome, &notes))
         }
         Err(error) => Err(format!("checkout could not be restored: {error}")),
     }
@@ -2780,6 +2882,295 @@ mod tests {
                 "{reason}"
             ),
             other => panic!("expected Inconclusive, got {other:?}"),
+        }
+    }
+
+    /// A fake machine for the heal (plan ebcbdbef): `cargo metadata` lists one
+    /// package, every other helper succeeds, and no sccache runs. Nothing here
+    /// runs cargo, scans processes or sleeps.
+    #[derive(Default)]
+    struct FakeHealHost {
+        /// The arguments of every cargo helper call, in order.
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeHealHost {
+        fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl HealHost for FakeHealHost {
+        async fn run_cargo(
+            &self,
+            args: &[String],
+            _cwd: &Path,
+            _env: &[(&'static str, PathBuf)],
+        ) -> Result<mnemo::tool::agent::cache_heal::HelperOutput, String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(args.join(" "));
+            let stdout = if args.first().map(String::as_str) == Some("metadata") {
+                serde_json::json!({ "packages": [{ "name": "healme" }] }).to_string()
+            } else {
+                String::new()
+            };
+            Ok(mnemo::tool::agent::cache_heal::HelperOutput {
+                success: true,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn processes(&self) -> Vec<mnemo::process_tree::ProcessInfo> {
+            Vec::new()
+        }
+
+        fn now(&self) -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH
+        }
+
+        fn rustc_wrapper(&self, _cwd: &Path) -> Option<String> {
+            None
+        }
+
+        async fn restart_sccache(&self) -> Result<(), String> {
+            Err("a healthy machine never restarts sccache".to_string())
+        }
+    }
+
+    /// Install a [`FakeHealHost`] as this thread's heal host.
+    fn install_heal_seam() -> Arc<FakeHealHost> {
+        let host = Arc::new(FakeHealHost::default());
+        let seam: Arc<dyn HealHost> = host.clone();
+        HEAL_SEAM.with(|cell| *cell.borrow_mut() = Some(seam));
+        host
+    }
+
+    /// The run's output with both halves of the broken-cache signature.
+    fn broken_cache_output() -> String {
+        format!(
+            "note: {} `x-working`: Access is denied. (os error 5)\n\
+             rust-lld: error: undefined symbol: anon.1\n\
+             error: could not compile `demo` (lib test) due to 1 previous error\n",
+            mnemo::tool::agent::cache_heal::INCREMENTAL_MARKER
+        )
+    }
+
+    /// Install a shell seam that answers the proof's runs in order, from
+    /// `script` (`(success, output)`), repeating the last answer once it runs
+    /// out, and records every script it ran.
+    fn install_shell_script(
+        script: Vec<(bool, String)>,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |script_text: &str, _cwd: &Path| {
+                let mut ran = recorder.lock().unwrap_or_else(|error| error.into_inner());
+                let index = ran.len().min(script.len() - 1);
+                ran.push(script_text.to_string());
+                let (success, output) = script[index].clone();
+                ShellRun::Finished { success, output }
+            }));
+        });
+        calls
+    }
+
+    /// A regression run of `command` in `cwd` that a `test renders ... ok` line
+    /// proves ran.
+    fn renders_run(command: &str, cwd: &Path) -> RegressionRun {
+        RegressionRun {
+            command: command.to_string(),
+            cwd: cwd.to_path_buf(),
+            ran: RanProof::Text("renders ... ".to_string()),
+        }
+    }
+
+    /// A tip run that fails with both markers is cleaned and run once more; the
+    /// retry's run is the proof's run, and the note says so.
+    #[tokio::test]
+    async fn a_proof_run_with_a_broken_cache_is_healed_and_retried() {
+        crate::mnemo2::test_budget::within_budget("a_proof_run_with_a_broken_cache_is_healed_and_retried", async move {
+            let dir = tempfile::tempdir().expect("cwd");
+            let host = install_heal_seam();
+            let ran = install_shell_script(vec![
+                (false, broken_cache_output()),
+                (true, "test renders ... ok\n".to_string()),
+            ]);
+            let run = renders_run("cargo test --workspace -- renders", dir.path());
+            let result = run_proof_command(&run, None, true).await;
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            HEAL_SEAM.with(|cell| *cell.borrow_mut() = None);
+
+            let (shell, note) = result.expect("the run");
+            match shell {
+                ShellRun::Finished { success, output } => {
+                    assert!(success, "the retry's run is the run: {output}");
+                    assert!(output.contains("renders ... ok"), "{output}");
+                }
+                ShellRun::TimedOut => panic!("the run timed out"),
+            }
+            assert_eq!(
+                note.as_deref(),
+                Some("healed a broken incremental cache (cleaned 1 crate) and retried")
+            );
+            assert_eq!(
+                host.calls(),
+                vec![
+                    "metadata --no-deps --format-version 1".to_string(),
+                    "clean -p healme".to_string()
+                ],
+                "one heal: the crate list, then one clean"
+            );
+            assert_eq!(
+                ran.lock().unwrap_or_else(|error| error.into_inner()).len(),
+                2,
+                "the run, then exactly one more"
+            );
+        })
+        .await
+    }
+
+    /// A switched-off heal, a link error alone and a failure that is not cargo's
+    /// leave the failing run as it is: no clean, no second run.
+    #[tokio::test]
+    async fn a_proof_run_that_is_not_a_broken_cache_is_not_retried() {
+        crate::mnemo2::test_budget::within_budget("a_proof_run_that_is_not_a_broken_cache_is_not_retried", async move {
+            let dir = tempfile::tempdir().expect("cwd");
+            let host = install_heal_seam();
+            let link_only = "rust-lld: error: undefined symbol: anon.1\n".to_string();
+            let cases: [(&str, bool, String); 3] = [
+                ("cargo test -- renders", false, broken_cache_output()),
+                ("cargo test -- renders", true, link_only),
+                ("npm test -- renders", true, broken_cache_output()),
+            ];
+            for (command, heal, output) in cases {
+                let ran = install_shell_script(vec![(false, output)]);
+                let run = renders_run(command, dir.path());
+                let result = run_proof_command(&run, None, heal).await;
+                let (shell, note) = result.expect("the run");
+                assert!(
+                    matches!(shell, ShellRun::Finished { success: false, .. }),
+                    "{command} heal={heal}"
+                );
+                assert_eq!(note, None, "{command} heal={heal}");
+                assert_eq!(
+                    ran.lock().unwrap_or_else(|error| error.into_inner()).len(),
+                    1,
+                    "{command} heal={heal} ran once"
+                );
+            }
+            SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            HEAL_SEAM.with(|cell| *cell.borrow_mut() = None);
+            assert!(host.calls().is_empty(), "{:?}", host.calls());
+        })
+        .await
+    }
+
+    /// What a heal did leads the outcome's text, whichever outcome it is, and no
+    /// heal leaves it alone.
+    #[test]
+    fn heal_notes_lead_the_outcome_text() {
+        crate::mnemo2::test_budget::within_budget_sync("heal_notes_lead_the_outcome_text", move || {
+            let note = vec!["healed a broken incremental cache (cleaned 1 crate) and retried".to_string()];
+            assert_eq!(
+                with_heal_notes(RedOutcome::Red { output: "1 failed".to_string() }, &note),
+                RedOutcome::Red {
+                    output: "healed a broken incremental cache (cleaned 1 crate) and retried\n1 failed".to_string()
+                }
+            );
+            assert_eq!(
+                with_heal_notes(RedOutcome::NotRed { output: "ok".to_string() }, &note),
+                RedOutcome::NotRed {
+                    output: "healed a broken incremental cache (cleaned 1 crate) and retried\nok".to_string()
+                }
+            );
+            assert_eq!(
+                with_heal_notes(RedOutcome::Inconclusive { reason: "why".to_string() }, &note),
+                RedOutcome::Inconclusive {
+                    reason: "healed a broken incremental cache (cleaned 1 crate) and retried\nwhy".to_string()
+                }
+            );
+            assert_eq!(
+                with_heal_notes(RedOutcome::Red { output: "1 failed".to_string() }, &[]),
+                RedOutcome::Red { output: "1 failed".to_string() }
+            );
+        })
+    }
+
+    /// The whole proof: a tip run that hits a broken cache is healed and
+    /// retried, the proof goes on to the run without the fix, and the outcome's
+    /// first line says what was healed.
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_healed_tip_run_names_the_heal_in_the_outcome() {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().to_path_buf();
+        let rust_test = "#[test]\nfn renders() {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let (base, tip) = vitest_repo(&root, &[("tests/render.rs", rust_test)]);
+        let host = install_heal_seam();
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs = counter.clone();
+        let broken = broken_cache_output();
+        SHELL_SEAM.with(|cell| {
+            *cell.borrow_mut() = Some(std::sync::Arc::new(move |_script: &str, cwd: &Path| {
+                // The first run at the tip hits the broken cache; every later
+                // run answers by whether the fix is in the source.
+                if runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return ShellRun::Finished {
+                        success: false,
+                        output: broken.clone(),
+                    };
+                }
+                let fixed = std::fs::read_to_string(cwd.join("mnemo2/src/source.ts"))
+                    .is_ok_and(|text| text == "fixed\n");
+                ShellRun::Finished {
+                    success: fixed,
+                    output: if fixed {
+                        "test renders ... ok\n".to_string()
+                    } else {
+                        "test renders ... FAILED\n".to_string()
+                    },
+                }
+            }));
+        });
+        let cfg = cfg_for("cargo test --workspace -- {name}".to_string());
+        let outcome = prove_regression(
+            &CliGit,
+            root.clone(),
+            base,
+            tip,
+            Some(cfg),
+            None,
+            "renders".to_string(),
+            None,
+        )
+        .await;
+        SHELL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        HEAL_SEAM.with(|cell| *cell.borrow_mut() = None);
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the tip run, its retry and the run without the fix"
+        );
+        assert_eq!(host.calls().len(), 2, "one heal: {:?}", host.calls());
+        match outcome.expect("proof") {
+            RedOutcome::Red { output } => {
+                assert!(
+                    output.starts_with(
+                        "healed a broken incremental cache (cleaned 1 crate) and retried\n"
+                    ),
+                    "{output}"
+                );
+                assert!(output.contains("renders ... FAILED"), "{output}");
+            }
+            other => panic!("expected Red, got {other:?}"),
         }
     }
 

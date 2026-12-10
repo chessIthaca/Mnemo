@@ -10664,10 +10664,10 @@
     },
     {
       "id": "0b24b59d",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796905443885,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796909205321,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0b24b59d-20261210-132645.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -10767,9 +10767,107 @@
           "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "plan-board",
+          "excerpt": "A refusal writes nothing",
+          "explanation": "Refusals now hold a draft JSON under .coding/tmp/plan-drafts, so a refusal does write a file.",
+          "status": "waived",
+          "reason": "This plan did not change what the sentence covers. \"A refusal writes nothing\" refers to the plan file and the board, and it is still true: held drafts are argument JSON under the git-ignored .coding/tmp/plan-drafts, which the held-draft requirement's Decisions already describe as \"a refusal still writes no plan\"."
+        },
+        {
+          "id": "d2",
+          "kind": "conflicting_requirements",
+          "capability": "plan-board",
+          "excerpt": "A draft holds the expanded fields, not the from_file path, so the held plan is exactly what was checked.",
+          "explanation": "The new from_file path refusal rejects a path before any file fields can be expanded, so a draft for that refusal cannot hold only expanded fields and not the path.",
+          "status": "waived",
+          "reason": "There is no conflict. A from_file path that is refused (outside the folder, not .md, unreadable) fails the call before any gate runs, and nothing is held. The decision covers plans refused by the board's gates, which are only ever checked after the file has been expanded."
+        }
+      ],
+      "drift_hash": "7042a0795147cab6d2dc61b404f1ea7d03e2b14425a274eb581caed53b7c3adf",
+      "drift_checked": {
+        "plan-board": "29ac9912fd800d33b7c818b77549ff7e9c7175f737598d795d23b40fa8cb5635"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Steps 1 and 2 fix defects against requirements the specs already state: plan-board's 'Requirements revised during a plan keep their rejected versions' (a plan_update that adds or modifies one carries revised_because) and agent-workers' 'Launched agents register themselves'. external-lead, tool-suite, worker-brief and agent-workers files get wiring only (the call_tool expansion and one ensure_agent_watch call)."
+    },
+    {
+      "id": "3f77647e",
+      "status": "abandoned",
+      "created_at_ms": 1796909156006,
+      "closed_at_ms": 1796909164151,
+      "report_path": null,
+      "abandon_reason": "Scratch plan for the live check is done. On the rebuilt Mnemo, plan_create with from_file was held by the recall gate with the file's fields expanded (the draft JSON has title, goal, context, steps and acceptance, and no from_file). The draft_id retry then created the plan after the file was moved away. The context kept a `###` heading, a `# ` line and a fenced block with quotes and backticks verbatim; the board escapes `#` lines as before. plan_update with `added` plus revised_because on the plan's own requirement was accepted (it used to be refused as 'already exists').",
+      "spec_deltas": [
+        {
+          "capability": "check-runs",
+          "added": [
+            {
+              "requirement": "Scratch requirement for a revision live check",
+              "text": "The system SHALL show this scratch requirement only while its throwaway plan is open; it is never merged.",
+              "why": "A throwaway requirement that gives the added-revision path something to revise in a live test; the plan is abandoned afterwards.",
+              "scenarios": [
+                {
+                  "name": "Scratch",
+                  "when": [
+                    "the scratch plan is open"
+                  ],
+                  "then": [
+                    "nothing changes"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "check-runs",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Scratch requirement for a revision live check",
+              "text": "The system SHALL show this revised scratch requirement only while its throwaway plan is open; it is never merged.",
+              "why": "A throwaway requirement that gives the added-revision path something to revise in a live test; the plan is abandoned afterwards.",
+              "revised_because": "live check: a revision sent as added must be accepted",
+              "scenarios": [
+                {
+                  "name": "Scratch",
+                  "when": [
+                    "the scratch plan is open"
+                  ],
+                  "then": [
+                    "nothing changes"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "a9b243e5",
+      "status": "open",
+      "created_at_ms": 1796909683367,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "This restores the intended behaviour of the waiter safety net: recover only changes the lead must act on. It does not change any tool-suite requirement's text."
     }
   ]
 }

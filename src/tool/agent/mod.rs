@@ -16,6 +16,9 @@
 //! - `run_checks` (every `.coding/checks.toml` command in one call, with
 //!   per-command PASS/FAIL blocks and the failing lines; a passing unchanged
 //!   run is recorded like a counted `shell` run)
+//! - `cache_heal` (not a tool: the heal behind `run_checks` — a cargo command
+//!   that failed on a broken Rust incremental cache is cleaned and retried
+//!   once; plan ebcbdbef)
 //! - `expand_result` (auto-run; serves back a tool result that was archived
 //!   for size — by row id, or a keyword search over the archive. Always
 //!   registered, because archive rows can outlive the flag that created them)
@@ -34,6 +37,8 @@
 //!   model and ranks symbols by meaning blended with text and name matches —
 //!   the meaning-first counterpart of `search`/`graph_search`)
 
+/// Healing a broken Rust incremental build cache (plan ebcbdbef).
+pub mod cache_heal;
 pub mod codegraph;
 pub mod convert_line_endings;
 pub mod edit_ops;

@@ -3390,6 +3390,7 @@ dependencies = [
  "directories",
  "fastembed",
  "futures",
+ "getrandom 0.4.3",
  "glob",
  "hmac",
  "image",

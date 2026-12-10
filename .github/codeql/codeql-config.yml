@@ -8,5 +8,10 @@
 # ever reported were `rust/insecure-cookie` in vendor/wry, dismissed as false
 # positives on 2026-09-29 (.coding/analysis/2026-09-29-github-security-defects.md).
 # Report anything real upstream to wry instead.
+# Tests keep their deliberate test vectors and test fakes (RFC 4231 HMAC
+# vectors, fixed keys, backends that must never be reached) in `*_tests.rs`
+# files, and the scan leaves those files out: a hard-coded value, or an error
+# message naming an account, is the point of such a test.
 paths-ignore:
   - vendor/**
+  - "**/*_tests.rs"

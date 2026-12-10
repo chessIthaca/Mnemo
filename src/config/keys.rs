@@ -483,7 +483,10 @@ impl KeyStore {
                 continue;
             }
             if let Err(e) = backend.delete(account) {
-                eprintln!("keys: warning — could not remove the OS keychain item '{account}': {e}");
+                eprintln!(
+                    "keys: warning — could not remove an OS keychain item this store no longer \
+                     uses: {e}"
+                );
             }
         }
     }
@@ -533,10 +536,7 @@ impl KeyStore {
         // Best-effort permission restriction: never block the write on a
         // hardening failure (the secrets are already safely on disk).
         if let Err(e) = restrict_permissions(path) {
-            eprintln!(
-                "keys: warning — could not restrict permissions on '{}': {e}",
-                path.display()
-            );
+            eprintln!("keys: warning — could not restrict permissions on the keys file: {e}");
         }
         self.delete_dropped_keychain_items(&before, backend);
         Ok(())
@@ -587,8 +587,8 @@ impl KeychainWrites {
             };
             if let Err(e) = undone {
                 eprintln!(
-                    "keys: warning — could not put back the OS keychain item '{account}' after \
-                     a failed save: {e}"
+                    "keys: warning — could not put back an OS keychain item after a failed \
+                     save: {e}"
                 );
             }
         }

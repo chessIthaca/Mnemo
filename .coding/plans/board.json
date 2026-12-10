@@ -10868,6 +10868,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "This restores the intended behaviour of the waiter safety net: recover only changes the lead must act on. It does not change any tool-suite requirement's text."
+    },
+    {
+      "id": "970ed9b6",
+      "status": "closed",
+      "created_at_ms": 1796936455044,
+      "closed_at_ms": 1796937814116,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-970ed9b6-20261210-212334.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Hardening only. Remote auth tokens keep their format and length (32 bytes, hex on the wire), config files and the keychain keep the same behaviour, and only the warning text loses the item name. No remote-workers, config-files or tier-ladder requirement changes."
     }
   ]
 }

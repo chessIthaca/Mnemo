@@ -1042,6 +1042,15 @@ impl TeamRuntime {
         let _ = self.signals.send(BoardSignal::Notice { key, text });
     }
 
+    /// Send a lead notice from outside the team (the plan board's background
+    /// spec drift preview). It travels the same [`BoardSignal::Notice`] path as
+    /// the check-run notices, so it reaches the in-app lead and the external
+    /// (Claude Code) lead alike. `key` must be unique per notice: the lead
+    /// notice loop drops a key it already delivered.
+    pub(crate) fn lead_notice(&self, key: String, text: String) {
+        self.notify_lead(key, text);
+    }
+
     /// Send a lead notice the way the team's own producers do (checks,
     /// nudges, plan steps). Tests only.
     /// Put a launch token back on a worker record, as a gate call that read

@@ -330,6 +330,23 @@ fn append_drift_preview(output: &mut String, items: &[String]) {
     );
 }
 
+/// Run the advisory spec-drift preview for a plan tool's result.
+///
+/// With a lead notice channel wired the check starts in the background and the
+/// result only says so; the findings follow as one lead notice. Without one the
+/// preview runs now and rides the result.
+async fn run_drift_preview(board: &Arc<PlanBoard>, plan_id: &str, output: &mut String) {
+    if board.start_drift_preview(plan_id) {
+        output.push_str(
+            "\n\nSpec drift preview: checking the touched specs in the background; a notice \
+             follows only if it finds a contradiction or a spec does not finish.",
+        );
+        return;
+    }
+    let preview = board.drift_preview(plan_id).await;
+    append_drift_preview(output, &preview);
+}
+
 /// `plan_create` — open a new plan on the board.
 pub struct PlanCreateTool {
     board: Arc<PlanBoard>,
@@ -552,8 +569,7 @@ impl Tool for PlanCreateTool {
         // records contradict today, so the lead fixes the spec before any work
         // starts. It refuses nothing; the close-time pass stays the gate.
         if !plan.spec_deltas.is_empty() || !plan.spec_edits.is_empty() {
-            let preview = self.board.drift_preview(&plan.id).await;
-            append_drift_preview(&mut output, &preview);
+            run_drift_preview(&self.board, &plan.id, &mut output).await;
         }
         ToolResult {
             success: true,
@@ -723,8 +739,7 @@ impl Tool for PlanUpdateTool {
                     output.push_str(&spec_notes(&step_specs, &plan.context));
                 }
                 if sent_spec_changes {
-                    let preview = self.board.drift_preview(&plan.id).await;
-                    append_drift_preview(&mut output, &preview);
+                    run_drift_preview(&self.board, &plan.id, &mut output).await;
                 }
                 ToolResult {
                     success: true,
@@ -3079,5 +3094,70 @@ mod tests {
         );
         let raw = std::fs::read_to_string(dir.path().join("plans").join("board.json")).unwrap();
         assert!(!raw.contains("spec_findings"), "{raw}");
+    }
+
+    /// A drift checker slower than the test: a tool that waited for it would
+    /// never return.
+    struct SleepyDrift;
+
+    #[async_trait]
+    impl SpecDriftChecker for SleepyDrift {
+        async fn check(&self, _input: &DriftInput) -> Result<Vec<DriftItem>, String> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(Vec::new())
+        }
+    }
+
+    /// A notice sink that throws the notice away.
+    struct DiscardNotices;
+
+    #[async_trait]
+    impl crate::app::plan_board::DriftNoticeSink for DiscardNotices {
+        async fn notice(&self, _key: String, _text: String) {}
+    }
+
+    #[tokio::test]
+    async fn plan_update_returns_before_a_slow_background_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        write_contradicted_spec(dir.path());
+        let board = Arc::new(
+            PlanBoard::new(dir.path().join("plans"), dir.path().join("reviews"))
+                .with_drift_checker(Arc::new(SleepyDrift))
+                .with_drift_notice(Arc::new(DiscardNotices)),
+        );
+        let created = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Dens",
+                "goal": "Give monsters a home",
+                "context": "Why dens: spawning needs one place to happen; the roster stays as it is.",
+                "steps": ["**Add dens** — edit src/den.rs"]
+            }))
+            .await;
+        assert!(created.success, "{}", created.output);
+        let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+
+        let recorded = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            PlanUpdateTool::new(board.clone())
+                .execute(json!({"plan_id": id, "spec_deltas": dens_delta()})),
+        )
+        .await
+        .expect("plan_update does not wait for the drift model");
+        assert!(recorded.success, "{}", recorded.output);
+        assert!(
+            recorded.output.contains(
+                "Spec drift preview: checking the touched specs in the background; a notice \
+                 follows only if it finds a contradiction or a spec does not finish."
+            ),
+            "{}",
+            recorded.output
+        );
+        assert!(
+            !recorded.output.contains("Spec drift preview (advisory"),
+            "{}",
+            recorded.output
+        );
+        // The spec changes are recorded; only the advisory moved off the path.
+        assert_eq!(board.get(&id).unwrap().spec_deltas.len(), 1);
     }
 }

@@ -329,6 +329,7 @@ fn parse_purpose(purpose: &str) -> Option<TracePurpose> {
         "compaction" => Some(TracePurpose::Compaction),
         "memory_consolidation" => Some(TracePurpose::MemoryConsolidation),
         "routing" => Some(TracePurpose::Routing),
+        "spec_drift" => Some(TracePurpose::SpecDrift),
         "other" => Some(TracePurpose::Other),
         _ => None,
     }
@@ -341,6 +342,7 @@ fn purpose_str(purpose: TracePurpose) -> &'static str {
         TracePurpose::Compaction => "compaction",
         TracePurpose::MemoryConsolidation => "memory_consolidation",
         TracePurpose::Routing => "routing",
+        TracePurpose::SpecDrift => "spec_drift",
         TracePurpose::Other => "other",
     }
 }

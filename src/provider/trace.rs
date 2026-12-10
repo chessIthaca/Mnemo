@@ -172,6 +172,8 @@ pub enum TracePurpose {
     MemoryConsolidation,
     /// Model routing classification.
     Routing,
+    /// The spec drift check over a merged spec, at plan write or close.
+    SpecDrift,
     /// Anything else — reserved.
     Other,
 }

@@ -10370,6 +10370,121 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "external-lead (team.rs), lead-session (runtime.rs), llm-providers (trace.rs) and worker-brief (plan_board.rs) only get wiring: a pub(crate) notice helper, the board's notice sink, one enum variant, and board fields. Their own specified behaviour is unchanged. The behaviour this plan changes is specified by the plan-board and llm-trace deltas it carries."
+    },
+    {
+      "id": "ebcbdbef",
+      "status": "open",
+      "created_at_ms": 1796899397091,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "regression-proof",
+          "added": [
+            {
+              "requirement": "A broken Rust build cache is healed and the command retried once",
+              "text": "When a cargo check command fails and its output shows both that rustc did not finalize an incremental compilation session directory and a link failure (an undefined symbol, or a failed linking step), the system SHALL clean every package of the checkout's own workspace, as listed by cargo metadata, in that command's own target folder, and SHALL run the same command exactly once more; the retry's result SHALL be the check's result and the command's headline SHALL say what was healed. A compile error, a test failure, a lint finding, a timeout or a non-cargo command SHALL never trigger it. A retry that fails the same way SHALL be reported as a failure that names the cleaned crates and whether the build cache server was restarted. It SHALL apply to every check run, to a worker's own run_checks and to the regression proof's runs, and `[heal] incremental_cache = false` in .coding/checks.toml SHALL turn it off.",
+              "why": "On Windows a build can leave a workspace crate's library inconsistent after rustc fails to finalize its incremental session with Access is denied; the next link fails with an undefined anon symbol. The broken libraries are in target/<profile>/deps, so deleting the incremental folder does not help, while cleaning the workspace's own crates does. The check failed as if the code were broken, the merge was refused, and the lead cleaned up by hand. Both markers are required because a plain link error is a real failure; one retry only, so a real breakage is never hidden behind repeated cleans.",
+              "decisions": [
+                "The crate list comes from cargo metadata --no-deps, never a hard-coded list, so any Rust project's checks get the heal.",
+                "The note rides in the command's headline, which the notice, the recorded check detail and the Checks view already show, so no project changes its checks.toml.",
+                "The setting is read from the checkout the command runs in, so a worker session's own run_checks and Mnemo's runs agree without new wiring."
+              ],
+              "change": "check runs heal a broken incremental cache and retry once",
+              "scenarios": [
+                {
+                  "name": "A broken cache is healed",
+                  "when": [
+                    "a cargo test check fails with the incremental-session marker and an undefined symbol"
+                  ],
+                  "then": [
+                    "every workspace package is cleaned in that command's target folder and the command runs once more"
+                  ],
+                  "and": [
+                    "a passing retry records the check as passed with 'healed a broken incremental cache' in its headline"
+                  ]
+                },
+                {
+                  "name": "A plain failure is not healed",
+                  "when": [
+                    "a check fails with only a link error, a compile error, a test failure or a timeout"
+                  ],
+                  "then": [
+                    "nothing is cleaned and the command is not retried"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The heal does not help",
+                  "when": [
+                    "the retry fails again with both markers"
+                  ],
+                  "then": [
+                    "the check fails, and its headline says the heal did not help, names the cleaned crates and says whether sccache was restarted"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The heal is switched off",
+                  "when": [
+                    "checks.toml has [heal] incremental_cache = false"
+                  ],
+                  "then": [
+                    "a failure with both markers is reported as before"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "instance-host",
+          "added": [
+            {
+              "requirement": "A stuck shared build cache server is restarted only through sccache",
+              "text": "The system SHALL stop the shared sccache server only while healing a broken incremental build cache, only when sccache is that command's rustc wrapper and one of the server's rustc children has run for more than 30 minutes, and only through `sccache --stop-server`; it SHALL then start a new server detached from every command tree, and it SHALL never kill a process by name.",
+              "why": "One sccache server serves every project, worktree and parallel check run on the machine, so stopping a healthy one fails other builds in flight. A server whose rustc children hung for hours holding file handles is what leaves the incremental cache broken, and the clean cannot succeed while it holds the files. Starting the new server detached keeps the rule that the shared cache outlives the command that used it.",
+              "decisions": [
+                "The stuck server is stopped before the clean, because it holds the broken files."
+              ],
+              "change": "a stuck sccache server is restarted while healing a broken cache",
+              "scenarios": [
+                {
+                  "name": "A stuck server is restarted",
+                  "when": [
+                    "a heal runs while the sccache server has had a rustc child for more than 30 minutes"
+                  ],
+                  "then": [
+                    "sccache --stop-server runs before the clean and a new detached server is started"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A healthy server is left alone",
+                  "when": [
+                    "a heal runs while the server's rustc children are younger than 30 minutes"
+                  ],
+                  "then": [
+                    "the server is not stopped"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "check-runs: how a run is queued, scoped and reported does not change. The retry happens inside a command's execution and is specified with the flake rerun in regression-proof. parse_blocks only stops truncating a headline that contains parentheses."
     }
   ]
 }

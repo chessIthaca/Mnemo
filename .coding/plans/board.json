@@ -10234,10 +10234,10 @@
     },
     {
       "id": "dc48fb30",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796896103879,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796904895916,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-dc48fb30-20261210-121455.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -10367,16 +10367,50 @@
           "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "llm-trace",
+          "excerpt": "What the Trace tab records for every model call the engine makes, the lead's and each worker's alike: attribution, phase timings, live status and agent scoping, so calls can be inspected, filtered and",
+          "explanation": "Drift checks are model calls recorded with the system actor, not the lead's or any worker's, so the purpose sentence no longer describes every traced call.",
+          "status": "waived",
+          "reason": "\"Every model call the engine makes\" already includes system calls such as the drift check. \"The lead's and each worker's alike\" only says the lead's calls get no special treatment; it does not limit the trace to those two actors. The plan's added llm-trace requirement says drift calls carry the system actor, which is consistent with this."
+        },
+        {
+          "id": "d2",
+          "kind": "conflicting_requirements",
+          "capability": "plan-board",
+          "excerpt": "Before a plan with spec changes closes, the system SHALL check each touched spec's merged text for statements contradicted by the new requirements, requirements that contradict each other, open questi",
+          "explanation": "The added drift-check requirement makes the model omit History, Removed Requirements, requirement History lists and 'Superseded during plan' lines, so the close-time pass can no longer check all of the merged text as stated.",
+          "status": "waived",
+          "reason": "History sections, requirement History lists, Removed Requirements and 'Superseded during plan' lines record past versions on purpose; they are not statements of current behaviour that a new requirement can contradict. The close pass still checks every current statement of the merged text. Two earlier waived findings quoted exactly those lines, which is why they are left out."
+        },
+        {
+          "id": "d3",
+          "kind": "stale_statement",
+          "capability": "plan-board",
+          "excerpt": "Requirement deltas never touch that prose, so only a pass over the merged text at close catches it while the plan's author still has the context.",
+          "explanation": "The new background preview now checks touched specs when spec changes are written, so the close-time pass is no longer the only place such contradictions are caught.",
+          "status": "waived",
+          "reason": "The write-time preview is advisory: it refuses nothing and records no finding. The close-time pass is still the only check that gates, so 'only a pass over the merged text at close catches it' still holds for enforcement. The Why records why the gate exists, and the modified preview requirement states the advisory role explicitly."
+        }
+      ],
+      "drift_hash": "6f552529b0e727752bba92a86fed22140a86641ac798d881f08d37302c1926f8",
+      "drift_checked": {
+        "llm-trace": "1d4f095f3cea26586a3778decd62920e4bed6367c47c1ce1eee8cb1097aea039",
+        "plan-board": "c7add3f8921b6d9fef512a36f38aff5082e3f1687d4c01f62e8a58f5a270f958"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "external-lead (team.rs), lead-session (runtime.rs), llm-providers (trace.rs) and worker-brief (plan_board.rs) only get wiring: a pub(crate) notice helper, the board's notice sink, one enum variant, and board fields. Their own specified behaviour is unchanged. The behaviour this plan changes is specified by the plan-board and llm-trace deltas it carries."
     },
     {
       "id": "ebcbdbef",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1796899397091,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1796904931080,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-ebcbdbef-20261210-121531.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -10546,9 +10580,142 @@
           "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "instance-host",
+          "excerpt": "sccache's own idle timeout ends the server, so Mnemo keeps no watchdog for it (src/host/sccache.rs:21-24).",
+          "explanation": "The merged requirement adds a heal-time stop/restart of a stuck sccache server, so the statement that Mnemo keeps no watchdog for it is no longer true.",
+          "status": "waived",
+          "reason": "It is still true that Mnemo keeps no watchdog. Nothing monitors the server or ends it on a timer, and sccache's idle timeout still ends a healthy one. The new requirement only stops a server that is already stuck, and only at the moment a broken-cache heal runs; the heal watches nothing between check runs."
+        }
+      ],
+      "drift_hash": "d88a286307097683e87ef3793b2bf1a6069c21c28bbf254f7726d46ceb1a7e81",
+      "drift_checked": {
+        "instance-host": "4a4eb086765df426ff83385213bb244db9630347947c85cded24769460a13372",
+        "regression-proof": "5037d980389273eb6159f022ee7f26af1862008f25a8906ea9aab10a67518496"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "check-runs: how a run is queued, scoped and reported does not change. The retry happens inside a command's execution and is specified with the flake rerun in regression-proof. parse_blocks only stops truncating a headline that contains parentheses."
+    },
+    {
+      "id": "c983a9e6",
+      "status": "abandoned",
+      "created_at_ms": 1796904487130,
+      "closed_at_ms": 1796904514418,
+      "report_path": null,
+      "abandon_reason": "Scratch plan for the live check is done. On the rebuilt Mnemo, plan_create and plan_update returned at once with \"checking in the background\". The \"Spec drift preview for plan c983a9e6\" lead notice arrived about 20 s later and flagged the deliberately contradicting requirement. llm_requests shows 3 spec_drift rows with plan_id c983a9e6, each taking 10-13 s and using 736 to 3061 prompt tokens.",
+      "spec_deltas": [
+        {
+          "capability": "check-runs",
+          "added": [
+            {
+              "requirement": "Scratch requirement for a drift live check",
+              "text": "The system SHALL show a scratch requirement only while this throwaway plan is open; it is never merged.",
+              "why": "A throwaway requirement that gives the background spec drift preview something to check during a live test, and is abandoned afterwards.",
+              "scenarios": [
+                {
+                  "name": "Scratch",
+                  "when": [
+                    "the scratch plan is open"
+                  ],
+                  "then": [
+                    "the drift preview runs in the background"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "regression-proof",
+          "added": [
+            {
+              "requirement": "Scratch: a failing check is never run again",
+              "text": "The system SHALL never run a failing check command a second time, not even once to tell a flake from a real failure.",
+              "why": "A deliberately contradicting throwaway requirement for a live test of the background spec drift notice; never merged.",
+              "scenarios": [
+                {
+                  "name": "Scratch contradiction",
+                  "when": [
+                    "a check command fails"
+                  ],
+                  "then": [
+                    "it is never run again"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "0b24b59d",
+      "status": "open",
+      "created_at_ms": 1796905443885,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "Plan prose can come from a Markdown draft file",
+              "text": "plan_create and plan_update SHALL accept from_file, a project-relative path to a Markdown file under .coding/tmp/plan-drafts, whose fixed sections (title line, Goal, Context, Steps, Interfaces, Acceptance scenarios) supply the plan's prose fields; fields given explicitly in the call SHALL win over the file, the file SHALL be used verbatim and never changed, and a path outside that folder or not ending in .md SHALL be refused. Every gate SHALL apply to the resulting plan exactly as to one sent inline.",
+              "why": "Step specs carry quotes, backticks and code, and a plan_create of about 20 KB sent as one JSON tool call broke twice in the client before Mnemo saw it. A file written with a file tool needs no JSON escaping, and editing one step becomes a small file edit instead of re-sending the whole plan. Splitting a plan into many small calls was rejected: the thin-plan and spec-impact gates are right to see the whole plan at once.",
+              "decisions": [
+                "Structured fields (spec deltas, spec edits, spec impact) stay JSON; only prose moves to the file.",
+                "A refused create holds the expanded fields as its draft, so a draft_id retry needs no file."
+              ],
+              "change": "plan prose can be read from a Markdown draft file",
+              "scenarios": [
+                {
+                  "name": "A plan is created from a file",
+                  "when": [
+                    "plan_create names a Markdown draft under .coding/tmp/plan-drafts with title, goal, context and steps"
+                  ],
+                  "then": [
+                    "the plan is created with those fields verbatim"
+                  ],
+                  "and": [
+                    "a step holding quotes, backticks and a fenced code block is unchanged"
+                  ]
+                },
+                {
+                  "name": "A path outside the drafts folder is refused",
+                  "when": [
+                    "from_file points outside .coding/tmp/plan-drafts or at a non-.md file"
+                  ],
+                  "then": [
+                    "the call is refused with a message naming the path"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Steps 1 and 2 fix defects against requirements the specs already state: plan-board's 'Requirements revised during a plan keep their rejected versions' (a plan_update that adds or modifies one carries revised_because) and agent-workers' 'Launched agents register themselves'. external-lead, tool-suite, worker-brief and agent-workers files get wiring only (the call_tool expansion and one ensure_agent_watch call)."
     }
   ]
 }

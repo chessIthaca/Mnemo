@@ -607,9 +607,13 @@ impl TeamRuntime {
         })
         .await;
         self.persist().await?;
+        // The worker waits for an agent the lead launches itself, and with no
+        // `isolation` there is no WorktreeCreate claim to notice that launch.
+        // The watcher runs the launch sweep (and the three-minute unfound
+        // notice), so start it here, whoever dispatched.
+        self.ensure_agent_watch().await;
         Ok(record)
     }
-
 
     pub(super) async fn start_worker(&self, record: WorkerRecord) -> Result<WorkerRecord, String> {
         // A remote worker counts against its host's slots, not this

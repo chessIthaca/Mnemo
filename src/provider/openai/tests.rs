@@ -3717,6 +3717,38 @@ fn responses_client() -> OpenAiClient {
 }
 
 #[test]
+fn responses_request_targets_responses_endpoint_with_tools_and_effort() {
+    let client = OpenAiClient::new(OpenAiClientConfig {
+        base_url: "http://localhost:8000/v1/".into(),
+        model: "gpt-6.3-astra".into(),
+        use_responses_api: true,
+        reasoning_effort: Some("high".into()),
+        ..OpenAiClientConfig::test_default()
+    });
+    // The request path follows the flag…
+    assert_eq!(
+        client.request_url(),
+        "http://localhost:8000/v1/responses"
+    );
+    // …and the Responses body carries both function tools and the
+    // reasoning effort. chat/completions rejects that pair for astra, so
+    // dropping either one here would re-break worker requests.
+    let tool = ToolSchema::new(
+        "read",
+        "read a file",
+        serde_json::json!({"type": "object", "properties": {}}),
+    );
+    let body = client
+        .build_responses_request_json(&[Message::user_text("go")], &[tool], None)
+        .unwrap();
+    assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["type"], serde_json::json!("function"));
+    assert_eq!(tools[0]["name"], serde_json::json!("read"));
+}
+
+#[test]
 fn build_responses_request_json_sends_previous_response_id() {
     // Rule 3: when a previous assistant turn has a response_id, the
     // request sends previous_response_id and only the new input (the

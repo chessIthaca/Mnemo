@@ -505,6 +505,22 @@ struct PreparedRequest {
 }
 
 impl OpenAiClient {
+    /// The URL one request goes to: `/responses` when the endpoint/model
+    /// resolved to the Responses API, else `/chat/completions`.
+    fn request_url(&self) -> String {
+        if self.config.use_responses_api {
+            format!(
+                "{}/responses",
+                self.config.base_url.trim_end_matches('/')
+            )
+        } else {
+            format!(
+                "{}/chat/completions",
+                self.config.base_url.trim_end_matches('/')
+            )
+        }
+    }
+
     /// Stage 1 of the [`complete`](LlmClient::complete) pipeline: build the
     /// request (params + provider special-casing) and open the trace record.
     ///
@@ -646,17 +662,7 @@ impl OpenAiClient {
             }
         }
 
-        let url = if self.config.use_responses_api {
-            format!(
-                "{}/responses",
-                self.config.base_url.trim_end_matches('/')
-            )
-        } else {
-            format!(
-                "{}/chat/completions",
-                self.config.base_url.trim_end_matches('/')
-            )
-        };
+        let url = self.request_url();
 
         Ok(PreparedRequest {
             body,

@@ -99,7 +99,10 @@ pub fn openai_client_config(
         strict_schema: endpoint.supports_strict_schema,
         reasoning_effort,
         reasoning_effort_off_wire: endpoint.reasoning_effort_off_wire_for(model),
-        use_responses_api: false,
+        // Per-model entry wins over the endpoint flag (both default false),
+        // like the off-wire value above. Reasoning models such as
+        // gpt-6.3-astra require the Responses API when tools are present.
+        use_responses_api: endpoint.use_responses_api_for(model),
         temperature: endpoint.temperature_for(model),
         top_p: endpoint.top_p_for(model),
         stop: endpoint.stop_for(model),
@@ -973,6 +976,40 @@ mod tests {
         let ep = endpoint(EndpointKind::Local);
         let cfg = openai_client_config(&config, &ep, "m", false, None, None);
         assert!(matches!(cfg.kind, ProviderKind::Local));
+    }
+
+    #[test]
+    fn config_follows_use_responses_api_flag() {
+        use crate::config::ModelSpec;
+
+        let config = Config::default();
+        let mut ep = endpoint(EndpointKind::OpenAI);
+        ep.use_responses_api = true;
+        ep.models = vec![
+            ModelSpec {
+                id: "astra".into(),
+                ..ModelSpec::test_default()
+            },
+            ModelSpec {
+                id: "chat-only".into(),
+                use_responses_api: Some(false),
+                ..ModelSpec::test_default()
+            },
+        ];
+
+        // The endpoint flag reaches the client, and the per-model override
+        // still wins (explicit false → chat/completions).
+        let inherited =
+            openai_client_config(&config, &ep, "astra", false, Some("high".into()), None);
+        assert!(inherited.use_responses_api);
+        let overridden =
+            openai_client_config(&config, &ep, "chat-only", false, Some("high".into()), None);
+        assert!(!overridden.use_responses_api);
+
+        // Zero config keeps the chat/completions path.
+        let plain = endpoint(EndpointKind::OpenAI);
+        let cfg = openai_client_config(&config, &plain, "gpt-4o", false, None, None);
+        assert!(!cfg.use_responses_api);
     }
 
     #[test]

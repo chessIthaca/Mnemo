@@ -1162,6 +1162,72 @@ fn build_request_json_off_wire_config_beats_deepseek_policy() {
 }
 
 #[test]
+fn off_wire_effort_mode_prefers_config_then_policy_then_literal_none() {
+    // The tools-plus-effort 400 fallback forces the model's off-wire
+    // encoding: the configured value wins, else the built-in policy
+    // (DeepSeek-family names), else the literal "none" — never omitted.
+    let off_wire_for = |config: OpenAiClientConfig| -> Option<String> {
+        let client = OpenAiClient::new(config);
+        let body: serde_json::Value = serde_json::from_str(
+            &client
+                .build_request_body(
+                    &[Message::user_text("hi")],
+                    &[],
+                    None,
+                    EffortMode::OffWire,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        body.get("reasoning_effort")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+
+    // 1. Explicit config beats the name-based policy.
+    let configured = off_wire_for(OpenAiClientConfig {
+        model: "deepseek-v4-flash".into(),
+        reasoning_effort_off_wire: Some("disabled".into()),
+        ..OpenAiClientConfig::test_default()
+    });
+    assert_eq!(configured.as_deref(), Some("disabled"));
+
+    // 2. No config: the built-in policy (DeepSeek-family names → "none").
+    let policy = off_wire_for(OpenAiClientConfig {
+        model: "deepseek-v4-flash".into(),
+        ..OpenAiClientConfig::test_default()
+    });
+    assert_eq!(policy.as_deref(), Some("none"));
+
+    // 3. No config, no policy match: the literal "none" — the value
+    //    OpenAI's own tools-plus-effort error names as the remedy.
+    let literal = off_wire_for(OpenAiClientConfig {
+        model: "gpt-6.3-astra".into(),
+        ..OpenAiClientConfig::test_default()
+    });
+    assert_eq!(literal.as_deref(), Some("none"));
+
+    // The generic fallback mode still drops the field entirely.
+    let client = OpenAiClient::new(OpenAiClientConfig {
+        model: "gpt-6.3-astra".into(),
+        reasoning_effort: Some("max".into()),
+        ..OpenAiClientConfig::test_default()
+    });
+    let body: serde_json::Value = serde_json::from_str(
+        &client
+            .build_request_body(
+                &[Message::user_text("hi")],
+                &[],
+                None,
+                EffortMode::Omit,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
 fn build_request_json_omits_reasoning_effort_when_none() {
     // "off" maps to None — the field must be absent entirely so endpoints
     // that don't accept it never see it.
@@ -2238,8 +2304,8 @@ fn prefix_cache_warm_build_is_byte_identical_to_cold() {
         },
         Message::text(Role::User, "u2"),
     ];
-    let cold = client.build_request_body(&msgs, &[], None, false).unwrap();
-    let warm = client.build_request_body(&msgs, &[], None, false).unwrap();
+    let cold = client.build_request_body(&msgs, &[], None, EffortMode::Configured).unwrap();
+    let warm = client.build_request_body(&msgs, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(cold, warm, "warm build must be byte-identical to cold");
     assert!(client.prefix_cache.lock().unwrap().is_some());
     // The hit must actually occur (review round-1, Finding 2): warm==cold
@@ -2276,11 +2342,11 @@ fn prefix_cache_hits_on_append_and_matches_cold() {
         },
         Message::text(Role::User, "u2"),
     ];
-    let _ = client.build_request_body(&base, &[], None, false).unwrap();
+    let _ = client.build_request_body(&base, &[], None, EffortMode::Configured).unwrap();
     let mut grown = base.clone();
     grown.push(Message::text(Role::User, "u3"));
-    let warm = client.build_request_body(&grown, &[], None, false).unwrap();
-    let cold = fresh.build_request_body(&grown, &[], None, false).unwrap();
+    let warm = client.build_request_body(&grown, &[], None, EffortMode::Configured).unwrap();
+    let cold = fresh.build_request_body(&grown, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(warm, cold);
     assert_eq!(
         client.hit_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -2303,7 +2369,7 @@ fn prefix_cache_excludes_trailing_system_run() {
         Message::system("volatile per-request tail"),
         Message::system("CONTEXT_FOOTER"),
     ];
-    let _ = client.build_request_body(&with_tail, &[], None, false).unwrap();
+    let _ = client.build_request_body(&with_tail, &[], None, EffortMode::Configured).unwrap();
     // The trailing system run is excluded: the cache covers the list minus
     // the trailing run (2), not the whole list (4) — review round-1,
     // Finding 2 (without the exclusion the next build could never hit).
@@ -2317,8 +2383,8 @@ fn prefix_cache_excludes_trailing_system_run() {
         Message::text(Role::User, "u1"),
         Message::text(Role::User, "u2"),
     ];
-    let warm = client.build_request_body(&next, &[], None, false).unwrap();
-    let cold = fresh.build_request_body(&next, &[], None, false).unwrap();
+    let warm = client.build_request_body(&next, &[], None, EffortMode::Configured).unwrap();
+    let cold = fresh.build_request_body(&next, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(warm, cold, "the popped tail must not poison the cache");
     assert_eq!(
         client.hit_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -2341,14 +2407,14 @@ fn prefix_cache_rebuilds_after_history_shrink() {
         Message::assistant_text("a2"),
         Message::text(Role::User, "u3"),
     ];
-    let _ = client.build_request_body(&long, &[], None, false).unwrap();
+    let _ = client.build_request_body(&long, &[], None, EffortMode::Configured).unwrap();
     let compacted = vec![
         Message::system("sys"),
         Message::text(Role::User, "summary of the above"),
         Message::text(Role::User, "u4"),
     ];
-    let warm = client.build_request_body(&compacted, &[], None, false).unwrap();
-    let cold = fresh.build_request_body(&compacted, &[], None, false).unwrap();
+    let warm = client.build_request_body(&compacted, &[], None, EffortMode::Configured).unwrap();
+    let cold = fresh.build_request_body(&compacted, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(warm, cold);
     assert_eq!(
         client.hit_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -2364,13 +2430,13 @@ fn prefix_cache_rebuilds_after_head_swap() {
     let client = OpenAiClient::new(OpenAiClientConfig::test_default());
     let fresh = OpenAiClient::new(OpenAiClientConfig::test_default());
     let base = vec![Message::system("sys v1"), Message::text(Role::User, "u1")];
-    let _ = client.build_request_body(&base, &[], None, false).unwrap();
+    let _ = client.build_request_body(&base, &[], None, EffortMode::Configured).unwrap();
     let swapped = vec![
         Message::system("sys v2 (fallback provider)"),
         Message::text(Role::User, "u1"),
     ];
-    let warm = client.build_request_body(&swapped, &[], None, false).unwrap();
-    let cold = fresh.build_request_body(&swapped, &[], None, false).unwrap();
+    let warm = client.build_request_body(&swapped, &[], None, EffortMode::Configured).unwrap();
+    let cold = fresh.build_request_body(&swapped, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(warm, cold);
     assert_eq!(
         client.hit_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -2412,7 +2478,7 @@ fn prefix_cache_rebuilds_on_pressure_flip_and_strips_history() {
         Message::assistant_text("a2"),
         Message::text(Role::User, "u2"),
     ];
-    let b1 = client.build_request_body(&small, &[], None, false).unwrap();
+    let b1 = client.build_request_body(&small, &[], None, EffortMode::Configured).unwrap();
     let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
     assert_eq!(
         v1["messages"][2]["reasoning_content"],
@@ -2429,8 +2495,8 @@ fn prefix_cache_rebuilds_on_pressure_flip_and_strips_history() {
         Message::text(Role::User, pad),
         Message::text(Role::User, "u3"),
     ];
-    let b2 = client.build_request_body(&grown, &[], None, false).unwrap();
-    let cold = fresh.build_request_body(&grown, &[], None, false).unwrap();
+    let b2 = client.build_request_body(&grown, &[], None, EffortMode::Configured).unwrap();
+    let cold = fresh.build_request_body(&grown, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(
         b2, cold,
         "the pressure-flip rebuild must match the cold build"
@@ -2479,7 +2545,7 @@ fn prefix_cache_rebuilds_when_the_readd_ages_out() {
         ..Message::assistant_text("result")
     };
     let base = vec![Message::system("sys"), Message::text(Role::User, "u1"), issuer.clone()];
-    let b1 = client.build_request_body(&base, &[], None, false).unwrap();
+    let b1 = client.build_request_body(&base, &[], None, EffortMode::Configured).unwrap();
     let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
     assert_eq!(
         v1["messages"][2]["reasoning_content"], "",
@@ -2493,8 +2559,8 @@ fn prefix_cache_rebuilds_when_the_readd_ages_out() {
         Message::text(Role::User, "tool result"),
         Message::assistant_text("a2"),
     ];
-    let b2 = client.build_request_body(&aged, &[], None, false).unwrap();
-    let cold = fresh.build_request_body(&aged, &[], None, false).unwrap();
+    let b2 = client.build_request_body(&aged, &[], None, EffortMode::Configured).unwrap();
+    let cold = fresh.build_request_body(&aged, &[], None, EffortMode::Configured).unwrap();
     assert_eq!(b2, cold, "the aged-out rebuild must match the cold build");
     let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
     assert_eq!(
@@ -3402,6 +3468,12 @@ async fn complete_with_empty_messages_fails_before_any_request() {
 /// default `reasoning_effort: "max"` (recorded in provider-errors.jsonl).
 const EFFORT_REJECTION: &str = "{\"error\":{\"message\":\"Invalid 'reasoning_effort' value: 'max'. Supported values: none, minimal, low, medium, high, xhigh.\",\"type\":\"invalid_request_error\",\"param\":\"reasoning_effort\",\"code\":\"invalid_value\"}}";
 
+/// The live gpt-6.3-astra rejection (2026-12-12): chat/completions refuses
+/// the function-tools + reasoning_effort pair outright and names the two
+/// remedies — the Responses API, or reasoning_effort "none". The fallback
+/// keys on this message shape, never on the model name.
+const ASTRA_TOOLS_EFFORT_REJECTION: &str = "{\"error\":{\"message\":\"Function tools with reasoning_effort are not supported for gpt-6.3-astra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}";
+
 /// A minimal successful SSE chat-completions stream (role/content/finish
 /// chunks + usage + the `[DONE]` sentinel, which the parser skips).
 const SSE_OK: &str = concat!(
@@ -3562,6 +3634,9 @@ async fn complete_retries_once_without_reasoning_effort_on_400_rejection() {
     assert!(finished, "stream must finish after the fallback retry");
     assert!(errored.is_none(), "no error expected, got: {errored:?}");
 
+    // This 400 names reasoning_effort but NOT the function-tools pair, so it
+    // must keep the original omit-the-field fallback — only the astra-shaped
+    // pair rejection below uses the off-wire encoding.
     // Exactly two requests: the original with `reasoning_effort`, and the
     // self-healing retry without it.
     let bodies = server.received();
@@ -3571,6 +3646,130 @@ async fn complete_retries_once_without_reasoning_effort_on_400_rejection() {
         bodies[1].get("reasoning_effort").is_none(),
         "retry body must omit reasoning_effort, got: {}",
         bodies[1]
+    );
+}
+
+#[tokio::test]
+async fn complete_retries_tools_plus_effort_400_with_off_wire_none() {
+    // Live incident (gpt-6.3-astra, 2026-12-12): chat/completions rejects the
+    // function-tools + reasoning_effort pair. The retry must resend the tools
+    // unchanged and force the model's off-wire encoding ("none" when neither
+    // config nor policy names one) — omitting the field does not heal, since
+    // astra defaults back to reasoning server-side.
+    let server = StubServer::start(vec![
+        StubResponse {
+            status: 400,
+            content_type: "application/json",
+            body: ASTRA_TOOLS_EFFORT_REJECTION,
+        },
+        StubResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: SSE_OK,
+        },
+    ])
+    .await;
+    let client = OpenAiClient::new(OpenAiClientConfig {
+        base_url: format!("http://{}/v1", server.addr),
+        model: "gpt-6.3-astra".into(),
+        reasoning_effort: Some("max".into()),
+        ..OpenAiClientConfig::test_default()
+    });
+    let tool = ToolSchema::new(
+        "read_files",
+        "read a file",
+        serde_json::json!({"type": "object", "properties": {}}),
+    );
+
+    let mut stream = client
+        .complete(&[Message::user_text("hi")], &[tool], None)
+        .await
+        .expect("complete must succeed via the off-wire retry");
+    use futures::StreamExt;
+    let mut finished = false;
+    let mut errored: Option<String> = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            LlmEvent::Finish { .. } => finished = true,
+            LlmEvent::Error { error } => errored = Some(error),
+            _ => {}
+        }
+    }
+    assert!(finished, "stream must finish after the off-wire retry");
+    assert!(errored.is_none(), "no error expected, got: {errored:?}");
+
+    let bodies = server.received();
+    assert_eq!(bodies.len(), 2, "expected original + one retry");
+    assert_eq!(bodies[0]["reasoning_effort"], serde_json::json!("max"));
+    assert_eq!(
+        bodies[1]["reasoning_effort"],
+        serde_json::json!("none"),
+        "retry must force the off-wire encoding, not omit the field: {}",
+        bodies[1]
+    );
+    assert_eq!(
+        bodies[0]["tools"], bodies[1]["tools"],
+        "the retry must resend the tools unchanged"
+    );
+    assert_eq!(
+        bodies[1]["tools"][0]["function"]["name"],
+        serde_json::json!("read_files")
+    );
+}
+
+#[tokio::test]
+async fn complete_retries_tools_plus_effort_400_with_configured_off_wire() {
+    // The configured `reasoning_effort_off_wire` is authoritative over the
+    // policy/literal fallback (the escape hatch for renamed models).
+    let server = StubServer::start(vec![
+        StubResponse {
+            status: 400,
+            content_type: "application/json",
+            body: ASTRA_TOOLS_EFFORT_REJECTION,
+        },
+        StubResponse {
+            status: 200,
+            content_type: "text/event-stream",
+            body: SSE_OK,
+        },
+    ])
+    .await;
+    let client = OpenAiClient::new(OpenAiClientConfig {
+        base_url: format!("http://{}/v1", server.addr),
+        model: "gpt-6.3-astra".into(),
+        reasoning_effort: Some("high".into()),
+        reasoning_effort_off_wire: Some("disabled".into()),
+        ..OpenAiClientConfig::test_default()
+    });
+    let tool = ToolSchema::new(
+        "read_files",
+        "read a file",
+        serde_json::json!({"type": "object", "properties": {}}),
+    );
+
+    let mut stream = client
+        .complete(&[Message::user_text("hi")], &[tool], None)
+        .await
+        .expect("complete must succeed via the off-wire retry");
+    use futures::StreamExt;
+    while let Some(event) = stream.next().await {
+        if let LlmEvent::Error { error } = event {
+            panic!("no error expected after the off-wire retry, got: {error}");
+        }
+    }
+
+    let bodies = server.received();
+    assert_eq!(bodies.len(), 2, "expected original + one retry");
+    assert_eq!(bodies[0]["reasoning_effort"], serde_json::json!("high"));
+    assert_eq!(
+        bodies[1]["reasoning_effort"],
+        serde_json::json!("disabled"),
+        "retry must use the configured off-wire value: {}",
+        bodies[1]
+    );
+    assert_eq!(
+        bodies[0]["tools"], bodies[1]["tools"],
+        "the retry must resend the tools unchanged"
     );
 }
 

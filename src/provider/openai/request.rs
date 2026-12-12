@@ -313,6 +313,24 @@ fn fingerprint_prefix(
     h.finish()
 }
 
+/// How one request build resolves the `reasoning_effort` field. The normal
+/// build sends the configured effort; the 400-fallback retries either drop
+/// the field (any 400) or force the model's off-wire encoding (the
+/// chat-completions "function tools with reasoning_effort" 400, where
+/// omitting the field does not heal — the model defaults back to reasoning
+/// server-side).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EffortMode {
+    /// Send the configured `reasoning_effort` (or its `"off"` encoding).
+    Configured,
+    /// Drop the field entirely — the generic 400-rejection fallback.
+    Omit,
+    /// Force the model's off-wire encoding: the configured
+    /// `reasoning_effort_off_wire`, else the built-in provider policy value,
+    /// else the literal `"none"`.
+    OffWire,
+}
+
 impl OpenAiClient {
     /// Build the request body as a JSON value — the TEST lens over
     /// [`OpenAiClient::build_request_body`] (perf review L3, 2027-01-09): the
@@ -328,47 +346,69 @@ impl OpenAiClient {
         tools: &[ToolSchema],
         tool_choice: Option<ToolChoice>,
     ) -> Result<serde_json::Value> {
-        let body = self.build_request_body(messages, tools, tool_choice, false)?;
+        let body =
+            self.build_request_body(messages, tools, tool_choice, EffortMode::Configured)?;
         serde_json::from_str(&body).map_err(|e| {
             Error::Provider(format!("built request body failed to re-parse: {e}"))
         })
     }
 
     /// Resolve the `reasoning_effort` wire value — the one rule both request
-    /// shapes share. `omit_effort` drops the field entirely (the chat
-    /// builder's 400-fallback retry). `"off"` is never a wire value: the
-    /// configured off-wire value wins when set, else the built-in provider
-    /// policy (DeepSeek-family names → `"none"`, others omit).
-    fn resolved_reasoning_effort(&self, omit_effort: bool) -> Option<&str> {
-        if omit_effort {
-            return None;
-        }
-        match &self.config.reasoning_effort {
-            Some(effort) if effort == "off" => self
-                .config
-                .reasoning_effort_off_wire
-                .as_deref()
-                .or_else(|| {
-                    crate::provider::policy::reasoning_effort_off_wire_value(
-                        self.config.kind,
-                        &self.config.model,
-                    )
-                }),
-            Some(effort) => Some(effort.as_str()),
-            None => None,
+    /// shapes share. `mode` selects the configured value (or its `"off"`
+    /// encoding), drops the field entirely (the generic 400-fallback retry),
+    /// or forces the off-wire encoding (the tools-plus-effort 400 fallback).
+    /// `"off"` is never a wire value: the configured off-wire value wins when
+    /// set, else the built-in provider policy (DeepSeek-family names →
+    /// `"none"`, others omit).
+    fn resolved_reasoning_effort(&self, mode: EffortMode) -> Option<&str> {
+        match mode {
+            // The tools-plus-effort 400 remedy: resend with reasoning
+            // explicitly disabled. Off-wire config, else policy, else the
+            // literal "none" (OpenAI's own error names it) — never omitted:
+            // a model that defaults to reasoning when the field is absent
+            // would just return the same 400.
+            EffortMode::OffWire => Some(
+                self.config
+                    .reasoning_effort_off_wire
+                    .as_deref()
+                    .or_else(|| {
+                        crate::provider::policy::reasoning_effort_off_wire_value(
+                            self.config.kind,
+                            &self.config.model,
+                        )
+                    })
+                    .unwrap_or("none"),
+            ),
+            EffortMode::Omit => None,
+            EffortMode::Configured => match &self.config.reasoning_effort {
+                Some(effort) if effort == "off" => self
+                    .config
+                    .reasoning_effort_off_wire
+                    .as_deref()
+                    .or_else(|| {
+                        crate::provider::policy::reasoning_effort_off_wire_value(
+                            self.config.kind,
+                            &self.config.model,
+                        )
+                    }),
+                Some(effort) => Some(effort.as_str()),
+                None => None,
+            },
         }
     }
 
     /// Build the chat-completions request body as its wire JSON string (for
     /// the raw reqwest SSE stream) — a plain JSON object for the
-    /// OpenAI-compatible `/chat/completions` endpoint. `omit_effort` drops
-    /// the `reasoning_effort` field (the 400-rejection fallback retry).
+    /// OpenAI-compatible `/chat/completions` endpoint. `effort_mode` selects
+    /// the `reasoning_effort` field: configured (normal), omitted (the
+    /// generic 400-rejection fallback), or forced to the off-wire encoding
+    /// (the tools-plus-effort 400 fallback).
     pub(super) fn build_request_body(
         &self,
         messages: &[Message],
         tools: &[ToolSchema],
         tool_choice: Option<ToolChoice>,
-        omit_effort: bool,
+        effort_mode: EffortMode,
     ) -> Result<String> {
         // Strict-mode flag (plan 21118961): the REGISTRY owns the
         // normalization + flagging decision (ToolRegistry::schemas); the
@@ -830,7 +870,7 @@ impl OpenAiClient {
         // endpoint/model `reasoning_effort_off_wire` config wins when set
         // (the escape hatch for aliases/renames/fine-tunes); the built-in
         // policy is the zero-config fallback.
-        let effort_value: Option<&str> = self.resolved_reasoning_effort(omit_effort);
+        let effort_value: Option<&str> = self.resolved_reasoning_effort(effort_mode);
 
         // Stop boundaries (backlog 82a9480c & spec 2026-12-21; config-driven
         // since 2027-01-05): models whose tokenizer emits its stop
@@ -983,7 +1023,7 @@ impl OpenAiClient {
         // 400 this path exists for), so send the same resolved value the
         // chat builder uses — `"off"` never reaches the wire: the configured
         // off-wire value / built-in policy encodes it, or it is omitted.
-        if let Some(effort) = self.resolved_reasoning_effort(false) {
+        if let Some(effort) = self.resolved_reasoning_effort(EffortMode::Configured) {
             body["reasoning_effort"] = serde_json::json!(effort);
         }
 

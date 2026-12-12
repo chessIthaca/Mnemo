@@ -334,6 +334,31 @@ impl OpenAiClient {
         })
     }
 
+    /// Resolve the `reasoning_effort` wire value — the one rule both request
+    /// shapes share. `omit_effort` drops the field entirely (the chat
+    /// builder's 400-fallback retry). `"off"` is never a wire value: the
+    /// configured off-wire value wins when set, else the built-in provider
+    /// policy (DeepSeek-family names → `"none"`, others omit).
+    fn resolved_reasoning_effort(&self, omit_effort: bool) -> Option<&str> {
+        if omit_effort {
+            return None;
+        }
+        match &self.config.reasoning_effort {
+            Some(effort) if effort == "off" => self
+                .config
+                .reasoning_effort_off_wire
+                .as_deref()
+                .or_else(|| {
+                    crate::provider::policy::reasoning_effort_off_wire_value(
+                        self.config.kind,
+                        &self.config.model,
+                    )
+                }),
+            Some(effort) => Some(effort.as_str()),
+            None => None,
+        }
+    }
+
     /// Build the chat-completions request body as its wire JSON string (for
     /// the raw reqwest SSE stream) — a plain JSON object for the
     /// OpenAI-compatible `/chat/completions` endpoint. `omit_effort` drops
@@ -805,24 +830,7 @@ impl OpenAiClient {
         // endpoint/model `reasoning_effort_off_wire` config wins when set
         // (the escape hatch for aliases/renames/fine-tunes); the built-in
         // policy is the zero-config fallback.
-        let effort_value: Option<&str> = if omit_effort {
-            None
-        } else {
-            match &self.config.reasoning_effort {
-                Some(effort) if effort == "off" => self
-                    .config
-                    .reasoning_effort_off_wire
-                    .as_deref()
-                    .or_else(|| {
-                        crate::provider::policy::reasoning_effort_off_wire_value(
-                            self.config.kind,
-                            &self.config.model,
-                        )
-                    }),
-                Some(effort) => Some(effort.as_str()),
-                None => None,
-            }
-        };
+        let effort_value: Option<&str> = self.resolved_reasoning_effort(omit_effort);
 
         // Stop boundaries (backlog 82a9480c & spec 2026-12-21; config-driven
         // since 2027-01-05): models whose tokenizer emits its stop
@@ -969,6 +977,15 @@ impl OpenAiClient {
         // Include reasoning encrypted_content (per policy, for stateless
         // fallback — the server returns the opaque reasoning state).
         body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+
+        // Reasoning effort. The Responses API accepts it alongside function
+        // tools where chat/completions rejects the pair (the gpt-6.3-astra
+        // 400 this path exists for), so send the same resolved value the
+        // chat builder uses — `"off"` never reaches the wire: the configured
+        // off-wire value / built-in policy encodes it, or it is omitted.
+        if let Some(effort) = self.resolved_reasoning_effort(false) {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
 
         // Tools (Responses API format: flat, no `function` nesting).
         if !tools.is_empty() {

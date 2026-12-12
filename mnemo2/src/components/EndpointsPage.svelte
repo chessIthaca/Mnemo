@@ -424,6 +424,11 @@
                             <option value="inherit">Inherit</option><option value="on">On</option><option value="off">Off</option>
                           </select>
                         </label>
+                        <label class="field"><span>Responses API</span>
+                          <select aria-label={`Responses API for ${model.id}`} value={model.use_responses_api === null ? "inherit" : model.use_responses_api ? "on" : "off"} onchange={(event) => { const v = (event.currentTarget as HTMLSelectElement).value; model.use_responses_api = v === "inherit" ? null : v === "on"; }}>
+                            <option value="inherit">Inherit</option><option value="on">On</option><option value="off">Off</option>
+                          </select>
+                        </label>
                         <label class="field"><span>Reasoning efforts</span><input aria-label={`Reasoning efforts for ${model.id}`} placeholder="high, medium, low" value={model.reasoning_efforts.join(", ")} onchange={(event) => setEfforts(model, event)} /></label>
                         <label class="field"><span>Default effort</span>
                           <input aria-label={`Default effort for ${model.id}`} value={model.reasoning_effort ?? ""} onchange={(event) => { model.reasoning_effort = (event.currentTarget as HTMLInputElement).value.trim() || null; }} />
@@ -487,6 +492,12 @@
                 </select>
               </label>
               <label class="field"><span>Default effort</span><input aria-label="Endpoint default effort" value={draft.reasoning_effort ?? ""} onchange={(event) => (draft!.reasoning_effort = (event.currentTarget as HTMLInputElement).value.trim() || null)} /></label>
+              <label class="field"><span>Responses API</span>
+                <select aria-label="Use Responses API" value={draft.use_responses_api ? "on" : "off"} onchange={(event) => (draft!.use_responses_api = (event.currentTarget as HTMLSelectElement).value === "on")}>
+                  <option value="off">Off</option><option value="on">On</option>
+                </select>
+                <span class="hint">Send this endpoint's requests to /v1/responses. Needed for reasoning models that reject function tools with reasoning_effort on chat/completions; a model can override it below.</span>
+              </label>
               <label class="field"><span>Strict schemas</span>
                 <select aria-label="Strict schemas" value={triState(draft.supports_strict_schema)} onchange={(event) => (draft!.supports_strict_schema = fromTriState((event.currentTarget as HTMLSelectElement).value))}>
                   <option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option>

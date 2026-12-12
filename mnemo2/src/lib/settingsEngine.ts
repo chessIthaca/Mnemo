@@ -19,6 +19,8 @@ export interface ModelDetailDto {
   reasoning_efforts: string[];
   reasoning_effort: string | null;
   reasoning_effort_off_wire: string | null;
+  /** null = inherit the endpoint's Responses API flag; false = explicit chat/completions. */
+  use_responses_api: boolean | null;
   /** null = inherit the endpoint multimodal flag. */
   multimodal: boolean | null;
   temperature: number | null;
@@ -39,6 +41,8 @@ export interface EndpointDetailDto {
   multimodal: boolean;
   supports_reasoning_effort: boolean;
   reasoning_effort: string | null;
+  /** Whether this endpoint calls the OpenAI Responses API. */
+  use_responses_api: boolean;
   /** null = auto. */
   supports_strict_schema: boolean | null;
   /** Anthropic only. */
@@ -201,6 +205,7 @@ export function emptyModel(id = ""): ModelDetailDto {
     reasoning_efforts: [],
     reasoning_effort: null,
     reasoning_effort_off_wire: null,
+    use_responses_api: null,
     multimodal: null,
     temperature: null,
     price: null,
@@ -220,6 +225,7 @@ export function emptyEndpoint(): EndpointDetailDto {
     multimodal: false,
     supports_reasoning_effort: true,
     reasoning_effort: null,
+    use_responses_api: false,
     supports_strict_schema: null,
     workspace_id: null,
     temperature: null,

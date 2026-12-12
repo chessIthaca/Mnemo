@@ -464,6 +464,15 @@ pub struct Endpoint {
     /// to `None` (omit) there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_off_wire: Option<String>,
+    /// Whether requests to this endpoint use OpenAI's Responses API
+    /// (`/v1/responses`) instead of `/v1/chat/completions`. Defaults to
+    /// `false`. Needed for reasoning models that reject function tools
+    /// combined with `reasoning_effort` on chat/completions
+    /// (gpt-6.3-astra and successors): the Responses API accepts both. A
+    /// model-level entry overrides this; resolution is by
+    /// [`Self::use_responses_api_for`].
+    #[serde(default)]
+    pub use_responses_api: bool,
     /// Optional Anthropic workspace id (e.g. `ws_...`). When set on an
     /// `anthropic` endpoint, every request sends the
     /// `anthropic-workspace-id` HTTP header so usage is attributed to that
@@ -520,6 +529,7 @@ impl Default for Endpoint {
             supports_reasoning_effort: true,
             reasoning_effort: None,
             reasoning_effort_off_wire: None,
+            use_responses_api: false,
             workspace_id: None,
             temperature: None,
             top_p: None,
@@ -576,6 +586,13 @@ pub struct ModelSpec {
     /// [`Endpoint::reasoning_effort_off_wire_for`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_off_wire: Option<String>,
+    /// Per-model Responses API override. `None` = the endpoint's
+    /// `use_responses_api` flag applies; `Some(true)` sends this model's
+    /// requests to `/v1/responses`; `Some(false)` keeps it on
+    /// `/v1/chat/completions` even at a Responses endpoint. Resolved by
+    /// [`Endpoint::use_responses_api_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_responses_api: Option<bool>,
     /// Per-model multimodal (vision) override. `None` = the endpoint's
     /// `multimodal` flag applies; `Some(true)` sends image blocks to this
     /// model even at a text-only endpoint; `Some(false)` strips them even at
@@ -953,6 +970,16 @@ impl Endpoint {
         self.model_spec(model_id)
             .and_then(|m| m.reasoning_effort_off_wire.clone())
             .or_else(|| self.reasoning_effort_off_wire.clone())
+    }
+
+    /// Whether `model_id` should be called through OpenAI's Responses API.
+    /// The model's `use_responses_api` entry wins over the endpoint's flag
+    /// (`Some(false)` is an explicit per-model opt-out); both unset defaults
+    /// to `false` (the chat/completions path).
+    pub fn use_responses_api_for(&self, model_id: &str) -> bool {
+        self.model_spec(model_id)
+            .and_then(|m| m.use_responses_api)
+            .unwrap_or(self.use_responses_api)
     }
 
     /// Effective extra_body for a model: merged with model-level overrides taking
@@ -1453,6 +1480,69 @@ multimodal = true
         assert_eq!(reparsed.endpoint[0].models[0].multimodal, None);
         assert_eq!(reparsed.endpoint[0].models[1].multimodal, Some(true));
         assert!(reparsed.endpoint[0].multimodal_for("glm-flash"));
+    }
+
+    #[test]
+    fn use_responses_api_resolves_model_override_then_endpoint_then_false() {
+        let ep = Endpoint {
+            name: "openai".into(),
+            use_responses_api: true,
+            models: vec![
+                ModelSpec::from("astra"),
+                ModelSpec {
+                    id: "chat-only".into(),
+                    use_responses_api: Some(false),
+                    ..ModelSpec::test_default()
+                },
+                ModelSpec {
+                    id: "responses-only".into(),
+                    use_responses_api: Some(true),
+                    ..ModelSpec::test_default()
+                },
+            ],
+            ..Endpoint::test_default()
+        };
+        // Models without their own entry inherit the endpoint flag.
+        assert!(ep.use_responses_api_for("astra"));
+        assert!(ep.use_responses_api_for("unknown"));
+        // An explicit model `false` is an opt-out even at a Responses endpoint…
+        assert!(!ep.use_responses_api_for("chat-only"));
+        // …and an explicit `true` wins at a chat/completions endpoint.
+        let mut off = ep.clone();
+        off.use_responses_api = false;
+        assert!(!off.use_responses_api_for("astra"));
+        assert!(off.use_responses_api_for("responses-only"));
+    }
+
+    #[test]
+    fn use_responses_api_round_trips_through_toml_with_explicit_model_false() {
+        let text = r#"
+[[endpoint]]
+name = "openai"
+kind = "openai"
+base_url = "https://api.openai.com/v1/"
+use_responses_api = true
+
+[[endpoint.models]]
+id = "astra"
+
+[[endpoint.models]]
+id = "chat-only"
+use_responses_api = false
+"#;
+        let file: EndpointsFile = toml::from_str(text).unwrap();
+        let ep = &file.endpoint[0];
+        assert!(ep.use_responses_api);
+        // Absent key = inherit, even though the ModelSpec exists.
+        assert!(ep.use_responses_api_for("astra"));
+        assert!(!ep.use_responses_api_for("chat-only"));
+        // The explicit false survives a save round-trip (and is not dropped
+        // as if it were the zero value).
+        let out = toml::to_string_pretty(&file).unwrap();
+        assert!(out.contains("use_responses_api = false"), "{out}");
+        let reparsed: EndpointsFile = toml::from_str(&out).unwrap();
+        assert!(!reparsed.endpoint[0].use_responses_api_for("chat-only"));
+        assert!(reparsed.endpoint[0].use_responses_api_for("astra"));
     }
 
     #[test]

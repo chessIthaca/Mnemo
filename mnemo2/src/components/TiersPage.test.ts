@@ -37,6 +37,7 @@ function endpoint(name: string, models: string[]): EndpointDetailDto {
     multimodal: false,
     supports_reasoning_effort: true,
     reasoning_effort: null,
+    use_responses_api: false,
     supports_strict_schema: null,
     workspace_id: null,
     temperature: null,

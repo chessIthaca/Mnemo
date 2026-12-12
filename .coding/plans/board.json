@@ -10879,6 +10879,128 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Hardening only. Remote auth tokens keep their format and length (32 bytes, hex on the wire), config files and the keychain keep the same behaviour, and only the warning text loses the item name. No remote-workers, config-files or tier-ladder requirement changes."
+    },
+    {
+      "id": "3a544e12",
+      "status": "open",
+      "created_at_ms": 1797105425664,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "tier-ladder",
+          "added": [
+            {
+              "requirement": "The Responses API switch resolves per model",
+              "text": "The endpoint configuration SHALL expose `use_responses_api` as an endpoint-level setting with a per-model override, resolved by an accessor where the model's value wins over the endpoint's and the default is `false`; the provider client factory SHALL construct OpenAI-kind clients with the resolved value in place of the hardcoded `false`.",
+              "why": "The provider fully implements the OpenAI Responses API but the flag was hardcoded false at every client construction site, so no configuration could reach it — reasoning models (gpt-6.3-astra) cannot run worker requests on chat/completions, which rejects function tools combined with reasoning_effort.",
+              "change": "Wire the existing use_responses_api flag through the endpoint schema and the client factory.",
+              "scenarios": [
+                {
+                  "name": "A model override wins",
+                  "when": [
+                    "an endpoint sets use_responses_api true and one of its models sets it false"
+                  ],
+                  "then": [
+                    "use_responses_api_for returns false for that model and true for the endpoint's other models"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The factory follows the flag",
+                  "when": [
+                    "a client is built for an endpoint whose use_responses_api is true"
+                  ],
+                  "then": [
+                    "the constructed OpenAiClientConfig carries use_responses_api true and its requests go to the Responses API"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "config-files",
+          "added": [
+            {
+              "requirement": "The Responses API switch is a settings field",
+              "text": "The `use_responses_api` endpoint setting SHALL exist in the settings DTO in both directions — read into the Endpoints page and validated on save — and SHALL survive a settings-page save, including when the value came from a hand edit the watcher reloaded.",
+              "why": "A field that exists in the schema but not the DTO is unreachable from the page, and a page save that drops hand-edited values is exactly the failure the round-trip and page-owned-section rules exist to prevent — both failure modes have precedent in the off-wire field's plumbing.",
+              "change": "Add the Responses-API switch to the settings DTO and the patch preservation.",
+              "scenarios": [
+                {
+                  "name": "The page round-trips it",
+                  "when": [
+                    "the Endpoints page saves a changed use_responses_api value"
+                  ],
+                  "then": [
+                    "the next DTO read returns that value",
+                    "a save from any other page leaves it unchanged"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A hand edit survives a later save",
+                  "when": [
+                    "endpoints.toml is hand-edited with use_responses_api = true and later any settings page saves"
+                  ],
+                  "then": [
+                    "the value is still present in the rewritten file"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "llm-providers",
+          "added": [
+            {
+              "requirement": "The tools-plus-effort 400 fallback sends the off-wire encoding",
+              "text": "When the chat-completions endpoint rejects a request because function tools are combined with a reasoning_effort, the client's fallback retry SHALL resend with the model's off-wire encoding (`reasoning_effort_off_wire` when configured, else the built-in policy value, else the literal `\"none\"`) instead of omitting the field, and other 400 shapes SHALL keep the existing omit-effort fallback.",
+              "why": "The live astra incident showed omitting the field does not heal this 400 — the model defaults back to reasoning server-side — so the fallback loop exhausts and the turn dies; OpenAI's own error names the 'none' value as the remedy on chat/completions.",
+              "change": "Retry with the off-wire encoding instead of an omitted field on the tools-plus-effort 400.",
+              "scenarios": [
+                {
+                  "name": "The astra 400 self-heals",
+                  "when": [
+                    "a stub chat-completions 400 names function tools with reasoning_effort as gpt-6.3-astra does"
+                  ],
+                  "then": [
+                    "the retried request body carries reasoning_effort \"none\" (or the configured off-wire value)",
+                    "the retry uses the same tools unchanged"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Other 400s keep the omit fallback",
+                  "when": [
+                    "a 400 does not name the tools-plus-effort pair"
+                  ],
+                  "then": [
+                    "the existing omit-effort fallback retry applies unchanged"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

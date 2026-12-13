@@ -142,7 +142,25 @@ The system SHALL keep endpoint API keys in keys.toml by default and, when `[gene
 - **THEN** the reference stays in keys.toml unchanged
 - **AND** that endpoint is treated as having no key and its name is reported
 
+### Requirement: The Responses API switch is a settings field
+The `use_responses_api` endpoint setting SHALL exist in the settings DTO in both directions — read into the Endpoints page and validated on save — and SHALL survive a settings-page save, including when the value came from a hand edit the watcher reloaded.
+
+**Why:** A field that exists in the schema but not the DTO is unreachable from the page, and a page save that drops hand-edited values is exactly the failure the round-trip and page-owned-section rules exist to prevent — both failure modes have precedent in the off-wire field's plumbing.
+
+**History:**
+- 2026-12-13 · added · plan 3a544e12 "Wire use_responses_api through endpoint config so OpenAI reasoning models work in workers" · Add the Responses-API switch to the settings DTO and the patch preservation. · [change](../../changes/archive/2026-12-13-3a544e12-wire-use-responses-api-through-endpoint-c/)
+
+#### Scenario: The page round-trips it
+- **WHEN** the Endpoints page saves a changed use_responses_api value
+- **THEN** the next DTO read returns that value
+- **AND** a save from any other page leaves it unchanged
+
+#### Scenario: A hand edit survives a later save
+- **WHEN** endpoints.toml is hand-edited with use_responses_api = true and later any settings page saves
+- **THEN** the value is still present in the rewritten file
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "OpenSpec hygiene keys are documented" — documents the OpenSpec hygiene config keys · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-08 · plan 0e0f44ec "Optional OS keychain for endpoint API keys (Windows + macOS), switched on the Safety page" · added "Endpoint API keys can live in the OS keychain" — optional OS keychain storage for endpoint API keys · [change](../../changes/archive/2026-12-08-0e0f44ec-optional-os-keychain-for-endpoint-api-key/)
+- 2026-12-13 · plan 3a544e12 "Wire use_responses_api through endpoint config so OpenAI reasoning models work in workers" · added "The Responses API switch is a settings field" — Add the Responses-API switch to the settings DTO and the patch preservation. · [change](../../changes/archive/2026-12-13-3a544e12-wire-use-responses-api-through-endpoint-c/)

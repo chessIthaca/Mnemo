@@ -207,6 +207,24 @@ Each provider policy SHALL declare its prompt-cache reuse rule. For a last-messa
 - **WHEN** a deepseek conversation makes a request
 - **THEN** the request ends with the volatile tail and then the context footer, as before
 
+### Requirement: The tools-plus-effort 400 fallback sends the off-wire encoding
+When the chat-completions endpoint rejects a request because function tools are combined with a reasoning_effort, the client's fallback retry SHALL resend with the model's off-wire encoding (`reasoning_effort_off_wire` when configured, else the built-in policy value, else the literal `"none"`) instead of omitting the field, and other 400 shapes SHALL keep the existing omit-effort fallback.
+
+**Why:** The live astra incident showed omitting the field does not heal this 400 — the model defaults back to reasoning server-side — so the fallback loop exhausts and the turn dies; OpenAI's own error names the 'none' value as the remedy on chat/completions.
+
+**History:**
+- 2026-12-13 · added · plan 3a544e12 "Wire use_responses_api through endpoint config so OpenAI reasoning models work in workers" · Retry with the off-wire encoding instead of an omitted field on the tools-plus-effort 400. · [change](../../changes/archive/2026-12-13-3a544e12-wire-use-responses-api-through-endpoint-c/)
+
+#### Scenario: The astra 400 self-heals
+- **WHEN** a stub chat-completions 400 names function tools with reasoning_effort as gpt-6.3-astra does
+- **THEN** the retried request body carries reasoning_effort "none" (or the configured off-wire value)
+- **AND** the retry uses the same tools unchanged
+
+#### Scenario: Other 400s keep the omit fallback
+- **WHEN** a 400 does not name the tools-plus-effort pair
+- **THEN** the existing omit-effort fallback retry applies unchanged
+
 ## History
 
 - 2026-12-05 · plan b3027e90 "Prompt-cache layout per model: append-only requests for prefix-extension caches (ergo)" · added "A model's prompt-cache rule decides how the request tail is laid out" — per-model cache layout; append-only requests for prefix-extension caches; Purpose: The Purpose now names the per-model prompt-cache layout of the request tail.; Purpose: The Purpose now names the per-model prompt-cache layout of the request tail. · [change](../../changes/archive/2026-12-05-b3027e90-prompt-cache-layout-per-model-append-only/)
+- 2026-12-13 · plan 3a544e12 "Wire use_responses_api through endpoint config so OpenAI reasoning models work in workers" · added "The tools-plus-effort 400 fallback sends the off-wire encoding" — Retry with the off-wire encoding instead of an omitted field on the tools-plus-effort 400. · [change](../../changes/archive/2026-12-13-3a544e12-wire-use-responses-api-through-endpoint-c/)

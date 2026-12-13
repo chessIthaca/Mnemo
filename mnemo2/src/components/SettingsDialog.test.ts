@@ -78,6 +78,7 @@ function endpoint(name: string, overrides: Partial<EndpointDetailDto> = {}): End
     multimodal: false,
     supports_reasoning_effort: true,
     reasoning_effort: null,
+    use_responses_api: false,
     supports_strict_schema: null,
     workspace_id: null,
     temperature: null,
@@ -472,6 +473,28 @@ describe("SettingsDialog", () => {
     // An endpoint-level max context covers the model too.
     await fireEvent.input(screen.getByLabelText("Endpoint max context"), { target: { value: "200000" } });
     await waitFor(() => expect(screen.queryByRole("note")).toBeNull());
+  });
+
+  it("endpoints page saves the Responses API toggle and per-model override", async () => {
+    const transport = makeTransport();
+    render(EndpointsPage, { transport, endpoints: [endpoint("alpha")], tiers: emptyTiers(), onendpoints: vi.fn() });
+
+    const endpointToggle = (await screen.findByLabelText("Use Responses API")) as HTMLSelectElement;
+    expect(endpointToggle.value).toBe("off");
+    await fireEvent.change(endpointToggle, { target: { value: "on" } });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Details for m1" }));
+    const modelToggle = screen.getByLabelText("Responses API for m1") as HTMLSelectElement;
+    expect(modelToggle.value).toBe("inherit");
+    await fireEvent.change(modelToggle, { target: { value: "off" } });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(transport.upsertEndpoint).toHaveBeenCalled());
+    const saved = transport.upsertEndpoint.mock.calls[0][0] as EndpointDetailDto;
+    expect(saved.use_responses_api).toBe(true);
+    expect(saved.models[0].use_responses_api).toBe(false);
+    // m2 was never touched: it keeps inheriting the endpoint flag.
+    expect(saved.models[1].use_responses_api).toBeNull();
   });
 
   it("endpoints page refuses a context size of 0", async () => {

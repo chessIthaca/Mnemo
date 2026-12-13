@@ -54,6 +54,10 @@ pub struct ModelDetailDto {
     /// Wire value that switches reasoning off.
     #[serde(default)]
     pub reasoning_effort_off_wire: Option<String>,
+    /// Responses API override (`None` = inherit the endpoint's flag;
+    /// `Some(false)` = explicit chat/completions for this model).
+    #[serde(default)]
+    pub use_responses_api: Option<bool>,
     /// Multimodal override (`None` = inherit the endpoint's flag).
     #[serde(default)]
     pub multimodal: Option<bool>,
@@ -96,6 +100,11 @@ pub struct EndpointDetailDto {
     /// Endpoint-level default reasoning effort.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Whether this endpoint calls OpenAI's Responses API instead of
+    /// chat/completions (needed by reasoning models that reject tools plus
+    /// reasoning_effort on chat/completions).
+    #[serde(default)]
+    pub use_responses_api: bool,
     /// Strict tool-schema support (`None` = auto).
     #[serde(default)]
     pub supports_strict_schema: Option<bool>,
@@ -270,6 +279,7 @@ impl Setup {
             multimodal: e.multimodal,
             supports_reasoning_effort: e.supports_reasoning_effort,
             reasoning_effort: e.reasoning_effort.clone(),
+            use_responses_api: e.use_responses_api,
             supports_strict_schema: e.supports_strict_schema,
             workspace_id: e.workspace_id.clone(),
             temperature: e.temperature,
@@ -284,6 +294,7 @@ impl Setup {
                     reasoning_efforts: m.reasoning_efforts.clone(),
                     reasoning_effort: m.reasoning_effort.clone(),
                     reasoning_effort_off_wire: m.reasoning_effort_off_wire.clone(),
+                    use_responses_api: m.use_responses_api,
                     multimodal: m.multimodal,
                     temperature: m.temperature,
                     price: cfg.pricing_for(&m.id).map(|p| PriceDto {
@@ -406,6 +417,7 @@ impl Setup {
                 .reasoning_effort_off_wire
                 .clone()
                 .filter(|s| !s.trim().is_empty());
+            spec.use_responses_api = m.use_responses_api;
             spec.multimodal = m.multimodal;
             spec.temperature = m.temperature;
             model_configs.push(spec);
@@ -431,6 +443,7 @@ impl Setup {
             .map_err(err)?;
         endpoint.temperature = dto.temperature;
         endpoint.supports_strict_schema = dto.supports_strict_schema;
+        endpoint.use_responses_api = dto.use_responses_api;
         if let Some(prev) = &prev_ep {
             endpoint.reasoning_effort_off_wire = prev.reasoning_effort_off_wire.clone();
             endpoint.top_p = prev.top_p;
@@ -843,6 +856,112 @@ simple = ["a/m2"]
             "routine"
         );
         assert_eq!(models(&setup.tiers().unwrap(), "routine").as_slice(), ["b/x"]);
+    }
+
+    #[tokio::test]
+    async fn responses_api_round_trips_through_dto_in_both_directions() {
+        let (dir, setup) = setup_with(BASE);
+        let mut dto = setup.endpoints_detail().unwrap().remove(0);
+        assert!(!dto.use_responses_api);
+        assert!(dto.models.iter().all(|m| m.use_responses_api.is_none()));
+
+        // Endpoint on; one model explicitly off; the other inherits.
+        dto.use_responses_api = true;
+        dto.models[0].use_responses_api = Some(false);
+        setup
+            .upsert_endpoint_detail(dto, Some("a".into()))
+            .await
+            .unwrap();
+        let list = setup.endpoints_detail().unwrap();
+        let saved = list.iter().find(|e| e.name == "a").unwrap();
+        assert!(saved.use_responses_api);
+        assert_eq!(saved.models[0].use_responses_api, Some(false));
+        assert_eq!(saved.models[1].use_responses_api, None);
+
+        // The read back from disk sees the resolved values: model false
+        // wins, the other model inherits the endpoint's true.
+        let cfg = Config::load(dir.path()).unwrap();
+        let ep = cfg.endpoints.iter().find(|e| e.name == "a").unwrap();
+        assert!(ep.use_responses_api);
+        assert_eq!(
+            ep.model_spec("m1").unwrap().use_responses_api,
+            Some(false)
+        );
+        assert_eq!(ep.model_spec("m2").unwrap().use_responses_api, None);
+        assert!(!ep.use_responses_api_for("m1"));
+        assert!(ep.use_responses_api_for("m2"));
+    }
+
+    #[test]
+    fn responses_api_dto_requires_a_json_boolean() {
+        // The DTO is the save boundary: a stringly value must be rejected by
+        // serde instead of silently becoming true/false.
+        let mut model = serde_json::to_value(ModelDetailDto::default()).unwrap();
+        model["use_responses_api"] = serde_json::json!("yes");
+        assert!(serde_json::from_value::<ModelDetailDto>(model).is_err());
+        let mut model = serde_json::to_value(ModelDetailDto::default()).unwrap();
+        model["use_responses_api"] = serde_json::json!(true);
+        assert_eq!(
+            serde_json::from_value::<ModelDetailDto>(model)
+                .unwrap()
+                .use_responses_api,
+            Some(true)
+        );
+
+        let (_dir, setup) = setup_with(BASE);
+        let dto = setup.endpoints_detail().unwrap().remove(0);
+        let mut value = serde_json::to_value(&dto).unwrap();
+        value["use_responses_api"] = serde_json::json!("yes");
+        assert!(serde_json::from_value::<EndpointDetailDto>(value).is_err());
+        let mut value = serde_json::to_value(&dto).unwrap();
+        value["use_responses_api"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<EndpointDetailDto>(value)
+                .unwrap()
+                .use_responses_api
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_api_hand_edit_survives_another_page_save() {
+        let (dir, setup) = setup_with(BASE);
+        // Simulate a hand edit the watcher reloaded: the endpoints page was
+        // not involved, and the value is not in any lean DTO.
+        std::fs::write(
+            dir.path().join("endpoints.toml"),
+            r#"
+[[endpoint]]
+name = "a"
+kind = "openai"
+base_url = "http://127.0.0.1:9/v1/"
+use_responses_api = true
+
+[[endpoint.models]]
+id = "m1"
+use_responses_api = false
+
+[[endpoint.models]]
+id = "m2"
+"#,
+        )
+        .unwrap();
+
+        let mut tiers = TiersDto::default();
+        tiers.tiers[0].models = vec!["a/m1".into()];
+        setup.set_tiers(tiers).await.unwrap();
+
+        let cfg = Config::load(dir.path()).unwrap();
+        let ep = cfg.endpoints.iter().find(|e| e.name == "a").unwrap();
+        assert!(
+            ep.use_responses_api,
+            "a non-endpoint page save must not drop a hand-edited flag"
+        );
+        assert_eq!(
+            ep.model_spec("m1").unwrap().use_responses_api,
+            Some(false),
+            "a non-endpoint page save must not drop a model override"
+        );
+        assert!(ep.use_responses_api_for("m2"));
     }
 
     #[tokio::test]

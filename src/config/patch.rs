@@ -180,6 +180,7 @@ pub fn validate_endpoint(draft: EndpointDraft) -> Result<Endpoint, String> {
         supports_reasoning_effort,
         reasoning_effort,
         reasoning_effort_off_wire: None,
+        use_responses_api: false,
         workspace_id,
         temperature: None,
         top_p: None,
@@ -305,6 +306,14 @@ pub fn apply_endpoints(
             if ep.reasoning_effort_off_wire.is_none() {
                 ep.reasoning_effort_off_wire = orig.reasoning_effort_off_wire.clone();
             }
+            // `use_responses_api` is endpoint-level and the lean settings
+            // DTOs do not carry it, so `false` means "not set here": keep a
+            // hand-edited (or Endpoints-page-saved) `true`. The rich
+            // endpoint-detail save writes the value directly after this
+            // patch, so it can still switch the flag back off.
+            if !ep.use_responses_api {
+                ep.use_responses_api = orig.use_responses_api;
+            }
             for m in &mut ep.models {
                 if let Some(orig_m) = orig.models.iter().find(|om| om.id == m.id) {
                     if m.temperature.is_none() {
@@ -327,6 +336,9 @@ pub fn apply_endpoints(
                     }
                     if m.reasoning_effort_off_wire.is_none() {
                         m.reasoning_effort_off_wire = orig_m.reasoning_effort_off_wire.clone();
+                    }
+                    if m.use_responses_api.is_none() {
+                        m.use_responses_api = orig_m.use_responses_api;
                     }
                 }
             }
@@ -956,6 +968,54 @@ mod tests {
         assert_eq!(saved_model.stop_token_ids, vec![151329]);
         assert_eq!(saved_model.stop_boundary_strings, vec!["\u{3c}|model-bound|\u{3e}"]);
         assert!(saved_model.extra_body.is_some());
+    }
+
+    #[test]
+    fn apply_endpoints_preserves_use_responses_api() {
+        use crate::config::ModelSpec;
+
+        let current = Config {
+            endpoints: vec![crate::config::Endpoint {
+                name: "openai".into(),
+                base_url: "https://api.openai.com/v1/".into(),
+                use_responses_api: true,
+                models: vec![ModelSpec {
+                    id: "astra".into(),
+                    use_responses_api: Some(false),
+                    ..ModelSpec::test_default()
+                }],
+                ..Endpoint::test_default()
+            }],
+            ..Config::default()
+        };
+
+        // A lean settings-page save builds a bare Endpoint/ModelSpec — it
+        // does not carry the Responses API fields, so a hand-edited (or
+        // Endpoints-page-saved) value must survive.
+        let built = vec![crate::config::Endpoint {
+            name: "openai".into(),
+            base_url: "https://api.openai.com/v1/".into(),
+            models: vec![ModelSpec {
+                id: "astra".into(),
+                ..ModelSpec::test_default()
+            }],
+            ..Endpoint::test_default()
+        }];
+
+        let keys: HashMap<String, (String, KeyLocation)> = HashMap::new();
+        let new_cfg = apply_endpoints(&current, built, None, None, &keys);
+        let saved_ep = &new_cfg.endpoints[0];
+        assert!(
+            saved_ep.use_responses_api,
+            "endpoint-level use_responses_api must survive a lean page save"
+        );
+        let saved_model = saved_ep.model_spec("astra").unwrap();
+        assert_eq!(
+            saved_model.use_responses_api,
+            Some(false),
+            "a model's explicit false must survive a lean page save"
+        );
+        assert!(!saved_ep.use_responses_api_for("astra"));
     }
 
     #[test]

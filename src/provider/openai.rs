@@ -55,7 +55,7 @@ use crate::provider::{
     Capabilities, LlmClient, LlmEvent, Message, ProviderKind, ToolChoice, ToolSchema,
 };
 
-use request::validate_request_messages;
+use request::{validate_request_messages, EffortMode};
 use stream::{pump_sse_stream, StreamTask};
 
 pub use guard::{apply_stream_guard, find_boundary_cutoff};
@@ -505,6 +505,22 @@ struct PreparedRequest {
 }
 
 impl OpenAiClient {
+    /// The URL one request goes to: `/responses` when the endpoint/model
+    /// resolved to the Responses API, else `/chat/completions`.
+    fn request_url(&self) -> String {
+        if self.config.use_responses_api {
+            format!(
+                "{}/responses",
+                self.config.base_url.trim_end_matches('/')
+            )
+        } else {
+            format!(
+                "{}/chat/completions",
+                self.config.base_url.trim_end_matches('/')
+            )
+        }
+    }
+
     /// Stage 1 of the [`complete`](LlmClient::complete) pipeline: build the
     /// request (params + provider special-casing) and open the trace record.
     ///
@@ -566,7 +582,7 @@ impl OpenAiClient {
             serde_json::to_string(&self.build_responses_request_json(messages, tools, tool_choice)?)
                 .map_err(|e| Error::Provider(format!("request body serialization failed: {e}")))?
         } else {
-            self.build_request_body(messages, tools, tool_choice, false)?
+            self.build_request_body(messages, tools, tool_choice, EffortMode::Configured)?
         };
 
         // Trace capture (optional — None disables recording entirely). The
@@ -646,17 +662,7 @@ impl OpenAiClient {
             }
         }
 
-        let url = if self.config.use_responses_api {
-            format!(
-                "{}/responses",
-                self.config.base_url.trim_end_matches('/')
-            )
-        } else {
-            format!(
-                "{}/chat/completions",
-                self.config.base_url.trim_end_matches('/')
-            )
-        };
+        let url = self.request_url();
 
         Ok(PreparedRequest {
             body,
@@ -861,15 +867,25 @@ impl OpenAiClient {
 
             let status = response.status();
             let body_text = response.text().await.unwrap_or_default();
+            let body_lower = body_text.to_lowercase();
             let effort_rejected = status.as_u16() == 400
                 && self.config.reasoning_effort.is_some()
-                && body_text.to_lowercase().contains("reasoning_effort");
+                && body_lower.contains("reasoning_effort");
             if effort_rejected {
-                // Rebuild the body without `reasoning_effort` (perf review
-                // L3, 2027-01-09): the body is a pre-serialized wire string —
-                // the retry re-runs the builder with the field omitted (the
-                // prefix cache makes the rebuild cheap; the retry is rare —
-                // one per endpoint misconfiguration).
+                // Two 400 shapes, two remedies (live incident, gpt-6.3-astra,
+                // 2026-12-12). When the endpoint names the tools+effort pair
+                // ("Function tools with reasoning_effort are not supported …
+                // use /v1/responses or set reasoning_effort to 'none'"),
+                // omitting the field does NOT heal — the model defaults back
+                // to reasoning server-side — so the retry forces the model's
+                // off-wire encoding. Any other reasoning_effort 400 keeps the
+                // original omit-the-field fallback.
+                let tools_plus_effort =
+                    body_lower.contains("function tools with reasoning_effort");
+                // Rebuild the body (perf review L3, 2027-01-09): the body is
+                // a pre-serialized wire string — the retry re-runs the builder
+                // (the prefix cache makes the rebuild cheap; the retry is
+                // rare — one per endpoint misconfiguration).
                 prepared.body = if self.config.use_responses_api {
                     let mut v =
                         self.build_responses_request_json(messages, tools, tool_choice)?;
@@ -880,7 +896,12 @@ impl OpenAiClient {
                         Error::Provider(format!("request body serialization failed: {e}"))
                     })?
                 } else {
-                    self.build_request_body(messages, tools, tool_choice, true)?
+                    let mode = if tools_plus_effort {
+                        EffortMode::OffWire
+                    } else {
+                        EffortMode::Omit
+                    };
+                    self.build_request_body(messages, tools, tool_choice, mode)?
                 };
                 // The failed attempt's body was fully read above, so its slot
                 // is released BEFORE the retry sends: with `max_concurrent =

@@ -172,8 +172,13 @@ async function refresh($: EngineInterface): Promise<void> {
   } catch {
     next = null
   }
-  next = bandSummary(next, await $.clock.now())
-  const key = JSON.stringify(next)
+  const now = await $.clock.now()
+  next = bandSummary(next, now)
+  // A running check's started_ms never changes, so fold its elapsed minute into
+  // the dedup key: a long command redraws once a minute instead of freezing.
+  const check = next?.lead?.check
+  const tick = check ? `|${Math.floor((now - check.started_ms) / 60000)}` : ''
+  const key = JSON.stringify(next) + tick
   if (key === last) return
   last = key
   await update($, summary, () => next)

@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import { bandMarkdown, bandSummary, hasLeadActivity, leadRows, RECENT_MS, statusText } from '../hooks/register'
 
@@ -184,4 +184,34 @@ test('a summary without lead keeps the old band', () => {
   expect(rows[0]).toEqual('- ▶ [gates33](https://mnemo.invalid/worker/gates33) · kimi · working 12m')
   expect(rows.some(row => row.includes('Lead'))).toBe(false)
   expect(statusText(band)).toEqual('Mnemo ▶1 ◆2')
+})
+
+
+test('a long lead check redraws with its new elapsed minute', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  on('env.get', () => ({ value: 'C:\\Users\\me' }))
+  on('session.cwd', () => ({ value: 'C:\\Mnemo' }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  const stdout = JSON.stringify({
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: { check: LEAD_CHECK, queued: 0, steps: [] },
+  })
+  on('process.run', () => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  const band = await ui.find({ key: 'mnemo-workers' })
+  expect(band?.text).toContain('- ▶ Lead check · cargo test --workspace (3/7) 2m')
+
+  // The summary is identical a minute later; only the clock moved.
+  await clock.advance(MINUTE)
+  const later = await ui.find({ key: 'mnemo-workers' })
+  expect(later?.text).toContain('- ▶ Lead check · cargo test --workspace (3/7) 3m')
+  await ui.unmount()
 })

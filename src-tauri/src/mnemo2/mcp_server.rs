@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{Emitter as _, Manager as _};
 use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -69,8 +70,8 @@ use crate::mnemo2::project;
 use crate::mnemo2::runtime::LeadRuntime;
 use crate::mnemo2::run_file;
 use crate::mnemo2::team::{
-    MessageSender, MissingRecall, TeamRuntime, EXTERNAL_LEAD_IDLE_MS,
-    EXTERNAL_LEAD_MEMORY_REMINDER,
+    BoardPlanView, BoardSnapshot, CheckActivitySnapshot, MessageSender, MissingRecall,
+    TeamRuntime, WorkerStatus, EXTERNAL_LEAD_IDLE_MS, EXTERNAL_LEAD_MEMORY_REMINDER,
 };
 
 /// Asks the frontend to open a registered project (`{"root": String}`).
@@ -1008,9 +1009,9 @@ impl Shared {
         };
         let team = target.team;
         let snapshot = team.snapshot().await;
-        let open_plans = team
-            .board_snapshot()
-            .await
+        let board = team.board_snapshot().await.ok();
+        let open_plans = board
+            .as_ref()
             .map(|board| {
                 board
                     .plans
@@ -1019,6 +1020,12 @@ impl Shared {
                     .count()
             })
             .unwrap_or(0);
+        let activity = team.check_activity();
+        let lead = summary_lead(
+            SummaryLeadCheck::from_snapshot(&activity),
+            activity.queue.len(),
+            board.as_ref(),
+        );
         let running = snapshot
             .workers
             .iter()
@@ -1066,6 +1073,7 @@ impl Shared {
                 "open_plans": open_plans,
                 "running": running,
                 "waiting": waiting,
+                "lead": lead,
             }),
         )
     }
@@ -2177,6 +2185,89 @@ impl LeadHost for AppLeadHost {
     }
 }
 
+/// The running check run as `/lead/summary`'s `lead.check` reports it.
+#[derive(Debug, Serialize)]
+struct SummaryLeadCheck {
+    /// `worker`, `train` or `lead`, as `CheckRunKind` serializes.
+    kind: Value,
+    /// The worker, or the train's members in queue order; empty for the lead.
+    worker_ids: Vec<String>,
+    /// The command that started last; `None` before the first starts.
+    command: Option<String>,
+    /// The running command's 1-based place in `commands`.
+    command_number: Option<usize>,
+    /// How many commands the run runs.
+    commands: usize,
+    /// Epoch milliseconds the run started.
+    started_ms: u64,
+}
+
+impl SummaryLeadCheck {
+    /// The check running in `activity`; `None` when the machine is idle.
+    fn from_snapshot(activity: &CheckActivitySnapshot) -> Option<Self> {
+        let running = activity.running.as_ref()?;
+        Some(Self {
+            kind: serde_json::to_value(running.kind).unwrap_or(Value::Null),
+            worker_ids: running.worker_ids.clone(),
+            command: running.command.clone(),
+            command_number: running.command_index.map(|index| index + 1),
+            commands: running.commands.len(),
+            started_ms: running.started_ms,
+        })
+    }
+}
+
+/// How many open plans' lead steps `/lead/summary` lists at most.
+const SUMMARY_LEAD_STEPS: usize = 5;
+
+/// The `lead` object of `/lead/summary`: the running check run or null, how
+/// many check runs wait, and each open plan's first unfinished step that no
+/// live worker holds. A board that failed to load gives no steps.
+fn summary_lead(
+    check: Option<SummaryLeadCheck>,
+    queued: usize,
+    board: Option<&BoardSnapshot>,
+) -> Value {
+    let steps: Vec<Value> = board
+        .map(|board| {
+            board
+                .plans
+                .iter()
+                .filter(|plan| plan.status == BoardStatus::Open)
+                .filter_map(lead_plan_step)
+                .take(SUMMARY_LEAD_STEPS)
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "check": check,
+        "queued": queued,
+        "steps": steps,
+    })
+}
+
+/// An open plan's first unfinished step when only the lead holds it: every
+/// worker stamped on it is merged, stopped or cancelled, or it has none.
+fn lead_plan_step(plan: &BoardPlanView) -> Option<Value> {
+    let step = plan.steps.iter().find(|view| !view.step.done)?;
+    let held_by_lead = step.workers.iter().all(|worker| {
+        matches!(
+            worker.status,
+            WorkerStatus::Merged | WorkerStatus::Stopped | WorkerStatus::Cancelled
+        )
+    });
+    if !held_by_lead {
+        return None;
+    }
+    Some(json!({
+        "plan_id": plan.id,
+        "plan_title": plan.title,
+        "step": step.step.number,
+        "steps": plan.steps.len(),
+        "header": step.step.header,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3092,6 +3183,136 @@ mod tests {
         }
     }
 
+    #[test]
+    fn summary_lead_reports_the_running_check_and_queue() {
+        let lead = summary_lead(
+            Some(SummaryLeadCheck {
+                kind: json!("lead"),
+                worker_ids: Vec::new(),
+                command: Some("cargo test --workspace".into()),
+                command_number: Some(3),
+                commands: 7,
+                started_ms: 1_700_000_000_000,
+            }),
+            2,
+            None,
+        );
+        assert_eq!(lead["check"]["kind"], "lead");
+        assert_eq!(lead["check"]["command_number"], 3);
+        assert_eq!(lead["check"]["commands"], 7);
+        assert_eq!(lead["queued"], 2);
+        assert_eq!(lead["steps"], json!([]));
+    }
+
+    #[test]
+    fn summary_lead_lists_the_next_step_no_live_worker_holds() {
+        use crate::mnemo2::team::{BoardStepView, BoardWorker};
+        use mnemo::app::plan_board::BoardStep;
+
+        let step = |number: usize, done: bool, header: Option<&str>| BoardStep {
+            number,
+            header: header.map(str::to_string),
+            text: format!("step {number}"),
+            done,
+        };
+        let worker = |id: &str, status: WorkerStatus| BoardWorker {
+            id: id.to_string(),
+            name: id.to_string(),
+            status,
+        };
+        let plan = |id: &str, status: BoardStatus, steps: Vec<BoardStepView>| BoardPlanView {
+            id: id.to_string(),
+            title: format!("Plan {id}"),
+            goal: String::new(),
+            kind: "implementation".to_string(),
+            status,
+            closed_at_ms: None,
+            report_path: None,
+            steps,
+        };
+        let board = BoardSnapshot {
+            plans: vec![
+                // A: step 1 done, step 2 merged, step 3 open -> step 2.
+                plan(
+                    "aaaaaaaa",
+                    BoardStatus::Open,
+                    vec![
+                        BoardStepView {
+                            step: step(1, true, None),
+                            workers: Vec::new(),
+                        },
+                        BoardStepView {
+                            step: step(2, false, Some("Integrate")),
+                            workers: vec![worker("w-merged", WorkerStatus::Merged)],
+                        },
+                        BoardStepView {
+                            step: step(3, false, Some("QA")),
+                            workers: Vec::new(),
+                        },
+                    ],
+                ),
+                // B: the first open step is held by a live worker -> no entry.
+                plan(
+                    "bbbbbbbb",
+                    BoardStatus::Open,
+                    vec![BoardStepView {
+                        step: step(1, false, Some("Work")),
+                        workers: vec![worker("w-working", WorkerStatus::Working)],
+                    }],
+                ),
+                // C: closed plan with an open step -> no entry.
+                plan(
+                    "cccccccc",
+                    BoardStatus::Closed,
+                    vec![BoardStepView {
+                        step: step(1, false, Some("Done")),
+                        workers: Vec::new(),
+                    }],
+                ),
+                // D: the first open step has no workers -> the lead holds it.
+                plan(
+                    "dddddddd",
+                    BoardStatus::Open,
+                    vec![
+                        BoardStepView {
+                            step: step(1, true, None),
+                            workers: Vec::new(),
+                        },
+                        BoardStepView {
+                            step: step(2, false, None),
+                            workers: Vec::new(),
+                        },
+                    ],
+                ),
+            ],
+        };
+        let lead = summary_lead(None, 0, Some(&board));
+        assert!(lead["check"].is_null());
+        assert_eq!(lead["queued"], 0);
+        let steps = lead["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 2, "{lead}");
+        assert_eq!(
+            steps[0],
+            json!({
+                "plan_id": "aaaaaaaa",
+                "plan_title": "Plan aaaaaaaa",
+                "step": 2,
+                "steps": 3,
+                "header": "Integrate",
+            })
+        );
+        assert_eq!(
+            steps[1],
+            json!({
+                "plan_id": "dddddddd",
+                "plan_title": "Plan dddddddd",
+                "step": 2,
+                "steps": 2,
+                "header": null,
+            })
+        );
+    }
+
     #[tokio::test]
     async fn summary_and_show_worker_are_read_only_and_open_the_worker() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
@@ -3138,6 +3359,9 @@ mod tests {
         assert_eq!(summary["open_plans"], 0);
         assert!(summary["running"].is_number());
         assert!(summary["waiting"].is_number());
+        assert!(summary["lead"]["check"].is_null());
+        assert_eq!(summary["lead"]["queued"], 0);
+        assert!(summary["lead"]["steps"].is_array());
         assert!(!team.external_lead_attached(), "summary must not attach");
 
         let shown = fixture.lead_post("/lead/show-worker", request()).await;

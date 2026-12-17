@@ -440,6 +440,28 @@ The lead tool team_delete SHALL delete the named workers through the same deleti
 - **WHEN** the lead calls team_delete for a stopped worker with no unmerged work
 - **THEN** its record, checkout and branch are gone
 
+### Requirement: The read-only summary shows the lead's own work
+The read-only `/lead/summary` answer SHALL carry a `lead` object with the running check run (kind, workers, current command and its 1-based number, command count, start time) or null, the number of queued check runs, and, per open plan, its first unfinished step when every worker on that step is merged, stopped or cancelled or it has none. Producing it MUST NOT attach the external lead or drain notices.
+
+**Why:** The Claude Desktop band read only workers, so once the last worker merged it went empty while the lead ran the lead check, rebuild and QA, and a remote user saw silence for 20+ minutes. A separate route or MCP tool was rejected: the band already polls this read-only summary, and an additive key keeps older mods working.
+
+**Decisions:**
+- A step is the lead's only when no live worker holds it; steps a worker holds already show as worker rows.
+- Rebuilds that restart Mnemo2 are out of scope: Mnemo2 cannot report while it is down; the lead reports those in chat.
+
+**History:**
+- 2026-12-17 · added · plan 5c9548c6 "Show the lead's own work (lead check, final plan steps) in the Claude Desktop Mnemo band" · Added the lead object to the read-only summary for the Claude Desktop band. · [change](../../changes/archive/2026-12-17-5c9548c6-show-the-lead-s-own-work-lead-check-final/)
+
+#### Scenario: Lead check running
+- **WHEN** the lead check runs its third of seven commands and two runs wait
+- **THEN** the summary's lead.check has kind lead, command_number 3 and commands 7
+- **AND** lead.queued is 2
+
+#### Scenario: Final step waits on the lead
+- **WHEN** an open plan's last unfinished step has only a merged worker
+- **THEN** lead.steps lists that plan's id, title, step number, total steps and header
+- **AND** the summary call leaves the external lead detached and the notice queue unchanged
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -450,3 +472,4 @@ The lead tool team_delete SHALL delete the named workers through the same deleti
 - 2026-12-07 · plan 909d1e63 "history_query: read-only SQL over Mnemo's own event history" · added "The lead can query Mnemo's history with read-only SQL" — history_query gives the lead read-only SQL over Mnemo's history. · [change](../../changes/archive/2026-12-07-909d1e63-history-query-read-only-sql-over-mnemo-s/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "The lead can delete workers it no longer needs" — team_delete lead tool with preview; plan_abandon names it; modified "Mnemo runs the full checks for the lead" — the lead check reruns a failing test once like a worker run; modified "The lead sees stale bases and uncommitted lead files" — the stale-base report ignores bookkeeping-only commits and names overlapping files · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 - 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "The lead sees stale bases and uncommitted lead files" — the stale-base line and hint appear only when files overlap or Git could not compare (revised during plan); modified "Lead tool replies are short by default" — the team_integrate hint rides only where a stale-base line is due · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
+- 2026-12-17 · plan 5c9548c6 "Show the lead's own work (lead check, final plan steps) in the Claude Desktop Mnemo band" · added "The read-only summary shows the lead's own work" — Added the lead object to the read-only summary for the Claude Desktop band. · [change](../../changes/archive/2026-12-17-5c9548c6-show-the-lead-s-own-work-lead-check-final/)

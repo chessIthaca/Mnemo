@@ -10882,10 +10882,10 @@
     },
     {
       "id": "3a544e12",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1797105425664,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1797168753186,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-3a544e12-20261213-133233.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -10999,8 +10999,70 @@
           "renamed": []
         }
       ],
+      "drift_hash": "bac9f328c9a086a5a0166a115b20d244f4d6b8b7b1279b202d458f46fc7f8e03",
+      "drift_checked": {
+        "config-files": "5b1728d5c630887883770e0200bacf705e8a528a02735d285beef8a92f26aab4",
+        "llm-providers": "8c32ff913a158110abcb11d658a0f7420a810a055d805da79226296202863b67",
+        "tier-ladder": "fc8fbbb39ba7fd7d9e910b09fb7cc59d6b69cdd9c7faab9a6df7927ab646811a"
+      },
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "5c9548c6",
+      "status": "open",
+      "created_at_ms": 1797516414937,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "The read-only summary shows the lead's own work",
+              "text": "The read-only `/lead/summary` answer SHALL carry a `lead` object with the running check run (kind, workers, current command and its 1-based number, command count, start time) or null, the number of queued check runs, and, per open plan, its first unfinished step when every worker on that step is merged, stopped or cancelled or it has none. Producing it MUST NOT attach the external lead or drain notices.",
+              "why": "The Claude Desktop band read only workers, so once the last worker merged it went empty while the lead ran the lead check, rebuild and QA, and a remote user saw silence for 20+ minutes. A separate route or MCP tool was rejected: the band already polls this read-only summary, and an additive key keeps older mods working.",
+              "decisions": [
+                "A step is the lead's only when no live worker holds it; steps a worker holds already show as worker rows.",
+                "Rebuilds that restart Mnemo2 are out of scope: Mnemo2 cannot report while it is down; the lead reports those in chat."
+              ],
+              "change": "Added the lead object to the read-only summary for the Claude Desktop band.",
+              "scenarios": [
+                {
+                  "name": "Lead check running",
+                  "when": [
+                    "the lead check runs its third of seven commands and two runs wait"
+                  ],
+                  "then": [
+                    "the summary's lead.check has kind lead, command_number 3 and commands 7",
+                    "lead.queued is 2"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Final step waits on the lead",
+                  "when": [
+                    "an open plan's last unfinished step has only a merged worker"
+                  ],
+                  "then": [
+                    "lead.steps lists that plan's id, title, step number, total steps and header"
+                  ],
+                  "and": [
+                    "the summary call leaves the external lead detached and the notice queue unchanged"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "No MCP tool changes: only the read-only /lead/summary HTTP route gains a key, which the external-lead delta on this plan specifies; tool-suite behaviour is unchanged."
     }
   ]
 }

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Summary, SummaryWorker } from '../types'
+import type { Summary, SummaryLead, SummaryWorker } from '../types'
 
 const summary = atom({ plugin: 'mnemo-workers', key: 'summary' } as const, null)
 
@@ -13,6 +13,8 @@ const BLOCKED = 'needs_you'
 export const RECENT_MS = 2 * 60 * 1000
 /** How many worker rows the band shows before "+N more". */
 const MAX_ROWS = 6
+/** How many plan steps waiting on the lead the band shows. */
+const MAX_LEAD_STEPS = 3
 const POLL_MS = 4000
 /** A worker link's target; presses are answered here, never opened. */
 const LINK = 'https://mnemo.invalid/worker/'
@@ -65,18 +67,61 @@ export function shownWorkers(value: Summary | null, now: number): SummaryWorker[
   return [...active, ...blocked, ...recent]
 }
 
-/** The summary cut down to the workers the band shows, or null when none. */
-export function bandSummary(value: Summary | null, now: number): Summary | null {
-  const workers = shownWorkers(value, now)
-  return value && workers.length > 0 ? { ...value, workers } : null
+/** Whether the summary carries lead work to show: a running check, a queue or a waiting step. */
+export function hasLeadActivity(lead?: SummaryLead): boolean {
+  return !!lead && (lead.check != null || lead.queued > 0 || lead.steps.length > 0)
 }
 
-/** The status entry for the shown workers: "Mnemo ▶2 ◆1", or nothing. */
+/** The summary cut down to the workers the band shows, or null when neither workers nor lead work show. */
+export function bandSummary(value: Summary | null, now: number): Summary | null {
+  if (!value) return null
+  const workers = shownWorkers(value, now)
+  if (workers.length === 0 && !hasLeadActivity(value.lead)) return null
+  return { ...value, workers }
+}
+
+/** The status entry for the shown work: "Mnemo ▶2 ◆1", or nothing. */
 export function statusText(value: Summary | null): string | undefined {
   const workers = value?.workers ?? []
-  if (workers.length === 0) return undefined
-  const active = workers.filter(isActive).length
-  return `Mnemo ▶${active} ◆${workers.length - active}`
+  const lead = value?.lead
+  const activeWorkers = workers.filter(isActive).length
+  const active = activeWorkers + (lead?.check ? 1 : 0)
+  const other = workers.length - activeWorkers + Math.min(lead?.steps.length ?? 0, MAX_LEAD_STEPS)
+  if (active === 0 && other === 0) return undefined
+  return `Mnemo ▶${active} ◆${other}`
+}
+
+/** Escapes Markdown characters so a title, header or command cannot form links or emphasis. */
+function escapeMarkdown(text: string): string {
+  return text.replace(/[\\`*_[\]]/g, char => `\\${char}`)
+}
+
+/** The band's rows for the lead's own work: running check, queue note and waiting plan steps. */
+export function leadRows(lead: SummaryLead | undefined, now: number): string[] {
+  if (!lead) return []
+  const rows: string[] = []
+  const queuedNote = lead.queued > 0 ? ` · +${lead.queued} queued` : ''
+  if (lead.check) {
+    const check = lead.check
+    const command = escapeMarkdown(check.command || 'starting')
+    const number = check.command_number != null ? ` (${check.command_number}/${check.commands})` : ''
+    const tail = `${command}${number} ${elapsed(now - check.started_ms)}${queuedNote}`
+    if (check.kind === 'train') {
+      rows.push(`- ▶ Merge check (${check.worker_ids.join(', ')}) · ${tail}`)
+    } else if (check.kind === 'worker') {
+      rows.push(`- ▶ Check ${check.worker_ids[0] ?? ''} · ${tail}`)
+    } else {
+      rows.push(`- ▶ Lead check · ${tail}`)
+    }
+  } else if (lead.queued > 0) {
+    rows.push(`- ◆ ${lead.queued} check ${lead.queued === 1 ? 'run' : 'runs'} queued`)
+  }
+  for (const step of lead.steps.slice(0, MAX_LEAD_STEPS)) {
+    const title = escapeMarkdown(step.plan_title)
+    const header = step.header != null ? `: ${escapeMarkdown(step.header)}` : ''
+    rows.push(`- ◆ Lead · ${title} — step ${step.step}/${step.steps}${header}`)
+  }
+  return rows
 }
 
 export function elapsed(ms: number): string {
@@ -86,14 +131,15 @@ export function elapsed(ms: number): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 }
 
-/** The band's markdown: one line per worker, the name a link that opens it. */
-export function bandMarkdown(workers: SummaryWorker[]): string {
-  const rows = workers.slice(0, MAX_ROWS).map(worker => {
+/** The band's markdown: the lead's rows first, then one line per worker, the name a link that opens it. */
+export function bandMarkdown(workers: SummaryWorker[], lead?: SummaryLead, now = 0): string {
+  const rows = leadRows(lead, now)
+  rows.push(...workers.slice(0, MAX_ROWS).map(worker => {
     const glyph = isActive(worker) ? '▶' : '◆'
     const status = (worker.agent_phase || worker.status).replace(/_/g, ' ')
     const model = worker.model_short || worker.model || '?'
     return `- ${glyph} [${worker.name}](${LINK}${encodeURIComponent(worker.id)}) · ${model} · ${status} ${elapsed(worker.elapsed_ms)}`
-  })
+  }))
   const more = workers.length - MAX_ROWS
   if (more > 0) rows.push(`- +${more} more`)
   return rows.join('\n')
@@ -126,8 +172,13 @@ async function refresh($: EngineInterface): Promise<void> {
   } catch {
     next = null
   }
-  next = bandSummary(next, await $.clock.now())
-  const key = JSON.stringify(next)
+  const now = await $.clock.now()
+  next = bandSummary(next, now)
+  // A running check's started_ms never changes, so fold its elapsed minute into
+  // the dedup key: a long command redraws once a minute instead of freezing.
+  const check = next?.lead?.check
+  const tick = check ? `|${Math.floor((now - check.started_ms) / 60000)}` : ''
+  const key = JSON.stringify(next) + tick
   if (key === last) return
   last = key
   await update($, summary, () => next)
@@ -167,11 +218,13 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const workers = (await read($, summary))?.workers ?? []
-    if (e.props.hasSurvey || workers.length === 0) return next(e)
+    const value = await read($, summary)
+    const workers = value?.workers ?? []
+    const lead = value?.lead
+    if (e.props.hasSurvey || (workers.length === 0 && !hasLeadActivity(lead))) return next(e)
 
     const { Box, Markdown, Text } = $.ui.resolve(e)
-    const text = bandMarkdown(workers)
+    const text = bandMarkdown(workers, lead, await $.clock.now())
 
     return (
       <Box flexDirection="column">

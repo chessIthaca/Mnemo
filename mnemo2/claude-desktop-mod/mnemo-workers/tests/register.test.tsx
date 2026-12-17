@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { bandSummary, RECENT_MS } from '../hooks/register'
+import { bandMarkdown, bandSummary, hasLeadActivity, leadRows, RECENT_MS, statusText } from '../hooks/register'
 
 const NOW = 1_800_000_000_000
 const MINUTE = 60_000
@@ -87,4 +87,101 @@ test('outside a Mnemo2 project the band stays out of the way', async ($, on) => 
 
   expect(await ui.find({ key: 'mnemo-workers' })).toBeUndefined()
   await ui.unmount()
+})
+
+
+const LEAD_CHECK = {
+  kind: 'lead' as const,
+  worker_ids: [],
+  command: 'cargo test --workspace',
+  command_number: 3,
+  commands: 7,
+  started_ms: NOW - 2 * MINUTE,
+}
+
+test('band shows the running lead check with its command and queue', async ($, on) => {
+  const summary = {
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: { check: LEAD_CHECK, queued: 2, steps: [] },
+  }
+  engine(on, JSON.stringify(summary), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  const band = await ui.find({ key: 'mnemo-workers' })
+  expect(band?.text).toContain('- ▶ Lead check · cargo test --workspace (3/7) 2m · +2 queued')
+  await ui.unmount()
+
+  expect(statusText(bandSummary(summary, NOW))).toEqual('Mnemo ▶1 ◆0')
+  const train = { ...LEAD_CHECK, kind: 'train' as const, worker_ids: ['w1', 'w2'], command_number: 1, commands: 4 }
+  expect(leadRows({ check: train, queued: 0, steps: [] }, NOW))
+    .toEqual(['- ▶ Merge check (w1, w2) · cargo test --workspace (1/4) 2m'])
+  const single = { ...LEAD_CHECK, kind: 'worker' as const, worker_ids: ['w1'], command: null, command_number: null }
+  expect(leadRows({ check: single, queued: 0, steps: [] }, NOW))
+    .toEqual(['- ▶ Check w1 · starting 2m'])
+  expect(leadRows({ check: null, queued: 1, steps: [] }, NOW)).toEqual(['- ◆ 1 check run queued'])
+  expect(leadRows({ check: null, queued: 3, steps: [] }, NOW)).toEqual(['- ◆ 3 check runs queued'])
+})
+
+test('band lists a plan step waiting on the lead with no workers', async ($, on) => {
+  const summary = {
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: {
+      check: null,
+      queued: 0,
+      steps: [{ plan_id: '5c9548c6', plan_title: 'Show the lead work', step: 4, steps: 4, header: 'QA the band' }],
+    },
+  }
+  engine(on, JSON.stringify(summary), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  const band = await ui.find({ key: 'mnemo-workers' })
+  expect(band?.text).toContain('- ◆ Lead · Show the lead work — step 4/4: QA the band')
+  await ui.unmount()
+
+  expect(statusText(bandSummary(summary, NOW))).toEqual('Mnemo ▶0 ◆1')
+})
+
+test('band escapes markdown in plan titles', () => {
+  const lead = {
+    check: { ...LEAD_CHECK, command: 'echo `x` *y* [z]' },
+    queued: 0,
+    steps: [{ plan_id: 'p1', plan_title: 'Fix [bug] *now* _x_ `y` \\ z', step: 1, steps: 2, header: 'a [link](x)' }],
+  }
+  expect(leadRows(lead, NOW)).toEqual([
+    '- ▶ Lead check · echo \\`x\\` \\*y\\* \\[z\\] (3/7) 2m',
+    '- ◆ Lead · Fix \\[bug\\] \\*now\\* \\_x\\_ \\`y\\` \\\\ z — step 1/2: a \\[link\\](x)',
+  ])
+})
+
+test('band stays hidden with no workers and no lead activity', () => {
+  const idle = {
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: { check: null, queued: 0, steps: [] },
+  }
+  expect(hasLeadActivity(idle.lead)).toBe(false)
+  expect(bandSummary(idle, NOW)).toBeNull()
+  expect(bandSummary({ ...idle, lead: undefined }, NOW)).toBeNull()
+})
+
+test('a summary without lead keeps the old band', () => {
+  const band = bandSummary(SUMMARY, NOW)
+  expect(band?.workers.map(worker => worker.id)).toEqual(['gates33', 'asks40', 'skills33'])
+  expect(band?.lead).toBeUndefined()
+  const rows = bandMarkdown(band?.workers ?? [], band?.lead, NOW).split('\n')
+  expect(rows[0]).toEqual('- ▶ [gates33](https://mnemo.invalid/worker/gates33) · kimi · working 12m')
+  expect(rows.some(row => row.includes('Lead'))).toBe(false)
+  expect(statusText(band)).toEqual('Mnemo ▶1 ◆2')
 })

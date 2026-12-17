@@ -3,10 +3,20 @@
 A band above the prompt in Claude Desktop's Code tab that lists the running Mnemo2
 workers of the session's project with their short model name (`kimi`, `glm`,
 `deepseek-f`; `-f` marks a flash model), plus a status entry `Mnemo ▶N ◆M`
-(running / other shown). Workers blocked on your approval or answer stay listed;
-finished ones (completed, in review, failed) show for two minutes after their last
-activity, then leave the band. Clicking a worker's name opens that worker in Mnemo2's
-mission control.
+(running / other shown: `▶` counts active workers and a running check, `◆` the
+other shown workers and waiting lead steps). Workers blocked on your approval or
+answer stay listed; finished ones (completed, in review, failed) show for two
+minutes after their last activity, then leave the band. Clicking a worker's name
+opens that worker in Mnemo2's mission control.
+
+A newer Mnemo2 also reports the lead's own work, which the band shows above the
+worker rows and which keeps it visible when no worker is shown: the running check
+(`▶ Lead check · <command> (n/m) <elapsed>`, `▶ Merge check (<workers>)` or
+`▶ Check <id>`, with `· +N queued` while check runs wait), a `◆ N check run(s)
+queued` row when nothing runs yet, and up to three open plans' next step waiting on
+the lead (`◆ Lead · <plan title> — step N/M: <header>`). Those rows are plain
+text, so clicking one does nothing; a summary without `lead` (an older Mnemo2)
+behaves exactly as before.
 
 It reads `mnemo2-mcp team-summary --json` every 4 s (and after each Mnemo tool call)
 and runs `mnemo2-mcp show-worker <id>` on a click. Both are read-only; the helper is

@@ -12,12 +12,18 @@
 // the script before the build with one plain line and exit code 1: nothing is
 // ever killed.
 //
+// Mnemo is down for the whole rebuild, so it cannot report it. The script
+// therefore mirrors what it prints into `~/.mnemo/logs/rebuild-mnemo2.log`
+// (truncated on every run): the Claude Desktop output pane tails that file
+// while Mnemo is gone. A log write error is reported once and never stops the
+// rebuild.
+//
 // Usage: npm run rebuild:mnemo2 [-- --force]
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The marker `instance.rs` `rebuild_in_progress` reads. */
@@ -41,6 +47,58 @@ export function helperPath(configDir) {
 /** The marker that tells the helper a rebuild is in progress. */
 export function markerPath(configDir) {
   return join(configDir, "run", MARKER_NAME);
+}
+
+/**
+ * The rebuild log the Claude Desktop output pane reads while Mnemo is down:
+ * `~/.mnemo/logs/rebuild-mnemo2.log`.
+ */
+export function rebuildLogPath() {
+  return join(homedir(), ".mnemo", "logs", "rebuild-mnemo2.log");
+}
+
+/**
+ * The rebuild log, open for one rebuild: the file is truncated and the
+ * `started` line written at once, every later write is an append. A write
+ * error goes to `error` once and is then ignored — a log failure must never
+ * fail the rebuild.
+ */
+function openRebuildLog(file, startedAt, error) {
+  let warned = false;
+  // True while the next write starts a fresh line (the build's output may end
+  // mid-line, and the script's own lines must still be whole lines).
+  let atLineStart = true;
+  const report = (failure) => {
+    if (warned) return;
+    warned = true;
+    error(`rebuild:mnemo2: could not write ${file}: ${failure.message}`);
+  };
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `rebuild:mnemo2: started ${startedAt}\n`);
+  } catch (failure) {
+    report(failure);
+  }
+  return {
+    /** Append one line the script itself prints. */
+    line(text) {
+      try {
+        appendFileSync(file, `${atLineStart ? "" : "\n"}${text}\n`);
+        atLineStart = true;
+      } catch (failure) {
+        report(failure);
+      }
+    },
+    /** Append a chunk of the build's own output, byte for byte. */
+    chunk(chunk) {
+      try {
+        appendFileSync(file, chunk);
+        if (chunk.length > 0) atLineStart = chunk[chunk.length - 1] === 0x0a;
+      } catch (failure) {
+        report(failure);
+      }
+    },
+  };
 }
 
 /**
@@ -72,14 +130,18 @@ function quitHelper(helper, args) {
 }
 
 /**
- * Run the native build with inherited stdio. Resolves with its exit code (1
- * when it could not even start).
+ * Run the native build with piped stdio: every chunk of its stdout and stderr
+ * goes unchanged to ours through `sink.write(chunk, isStderr)` and to the
+ * rebuild log; a build that cannot start is reported through `sink.warn`.
+ * Resolves with its exit code (1 when it could not even start).
  */
-function buildNative() {
+function buildNative({ write, warn }) {
   return new Promise((done) => {
-    const child = spawn(BUILD_COMMAND, { stdio: "inherit", shell: true });
+    const child = spawn(BUILD_COMMAND, { stdio: ["inherit", "pipe", "pipe"], shell: true });
+    child.stdout.on("data", (chunk) => write(chunk));
+    child.stderr.on("data", (chunk) => write(chunk, true));
     child.on("error", (error) => {
-      console.error(`rebuild:mnemo2: could not run ${BUILD_COMMAND}: ${error.message}`);
+      warn(`rebuild:mnemo2: could not run ${BUILD_COMMAND}: ${error.message}`);
       done(1);
     });
     child.on("close", (code, signal) => {
@@ -101,9 +163,13 @@ function quitReason(result) {
  * running Mnemo2 to quit, build, then remove the marker.
  *
  * Every side effect is injected for the tests: `runQuit(helper, args)`
- * resolves with `{ status, stdout, stderr }` (or throws), `runBuild()` with
- * the build's exit code and prints its own output. Returns the process exit
- * code: 0 only when the build succeeded. Nothing here kills a process.
+ * resolves with `{ status, stdout, stderr }` (or throws), `runBuild(sink)`
+ * resolves with the build's exit code and writes its output through
+ * `sink.write(chunk, isStderr)` (the default `buildNative` pipes the real
+ * build's stdout and stderr). What the script prints goes through `log` and
+ * `error` and is mirrored into the rebuild log at `logFile`. Returns the
+ * process exit code: 0 only when the build succeeded. Nothing here kills a
+ * process.
  */
 export async function rebuild({
   argv = process.argv.slice(2),
@@ -112,42 +178,67 @@ export async function rebuild({
   runBuild = buildNative,
   log = console.log,
   error = console.error,
+  logFile = rebuildLogPath(),
+  startedAt = new Date().toISOString(),
 } = {}) {
-  const helper = helperPath(configDir);
-  if (!existsSync(helper)) {
-    error(`rebuild:mnemo2: ${helper} not found; run npm run build:mnemo2:native once`);
-    return 1;
-  }
-  const marker = markerPath(configDir);
-  try {
-    mkdirSync(join(configDir, "run"), { recursive: true });
-    writeFileSync(marker, `${JSON.stringify({ pid: process.pid, started_ms: Date.now() })}\n`);
-  } catch (failure) {
-    error(`rebuild:mnemo2: could not write ${marker}: ${failure.message}`);
-    return 1;
-  }
-  const args = argv.includes("--force") ? ["quit", "--force"] : ["quit"];
-  try {
-    let quit;
+  const file = openRebuildLog(logFile, startedAt, error);
+  const say = (line) => {
+    log(line);
+    file.line(line);
+  };
+  const warn = (line) => {
+    error(line);
+    file.line(line);
+  };
+  const sink = {
+    write(chunk, toStderr = false) {
+      (toStderr ? process.stderr : process.stdout).write(chunk);
+      file.chunk(chunk);
+    },
+    warn,
+  };
+
+  const run = async () => {
+    const helper = helperPath(configDir);
+    if (!existsSync(helper)) {
+      warn(`rebuild:mnemo2: ${helper} not found; run npm run build:mnemo2:native once`);
+      return 1;
+    }
+    const marker = markerPath(configDir);
     try {
-      quit = await runQuit(helper, args);
+      mkdirSync(join(configDir, "run"), { recursive: true });
+      writeFileSync(marker, `${JSON.stringify({ pid: process.pid, started_ms: Date.now() })}\n`);
     } catch (failure) {
-      error(`rebuild:mnemo2: quit failed — ${failure?.message ?? failure}`);
+      warn(`rebuild:mnemo2: could not write ${marker}: ${failure.message}`);
       return 1;
     }
-    const said = typeof quit.stdout === "string" ? quit.stdout.trimEnd() : "";
-    if (said) log(said);
-    if (quit.status !== 0) {
-      error(`rebuild:mnemo2: quit failed — ${quitReason(quit)}`);
-      return 1;
+    const args = argv.includes("--force") ? ["quit", "--force"] : ["quit"];
+    try {
+      let quit;
+      try {
+        quit = await runQuit(helper, args);
+      } catch (failure) {
+        warn(`rebuild:mnemo2: quit failed — ${failure?.message ?? failure}`);
+        return 1;
+      }
+      const said = typeof quit.stdout === "string" ? quit.stdout.trimEnd() : "";
+      if (said) say(said);
+      if (quit.status !== 0) {
+        warn(`rebuild:mnemo2: quit failed — ${quitReason(quit)}`);
+        return 1;
+      }
+      const status = await runBuild(sink);
+      if (status !== 0) return Number.isInteger(status) ? status : 1;
+      say("rebuild:mnemo2: done; the next Mnemo call or open_mission_control starts the new build");
+      return 0;
+    } finally {
+      rmSync(marker, { force: true });
     }
-    const status = await runBuild();
-    if (status !== 0) return Number.isInteger(status) ? status : 1;
-    log("rebuild:mnemo2: done; the next Mnemo call or open_mission_control starts the new build");
-    return 0;
-  } finally {
-    rmSync(marker, { force: true });
-  }
+  };
+
+  const code = await run();
+  file.line(code === 0 ? "rebuild:mnemo2: done" : `rebuild:mnemo2: failed (exit ${code})`);
+  return code;
 }
 
 /** True when `node` was started with this file rather than importing it. */

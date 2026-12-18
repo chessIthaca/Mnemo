@@ -183,6 +183,13 @@ impl TeamRuntime {
                 timeout_ms: Some(10_000),
             },
             HostToolSpec {
+                name: "lead_run".to_string(),
+                description: "Run one long command (a build, a full test run) in the lead checkout through Mnemo instead of the shell, so its live output shows in the Claude Code Mnemo output pane and the Checks view. Only exact commands listed in .coding/checks.toml `commands` or its `[lead_run] commands` table run; anything else is refused. It waits its turn on the machine's check line, at most one at a time, records nothing on any worker and ticks no plan step. Returns at once; a notice reports the exit result and the output's last lines. Never use it for a command that restarts Mnemo (npm run rebuild:mnemo2).".to_string(),
+                parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"The exact command, as listed in .coding/checks.toml commands or [lead_run] commands."}},"required":["command"]}),
+                safety: SafetyLevel::AutoRun,
+                timeout_ms: Some(10_000),
+            },
+            HostToolSpec {
                 name: "team_message".to_string(),
                 description: "Send a message to a worker; a busy worker receives it as a steer.".to_string(),
                 parameters: json!({"type":"object","properties":{"worker_id":{"type":"string"},"text":{"type":"string"}},"required":["worker_id","text"]}),
@@ -1076,6 +1083,15 @@ impl TeamRuntime {
             let worker_id = args.get("worker_id").and_then(Value::as_str);
             let on_request = args.get("on_request").and_then(Value::as_bool).unwrap_or(false);
             return match self.run_checks_with(worker_id, on_request).await {
+                Ok(text) => ToolResult::success(text),
+                Err(error) => ToolResult::error(error),
+            };
+        }
+        if name == "lead_run" {
+            let Some(command) = args.get("command").and_then(Value::as_str) else {
+                return ToolResult::error("lead_run requires a 'command' string");
+            };
+            return match self.lead_run_tool(command).await {
                 Ok(text) => ToolResult::success(text),
                 Err(error) => ToolResult::error(error),
             };

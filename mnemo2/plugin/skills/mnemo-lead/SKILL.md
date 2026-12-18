@@ -141,8 +141,19 @@ A dispatch result's `warnings` names uncommitted files in the lead checkout that
 - `[lanes]`: command → a lane name of 1-32 characters from `a-z`, `0-9` and `-`. Commands in different lanes run at the same time, and each non-main lane builds in its own `CARGO_TARGET_DIR`.
 - `[regression]`: `command` (with `{name}`) and `ran` (the text proving the test ran); `[regression_js]` takes the same two keys for a vitest test title.
 - `[mutation]`: `command`, `missed`, `auto` (default true) and `sweep`.
+- `[lead_run]`: `commands` — extra exact commands you may run with `lead_run`, beyond `commands` and every scope.
 
 This repository's own `.coding/checks.toml` is the full example: its comments explain every key.
+
+### Long commands
+
+Run builds and full test runs with `lead_run {command}` instead of the shell. Its live output shows in the Mnemo output pane and the Checks view.
+
+The command must be listed in `.coding/checks.toml` `commands` or `[lead_run] commands`. It must match exactly: no chaining, piping or redirection. If it is missing, add it there. That is a committed change the human sees.
+
+`lead_run` answers at once. It waits its turn on the machine's check line. The result arrives as a notice.
+
+Never use `lead_run` for a command that restarts Mnemo, such as `npm run rebuild:mnemo2`. Run that in the shell. Post a one-line update in chat at its start and its end.
 
 ### Fresh bases and other branches
 

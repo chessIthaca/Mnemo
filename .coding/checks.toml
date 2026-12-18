@@ -57,6 +57,11 @@ commands = ["cargo test --workspace --no-fail-fast", "cargo clippy --workspace -
 "npm test --workspace mnemo2" = "node"
 "npm run check --workspace mnemo2" = "node"
 
+[lead_run]
+# Exact commands the lead may run with lead_run beyond the check commands
+# (which are always allowed); never one that restarts Mnemo.
+commands = ["cargo build --workspace", "npm run build --workspace mnemo2"]
+
 [regression]
 # Runs one test by name; {name} is the plan's regression_test.
 command = "cargo test --workspace -- {name} --include-ignored"

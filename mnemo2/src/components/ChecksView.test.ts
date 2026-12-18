@@ -194,4 +194,22 @@ describe("ChecksView", () => {
     expect(screen.getByText("No check run on this machine right now.")).toBeTruthy();
     expect(screen.getByText("Nothing waits in line.")).toBeTruthy();
   });
+
+  it("labels a running lead_run as a Lead run", () => {
+    const wire = wireActivity();
+    if (!wire.running) throw new Error("running");
+    wire.running.kind = "command";
+    wire.running.worker_ids = [];
+    wire.running.tip = null;
+    wire.running.train_sha = null;
+    wire.running.lead_tip = "1234567890abcdef";
+    wire.running.commands = ["cargo build --workspace"];
+    wire.running.command_index = 0;
+    wire.running.command = "cargo build --workspace";
+    wire.running.finished = [];
+    render(ChecksView, { activity: checkActivityFrom(wire) });
+    const now = screen.getByRole("region", { name: "Now" });
+    expect(within(now).getByText("Lead run")).toBeTruthy();
+    expect(within(now).queryByText("Worker")).toBeNull();
+  });
 });

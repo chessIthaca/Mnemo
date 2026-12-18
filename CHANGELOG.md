@@ -9,6 +9,36 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.14.0] — 2026-12-18
+
+Long builds and test runs are now visible in Claude Code while they run, and OpenAI reasoning models work in workers.
+
+### Added
+
+- **Mnemo output pane in Claude Code.** The mnemo-workers mod (0.3.0) opens a docked pane when a check run or a `lead_run` starts. It shows the running command with its live output, the commands already finished, and the last result. `/mnemo-output` opens it by hand. During `npm run rebuild:mnemo2` it shows the rebuild's log.
+- **`lead_run` tool.** The lead runs one long command through Mnemo instead of the shell, so its output shows in the pane and the Checks view. Only commands listed in `.coding/checks.toml` (`commands` or the new `[lead_run]` table) run. A hint suggests it when a lead starts a long build or test command in the shell.
+- **The lead's own work in the Mnemo band.** The band above the prompt shows the running lead check, the queue, and plan steps that wait on the lead.
+- **OpenAI Responses API.** An endpoint or a single model can be set to use it on the Endpoints page, so OpenAI reasoning models can use tools and a reasoning effort together in workers.
+- **Plan prose from a file.** `plan_create` and `plan_update` take `from_file`, a Markdown draft under `.coding/tmp/plan-drafts`.
+- `npm run rebuild:mnemo2` writes its output to `~/.mnemo/logs/rebuild-mnemo2.log`.
+
+### Changed
+
+- The spec drift preview runs in the background and arrives as a notice, so `plan_create` and `plan_update` no longer wait for it. Long specs are checked in parts.
+- A check that fails on a broken Rust incremental cache cleans the workspace's crates and runs once more. `[heal] incremental_cache` in `.coding/checks.toml` turns this off.
+- Dependencies: rusqlite 0.44, serde 1.0.230, serde_json 1.0.157, getrandom 0.4.4, fastembed 7.8.2, chrono 0.4.46, vite 8.4.2, jsdom 31.2.0, @lucide/svelte 1.90.0 and codeql-action 4.39.6.
+
+### Fixed
+
+- When an OpenAI model refuses tools together with a reasoning effort, the retry now turns reasoning off explicitly instead of failing the same way again.
+- A revised requirement sent as `added` is accepted when the same plan already added it.
+- Claude Code agent workers launched without worktree isolation are found and registered on their own.
+- The waiter no longer tells the lead to merge a worker that is already merged.
+
+### Security
+
+- The remote link's 32-byte keys use full operating-system randomness, and key-storage warnings no longer print the keychain account name or the keys file path.
+
 ## [2.13.0] — 2026-12-09
 
 OS keychain storage for endpoint API keys, lead checks that close plans, and pool checkouts left behind after a crash that are now reclaimed.

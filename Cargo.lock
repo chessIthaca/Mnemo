@@ -3380,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "mnemo"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "mnemo-app"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3466,7 +3466,7 @@ dependencies = [
 
 [[package]]
 name = "mnemo2-app"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "async-trait",
  "dunce",

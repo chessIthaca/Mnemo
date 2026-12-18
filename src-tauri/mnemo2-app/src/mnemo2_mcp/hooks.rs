@@ -9,7 +9,7 @@
 //! output", and no mode starts Mnemo2. Without a run file naming the caller's
 //! project the hooks return before making any network call.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::instance::{
-    call, find_instance, find_instance_for_hook, registered_root, root_body, Env, Instance,
-    HOOK_TIMEOUT,
+    call, canonical, find_instance, find_instance_for_hook, registered_root, root_body, Env,
+    Instance, HOOK_TIMEOUT,
 };
 
 /// Extra read time on top of the wait's own timeout, so the server's "no events"
@@ -1154,21 +1154,140 @@ fn select_string_search(args: &[String]) -> Option<(String, Option<String>)> {
     Some((pattern?, Some(paths.first()?.clone())))
 }
 
+// ---- lead_run hint for long builds and test runs ----------------------------
+
+/// The long build and test commands the hint suggests `lead_run` for: a shell
+/// command line starting with one of them (at a word boundary) is a run the
+/// lead wants to watch live in the Mnemo output pane.
+const LONG_COMMANDS: [&str; 15] = [
+    "cargo test",
+    "cargo build",
+    "cargo clippy",
+    "cargo nextest",
+    "npm test",
+    "npm run build",
+    "npm run check",
+    "npx vitest",
+    "dotnet test",
+    "dotnet build",
+    "pytest",
+    "go test",
+    "gradle",
+    "./gradlew",
+    "mvn",
+];
+
+/// The command a shell line runs, with a leading `cd <dir> &&` or `cd <dir>;`
+/// prefix skipped: that prefix only names the folder, the long command is what
+/// follows it. A line without such a prefix is returned trimmed.
+fn command_after_cd(command: &str) -> &str {
+    let trimmed = command.trim();
+    let Some(after_cd) = trimmed.strip_prefix("cd ") else {
+        return trimmed;
+    };
+    let mut quote: Option<char> = None;
+    let mut chars = after_cd.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == ';' => return after_cd[index + 1..].trim(),
+            None if c == '&' && chars.peek().is_some_and(|(_, next)| *next == '&') => {
+                return after_cd[index + 2..].trim();
+            }
+            None => {}
+        }
+    }
+    trimmed
+}
+
+/// True when `command` starts with one of [`LONG_COMMANDS`] at a word
+/// boundary: `npm run build` matches, `npm run build:mnemo2` does not.
+fn is_long_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    LONG_COMMANDS.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
+}
+
+/// True when `cwd` lies inside a `.worktrees` folder below the registered
+/// project `root`: a worker's or an agent's checkout, never the lead's own
+/// tree. Only the folder inside the project counts, so a project that happens
+/// to sit in a `.worktrees` folder of another repository still works.
+fn in_worktrees(cwd: &Path, root: &Path) -> bool {
+    let depth = canonical(root).components().count();
+    canonical(cwd)
+        .components()
+        .skip(depth)
+        .any(|part| part.as_os_str().to_string_lossy().eq_ignore_ascii_case(".worktrees"))
+}
+
+/// The `additionalContext` a long build or test command earns: it names
+/// `lead_run` with the command to pass and where the allow-list lives. The
+/// shell command still runs.
+fn lead_run_context(command: &str) -> String {
+    let quoted = serde_json::to_string(command).unwrap_or_else(|_| format!("\"{command}\""));
+    format!(
+        "Mnemo can run this for you so its live output shows in the Claude Code Mnemo output \
+         pane: lead_run {{\"command\": {quoted}}}. lead_run takes only exact commands listed in \
+         .coding/checks.toml commands or [lead_run] commands. The shell command still runs."
+    )
+}
+
+/// The `hint --pre-search` context that suggests `lead_run` for a long build or
+/// test command run through Bash or PowerShell in the lead's own checkout.
+///
+/// Silent for every other tool and command, for a command line that pipes one
+/// command into another, and inside a `.worktrees` checkout (a worker's or an
+/// agent's), where the caller is not the lead.
+fn long_command_hint(input: &Value, cwd: &Path, root: &Path) -> Option<String> {
+    let tool_input = input.get("tool_input").filter(|value| value.is_object())?;
+    if !matches!(
+        input.get("tool_name").and_then(Value::as_str)?,
+        "Bash" | "PowerShell"
+    ) {
+        return None;
+    }
+    let command = tool_input.get("command").and_then(Value::as_str)?.trim();
+    let long = command_after_cd(command);
+    if !is_long_command(long) {
+        return None;
+    }
+    // A pipe feeds the long command's output to a filter: that is not the
+    // plain long command `lead_run` takes.
+    if shell_commands(long).iter().any(|part| part.piped) {
+        return None;
+    }
+    if in_worktrees(cwd, root) {
+        return None;
+    }
+    Some(lead_run_context(command))
+}
+
 /// `hint --pre-search`: the PreToolUse context that points a Grep, Glob or
-/// shell file search at the Mnemo tool that answers it better, when there is
-/// one.
+/// shell file search at the Mnemo tool that answers it better, or suggests
+/// `lead_run` for a long build or test command in the lead's own checkout.
 ///
 /// Silent outside a registered project, for ordinary text, regexes and paths,
-/// for a shell command that only filters another command's output, and for
-/// every other tool. It never blocks and never sets a permission decision: the
-/// search it rides on always runs.
+/// for a shell command that only filters another command's output, for
+/// ordinary shell commands, and for every other tool. It never blocks and
+/// never sets a permission decision: the call it rides on always runs.
 pub fn hint(env: &Env, stdin_text: &str) -> Option<String> {
     let input = parse_input(stdin_text);
-    let (found, source) = search_hint(&input)?;
+    let cwd = hook_cwd(env, &input);
     // Registration is the whole check: no `/health` probe, so a hint costs one
-    // file read and never delays the search it rides on.
-    registered_root(env, &hook_cwd(env, &input)).ok().flatten()?;
-    Some(hook_output("PreToolUse", &found.context(source)))
+    // file read and never delays the call it rides on.
+    let root = registered_root(env, &cwd).ok().flatten()?;
+    // A call earns at most one hint: a search the code graph answers better
+    // wins over the lead_run suggestion.
+    let context = match search_hint(&input) {
+        Some((found, source)) => found.context(source),
+        None => long_command_hint(&input, &cwd, Path::new(&root))?,
+    };
+    Some(hook_output("PreToolUse", &context))
 }
 
 /// The instance `wait` should listen to: the process cwd first, then

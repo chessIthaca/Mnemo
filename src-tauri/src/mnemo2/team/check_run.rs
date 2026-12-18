@@ -28,6 +28,7 @@ use mnemo::project::git_seam::Git;
 use mnemo::machine_slots::{human_duration, HeavySlots, SlotGuard, REPORT_WAIT_AFTER};
 use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
+use mnemo::tool::agent::shell::validated_check_command;
 use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
@@ -67,6 +68,9 @@ use activity::{ActivityRun, CheckActivity, CheckRunKind, RunSubject};
 
 /// The in-progress key of a run in the lead checkout (no worker owns it).
 const LEAD_KEY: &str = "@lead";
+
+/// The in-progress key of a `lead_run` command in the lead checkout.
+const LEAD_RUN_KEY: &str = "@lead-run";
 
 /// The lead's check run snapshot: `<workspace>/.worktrees/check-lead`, one
 /// reused detached checkout put on the lead tip for each run, so a merge that
@@ -612,6 +616,48 @@ fn with_note_after(text: String, header: &str, note: &str) -> String {
         Some(rest) => format!("{header}\n{note}\n{rest}"),
         None => format!("{note}\n{text}"),
     }
+}
+
+/// The `[lead_run]` table of `.coding/checks.toml`.
+#[derive(serde::Deserialize)]
+struct LeadRunConfig {
+    lead_run: Option<LeadRunTable>,
+}
+
+/// `[lead_run] commands`: exact commands the lead may run with `lead_run`
+/// beyond the check commands.
+#[derive(serde::Deserialize)]
+struct LeadRunTable {
+    commands: Vec<String>,
+}
+
+/// Load `[lead_run] commands` from the lead's `.coding/checks.toml`: exact
+/// commands the lead may run with `lead_run` beyond the check commands. A
+/// missing file or table gives an empty list; every invalid entry is dropped
+/// with a line on stderr, like [`parse_check_commands`].
+pub(super) fn load_lead_run_commands(workspace_root: &Path) -> Vec<String> {
+    let Some(text) = std::fs::read_to_string(workspace_root.join(".coding/checks.toml")).ok()
+    else {
+        return Vec::new();
+    };
+    let config: LeadRunConfig = match toml::from_str(&text) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Mnemo2: ignoring [lead_run] commands: {error}");
+            return Vec::new();
+        }
+    };
+    let commands = config.lead_run.map(|table| table.commands).unwrap_or_default();
+    commands
+        .into_iter()
+        .filter_map(|command| match validated_check_command(&command) {
+            Some(valid) => Some(valid.to_string()),
+            None => {
+                eprintln!("Mnemo2: ignoring invalid lead_run command {command:?}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// The heavy slots one full check run may use: every slot but one, so a
@@ -1657,18 +1703,23 @@ fn check_tool(
     commands: &[String],
     lanes: &[String],
     config_dir: &Path,
+    head_guard: bool,
 ) -> Result<RunChecksTool, String> {
     let sandbox = Sandbox::new(checkout.to_path_buf())
         .map_err(|error| format!("cannot open the checkout {}: {error}", checkout.display()))?;
     // Every Mnemo check run guards HEAD (plan 0855d667): a command that
     // switches or moves the checkout fails the run instead of letting the
-    // remaining commands test another tree.
+    // remaining commands test another tree. Only `lead_run` runs unguarded:
+    // in the lead checkout Mnemo itself may land a commit while the command
+    // runs.
     let mut tool = RunChecksTool::new(sandbox)
         .with_check_commands(commands.to_vec())
         .with_lanes(lanes.to_vec())
-        .with_head_guard()
         .with_git(git)
         .with_full_output();
+    if head_guard {
+        tool = tool.with_head_guard();
+    }
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
         // find a free slot while the run goes on.
@@ -1702,8 +1753,16 @@ pub(super) async fn run_all(
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    run_all_observed(mnemo::project::git_seam::cli_git(), checkout, commands, &[], config_dir, None)
-        .await
+    run_all_observed(
+        mnemo::project::git_seam::cli_git(),
+        checkout,
+        commands,
+        &[],
+        config_dir,
+        None,
+        true,
+    )
+    .await
 }
 
 /// [`run_all`] in `lanes` (one per command, [`command_lanes`]), reporting each
@@ -1716,8 +1775,9 @@ pub(super) async fn run_all_observed(
     lanes: &[String],
     config_dir: &Path,
     run: Option<&ActivityRun>,
+    head_guard: bool,
 ) -> Result<RunReport, String> {
-    let mut tool = check_tool(git, checkout, commands, lanes, config_dir)?;
+    let mut tool = check_tool(git, checkout, commands, lanes, config_dir, head_guard)?;
     if let Some(run) = run {
         tool = tool.with_progress(run.progress());
     }
@@ -1793,7 +1853,7 @@ async fn rerun_flakes(
         .map(|full| budget_overrun_names(full, &names))
         .unwrap_or_default();
     let (rerun_commands, rerun_lanes) = rerun_plan(workspace_root, &command, &names);
-    let Ok(tool) = check_tool(git, checkout, &rerun_commands, &rerun_lanes, config_dir) else {
+    let Ok(tool) = check_tool(git, checkout, &rerun_commands, &rerun_lanes, config_dir, true) else {
         return;
     };
     let args = json!({"purpose": "Mnemo rerunning the failing tests once"});
@@ -2256,9 +2316,17 @@ impl CheckCtx {
                 &to_run,
             ));
             let lanes = command_lanes(&self.workspace_root, &to_run);
-            run_all_observed(self.git.clone(), worktree, &to_run, &lanes, &self.config_dir, Some(run))
-                .await
-                .map(|report| with_skipped(commands, &reasons, report, notes))
+            run_all_observed(
+                self.git.clone(),
+                worktree,
+                &to_run,
+                &lanes,
+                &self.config_dir,
+                Some(run),
+                true,
+            )
+            .await
+            .map(|report| with_skipped(commands, &reasons, report, notes))
         };
         // The one flake rerun (plan f8088ffd step 2): still inside this run's
         // machine turn, and only for a command that actually ran.
@@ -2542,6 +2610,7 @@ impl CheckCtx {
                     &command_lanes(&self.workspace_root, &commands),
                     &self.config_dir,
                     Some(&run),
+                    true,
                 )
                 .await;
                 if let Ok(report) = outcome.as_mut() {
@@ -2605,6 +2674,82 @@ impl CheckCtx {
                 team.start_pending_integration_check().await;
             }
         }
+    }
+
+    /// `lead_run`: run one allow-listed command in the lead checkout through
+    /// the machine's check line. It is not a check run: it judges nothing,
+    /// records nothing on any worker, ticks no plan step and keeps no
+    /// snapshot; the result follows the exit code and changed files are only
+    /// mentioned in the notice.
+    pub(super) async fn run_lead_command(
+        &self,
+        command: String,
+        guard: CheckRunGuard,
+        mut ticket: MachineTicket,
+    ) {
+        let waited = ticket.wait(&self.config_dir).await;
+        let commands = [command.clone()];
+        let head = phase3::tip(&*self.git, &self.workspace_root).await.ok();
+        // No head guard: in the lead checkout Mnemo itself may land a commit
+        // (a queued merge, bookkeeping) while the command runs, and the run
+        // must follow the exit code rather than fail or rewind the lead branch.
+        let run = self.check_runs.activity.begin(
+            RunSubject {
+                kind: CheckRunKind::Command,
+                worker_ids: Vec::new(),
+                tip: None,
+                train_sha: None,
+                lead_tip: head,
+            },
+            &commands,
+        );
+        let outcome = run_all_observed(
+            self.git.clone(),
+            &self.workspace_root,
+            &commands,
+            &command_lanes(&self.workspace_root, &commands),
+            &self.config_dir,
+            Some(&run),
+            false,
+        )
+        .await;
+        // The result follows the exit code: a command that exited 0 but changed
+        // files in the lead checkout still passed. Adjusted before the run is
+        // finished so the activity records the exit-code result too.
+        let mut changed = false;
+        let outcome = match outcome {
+            Ok(mut report) => {
+                for outcome in &mut report.outcomes {
+                    if outcome.changed_files {
+                        outcome.changed_files = false;
+                        outcome.passed = true;
+                        changed = true;
+                    }
+                }
+                Ok(report)
+            }
+            Err(error) => Err(error),
+        };
+        let text = match run.finished(outcome) {
+            Err(error) => format!("Mnemo could not run `{command}`: {error}"),
+            Ok(report) => {
+                let next = if changed {
+                    "It changed files in the lead checkout."
+                } else {
+                    ""
+                };
+                Self::notice_text(
+                    None,
+                    &format!("Mnemo ran `{command}` in the lead checkout"),
+                    &report,
+                    next,
+                )
+            }
+        };
+        let text = with_wait_note(text, None, waited);
+        drop(guard);
+        drop(ticket);
+        self.notice(format!("lead-run:{}", now_key()), text);
     }
 
     /// After a passing lead check at `tip` on `branch` (plan 9d256baa step 6):
@@ -2732,6 +2877,45 @@ impl TeamRuntime {
                 .panic_next
                 .swap(false, std::sync::atomic::Ordering::SeqCst),
         }
+    }
+
+    /// `lead_run`: run one allow-listed command in the lead checkout through
+    /// Mnemo's check line. It returns at once; a notice reports the result.
+    /// It records nothing on any worker and ticks no plan step.
+    pub(super) async fn lead_run_tool(&self, command: &str) -> Result<String, String> {
+        let command = command.trim();
+        let allowed = load_check_commands(&self.workspace_root).contains(&command.to_string())
+            || load_lead_run_commands(&self.workspace_root).contains(&command.to_string());
+        if !allowed {
+            return Err(format!(
+                "'{command}' is not an allowed lead_run command: add it to [lead_run] commands in .coding/checks.toml (exact command, no chaining, piping or redirection)"
+            ));
+        }
+        let Some(guard) = self.check_runs.claim(LEAD_RUN_KEY) else {
+            return Err(
+                "Mnemo is already running a lead_run command; wait for its notice.".to_string(),
+            );
+        };
+        let (ticket, ahead) = self.check_runs.enqueue(LEAD_RUN_KEY);
+        let ctx = self.check_ctx();
+        let signals = ctx.signals.clone();
+        let command = command.to_string();
+        let run_command = command.clone();
+        let run = tokio::spawn(async move {
+            ctx.run_lead_command(run_command, guard, ticket).await
+        });
+        supervise(
+            signals,
+            "lead-run".to_string(),
+            format!(
+                "Mnemo's lead_run of `{command}` stopped unexpectedly; nothing ran to the end. Run lead_run again."
+            ),
+            run,
+        );
+        Ok(format!(
+            "Mnemo is running `{command}` in the lead checkout{}; a notice follows with the result. Its output shows in the Mnemo output pane.",
+            queue_clause(ahead)
+        ))
     }
 
     /// `team_run_checks`: start Mnemo's check run for `worker_id`, or in the
@@ -3319,7 +3503,7 @@ mod tests {
         config: &Path,
     ) -> Result<RunReport, String> {
         let commands = vec!["git --version".to_string()];
-        run_all_observed(git, checkout, &commands, &[], config, None).await
+        run_all_observed(git, checkout, &commands, &[], config, None, true).await
     }
 
     /// Plan be229950: an agent committing on the worker's branch while Mnemo

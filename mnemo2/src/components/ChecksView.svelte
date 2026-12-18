@@ -54,12 +54,13 @@
   function kindLabel(kind: CheckRunKind): string {
     if (kind === "train") return "Merge train";
     if (kind === "lead") return "Lead checkout";
+    if (kind === "command") return "Lead run";
     return "Worker";
   }
 
   /** Who a run checks: the worker, the train's members, or the lead. */
   function who(kind: CheckRunKind, workerIds: string[]): string {
-    if (kind === "lead") return "lead";
+    if (kind === "lead" || kind === "command") return "lead";
     return workerIds.join(", ");
   }
 
@@ -243,6 +244,7 @@
   .run-head, .queue-row, .recent-run summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .kind-badge { padding: 2px 7px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink-soft); font-size: var(--text-meta); font-weight: 600; }
   .kind-badge[data-kind="train"] { border-color: var(--accent); color: var(--accent); }
+  .kind-badge[data-kind="command"] { border-color: var(--accent); color: var(--accent); }
   .run-who { color: var(--ink); font-weight: 600; }
   .sha { color: var(--muted); font-family: var(--font-mono); font-size: var(--text-meta); }
   .run-clock, .run-result { margin-left: auto; color: var(--ink-soft); font-size: var(--text-meta); font-variant-numeric: tabular-nums; }

@@ -1822,6 +1822,47 @@ async fn lead_run_allows_one_at_a_time() {
     .await;
 }
 
+/// A commit landing on the lead branch while a lead_run command runs does
+/// not fail the run: lead_run runs without the head guard, so the result
+/// follows the command's exit code and the commit stays on the branch.
+#[tokio::test]
+async fn lead_run_is_not_failed_by_a_commit_on_the_lead_branch() {
+    crate::mnemo2::test_budget::within_budget("lead_run_is_not_failed_by_a_commit_on_the_lead_branch", async move {
+            let (root, _state, _config, team, _worker_id, _git) =
+                check_run_fixture_on(TestGit::Real, "leadRunHd1", &[]).await;
+            let commit = "git -c user.name=test -c user.email=test@example.com commit --quiet --allow-empty -m landed";
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                checks_toml(&[], &format!("[lead_run]\ncommands = [{commit:?}]\n")),
+            )
+            .expect("checks.toml");
+            let before = phase3::git_value(root.path(), &["rev-parse", "HEAD"])
+                .await
+                .expect("lead HEAD before");
+            let mut notices = team.subscribe_board();
+            let answer = team
+                .handle_lead_host_tool("lead_run", json!({"command": commit}))
+                .await;
+            assert!(answer.success, "{answer:?}");
+            let notice = next_notice(&mut notices, "Mnemo ran `git -c user.name=test").await;
+            assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+            let after = phase3::git_value(root.path(), &["rev-parse", "HEAD"])
+                .await
+                .expect("lead HEAD after");
+            assert_ne!(after, before, "the commit stays on the lead branch");
+            assert_eq!(
+                phase3::git_value(root.path(), &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .await
+                    .as_deref(),
+                Ok("wt/mnemo"),
+                "the lead is still on its branch"
+            );
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
 /// The `[lead_run]` table is read from checks.toml: an invalid command is
 /// dropped, a valid one kept, and a file without the table gives nothing.
 #[test]

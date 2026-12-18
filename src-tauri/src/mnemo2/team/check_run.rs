@@ -1703,18 +1703,23 @@ fn check_tool(
     commands: &[String],
     lanes: &[String],
     config_dir: &Path,
+    head_guard: bool,
 ) -> Result<RunChecksTool, String> {
     let sandbox = Sandbox::new(checkout.to_path_buf())
         .map_err(|error| format!("cannot open the checkout {}: {error}", checkout.display()))?;
     // Every Mnemo check run guards HEAD (plan 0855d667): a command that
     // switches or moves the checkout fails the run instead of letting the
-    // remaining commands test another tree.
+    // remaining commands test another tree. Only `lead_run` runs unguarded:
+    // in the lead checkout Mnemo itself may land a commit while the command
+    // runs.
     let mut tool = RunChecksTool::new(sandbox)
         .with_check_commands(commands.to_vec())
         .with_lanes(lanes.to_vec())
-        .with_head_guard()
         .with_git(git)
         .with_full_output();
+    if head_guard {
+        tool = tool.with_head_guard();
+    }
     if let Ok(config) = mnemo::config::Config::load(config_dir) {
         // Every slot but one: the workers' and proofs' own commands always
         // find a free slot while the run goes on.
@@ -1748,8 +1753,16 @@ pub(super) async fn run_all(
     commands: &[String],
     config_dir: &Path,
 ) -> Result<RunReport, String> {
-    run_all_observed(mnemo::project::git_seam::cli_git(), checkout, commands, &[], config_dir, None)
-        .await
+    run_all_observed(
+        mnemo::project::git_seam::cli_git(),
+        checkout,
+        commands,
+        &[],
+        config_dir,
+        None,
+        true,
+    )
+    .await
 }
 
 /// [`run_all`] in `lanes` (one per command, [`command_lanes`]), reporting each
@@ -1762,8 +1775,9 @@ pub(super) async fn run_all_observed(
     lanes: &[String],
     config_dir: &Path,
     run: Option<&ActivityRun>,
+    head_guard: bool,
 ) -> Result<RunReport, String> {
-    let mut tool = check_tool(git, checkout, commands, lanes, config_dir)?;
+    let mut tool = check_tool(git, checkout, commands, lanes, config_dir, head_guard)?;
     if let Some(run) = run {
         tool = tool.with_progress(run.progress());
     }
@@ -1839,7 +1853,7 @@ async fn rerun_flakes(
         .map(|full| budget_overrun_names(full, &names))
         .unwrap_or_default();
     let (rerun_commands, rerun_lanes) = rerun_plan(workspace_root, &command, &names);
-    let Ok(tool) = check_tool(git, checkout, &rerun_commands, &rerun_lanes, config_dir) else {
+    let Ok(tool) = check_tool(git, checkout, &rerun_commands, &rerun_lanes, config_dir, true) else {
         return;
     };
     let args = json!({"purpose": "Mnemo rerunning the failing tests once"});
@@ -2302,9 +2316,17 @@ impl CheckCtx {
                 &to_run,
             ));
             let lanes = command_lanes(&self.workspace_root, &to_run);
-            run_all_observed(self.git.clone(), worktree, &to_run, &lanes, &self.config_dir, Some(run))
-                .await
-                .map(|report| with_skipped(commands, &reasons, report, notes))
+            run_all_observed(
+                self.git.clone(),
+                worktree,
+                &to_run,
+                &lanes,
+                &self.config_dir,
+                Some(run),
+                true,
+            )
+            .await
+            .map(|report| with_skipped(commands, &reasons, report, notes))
         };
         // The one flake rerun (plan f8088ffd step 2): still inside this run's
         // machine turn, and only for a command that actually ran.
@@ -2588,6 +2610,7 @@ impl CheckCtx {
                     &command_lanes(&self.workspace_root, &commands),
                     &self.config_dir,
                     Some(&run),
+                    true,
                 )
                 .await;
                 if let Ok(report) = outcome.as_mut() {
@@ -2667,6 +2690,9 @@ impl CheckCtx {
         let waited = ticket.wait(&self.config_dir).await;
         let commands = [command.clone()];
         let head = phase3::tip(&*self.git, &self.workspace_root).await.ok();
+        // No head guard: in the lead checkout Mnemo itself may land a commit
+        // (a queued merge, bookkeeping) while the command runs, and the run
+        // must follow the exit code rather than fail or rewind the lead branch.
         let run = self.check_runs.activity.begin(
             RunSubject {
                 kind: CheckRunKind::Command,
@@ -2684,6 +2710,7 @@ impl CheckCtx {
             &command_lanes(&self.workspace_root, &commands),
             &self.config_dir,
             Some(&run),
+            false,
         )
         .await;
         // The result follows the exit code: a command that exited 0 but changed
@@ -3476,7 +3503,7 @@ mod tests {
         config: &Path,
     ) -> Result<RunReport, String> {
         let commands = vec!["git --version".to_string()];
-        run_all_observed(git, checkout, &commands, &[], config, None).await
+        run_all_observed(git, checkout, &commands, &[], config, None, true).await
     }
 
     /// Plan be229950: an agent committing on the worker's branch while Mnemo

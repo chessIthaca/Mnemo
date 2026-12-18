@@ -313,6 +313,9 @@ async function refresh($: EngineInterface): Promise<void> {
     )
     if (ran.exitCode === 0) {
       next = parseSummary(ran.stdout)
+      // A stopped Mnemo answers `{}` with exit 0 (the state during a rebuild):
+      // a summary without a workers list is as unreachable as a failed helper.
+      unreachable = next === null
     } else {
       unreachable = true
     }

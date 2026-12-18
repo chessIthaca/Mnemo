@@ -380,6 +380,36 @@ test('the pane shows the rebuild log while Mnemo is down', async ($, on) => {
   await band.unmount()
 })
 
+test('the pane shows the rebuild log when team-summary answers {}', async ($, on) => {
+  const log = [
+    'rebuild:mnemo2: started 2026-12-18T10:00:00.000Z',
+    'Compiling mnemo v0.1.0',
+    '',
+  ].join('\r\n')
+  mock.clock(on, { now: NOW })
+  on('env.get', () => ({ value: 'C:\\Users\\me' }))
+  on('session.cwd', () => ({ value: 'C:\\Mnemo' }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 80, mtimeMs: NOW - MINUTE, isLink: false } }))
+  on('fs.read', () => ({ value: log }))
+  on('process.run', () => ({
+    value: { exitCode: 0, stdout: '{}', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: '▶ Mnemo rebuild' }))?.text).toBe('▶ Mnemo rebuild')
+  expect((await ui.find({ type: 'Text', text: /Compiling mnemo v/ }))?.text).toBe('Compiling mnemo v0.1.0')
+  await ui.unmount()
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'mnemo-workers' }))?.text).toContain('- ▶ Mnemo rebuild · Compiling mnemo v0.1.0')
+  await band.unmount()
+})
+
 test('a lead_run shows as a Lead run row in the band', async ($, on) => {
   const run = {
     ...LEAD_CHECK,

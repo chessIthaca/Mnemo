@@ -697,7 +697,8 @@ mod tests {
             FakeHost {
                 calls: Mutex::new(Vec::new()),
                 packages: vec!["alpha".to_string(), "beta".to_string()],
-                wrapper: Some("C:\\tools\\sccache.exe".to_string()),
+                // Forward slashes: macOS reads no folder in a path with backslashes.
+                wrapper: Some("C:/tools/sccache.exe".to_string()),
                 processes: Vec::new(),
                 restart: Ok(()),
                 metadata_ok: true,

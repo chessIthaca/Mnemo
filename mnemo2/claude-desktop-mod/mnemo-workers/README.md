@@ -18,6 +18,22 @@ the lead (`◆ Lead · <plan title> — step N/M: <header>`). Those rows are pla
 text, so clicking one does nothing; a summary without `lead` (an older Mnemo2)
 behaves exactly as before.
 
+It also adds a docked **Mnemo output** pane: `/mnemo-output` opens it, and it opens
+by itself once when a check run starts. The pane shows the live run — the header
+(`▶ Lead check · <command> (n/m) · <elapsed>`, `▶ Merge check (<workers>)`,
+`▶ Check <id>` or `▶ Lead run · <command> · <elapsed>`), the commands already
+finished (`✓` passed, `✗` failed, `~` flaky, `–` skipped, with their durations)
+and the run's last output lines dimmed. When nothing runs it shows the newest
+finished run (result, command count, duration and how long ago it finished), or
+`Nothing is running.`. A lead run (a command the lead ran through Mnemo's
+`lead_run` tool) also gets the band row `▶ Lead run · <command> <elapsed>`.
+
+While Mnemo2 is down for a rebuild (`npm run rebuild:mnemo2`), the pane reads
+`%USERPROFILE%\.mnemo\logs\rebuild-mnemo2.log` (only when it was written in the
+last 30 minutes) and shows `▶ Mnemo rebuild` with the log's last lines, or
+`✓ Mnemo rebuild done` / `✗ Mnemo rebuild failed`; while the rebuild runs, the
+band shows `▶ Mnemo rebuild · <last log line>`.
+
 It reads `mnemo2-mcp team-summary --json` every 4 s (and after each Mnemo tool call)
 and runs `mnemo2-mcp show-worker <id>` on a click. Both are read-only; the helper is
 expected at `%USERPROFILE%\.mnemo\bin\mnemo2-mcp.exe`. Outside a registered Mnemo2

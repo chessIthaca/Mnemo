@@ -1,9 +1,18 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Summary, SummaryLead, SummaryWorker } from '../types'
+import type {
+  RebuildView,
+  Summary,
+  SummaryCommand,
+  SummaryLead,
+  SummaryLeadCheck,
+  SummaryLastRun,
+  SummaryWorker,
+} from '../types'
 
 const summary = atom({ plugin: 'mnemo-workers', key: 'summary' } as const, null)
+const rebuild = atom({ plugin: 'mnemo-workers', key: 'rebuild' } as const, null)
 
 /** Statuses in which a worker is doing work right now. */
 const ACTIVE = new Set(['dispatching', 'working', 'fixing', 'merging'])
@@ -16,6 +25,12 @@ const MAX_ROWS = 6
 /** How many plan steps waiting on the lead the band shows. */
 const MAX_LEAD_STEPS = 3
 const POLL_MS = 4000
+/** How old the rebuild log may be and still show. */
+const REBUILD_LIVE_MS = 30 * 60 * 1000
+/** The most of the rebuild log's end the mod reads. */
+const REBUILD_READ_BYTES = 64 * 1024
+/** The band cuts the rebuild log's last line to this many characters. */
+const REBUILD_BAND_CHARS = 80
 /** A worker link's target; presses are answered here, never opened. */
 const LINK = 'https://mnemo.invalid/worker/'
 const MNEMO_TOOL = 'mcp__plugin_mnemo_mnemo__'
@@ -76,7 +91,7 @@ export function hasLeadActivity(lead?: SummaryLead): boolean {
 export function bandSummary(value: Summary | null, now: number): Summary | null {
   if (!value) return null
   const workers = shownWorkers(value, now)
-  if (workers.length === 0 && !hasLeadActivity(value.lead)) return null
+  if (workers.length === 0 && !hasLeadActivity(value.lead) && value.lead?.last == null) return null
   return { ...value, workers }
 }
 
@@ -96,6 +111,14 @@ function escapeMarkdown(text: string): string {
   return text.replace(/[\\`*_[\]]/g, char => `\\${char}`)
 }
 
+/** The run's label for its kind: a lead check, a merge check, a worker's check or a lead run. */
+export function runLabel(kind: SummaryLeadCheck['kind'], workerIds: string[]): string {
+  if (kind === 'train') return `Merge check (${workerIds.join(', ')})`
+  if (kind === 'worker') return `Check ${workerIds[0] ?? ''}`
+  if (kind === 'command') return 'Lead run'
+  return 'Lead check'
+}
+
 /** The band's rows for the lead's own work: running check, queue note and waiting plan steps. */
 export function leadRows(lead: SummaryLead | undefined, now: number): string[] {
   if (!lead) return []
@@ -104,15 +127,11 @@ export function leadRows(lead: SummaryLead | undefined, now: number): string[] {
   if (lead.check) {
     const check = lead.check
     const command = escapeMarkdown(check.command || 'starting')
-    const number = check.command_number != null ? ` (${check.command_number}/${check.commands})` : ''
+    const number = check.kind !== 'command' && check.command_number != null
+      ? ` (${check.command_number}/${check.commands})`
+      : ''
     const tail = `${command}${number} ${elapsed(now - check.started_ms)}${queuedNote}`
-    if (check.kind === 'train') {
-      rows.push(`- ▶ Merge check (${check.worker_ids.join(', ')}) · ${tail}`)
-    } else if (check.kind === 'worker') {
-      rows.push(`- ▶ Check ${check.worker_ids[0] ?? ''} · ${tail}`)
-    } else {
-      rows.push(`- ▶ Lead check · ${tail}`)
-    }
+    rows.push(`- ▶ ${runLabel(check.kind, check.worker_ids)} · ${tail}`)
   } else if (lead.queued > 0) {
     rows.push(`- ◆ ${lead.queued} check ${lead.queued === 1 ? 'run' : 'runs'} queued`)
   }
@@ -132,8 +151,14 @@ export function elapsed(ms: number): string {
 }
 
 /** The band's markdown: the lead's rows first, then one line per worker, the name a link that opens it. */
-export function bandMarkdown(workers: SummaryWorker[], lead?: SummaryLead, now = 0): string {
+export function bandMarkdown(workers: SummaryWorker[], lead?: SummaryLead, now = 0, rebuilding?: RebuildView | null): string {
   const rows = leadRows(lead, now)
+  if (rebuilding && rebuilding.state === 'running') {
+    const line = rebuilding.lastLine.length > REBUILD_BAND_CHARS
+      ? `${rebuilding.lastLine.slice(0, REBUILD_BAND_CHARS - 1)}…`
+      : rebuilding.lastLine
+    rows.push(`- ▶ Mnemo rebuild · ${escapeMarkdown(line)}`)
+  }
   rows.push(...workers.slice(0, MAX_ROWS).map(worker => {
     const glyph = isActive(worker) ? '▶' : '◆'
     const status = (worker.agent_phase || worker.status).replace(/_/g, ' ')
@@ -143,6 +168,84 @@ export function bandMarkdown(workers: SummaryWorker[], lead?: SummaryLead, now =
   const more = workers.length - MAX_ROWS
   if (more > 0) rows.push(`- +${more} more`)
   return rows.join('\n')
+}
+
+/** One finished command's glyph for its status: passed, failed, flaky or skipped. */
+function commandGlyph(status: string): string {
+  if (status === 'passed') return '✓'
+  if (status === 'failed') return '✗'
+  if (status === 'flaky') return '~'
+  return '–'
+}
+
+/** One finished command's line: glyph, command and duration. */
+function commandRow(command: SummaryCommand): string {
+  const duration = command.duration_ms != null ? elapsed(command.duration_ms) : '—'
+  return `${commandGlyph(command.status)} ${command.command} · ${duration}`
+}
+
+/** The pane's header for the running check: `▶ <label> · <command> (<n>/<m>) · <elapsed>`. */
+function checkHeader(check: SummaryLeadCheck, now: number): string {
+  const label = runLabel(check.kind, check.worker_ids)
+  const command = check.command || 'starting'
+  const number = check.kind !== 'command' && check.command_number != null
+    ? ` (${check.command_number}/${check.commands})`
+    : ''
+  return `▶ ${label} · ${command}${number} · ${elapsed(now - check.started_ms)}`
+}
+
+/** The pane's header for the newest finished run. */
+function lastHeader(run: SummaryLastRun, now: number): string {
+  const glyph = run.result === 'passed' ? '✓' : '✗'
+  const label = runLabel(run.kind, run.worker_ids)
+  const count = run.commands.length
+  const ago = elapsed(Math.max(0, now - run.finished_ms))
+  return `${glyph} ${label} ${run.result} · ${count} ${count === 1 ? 'command' : 'commands'} · ${elapsed(run.duration_ms)} · ${ago} ago`
+}
+
+/** The pane's header for the rebuild log: running, done or failed. */
+function rebuildHeader(view: RebuildView): string {
+  if (view.state === 'done') return '✓ Mnemo rebuild done'
+  if (view.state === 'failed') return '✗ Mnemo rebuild failed'
+  return '▶ Mnemo rebuild'
+}
+
+/** One line of the output pane: its text and whether it is dimmed output. */
+export type PaneLine = { text: string; dim: boolean }
+
+/** The tail's last lines that fit in `room`, dimmed. */
+function tailLines(tail: string | undefined, room: number): PaneLine[] {
+  const lines = (tail ?? '').split(/\r?\n/).filter(line => line.trim() !== '')
+  return lines.slice(-room).map(text => ({ text, dim: true }))
+}
+
+/** The pane's lines: the running run, else the rebuild log, else the last run, else nothing running. */
+export function paneLines(
+  value: Summary | null,
+  rebuilding: RebuildView | null,
+  now: number,
+  rows: number,
+): PaneLine[] {
+  const lead = value?.lead
+  if (lead?.check) {
+    const check = lead.check
+    const lines: PaneLine[] = [{ text: checkHeader(check, now), dim: false }]
+    for (const command of check.finished ?? []) lines.push({ text: commandRow(command), dim: false })
+    lines.push(...tailLines(check.output_tail, Math.max(5, rows - lines.length)))
+    return lines
+  }
+  if (rebuilding) {
+    const lines: PaneLine[] = [{ text: rebuildHeader(rebuilding), dim: false }]
+    for (const text of rebuilding.lines.slice(-Math.max(5, rows - 1))) lines.push({ text, dim: true })
+    return lines
+  }
+  if (lead?.last) {
+    const run = lead.last
+    const lines: PaneLine[] = [{ text: lastHeader(run, now), dim: false }]
+    for (const command of run.commands) lines.push({ text: commandRow(command), dim: false })
+    return lines
+  }
+  return [{ text: 'Nothing is running.', dim: true }]
 }
 
 export function workerIdFromLink(href: string): string | null {
@@ -157,31 +260,96 @@ async function helperPath($: EngineInterface): Promise<string> {
   return home ? `${home}/.mnemo/bin/mnemo2-mcp` : 'mnemo2-mcp'
 }
 
+/** The rebuild log `scripts/rebuild-mnemo2.mjs` writes while Mnemo is down. */
+async function rebuildLogPath($: EngineInterface): Promise<string> {
+  const profile = await $.env.get('USERPROFILE')
+  if (profile) return `${profile}\\.mnemo\\logs\\rebuild-mnemo2.log`
+  const home = await $.env.get('HOME')
+  return home ? `${home}/.mnemo/logs/rebuild-mnemo2.log` : '.mnemo/logs/rebuild-mnemo2.log'
+}
+
+/** Whether the log's last line says the rebuild is still running, done or failed. */
+function rebuildState(lastLine: string): RebuildView['state'] {
+  if (lastLine.startsWith('rebuild:mnemo2: done')) return 'done'
+  if (lastLine.startsWith('rebuild:mnemo2: failed')) return 'failed'
+  return 'running'
+}
+
+/** The rebuild log's last lines while it was written in the last 30 minutes, else null. */
+async function readRebuild($: EngineInterface, now: number): Promise<RebuildView | null> {
+  try {
+    const path = await rebuildLogPath($)
+    const stat = await $.fs.stat(path)
+    if (stat.kind !== 'file' || now - stat.mtimeMs > REBUILD_LIVE_MS) return null
+    const length = Math.min(stat.size, REBUILD_READ_BYTES)
+    const offset = stat.size - length
+    if (length <= 0) return null
+    const text = await $.fs.read(path, { offset, length })
+    const lines = text.split(/\r?\n/)
+    // Reading only the log's end can start mid-line: that piece is not a line.
+    if (offset > 0 && lines.length > 0) lines.shift()
+    const kept = lines.map(line => line.trimEnd()).filter(line => line.trim() !== '')
+    if (kept.length === 0) return null
+    const lastLine = kept[kept.length - 1] ?? ''
+    return { lines: kept, lastLine, state: rebuildState(lastLine), size: stat.size, mtimeMs: stat.mtimeMs }
+  } catch {
+    return null
+  }
+}
+
 /** The last band drawn, so an unchanged answer does not redraw. */
 let last = ''
+/** The `started_ms` of the run the mod last auto-opened the output pane for. */
+let openedRun: number | null = null
 
 async function refresh($: EngineInterface): Promise<void> {
   let next: Summary | null = null
+  let unreachable = false
   try {
     const cwd = await $.session.cwd()
     const ran = await $.process.run(
       [await helperPath($), 'team-summary', '--json', '--cwd', cwd],
       { timeoutMs: 5000 },
     )
-    next = ran.exitCode === 0 ? parseSummary(ran.stdout) : null
+    if (ran.exitCode === 0) {
+      next = parseSummary(ran.stdout)
+      // A stopped Mnemo answers `{}` with exit 0 (the state during a rebuild):
+      // a summary without a workers list is as unreachable as a failed helper.
+      unreachable = next === null
+    } else {
+      unreachable = true
+    }
   } catch {
-    next = null
+    unreachable = true
   }
   const now = await $.clock.now()
   next = bandSummary(next, now)
+
+  // A run that just started opens the pane once; the same run never reopens it.
+  const check = next?.lead?.check
+  if (check && check.started_ms !== openedRun) {
+    openedRun = check.started_ms
+    void $.ui.open({ id: 'mnemo-output', title: 'Mnemo output' }).catch(() => undefined)
+  }
+
+  // While Mnemo cannot answer, the rebuild log is the only work there is.
+  const rebuilding = unreachable ? await readRebuild($, now) : null
+
   // A running check's started_ms never changes, so fold its elapsed minute into
   // the dedup key: a long command redraws once a minute instead of freezing.
-  const check = next?.lead?.check
-  const tick = check ? `|${Math.floor((now - check.started_ms) / 60000)}` : ''
-  const key = JSON.stringify(next) + tick
+  // The last run's elapsed minute and the rebuild log's size and mtime do the
+  // same for the pane's other views.
+  const tick = check
+    ? `|${Math.floor((now - check.started_ms) / 60000)}`
+    : next?.lead?.last
+      ? `|${Math.floor((now - next.lead.last.finished_ms) / 60000)}`
+      : ''
+  const log = rebuilding ? `|${rebuilding.size}:${rebuilding.mtimeMs}` : ''
+  const key = JSON.stringify(next) + tick + log
   if (key === last) return
   last = key
   await update($, summary, () => next)
+  await update($, rebuild, () => rebuilding)
   $.ui.status(statusText(next))
 }
 
@@ -205,9 +373,22 @@ async function openWorker($: EngineInterface, href: string): Promise<void> {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    try {
+      await $.command.register({
+        name: 'mnemo-output',
+        description: "Show Mnemo's live build and test output",
+      })
+    } catch {
+      // A refused registration must not stop the band.
+    }
     await refresh($)
     $.clock.every(POLL_MS, () => refresh($))
     return started
+  })
+
+  on('command.run', { command: 'mnemo-output' }, async $ => {
+    await $.ui.open({ id: 'mnemo-output', title: 'Mnemo output' })
+    return { text: 'Mnemo output pane opened.' }
   })
 
   // A dispatch, merge or stop shows at once instead of on the next tick.
@@ -219,12 +400,14 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const value = await read($, summary)
+    const rebuilding = await read($, rebuild)
     const workers = value?.workers ?? []
     const lead = value?.lead
-    if (e.props.hasSurvey || (workers.length === 0 && !hasLeadActivity(lead))) return next(e)
+    const live = rebuilding?.state === 'running' ? rebuilding : null
+    if (e.props.hasSurvey || (workers.length === 0 && !hasLeadActivity(lead) && !live)) return next(e)
 
     const { Box, Markdown, Text } = $.ui.resolve(e)
-    const text = bandMarkdown(workers, lead, await $.clock.now())
+    const text = bandMarkdown(workers, lead, await $.clock.now(), live)
 
     return (
       <Box flexDirection="column">
@@ -234,6 +417,20 @@ export const register: Register = on => {
           text={text}
           onLinkPress={link => void openWorker($, link.href)}
         />
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: 'mnemo-output' }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const value = await read($, summary)
+    const rebuilding = await read($, rebuild)
+    const lines = paneLines(value, rebuilding, await $.clock.now(), e.viewport?.rows ?? 24)
+    return (
+      <Box flexDirection="column">
+        {lines.map(line => (
+          <Text dimColor={line.dim}>{line.text}</Text>
+        ))}
       </Box>
     )
   })

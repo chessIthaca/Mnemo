@@ -30,8 +30,8 @@ export type TeamFilter = "all" | "needs" | "active" | "done";
 /** Which view Mission Control shows: the worker board or the machine's check runs. */
 export type MissionView = "workers" | "checks";
 
-/** What a check run checks: one worker, a merge train of workers, or the lead checkout. */
-export type CheckRunKind = "worker" | "train" | "lead" | (string & {});
+/** What a check run checks: one worker, a merge train of workers, the lead checkout, or a lead_run command. */
+export type CheckRunKind = "worker" | "train" | "lead" | "command" | (string & {});
 
 /** One command of a check run, as the Checks view shows it. */
 export interface CheckCommandResult {

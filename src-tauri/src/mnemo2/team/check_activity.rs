@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use super::{flake_phrase, RunReport, LEAD_KEY};
+use super::{flake_phrase, RunReport, LEAD_KEY, LEAD_RUN_KEY};
 
 /// How many finished runs the view keeps.
 pub(in super::super) const RECENT_RUNS: usize = 20;
@@ -62,6 +62,8 @@ pub enum CheckRunKind {
     Train,
     /// The lead checkout.
     Lead,
+    /// A command the lead ran with lead_run, in the lead checkout.
+    Command,
 }
 
 /// One command of a run, as the view shows it.
@@ -286,16 +288,19 @@ impl CheckActivity {
         value
     }
 
-    /// `key` (a worker id, or the lead's) took a place at the end of the line.
+    /// `key` (a worker id, the lead's, or lead_run's) took a place at the end
+    /// of the line.
     pub(in super::super) fn queued(&self, key: &str) {
-        let lead = key == LEAD_KEY;
+        let kind = if key == LEAD_KEY {
+            CheckRunKind::Lead
+        } else if key == LEAD_RUN_KEY {
+            CheckRunKind::Command
+        } else {
+            CheckRunKind::Worker
+        };
         self.lock().queue.push(QueuedCheck {
-            worker_id: (!lead).then(|| key.to_string()),
-            kind: if lead {
-                CheckRunKind::Lead
-            } else {
-                CheckRunKind::Worker
-            },
+            worker_id: (kind == CheckRunKind::Worker).then(|| key.to_string()),
+            kind,
             queued_ms: now_ms(),
             key: key.to_string(),
         });
@@ -323,6 +328,8 @@ impl CheckActivity {
             let id = state.next_id;
             let keys: Vec<&str> = if subject.kind == CheckRunKind::Lead {
                 vec![LEAD_KEY]
+            } else if subject.kind == CheckRunKind::Command {
+                vec![LEAD_RUN_KEY]
             } else {
                 subject.worker_ids.iter().map(String::as_str).collect()
             };
@@ -624,6 +631,37 @@ mod tests {
         assert_eq!(snapshot.recent[0].note.as_deref(), Some(STOPPED));
         activity.left_queue("first");
         assert_eq!(describe(&activity.snapshot())["queue"], json!(["third"]));
+        });
+    }
+
+    /// A lead_run's queue entry is of kind `command` with no worker, and its
+    /// turn removes that entry, mirroring the lead check.
+    #[test]
+    fn queued_lead_run_is_a_command_entry() {
+        within_budget_sync("queued_lead_run_is_a_command_entry", || {
+            let activity = CheckActivity::default();
+            activity.queued(LEAD_RUN_KEY);
+            let queue = activity.snapshot().queue;
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].kind, CheckRunKind::Command);
+            assert_eq!(queue[0].worker_id, None);
+            let run = activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Command,
+                    worker_ids: Vec::new(),
+                    tip: None,
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &["git --version".to_string()],
+            );
+            let snapshot = activity.snapshot();
+            assert!(snapshot.queue.is_empty());
+            assert_eq!(
+                snapshot.running.expect("running").kind,
+                CheckRunKind::Command
+            );
+            drop(run);
         });
     }
 

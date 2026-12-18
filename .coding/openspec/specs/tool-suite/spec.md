@@ -284,8 +284,26 @@ When a `file_edit` call in single mode succeeds on the same file as the previous
 - **WHEN** single edit a.txt, then an ops-mode edit of a.txt, then a single edit of a.txt
 - **THEN** no result carries the batching note
 
+### Requirement: The pre-search hint points long lead commands at lead_run
+The PreToolUse `hint --pre-search` hook SHALL add context suggesting lead_run when a Bash or PowerShell command in a registered Mnemo project starts with a known long build or test command, and MUST stay silent inside a `.worktrees` checkout, outside a registered project and for other commands. It MUST NOT block the command or set a permission decision.
+
+**Why:** A lead that forgets lead_run runs its builds in a shell again and the user sees nothing. A nudge in the existing non-blocking hint reaches every project's lead without a new hook; blocking was rejected because the shell command is still valid and lead_run only takes allow-listed commands.
+
+**History:**
+- 2026-12-18 · added · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · Added the lead_run hint for long build and test commands. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
+
+#### Scenario: Long build in the lead checkout
+- **WHEN** the lead runs cargo test --workspace through Bash in a registered project
+- **THEN** the hook adds context naming lead_run
+- **AND** the command still runs
+
+#### Scenario: Worker checkout stays quiet
+- **WHEN** the same command runs inside a .worktrees checkout
+- **THEN** the hook adds nothing
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec hygiene tools are available to the lead" — new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "The waiter can follow notices without exiting" — Added wait --follow. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-08 · plan 892de584 "Workers batch their edits and reads: prompt rule plus a same-file edit nudge" · added "Back-to-back single edits to one file are nudged toward a batch" — added: a same-file single-edit streak note on file_edit's result · [change](../../changes/archive/2026-12-08-892de584-workers-batch-their-edits-and-reads-promp/)
+- 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · added "The pre-search hint points long lead commands at lead_run" — Added the lead_run hint for long build and test commands. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)

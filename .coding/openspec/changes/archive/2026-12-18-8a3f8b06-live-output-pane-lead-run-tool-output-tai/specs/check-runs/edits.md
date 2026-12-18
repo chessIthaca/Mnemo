@@ -1,0 +1,16 @@
+# check-runs: sections edited by plan 8a3f8b06
+
+## Purpose
+Purpose names lead_run as a single command on the check line, not a check run.
+
+How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout, which is not a check run and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.
+
+## Purpose
+Purpose names lead_run as a single command on the check line, not a check run, and scopes "a run" to check runs.
+
+How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. A lead_run is not a check run: "a run" in this spec means a check run, and a lead_run follows only the requirements that name it (the line, the Checks view's picture, and its own requirement); it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.
+
+## Purpose
+Purpose names lead_run as a single command on the check line, not a check run, and scopes "a run" to check runs.
+
+How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec "a run" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.

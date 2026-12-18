@@ -1725,6 +1725,131 @@ async fn a_check_run_leaves_a_heavy_slot_for_workers() {
     team.shutdown().await;
 }
 
+// --- lead_run: one allow-listed command in the lead checkout (plan 8a3f8b06, step 1) ---
+
+/// A lead_run command that is on neither list is refused, naming where to add
+/// it, and nothing queues or runs.
+#[tokio::test]
+async fn lead_run_refuses_a_command_not_on_the_list() {
+    crate::mnemo2::test_budget::within_budget("lead_run_refuses_a_command_not_on_the_list", async move {
+            let (_root, _state, _config, team, _worker_id, _git) =
+                check_run_fixture("leadRunRf1", &["git --version"]).await;
+            let refused = team
+                .handle_lead_host_tool("lead_run", json!({"command": "rm -rf target"}))
+                .await;
+            assert!(!refused.success, "{refused:?}");
+            assert!(
+                refused
+                    .output
+                    .contains("[lead_run] commands in .coding/checks.toml"),
+                "{}",
+                refused.output
+            );
+            assert!(team.check_activity().queue.is_empty());
+            assert!(team.check_activity().running.is_none());
+            assert!(team.check_runs.queued_for_test().is_empty());
+            assert!(!team.check_runs.is_active("@lead-run"));
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// A command in `[lead_run] commands` runs in the lead checkout through the
+/// check line: the call answers at once, the activity holds a run of kind
+/// command and the notice reports the result.
+#[tokio::test]
+async fn lead_run_runs_an_allowed_command_and_sends_a_notice() {
+    crate::mnemo2::test_budget::within_budget("lead_run_runs_an_allowed_command_and_sends_a_notice", async move {
+            let (root, _state, _config, team, _worker_id, _git) =
+                check_run_fixture("leadRunOk1", &[]).await;
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                checks_toml(&[], "[lead_run]\ncommands = [\"git --version\"]\n"),
+            )
+            .expect("checks.toml");
+            let mut notices = team.subscribe_board();
+            let answer = team
+                .handle_lead_host_tool("lead_run", json!({"command": "git --version"}))
+                .await;
+            assert!(answer.success, "{answer:?}");
+            assert!(
+                answer
+                    .output
+                    .contains("Mnemo is running `git --version` in the lead checkout"),
+                "{}",
+                answer.output
+            );
+            let notice =
+                next_notice(&mut notices, "Mnemo ran `git --version` in the lead checkout").await;
+            assert!(notice.contains("1 passed, 0 failed"), "{notice}");
+            let snapshot = team.check_activity();
+            let run = snapshot.recent.first().expect("the finished run is recent");
+            assert_eq!(
+                run.kind,
+                crate::mnemo2::team::check_run::activity::CheckRunKind::Command
+            );
+            assert_eq!(run.result, "passed", "{notice}
+{snapshot:#?}");
+            assert!(team.check_runs.queued_for_test().is_empty());
+            team.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// At most one lead_run at a time: while the `@lead-run` claim is held, a
+/// second call is refused.
+#[tokio::test]
+async fn lead_run_allows_one_at_a_time() {
+    crate::mnemo2::test_budget::within_budget("lead_run_allows_one_at_a_time", async move {
+        let (root, _state, _config, team, _worker_id, _git) =
+            check_run_fixture("leadRun1At", &[]).await;
+        std::fs::write(
+            root.path().join(".coding/checks.toml"),
+            checks_toml(&[], "[lead_run]\ncommands = [\"git --version\"]\n"),
+        )
+        .expect("checks.toml");
+        let _held = team.check_runs.claim("@lead-run").expect("the key is free");
+        let refused = team
+            .lead_run_tool("git --version")
+            .await
+            .expect_err("a second lead_run is refused");
+        assert!(refused.contains("already running a lead_run"), "{refused}");
+        assert!(team.check_runs.queued_for_test().is_empty());
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// The `[lead_run]` table is read from checks.toml: an invalid command is
+/// dropped, a valid one kept, and a file without the table gives nothing.
+#[test]
+fn load_lead_run_commands_drops_invalid_entries() {
+    crate::mnemo2::test_budget::within_budget_sync("load_lead_run_commands_drops_invalid_entries", || {
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::create_dir_all(root.path().join(".coding")).expect("coding dir");
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                "commands = [\"git --version\"]\n",
+            )
+            .expect("checks.toml");
+            assert!(
+                crate::mnemo2::team::check_run::load_lead_run_commands(root.path()).is_empty()
+            );
+            std::fs::write(
+                root.path().join(".coding/checks.toml"),
+                "commands = []\n[lead_run]\ncommands = [\"a | b\", \"git --version\"]\n",
+            )
+            .expect("checks.toml");
+            assert_eq!(
+                crate::mnemo2::team::check_run::load_lead_run_commands(root.path()),
+                vec!["git --version".to_string()]
+            );
+        },
+    );
+}
+
 // --- The Checks view: what the machine's check runs are doing (plan aea46158, step 1) ---
 
 /// Named for the module filter: `cargo test --lib check_run` runs them.

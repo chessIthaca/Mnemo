@@ -28,6 +28,7 @@ use mnemo::project::git_seam::Git;
 use mnemo::machine_slots::{human_duration, HeavySlots, SlotGuard, REPORT_WAIT_AFTER};
 use mnemo::tool::agent::run_checks::RunChecksTool;
 use mnemo::tool::agent::sandbox::Sandbox;
+use mnemo::tool::agent::shell::validated_check_command;
 use mnemo::tool::{Tool, ToolResult};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
@@ -67,6 +68,9 @@ use activity::{ActivityRun, CheckActivity, CheckRunKind, RunSubject};
 
 /// The in-progress key of a run in the lead checkout (no worker owns it).
 const LEAD_KEY: &str = "@lead";
+
+/// The in-progress key of a `lead_run` command in the lead checkout.
+const LEAD_RUN_KEY: &str = "@lead-run";
 
 /// The lead's check run snapshot: `<workspace>/.worktrees/check-lead`, one
 /// reused detached checkout put on the lead tip for each run, so a merge that
@@ -612,6 +616,48 @@ fn with_note_after(text: String, header: &str, note: &str) -> String {
         Some(rest) => format!("{header}\n{note}\n{rest}"),
         None => format!("{note}\n{text}"),
     }
+}
+
+/// The `[lead_run]` table of `.coding/checks.toml`.
+#[derive(serde::Deserialize)]
+struct LeadRunConfig {
+    lead_run: Option<LeadRunTable>,
+}
+
+/// `[lead_run] commands`: exact commands the lead may run with `lead_run`
+/// beyond the check commands.
+#[derive(serde::Deserialize)]
+struct LeadRunTable {
+    commands: Vec<String>,
+}
+
+/// Load `[lead_run] commands` from the lead's `.coding/checks.toml`: exact
+/// commands the lead may run with `lead_run` beyond the check commands. A
+/// missing file or table gives an empty list; every invalid entry is dropped
+/// with a line on stderr, like [`parse_check_commands`].
+pub(super) fn load_lead_run_commands(workspace_root: &Path) -> Vec<String> {
+    let Some(text) = std::fs::read_to_string(workspace_root.join(".coding/checks.toml")).ok()
+    else {
+        return Vec::new();
+    };
+    let config: LeadRunConfig = match toml::from_str(&text) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Mnemo2: ignoring [lead_run] commands: {error}");
+            return Vec::new();
+        }
+    };
+    let commands = config.lead_run.map(|table| table.commands).unwrap_or_default();
+    commands
+        .into_iter()
+        .filter_map(|command| match validated_check_command(&command) {
+            Some(valid) => Some(valid.to_string()),
+            None => {
+                eprintln!("Mnemo2: ignoring invalid lead_run command {command:?}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// The heavy slots one full check run may use: every slot but one, so a
@@ -2607,6 +2653,78 @@ impl CheckCtx {
         }
     }
 
+    /// `lead_run`: run one allow-listed command in the lead checkout through
+    /// the machine's check line. It is not a check run: it judges nothing,
+    /// records nothing on any worker, ticks no plan step and keeps no
+    /// snapshot; the result follows the exit code and changed files are only
+    /// mentioned in the notice.
+    pub(super) async fn run_lead_command(
+        &self,
+        command: String,
+        guard: CheckRunGuard,
+        mut ticket: MachineTicket,
+    ) {
+        let waited = ticket.wait(&self.config_dir).await;
+        let commands = [command.clone()];
+        let head = phase3::tip(&*self.git, &self.workspace_root).await.ok();
+        let run = self.check_runs.activity.begin(
+            RunSubject {
+                kind: CheckRunKind::Command,
+                worker_ids: Vec::new(),
+                tip: None,
+                train_sha: None,
+                lead_tip: head,
+            },
+            &commands,
+        );
+        let outcome = run_all_observed(
+            self.git.clone(),
+            &self.workspace_root,
+            &commands,
+            &command_lanes(&self.workspace_root, &commands),
+            &self.config_dir,
+            Some(&run),
+        )
+        .await;
+        // The result follows the exit code: a command that exited 0 but changed
+        // files in the lead checkout still passed. Adjusted before the run is
+        // finished so the activity records the exit-code result too.
+        let mut changed = false;
+        let outcome = match outcome {
+            Ok(mut report) => {
+                for outcome in &mut report.outcomes {
+                    if outcome.changed_files {
+                        outcome.changed_files = false;
+                        outcome.passed = true;
+                        changed = true;
+                    }
+                }
+                Ok(report)
+            }
+            Err(error) => Err(error),
+        };
+        let text = match run.finished(outcome) {
+            Err(error) => format!("Mnemo could not run `{command}`: {error}"),
+            Ok(report) => {
+                let next = if changed {
+                    "It changed files in the lead checkout."
+                } else {
+                    ""
+                };
+                Self::notice_text(
+                    None,
+                    &format!("Mnemo ran `{command}` in the lead checkout"),
+                    &report,
+                    next,
+                )
+            }
+        };
+        let text = with_wait_note(text, None, waited);
+        drop(guard);
+        drop(ticket);
+        self.notice(format!("lead-run:{}", now_key()), text);
+    }
+
     /// After a passing lead check at `tip` on `branch` (plan 9d256baa step 6):
     /// tick each open plan's Integration check step when it is the plan's only
     /// undone step and `tip` contains every merge commit the ledger still
@@ -2732,6 +2850,45 @@ impl TeamRuntime {
                 .panic_next
                 .swap(false, std::sync::atomic::Ordering::SeqCst),
         }
+    }
+
+    /// `lead_run`: run one allow-listed command in the lead checkout through
+    /// Mnemo's check line. It returns at once; a notice reports the result.
+    /// It records nothing on any worker and ticks no plan step.
+    pub(super) async fn lead_run_tool(&self, command: &str) -> Result<String, String> {
+        let command = command.trim();
+        let allowed = load_check_commands(&self.workspace_root).contains(&command.to_string())
+            || load_lead_run_commands(&self.workspace_root).contains(&command.to_string());
+        if !allowed {
+            return Err(format!(
+                "'{command}' is not an allowed lead_run command: add it to [lead_run] commands in .coding/checks.toml (exact command, no chaining, piping or redirection)"
+            ));
+        }
+        let Some(guard) = self.check_runs.claim(LEAD_RUN_KEY) else {
+            return Err(
+                "Mnemo is already running a lead_run command; wait for its notice.".to_string(),
+            );
+        };
+        let (ticket, ahead) = self.check_runs.enqueue(LEAD_RUN_KEY);
+        let ctx = self.check_ctx();
+        let signals = ctx.signals.clone();
+        let command = command.to_string();
+        let run_command = command.clone();
+        let run = tokio::spawn(async move {
+            ctx.run_lead_command(run_command, guard, ticket).await
+        });
+        supervise(
+            signals,
+            "lead-run".to_string(),
+            format!(
+                "Mnemo's lead_run of `{command}` stopped unexpectedly; nothing ran to the end. Run lead_run again."
+            ),
+            run,
+        );
+        Ok(format!(
+            "Mnemo is running `{command}` in the lead checkout{}; a notice follows with the result. Its output shows in the Mnemo output pane.",
+            queue_clause(ahead)
+        ))
     }
 
     /// `team_run_checks`: start Mnemo's check run for `worker_id`, or in the

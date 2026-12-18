@@ -1024,6 +1024,7 @@ impl Shared {
         let lead = summary_lead(
             SummaryLeadCheck::from_snapshot(&activity),
             activity.queue.len(),
+            SummaryLastRun::from_snapshot(&activity),
             board.as_ref(),
         );
         let running = snapshot
@@ -2185,10 +2186,38 @@ impl LeadHost for AppLeadHost {
     }
 }
 
+/// The most output lines `/lead/summary`'s `lead.check.output_tail` carries.
+const SUMMARY_TAIL_LINES: usize = 40;
+
+/// The most bytes `/lead/summary`'s `lead.check.output_tail` carries.
+const SUMMARY_TAIL_BYTES: usize = 8 * 1024;
+
+/// One command of a check run as `/lead/summary`'s `lead` reports it.
+#[derive(Debug, Serialize)]
+struct SummaryCommand {
+    command: String,
+    /// `passed`, `failed`, `skipped` or `flaky`.
+    status: &'static str,
+    /// How long it ran; `None` for a command that did not run.
+    duration_ms: Option<u64>,
+}
+
+impl SummaryCommand {
+    /// The command `command` with its `status` and `duration_ms`; the
+    /// activity's `detail` stays in the Checks view.
+    fn new(command: &str, status: &'static str, duration_ms: Option<u64>) -> Self {
+        Self {
+            command: command.to_string(),
+            status,
+            duration_ms,
+        }
+    }
+}
+
 /// The running check run as `/lead/summary`'s `lead.check` reports it.
 #[derive(Debug, Serialize)]
 struct SummaryLeadCheck {
-    /// `worker`, `train` or `lead`, as `CheckRunKind` serializes.
+    /// `worker`, `train`, `lead` or `command`, as `CheckRunKind` serializes.
     kind: Value,
     /// The worker, or the train's members in queue order; empty for the lead.
     worker_ids: Vec<String>,
@@ -2200,6 +2229,11 @@ struct SummaryLeadCheck {
     commands: usize,
     /// Epoch milliseconds the run started.
     started_ms: u64,
+    /// The last lines of the run's output: at most the last
+    /// [`SUMMARY_TAIL_LINES`] lines and [`SUMMARY_TAIL_BYTES`] bytes.
+    output_tail: String,
+    /// The commands that already ended, in the order they ended.
+    finished: Vec<SummaryCommand>,
 }
 
 impl SummaryLeadCheck {
@@ -2213,19 +2247,90 @@ impl SummaryLeadCheck {
             command_number: running.command_index.map(|index| index + 1),
             commands: running.commands.len(),
             started_ms: running.started_ms,
+            output_tail: tail_lines(&running.output_tail, SUMMARY_TAIL_LINES, SUMMARY_TAIL_BYTES),
+            finished: running
+                .finished
+                .iter()
+                .map(|command| {
+                    SummaryCommand::new(&command.command, command.status, command.duration_ms)
+                })
+                .collect(),
         })
     }
+}
+
+/// The newest finished check run as `/lead/summary`'s `lead.last` reports it.
+#[derive(Debug, Serialize)]
+struct SummaryLastRun {
+    /// `worker`, `train`, `lead` or `command`, as `CheckRunKind` serializes.
+    kind: Value,
+    /// The worker, or the train's members in queue order; empty for the lead.
+    worker_ids: Vec<String>,
+    /// `passed`, `failed`, `cancelled` or `error`.
+    result: &'static str,
+    started_ms: u64,
+    finished_ms: u64,
+    duration_ms: u64,
+    /// Each command's result, in the run's order.
+    commands: Vec<SummaryCommand>,
+    /// Why the run failed without a result per command.
+    note: Option<String>,
+}
+
+impl SummaryLastRun {
+    /// The newest finished run in `activity`; `None` when none finished yet.
+    fn from_snapshot(activity: &CheckActivitySnapshot) -> Option<Self> {
+        let run = activity.recent.first()?;
+        Some(Self {
+            kind: serde_json::to_value(run.kind).unwrap_or(Value::Null),
+            worker_ids: run.worker_ids.clone(),
+            result: run.result,
+            started_ms: run.started_ms,
+            finished_ms: run.finished_ms,
+            duration_ms: run.duration_ms,
+            commands: run
+                .commands
+                .iter()
+                .map(|command| {
+                    SummaryCommand::new(&command.command, command.status, command.duration_ms)
+                })
+                .collect(),
+            note: run.note.clone(),
+        })
+    }
+}
+
+/// The last `lines` lines of `text`, at most `bytes` bytes: the oldest lines
+/// and leading bytes are dropped first, always on a char boundary.
+fn tail_lines(text: &str, lines: usize, bytes: usize) -> String {
+    let newlines = text.matches('\n').count();
+    let mut tail = text;
+    if newlines > lines {
+        if let Some((index, _)) = text.match_indices('\n').nth(newlines - lines - 1) {
+            tail = &text[index + 1..];
+        }
+    }
+    if tail.len() > bytes {
+        let mut cut = tail.len() - bytes;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = &tail[cut..];
+    }
+    tail.to_string()
 }
 
 /// How many open plans' lead steps `/lead/summary` lists at most.
 const SUMMARY_LEAD_STEPS: usize = 5;
 
 /// The `lead` object of `/lead/summary`: the running check run or null, how
-/// many check runs wait, and each open plan's first unfinished step that no
-/// live worker holds. A board that failed to load gives no steps.
+/// many check runs wait, the newest finished check run or null, and each open
+/// plan's first unfinished step that no live worker holds. A board that failed
+/// to load gives no steps.
 fn summary_lead(
     check: Option<SummaryLeadCheck>,
     queued: usize,
+    last: Option<SummaryLastRun>,
     board: Option<&BoardSnapshot>,
 ) -> Value {
     let steps: Vec<Value> = board
@@ -2243,6 +2348,7 @@ fn summary_lead(
         "check": check,
         "queued": queued,
         "steps": steps,
+        "last": last,
     })
 }
 
@@ -3185,6 +3291,7 @@ mod tests {
 
     #[test]
     fn summary_lead_reports_the_running_check_and_queue() {
+        let hundred: String = (0..100).map(|line| format!("line {line}\n")).collect();
         let lead = summary_lead(
             Some(SummaryLeadCheck {
                 kind: json!("lead"),
@@ -3193,8 +3300,15 @@ mod tests {
                 command_number: Some(3),
                 commands: 7,
                 started_ms: 1_700_000_000_000,
+                output_tail: tail_lines(&hundred, SUMMARY_TAIL_LINES, SUMMARY_TAIL_BYTES),
+                finished: vec![SummaryCommand::new(
+                    "cargo build --workspace",
+                    "passed",
+                    Some(1_200),
+                )],
             }),
             2,
+            None,
             None,
         );
         assert_eq!(lead["check"]["kind"], "lead");
@@ -3202,6 +3316,103 @@ mod tests {
         assert_eq!(lead["check"]["commands"], 7);
         assert_eq!(lead["queued"], 2);
         assert_eq!(lead["steps"], json!([]));
+        assert!(lead["last"].is_null());
+        let output_tail = lead["check"]["output_tail"]
+            .as_str()
+            .expect("output tail");
+        assert_eq!(output_tail.lines().count(), SUMMARY_TAIL_LINES);
+        assert!(output_tail.starts_with("line 60\n"), "{output_tail}");
+        assert!(output_tail.ends_with("line 99\n"), "{output_tail}");
+        assert_eq!(
+            lead["check"]["finished"],
+            json!([{
+                "command": "cargo build --workspace",
+                "status": "passed",
+                "duration_ms": 1200,
+            }])
+        );
+    }
+
+    #[test]
+    fn summary_lead_reports_the_last_finished_run() {
+        let lead = summary_lead(
+            None,
+            0,
+            Some(SummaryLastRun {
+                kind: json!("lead"),
+                worker_ids: Vec::new(),
+                result: "passed",
+                started_ms: 1_700_000_000_000,
+                finished_ms: 1_700_000_012_000,
+                duration_ms: 12_000,
+                commands: vec![
+                    SummaryCommand::new("cargo build --workspace", "passed", Some(4_000)),
+                    SummaryCommand::new("cargo test --workspace", "passed", Some(8_000)),
+                ],
+                note: None,
+            }),
+            None,
+        );
+        assert!(lead["check"].is_null());
+        assert_eq!(lead["last"]["kind"], "lead");
+        assert_eq!(lead["last"]["result"], "passed");
+        assert_eq!(lead["last"]["started_ms"], 1_700_000_000_000_u64);
+        assert_eq!(lead["last"]["finished_ms"], 1_700_000_012_000_u64);
+        assert_eq!(lead["last"]["duration_ms"], 12_000);
+        assert!(lead["last"]["note"].is_null());
+        assert_eq!(
+            lead["last"]["commands"],
+            json!([
+                {
+                    "command": "cargo build --workspace",
+                    "status": "passed",
+                    "duration_ms": 4000,
+                },
+                {
+                    "command": "cargo test --workspace",
+                    "status": "passed",
+                    "duration_ms": 8000,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn summary_lead_last_is_null_without_runs() {
+        let activity = CheckActivitySnapshot::default();
+        assert!(SummaryLeadCheck::from_snapshot(&activity).is_none());
+        assert!(SummaryLastRun::from_snapshot(&activity).is_none());
+        let lead = summary_lead(
+            SummaryLeadCheck::from_snapshot(&activity),
+            activity.queue.len(),
+            SummaryLastRun::from_snapshot(&activity),
+            None,
+        );
+        assert!(lead["check"].is_null());
+        assert_eq!(lead["queued"], 0);
+        assert!(lead["last"].is_null());
+    }
+
+    #[test]
+    fn tail_lines_keeps_the_last_lines_within_the_byte_cap() {
+        let hundred: String = (0..100).map(|line| format!("line {line}\n")).collect();
+        let last = tail_lines(&hundred, 40, 8 * 1024);
+        assert_eq!(last.lines().count(), 40);
+        assert!(last.starts_with("line 60\n"), "{last}");
+        assert!(last.ends_with("line 99\n"), "{last}");
+
+        // Multi-byte chars around the byte cut stay valid: the cut lands on
+        // a char boundary and no character is split.
+        let wide: String = (0..40)
+            .map(|line| format!("{line}{}\n", "é".repeat(120)))
+            .collect();
+        let cut = tail_lines(&wide, 40, 8 * 1024);
+        assert!(cut.len() <= 8 * 1024, "{}", cut.len());
+        assert!(cut.len() >= 8 * 1024 - 1, "{}", cut.len());
+        assert!(
+            cut.chars().all(|c| c == 'é' || c.is_ascii_digit() || c == '\n'),
+            "a character was split at the cut"
+        );
     }
 
     #[test]
@@ -3286,7 +3497,7 @@ mod tests {
                 ),
             ],
         };
-        let lead = summary_lead(None, 0, Some(&board));
+        let lead = summary_lead(None, 0, None, Some(&board));
         assert!(lead["check"].is_null());
         assert_eq!(lead["queued"], 0);
         let steps = lead["steps"].as_array().expect("steps");
@@ -3362,6 +3573,7 @@ mod tests {
         assert!(summary["lead"]["check"].is_null());
         assert_eq!(summary["lead"]["queued"], 0);
         assert!(summary["lead"]["steps"].is_array());
+        assert!(summary["lead"]["last"].is_null());
         assert!(!team.external_lead_attached(), "summary must not attach");
 
         let shown = fixture.lead_post("/lead/show-worker", request()).await;

@@ -24,6 +24,22 @@ const BAND = {
   props: { hasSurvey: false } as any,
 } as const
 
+const PANE = {
+  plugin: 'mnemo-workers',
+  component: 'Pane',
+  requestId: 'mnemo-output',
+  props: {
+    title: 'Mnemo output',
+    isFocused: false,
+    bodyColumns: 80,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 24 },
+    view: {},
+  },
+} as const
+
+const TAIL = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join('\n')
+
 type Ran = { argv: readonly string[] }
 
 function engine(on: any, stdout: string, calls: Ran[]) {
@@ -214,4 +230,235 @@ test('a long lead check redraws with its new elapsed minute', async ($, on) => {
   const later = await ui.find({ key: 'mnemo-workers' })
   expect(later?.text).toContain('- ▶ Lead check · cargo test --workspace (3/7) 3m')
   await ui.unmount()
+})
+test('the pane shows the running command, finished commands and the tail', async ($, on) => {
+  const summary = {
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: {
+      check: {
+        ...LEAD_CHECK,
+        started_ms: NOW - 4 * MINUTE,
+        output_tail: TAIL,
+        finished: [
+          { command: 'cargo build --workspace', status: 'passed', duration_ms: 70_000 },
+          { command: 'cargo clippy --workspace', status: 'failed', duration_ms: 5_000 },
+        ],
+      },
+      queued: 0,
+      steps: [],
+    },
+  }
+  engine(on, JSON.stringify(summary), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  expect((await ui.find({ type: 'Text', text: /▶ Lead check/ }))?.text)
+    .toBe('▶ Lead check · cargo test --workspace (3/7) · 4m')
+  expect((await ui.find({ type: 'Text', text: /cargo build/ }))?.text)
+    .toBe('✓ cargo build --workspace · 1m')
+  expect((await ui.find({ type: 'Text', text: /cargo clippy/ }))?.text)
+    .toBe('✗ cargo clippy --workspace · 5s')
+  expect((await ui.find({ type: 'Text', text: /^line 30$/ }))?.text).toBe('line 30')
+  expect(await ui.find({ type: 'Text', text: /^line 9$/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a new run opens the pane once', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const opens: { id: string; title?: string }[] = []
+  on('env.get', () => ({ value: 'C:\\Users\\me' }))
+  on('session.cwd', () => ({ value: 'C:\\Mnemo' }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', (_: unknown, e: { id: string; title?: string }) => {
+    opens.push(e)
+    return { value: { isPlaced: true } }
+  })
+  const stdout = JSON.stringify({
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: { check: { ...LEAD_CHECK, started_ms: NOW - 7 * MINUTE }, queued: 0, steps: [] },
+  })
+  on('process.run', () => ({
+    value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  expect(opens).toHaveLength(1)
+  expect(opens[0]).toEqual({ id: 'mnemo-output', title: 'Mnemo output' })
+
+  await clock.advance(MINUTE)
+  expect(opens).toHaveLength(1)
+})
+
+test('the pane shows the last run when nothing runs', async ($, on) => {
+  const summary = {
+    workers: [],
+    open_plans: 1,
+    running: 0,
+    waiting: 0,
+    lead: {
+      check: null,
+      queued: 0,
+      steps: [],
+      last: {
+        kind: 'lead',
+        worker_ids: [],
+        result: 'passed',
+        started_ms: NOW - 10 * MINUTE,
+        finished_ms: NOW - 5 * MINUTE,
+        duration_ms: 5 * MINUTE,
+        commands: [
+          { command: 'cargo build --workspace', status: 'passed', duration_ms: 70_000 },
+          { command: 'cargo test --workspace', status: 'flaky', duration_ms: 13_000 },
+        ],
+        note: null,
+      },
+    },
+  }
+  engine(on, JSON.stringify(summary), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  expect((await ui.find({ type: 'Text', text: /passed/ }))?.text)
+    .toBe('✓ Lead check passed · 2 commands · 5m · 5m ago')
+  expect((await ui.find({ type: 'Text', text: /cargo build/ }))?.text)
+    .toBe('✓ cargo build --workspace · 1m')
+  expect((await ui.find({ type: 'Text', text: /cargo test/ }))?.text)
+    .toBe('~ cargo test --workspace · 13s')
+  await ui.unmount()
+})
+
+test('the pane shows the rebuild log while Mnemo is down', async ($, on) => {
+  const log = [
+    'rebuild:mnemo2: started 2026-12-18T10:00:00.000Z',
+    'Compiling mnemo v0.1.0',
+    'Compiling mnemo-app v0.1.0',
+    '',
+  ].join('\r\n')
+  mock.clock(on, { now: NOW })
+  on('env.get', () => ({ value: 'C:\\Users\\me' }))
+  on('session.cwd', () => ({ value: 'C:\\Mnemo' }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const reads: { path: string; offset?: number; length?: number }[] = []
+  on('fs.stat', (_: unknown, e: { path: string }) => {
+    expect(e.path).toBe('C:\\Users\\me\\.mnemo\\logs\\rebuild-mnemo2.log')
+    return { value: { kind: 'file', size: 100, mtimeMs: NOW - MINUTE, isLink: false } }
+  })
+  on('fs.read', (_: unknown, e: { path: string; offset?: number; length?: number }) => {
+    reads.push(e)
+    return { value: log }
+  })
+  on('process.run', () => ({
+    value: { exitCode: 1, stdout: '', stderr: 'Mnemo2 is rebuilding', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  expect((await ui.find({ type: 'Text', text: '▶ Mnemo rebuild' }))?.text).toBe('▶ Mnemo rebuild')
+  expect((await ui.find({ type: 'Text', text: /Compiling mnemo v/ }))?.text).toBe('Compiling mnemo v0.1.0')
+  expect((await ui.find({ type: 'Text', text: /Compiling mnemo-app/ }))?.text).toBe('Compiling mnemo-app v0.1.0')
+  await ui.unmount()
+
+  expect(reads).toHaveLength(1)
+  expect(reads[0]).toMatchObject({ path: 'C:\\Users\\me\\.mnemo\\logs\\rebuild-mnemo2.log', offset: 0, length: 100 })
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'mnemo-workers' }))?.text).toContain('- ▶ Mnemo rebuild · Compiling mnemo-app v0.1.0')
+  await band.unmount()
+})
+
+test('a lead_run shows as a Lead run row in the band', async ($, on) => {
+  const run = {
+    ...LEAD_CHECK,
+    kind: 'command' as const,
+    command: 'cargo build --workspace',
+    command_number: 1,
+    commands: 1,
+    started_ms: NOW - 30_000,
+  }
+  expect(leadRows({ check: run, queued: 0, steps: [] }, NOW))
+    .toEqual(['- ▶ Lead run · cargo build --workspace 30s'])
+
+  const summary = { workers: [], open_plans: 1, running: 0, waiting: 0, lead: { check: run, queued: 0, steps: [] } }
+  engine(on, JSON.stringify(summary), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await ui.find({ key: 'mnemo-workers' }))?.text)
+    .toContain('- ▶ Lead run · cargo build --workspace 30s')
+  await ui.unmount()
+})
+
+test('an older summary without last still renders', async ($, on) => {
+  const older = {
+    workers: [SUMMARY.workers[0]],
+    open_plans: 1,
+    running: 1,
+    waiting: 0,
+    lead: { check: null, queued: 0, steps: [] },
+  }
+  engine(on, JSON.stringify(older), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'mnemo-workers' }))?.text).toContain('gates33')
+  await band.unmount()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: 'Nothing is running.' }))?.text).toBe('Nothing is running.')
+  await ui.unmount()
+})
+
+test('the mnemo-output slash command opens the pane', async ($, on) => {
+  const opens: { id: string; title?: string }[] = []
+  const commands: { name: string; description: string }[] = []
+  on('env.get', () => ({ value: 'C:\\Users\\me' }))
+  on('session.cwd', () => ({ value: 'C:\\Mnemo' }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('clock.now', () => ({ value: NOW }))
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', (_: unknown, e: { id: string; title?: string }) => {
+    opens.push(e)
+    return { value: { isPlaced: true } }
+  })
+  on('command.register', (_: unknown, e: { name: string; description: string }) => {
+    commands.push(e)
+    return { value: { command: e.name } }
+  })
+  on('process.run', () => ({
+    value: {
+      exitCode: 0,
+      stdout: JSON.stringify({ workers: [], open_plans: 0, running: 0, waiting: 0 }),
+      stderr: '',
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    },
+  }))
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  expect(commands).toEqual([{ name: 'mnemo-output', description: "Show Mnemo's live build and test output" }])
+
+  const result = await $.command.run({
+    command: 'mnemo-output',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  expect(result.text).toBe('Mnemo output pane opened.')
+  expect(opens).toEqual([{ id: 'mnemo-output', title: 'Mnemo output' }])
 })

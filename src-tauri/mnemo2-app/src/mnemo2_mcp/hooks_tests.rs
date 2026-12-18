@@ -797,6 +797,136 @@ fn a_shell_command_that_only_filters_output_gets_no_hint() {
     }
 }
 
+// ---- hint --pre-search: lead_run for long builds and test runs ------------
+
+/// A PreToolUse input for a shell tool call made in `cwd`.
+fn command_input(cwd: &std::path::Path, tool_name: &str, command: &str) -> String {
+    hook_stdin(
+        cwd,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool_name,
+            "tool_input": { "command": command },
+        }),
+    )
+}
+
+/// The `additionalContext` a shell command earns in the lead's checkout,
+/// asserting the hook JSON shape on the way; `None` when the hook stays silent.
+fn command_hint(sandbox: &Sandbox, tool_name: &str, command: &str) -> Option<String> {
+    let output = hint(&sandbox.env(), &command_input(&sandbox.deep, tool_name, command))?;
+    let value = parsed(Some(output));
+    let hook = &value["hookSpecificOutput"];
+    assert_eq!(hook["hookEventName"], "PreToolUse");
+    // A hint never decides anything: the command it rides on always runs.
+    assert!(hook.get("permissionDecision").is_none(), "{value}");
+    Some(hook["additionalContext"].as_str().expect("context").to_string())
+}
+
+#[test]
+fn long_build_command_gets_the_lead_run_hint() {
+    let sandbox = Sandbox::new();
+    sandbox.register(&[&sandbox.project]);
+    for (tool, command) in [
+        ("Bash", "cargo test --workspace"),
+        ("Bash", "cargo build --workspace"),
+        ("Bash", "cargo clippy --workspace --all-targets"),
+        ("Bash", "cargo nextest run"),
+        ("Bash", "npm test --workspace mnemo2"),
+        ("Bash", "npm run build"),
+        ("PowerShell", "npm run check --workspace mnemo2"),
+        ("Bash", "npx vitest run"),
+        ("Bash", "dotnet test"),
+        ("Bash", "dotnet build -c Release"),
+        ("Bash", "pytest -q"),
+        ("Bash", "go test ./..."),
+        ("Bash", "gradle build"),
+        ("Bash", "./gradlew test"),
+        ("Bash", "mvn -q test"),
+        // Trimmed, and after a leading `cd <dir> &&` or `cd <dir>;` prefix.
+        ("Bash", "  cargo test --workspace  "),
+        ("Bash", "cd src-tauri && cargo test --workspace"),
+        ("PowerShell", "cd C:\\Mnemo; cargo test --workspace"),
+        ("Bash", "cd \"my dir\" && npm run build"),
+    ] {
+        let context = command_hint(&sandbox, tool, command)
+            .unwrap_or_else(|| panic!("no hint for {command}"));
+        let quoted = serde_json::to_string(command.trim()).expect("quoted command");
+        let expected = format!("lead_run {{\"command\": {quoted}}}");
+        assert!(context.contains(&expected), "{command}: {context}");
+        assert!(
+            context.contains(".coding/checks.toml commands or [lead_run] commands"),
+            "{command}: {context}"
+        );
+        assert!(context.contains("The shell command still runs."), "{command}: {context}");
+        assert!(!context.contains("graph_search"), "{command}: {context}");
+    }
+}
+
+#[test]
+fn long_command_in_a_worker_checkout_gets_no_hint() {
+    let sandbox = Sandbox::new();
+    sandbox.register(&[&sandbox.project]);
+    let env = sandbox.env();
+    let pool = sandbox.project.join(".worktrees").join("pool-3");
+    let agent = sandbox.project.join(".worktrees").join("agent-x");
+    for dir in [&pool, &agent] {
+        std::fs::create_dir_all(dir).expect("worktree dir");
+        for (tool, command) in [
+            ("Bash", "cargo test --workspace"),
+            ("PowerShell", "npm run build"),
+        ] {
+            let stdin = command_input(dir, tool, command);
+            assert!(hint(&env, &stdin).is_none(), "{}: {command}", dir.display());
+        }
+    }
+    // The lead's own checkout in the same project still earns the hint.
+    let context = command_hint(&sandbox, "Bash", "cargo test --workspace")
+        .expect("the lead's checkout is not a worker's");
+    assert!(context.contains("lead_run"), "{context}");
+}
+
+#[test]
+fn ordinary_shell_command_gets_no_lead_run_hint() {
+    let sandbox = Sandbox::new();
+    sandbox.register(&[&sandbox.project]);
+    for (tool, command) in [
+        ("Bash", "git status"),
+        ("Bash", "ls -la"),
+        ("Bash", "cargo fmt"),
+        ("Bash", "cargo doc"),
+        ("Bash", "npm install"),
+        // A word after the prefix must end: another npm script is not one of
+        // the long commands.
+        ("Bash", "npm run build:mnemo2"),
+        ("Bash", "npm run rebuild:mnemo2"),
+        ("Bash", "gradlew build"),
+        // A pipe feeds a filter: the command it rides on still runs, and no
+        // lead_run hint is added on top.
+        ("Bash", "cargo test 2>&1 | grep FAILED"),
+        ("Bash", "echo cargo test"),
+        ("Bash", "cd src"),
+        ("Bash", ""),
+        ("Read", "cargo test --workspace"),
+        ("Grep", "cargo test --workspace"),
+    ] {
+        assert!(command_hint(&sandbox, tool, command).is_none(), "{tool}: {command}");
+    }
+}
+
+#[test]
+fn long_command_outside_a_project_gets_no_hint() {
+    let sandbox = Sandbox::new();
+    sandbox.register(&[&sandbox.project]);
+    let env = sandbox.env();
+    let stdin = command_input(&sandbox.elsewhere, "Bash", "cargo test --workspace");
+    assert!(hint(&env, &stdin).is_none());
+    // No project registered at all: silent too.
+    let fresh = Sandbox::new();
+    let stdin = command_input(&fresh.deep, "Bash", "cargo build --workspace");
+    assert!(hint(&fresh.env(), &stdin).is_none());
+}
+
 // ---- wait ------------------------------------------------------------------
 
 #[test]

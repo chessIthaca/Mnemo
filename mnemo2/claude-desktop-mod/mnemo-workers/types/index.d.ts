@@ -77,6 +77,8 @@ export type SummaryLead = {
   check: SummaryLeadCheck | null
   queued: number
   steps: SummaryLeadStep[]
+  /** How many open plans wait on the lead, all of them; `steps` lists at most five (newer hosts only). */
+  waiting_plans?: number
   /** The newest finished check run (newer hosts only). */
   last?: SummaryLastRun | null
 }

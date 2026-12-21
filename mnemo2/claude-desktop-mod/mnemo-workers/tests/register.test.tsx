@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { bandMarkdown, bandSummary, hasLeadActivity, leadRows, RECENT_MS, statusText } from '../hooks/register'
+import { bandMarkdown, bandSummary, hasLeadActivity, leadRows, RECENT_MS, statusText, waitingPlans } from '../hooks/register'
 
 const NOW = 1_800_000_000_000
 const MINUTE = 60_000
@@ -143,40 +143,86 @@ test('band shows the running lead check with its command and queue', async ($, o
   expect(leadRows({ check: null, queued: 3, steps: [] }, NOW)).toEqual(['- ◆ 3 check runs queued'])
 })
 
-test('band lists a plan step waiting on the lead with no workers', async ($, on) => {
-  const summary = {
-    workers: [],
-    open_plans: 1,
-    running: 0,
-    waiting: 0,
-    lead: {
-      check: null,
-      queued: 0,
-      steps: [{ plan_id: '5c9548c6', plan_title: 'Show the lead work', step: 4, steps: 4, header: 'QA the band' }],
-    },
+test('waiting plans alone keep the band hidden', async ($, on) => {
+  const lead = {
+    check: null,
+    queued: 0,
+    steps: [
+      { plan_id: '5c9548c6', plan_title: 'Show the lead work', step: 4, steps: 4, header: 'QA the band' },
+      { plan_id: '4b97812c', plan_title: 'Band lists only running work', step: 2, steps: 2, header: 'Band test' },
+    ],
+    waiting_plans: 2,
   }
+  const summary = { workers: [], open_plans: 2, running: 0, waiting: 0, lead }
+  engine(on, JSON.stringify(summary), [])
+
+  await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ key: 'mnemo-workers' })).toBeUndefined()
+  await ui.unmount()
+
+  expect(hasLeadActivity(lead)).toBe(false)
+  expect(bandSummary(summary, NOW)).toBeNull()
+  expect(statusText(bandSummary(summary, NOW))).toBeUndefined()
+})
+
+test('band escapes markdown in the check command', () => {
+  const lead = {
+    check: { ...LEAD_CHECK, command: 'echo `x` *y* [z]' },
+    queued: 0,
+    steps: [{ plan_id: 'p1', plan_title: 'Fix [bug] *now* _x_ `y` \\ z', step: 1, steps: 2, header: 'a [link](x)' }],
+  }
+  expect(leadRows(lead, NOW)).toEqual(['- ▶ Lead check · echo \\`x\\` \\*y\\* \\[z\\] (3/7) 2m'])
+})
+
+test('the band ends with the number of waiting plans', async ($, on) => {
+  const steps = Array.from({ length: 5 }, (_, index) => ({
+    plan_id: `p${index}`,
+    plan_title: `Plan ${index}`,
+    step: 1,
+    steps: 2,
+    header: `Step ${index}`,
+  }))
+  const lead = { check: null, queued: 0, steps, waiting_plans: 7 }
+  const summary = { workers: [SUMMARY.workers[0]!], open_plans: 7, running: 1, waiting: 0, lead }
   engine(on, JSON.stringify(summary), [])
 
   await $.session.start({ cwd: 'C:\\Mnemo', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   const band = await ui.find({ key: 'mnemo-workers' })
-  expect(band?.text).toContain('- ◆ Lead · Show the lead work — step 4/4: QA the band')
+  const rows = (band?.text ?? '').trim().split('\n')
+  expect(rows[rows.length - 1]).toBe('- ◆ 7 plans waiting')
+  expect(band?.text).not.toContain('Lead ·')
   await ui.unmount()
 
-  expect(statusText(bandSummary(summary, NOW))).toEqual('Mnemo ▶0 ◆1')
+  expect(statusText(bandSummary(summary, NOW))).toBe('Mnemo ▶1 ◆0')
 })
 
-test('band escapes markdown in plan titles', () => {
-  const lead = {
-    check: { ...LEAD_CHECK, command: 'echo `x` *y* [z]' },
+test('one waiting plan reads singular and none adds no line', () => {
+  const worker = SUMMARY.workers[0]!
+  const one = bandMarkdown([worker], { check: null, queued: 0, steps: [], waiting_plans: 1 }, NOW).split('\n')
+  expect(one[one.length - 1]).toBe('- ◆ 1 plan waiting')
+
+  const none = bandMarkdown([worker], {
+    check: null,
     queued: 0,
-    steps: [{ plan_id: 'p1', plan_title: 'Fix [bug] *now* _x_ `y` \\ z', step: 1, steps: 2, header: 'a [link](x)' }],
-  }
-  expect(leadRows(lead, NOW)).toEqual([
-    '- ▶ Lead check · echo \\`x\\` \\*y\\* \\[z\\] (3/7) 2m',
-    '- ◆ Lead · Fix \\[bug\\] \\*now\\* \\_x\\_ \\`y\\` \\\\ z — step 1/2: a \\[link\\](x)',
-  ])
+    steps: [{ plan_id: 'p1', plan_title: 'Plan', step: 1, steps: 2, header: 'Step' }],
+    waiting_plans: 0,
+  }, NOW)
+  expect(none.split('\n').some(row => row.includes('waiting'))).toBe(false)
+})
+
+test('an older Mnemo without waiting_plans counts its steps', () => {
+  const steps = [
+    { plan_id: 'p1', plan_title: 'First plan', step: 1, steps: 2, header: 'Step one' },
+    { plan_id: 'p2', plan_title: 'Second plan', step: 2, steps: 3, header: null },
+  ]
+  const lead = { check: null, queued: 0, steps }
+  expect(waitingPlans(lead)).toBe(2)
+  expect(waitingPlans(undefined)).toBe(0)
+  expect(bandMarkdown([SUMMARY.workers[0]!], lead, NOW).endsWith('- ◆ 2 plans waiting')).toBe(true)
 })
 
 test('band stays hidden with no workers and no lead activity', () => {

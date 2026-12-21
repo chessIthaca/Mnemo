@@ -22,8 +22,6 @@ const BLOCKED = 'needs_you'
 export const RECENT_MS = 2 * 60 * 1000
 /** How many worker rows the band shows before "+N more". */
 const MAX_ROWS = 6
-/** How many plan steps waiting on the lead the band shows. */
-const MAX_LEAD_STEPS = 3
 const POLL_MS = 4000
 /** How old the rebuild log may be and still show. */
 const REBUILD_LIVE_MS = 30 * 60 * 1000
@@ -82,9 +80,15 @@ export function shownWorkers(value: Summary | null, now: number): SummaryWorker[
   return [...active, ...blocked, ...recent]
 }
 
-/** Whether the summary carries lead work to show: a running check, a queue or a waiting step. */
+/** How many open plans wait on the lead: the host's full count, or its step list length on an older host. */
+export function waitingPlans(lead?: SummaryLead): number {
+  if (!lead) return 0
+  return typeof lead.waiting_plans === 'number' ? lead.waiting_plans : lead.steps.length
+}
+
+/** Whether the summary carries lead work to show: a running check or a queued check; waiting plans alone are not activity. */
 export function hasLeadActivity(lead?: SummaryLead): boolean {
-  return !!lead && (lead.check != null || lead.queued > 0 || lead.steps.length > 0)
+  return !!lead && (lead.check != null || lead.queued > 0)
 }
 
 /** The summary cut down to the workers the band shows, or null when neither workers nor lead work show. */
@@ -101,7 +105,7 @@ export function statusText(value: Summary | null): string | undefined {
   const lead = value?.lead
   const activeWorkers = workers.filter(isActive).length
   const active = activeWorkers + (lead?.check ? 1 : 0)
-  const other = workers.length - activeWorkers + Math.min(lead?.steps.length ?? 0, MAX_LEAD_STEPS)
+  const other = workers.length - activeWorkers
   if (active === 0 && other === 0) return undefined
   return `Mnemo ▶${active} ◆${other}`
 }
@@ -119,7 +123,7 @@ export function runLabel(kind: SummaryLeadCheck['kind'], workerIds: string[]): s
   return 'Lead check'
 }
 
-/** The band's rows for the lead's own work: running check, queue note and waiting plan steps. */
+/** The band's rows for the lead's own work: the running check and the queue note. */
 export function leadRows(lead: SummaryLead | undefined, now: number): string[] {
   if (!lead) return []
   const rows: string[] = []
@@ -135,11 +139,6 @@ export function leadRows(lead: SummaryLead | undefined, now: number): string[] {
   } else if (lead.queued > 0) {
     rows.push(`- ◆ ${lead.queued} check ${lead.queued === 1 ? 'run' : 'runs'} queued`)
   }
-  for (const step of lead.steps.slice(0, MAX_LEAD_STEPS)) {
-    const title = escapeMarkdown(step.plan_title)
-    const header = step.header != null ? `: ${escapeMarkdown(step.header)}` : ''
-    rows.push(`- ◆ Lead · ${title} — step ${step.step}/${step.steps}${header}`)
-  }
   return rows
 }
 
@@ -150,7 +149,7 @@ export function elapsed(ms: number): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 }
 
-/** The band's markdown: the lead's rows first, then one line per worker, the name a link that opens it. */
+/** The band's markdown: the lead's rows first, then one line per worker (its name a link that opens it), then the waiting-plans line. */
 export function bandMarkdown(workers: SummaryWorker[], lead?: SummaryLead, now = 0, rebuilding?: RebuildView | null): string {
   const rows = leadRows(lead, now)
   if (rebuilding && rebuilding.state === 'running') {
@@ -167,6 +166,8 @@ export function bandMarkdown(workers: SummaryWorker[], lead?: SummaryLead, now =
   }))
   const more = workers.length - MAX_ROWS
   if (more > 0) rows.push(`- +${more} more`)
+  const waiting = waitingPlans(lead)
+  if (waiting > 0) rows.push(`- ◆ ${waiting} ${waiting === 1 ? 'plan' : 'plans'} waiting`)
   return rows.join('\n')
 }
 

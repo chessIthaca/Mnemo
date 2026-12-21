@@ -11070,10 +11070,10 @@
     },
     {
       "id": "8a3f8b06",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1797556567678,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1797566474971,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-8a3f8b06-20261218-040114.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -11413,6 +11413,110 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "check-runs",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The Checks view shows the run and the line",
+              "text": "The window SHALL show what the machine's check runs and lead_runs are doing: the run on the machine now with its subject, its commands, each command's live tail, the runs that wait in line in order, and the last finished runs with each command's result and run time; a lead_run shows as its own kind, \"Lead run\". A run that stopped unexpectedly or was cancelled by a worker's stop SHALL appear with that outcome rather than as a failure, and this picture SHALL be memory-only, never part of the ledger.",
+              "why": "A run takes minutes, and without a live picture the lead cannot tell a slow run from a stuck one, or a wait in line from a run that never started. The view is fed by the same transitions that drive the notices, so the panel and the notice cannot tell different stories. It stays out of `team.json` because it is a picture of the moment — a restart must not resurrect a run that no longer exists. A lead_run shares the line, so it shares the picture; labelling it separately keeps a lead's build from reading as a worker's check.",
+              "change": "The Checks view also shows lead_runs, labelled Lead run.",
+              "scenarios": [
+                {
+                  "name": "A run is in progress",
+                  "when": [
+                    "a check run is executing"
+                  ],
+                  "then": [
+                    "the Checks view shows its subject and its commands with their live output tails"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A run waits in line",
+                  "when": [
+                    "a run is queued behind others"
+                  ],
+                  "then": [
+                    "the Checks view lists it in its place in the line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A worker is stopped mid-run",
+                  "when": [
+                    "a stop cancels a run"
+                  ],
+                  "then": [
+                    "the run shows as cancelled, naming the stopped worker"
+                  ],
+                  "and": [
+                    "it does not show as a failed run"
+                  ]
+                },
+                {
+                  "name": "A lead_run is in progress",
+                  "when": [
+                    "a lead_run is executing"
+                  ],
+                  "then": [
+                    "the Checks view shows it as a Lead run with its command and live output tail"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A run is judged on the tree it ran on",
+              "text": "A lead check run SHALL run on a snapshot of the lead branch at the tip it names, and a command that exits zero counts as passed when its before and after content trees differ only in the lead's own bookkeeping paths. When the lead branch moved while the run went on, the notice SHALL say that the result is for the older tip. A check run's result SHALL be bound to the tip it ran on, never to whatever the branch reads at the time the lead sees the notice.",
+              "why": "The lead's checkout changes while the checks run — the lead keeps writing plans, ledgers and reports — so judging a command by \"did the working tree change\" would fail every lead check run for bookkeeping no check is about. The snapshot plus the bookkeeping exception is what makes the lead check meaningful without loosening the worker rule, where any change under the checkout is a real one. Naming the tip on a moved branch is the honest half: the pass is real, it just is not a statement about what the lead branch holds now. A lead_run is not judged this way: it records nothing, so its result simply follows the exit code.",
+              "decisions": [
+                "The lead check runs in a prepared snapshot (`LEAD_SNAPSHOT_DIR`), not in the lead's own checkout; the worker check keeps the committed-tip rule and refuses a dirty checkout.",
+                "Lead bookkeeping paths are the exception the notice names, not a silent tolerance (DECISION 29b81e32)."
+              ],
+              "change": "Scoped the wording to lead check runs; a lead_run follows its exit code.",
+              "scenarios": [
+                {
+                  "name": "The lead writes while the checks run",
+                  "when": [
+                    "a lead check's command exits zero and only plan, knowledge or review files changed around it"
+                  ],
+                  "then": [
+                    "the command counts as passed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The lead branch moved",
+                  "when": [
+                    "the lead branch's tip changes during a lead check run"
+                  ],
+                  "then": [
+                    "the notice says the result is for the tip the run started on"
+                  ],
+                  "and": [
+                    "the result is not recorded against the new tip"
+                  ]
+                },
+                {
+                  "name": "A worker's checkout is dirty",
+                  "when": [
+                    "a worker's checkout has uncommitted changes"
+                  ],
+                  "then": [
+                    "the worker check does not treat them as bookkeeping"
+                  ],
+                  "and": [
+                    "the run is refused"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
       "spec_edits": [
@@ -11427,10 +11531,126 @@
           "section": "Purpose",
           "text": "How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. A lead_run is not a check run: \"a run\" in this spec means a check run, and a lead_run follows only the requirements that name it (the line, the Checks view's picture, and its own requirement); it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.",
           "change": "Purpose names lead_run as a single command on the check line, not a check run, and scopes \"a run\" to check runs."
+        },
+        {
+          "capability": "check-runs",
+          "section": "Purpose",
+          "text": "How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec \"a run\" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.",
+          "change": "Purpose names lead_run as a single command on the check line, not a check run, and scopes \"a run\" to check runs."
+        }
+      ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "check-runs",
+          "excerpt": "A lead_run is not a check run: \"a run\" in this spec means a check run, and a lead_run follows only the requirements that name it (the line, the Checks view's picture, and its own requirement); it skip",
+          "explanation": "The command list requirement also names lead_run and constrains it to run only the one allowed command, so the Purpose's parenthetical enumeration of the requirements lead_run follows is no longer accurate.",
+          "status": "fixed",
+          "reason": "The Purpose edit no longer lists which requirements a lead_run follows; it says only that it follows the requirements that name it, which includes the command-list requirement."
+        },
+        {
+          "id": "d2",
+          "kind": "conflicting_requirements",
+          "capability": "check-runs",
+          "excerpt": "The window SHALL show what the machine's check runs are doing: the run on the machine now with its subject, its commands, each command's live tail, the runs that wait in line in order, and the last fi",
+          "explanation": "A lead_run is not a check run but shares the machine line and must stream into the check activity/Checks view, so scoping the view to check runs conflicts with the added lead_run requirement.",
+          "status": "fixed",
+          "reason": "The Checks view requirement is modified to cover check runs and lead_runs, with a Lead run scenario."
+        }
+      ],
+      "drift_hash": "9ba8e23eb30688bfd440c7d94c6bd6cbf197bb236f744dd9394800d17f129837",
+      "drift_checked": {
+        "check-runs": "8824260f39ec9dcf9cd5a77af2233ebd75af808991ca0c682ebf46cff7c9c194",
+        "external-lead": "cc7366326ab5b53d3bf68b08eccc600c475f0f104b58032ec5f31e162fb256c1",
+        "tool-suite": "ba2abb3986596c62c3b6bcad752891c9314d4e43d95633f76d8a9ccec05b3f96"
+      },
+      "schema": "spec-driven@1",
+      "sections": {}
+    },
+    {
+      "id": "4b97812c",
+      "status": "open",
+      "created_at_ms": 1797894149577,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The read-only summary shows the lead's own work",
+              "text": "The read-only `/lead/summary` answer SHALL carry a `lead` object with the running check run (kind, workers, current command and its 1-based number, command count, start time, the last 40 lines of its output tail capped at 8 KiB, and the commands it already finished with status and duration) or null, the number of queued check runs, the newest finished run (kind, workers, result, times, commands, note) or null, per open plan its first unfinished step when every worker on that step is merged, stopped or cancelled or it has none (at most five such steps), and `waiting_plans`, the full number of open plans with such a step. Producing it MUST NOT attach the external lead or drain notices.",
+              "why": "The Claude Desktop band read only workers, so once the last worker merged it went empty while the lead ran the lead check, rebuild and QA; the docked output pane needs the live tail, the finished commands and the last result from the same poll. Later the band's one row per waiting plan step looked like running agents and always filled three rows with several open plans, so the band now shows one count line instead, and that count must stay right past the five listed steps. A separate route or MCP tool was rejected (the mod already polls this read-only summary, and additive keys keep older mods working); counting only the capped step list was rejected because it reads 5 with seven waiting plans.",
+              "decisions": [
+                "A step is the lead's only when no live worker holds it; steps a worker holds already show as worker rows.",
+                "Rebuilds that restart Mnemo2 are out of scope here: Mnemo2 cannot report while it is down; the rebuild script writes a log the pane reads instead.",
+                "The tail is trimmed to 40 lines / 8 KiB so a 4-second poll stays small.",
+                "`waiting_plans` counts every lead-held plan while `steps` keeps its cap of five, so mods that still draw step rows keep working; a mod reading an older summary falls back to the step count."
+              ],
+              "change": "Added waiting_plans, the full count of open plans waiting on the lead, for the band's one-line count.",
+              "scenarios": [
+                {
+                  "name": "Lead check running",
+                  "when": [
+                    "the lead check runs its third of seven commands and two runs wait"
+                  ],
+                  "then": [
+                    "the summary's lead.check has kind lead, command_number 3 and commands 7"
+                  ],
+                  "and": [
+                    "lead.check.finished lists the two finished commands with status and duration",
+                    "lead.queued is 2",
+                    "lead.check.output_tail holds at most the last 40 lines"
+                  ]
+                },
+                {
+                  "name": "Last run after it finished",
+                  "when": [
+                    "no check runs and the newest finished run passed"
+                  ],
+                  "then": [
+                    "lead.check is null and lead.last.result is passed with its commands"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Final step waits on the lead",
+                  "when": [
+                    "an open plan's last unfinished step has only a merged worker"
+                  ],
+                  "then": [
+                    "lead.steps lists that plan's id, title, step number, total steps and header"
+                  ],
+                  "and": [
+                    "lead.waiting_plans counts that plan",
+                    "the summary call leaves the external lead detached and the notice queue unchanged"
+                  ]
+                },
+                {
+                  "name": "More plans wait than the step list shows",
+                  "when": [
+                    "seven open plans each have a next step no live worker holds"
+                  ],
+                  "then": [
+                    "lead.steps lists five of them"
+                  ],
+                  "and": [
+                    "lead.waiting_plans is 7"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
       "schema": "spec-driven@1",
-      "sections": {}
+      "sections": {},
+      "no_spec_impact": "Only external-lead's /lead/summary requirement changes (its delta is attached). tool-suite's tools and agent-workers' behaviour are untouched: claude_code.rs is named only as a file not to edit, and mcp_server.rs changes only the read-only summary's lead object."
     }
   ]
 }

@@ -2320,34 +2320,38 @@ fn tail_lines(text: &str, lines: usize, bytes: usize) -> String {
     tail.to_string()
 }
 
-/// How many open plans' lead steps `/lead/summary` lists at most.
+/// How many open plans' lead steps `/lead/summary` lists at most. Every such
+/// plan still counts in `waiting_plans`.
 const SUMMARY_LEAD_STEPS: usize = 5;
 
 /// The `lead` object of `/lead/summary`: the running check run or null, how
-/// many check runs wait, the newest finished check run or null, and each open
-/// plan's first unfinished step that no live worker holds. A board that failed
-/// to load gives no steps.
+/// many check runs wait, each open plan's first unfinished step that no live
+/// worker holds (at most [`SUMMARY_LEAD_STEPS`]), `waiting_plans`, the full
+/// number of such plans, and the newest finished check run or null. A board
+/// that failed to load gives no steps and 0 waiting plans.
 fn summary_lead(
     check: Option<SummaryLeadCheck>,
     queued: usize,
     last: Option<SummaryLastRun>,
     board: Option<&BoardSnapshot>,
 ) -> Value {
-    let steps: Vec<Value> = board
+    let all_steps: Vec<Value> = board
         .map(|board| {
             board
                 .plans
                 .iter()
                 .filter(|plan| plan.status == BoardStatus::Open)
                 .filter_map(lead_plan_step)
-                .take(SUMMARY_LEAD_STEPS)
                 .collect()
         })
         .unwrap_or_default();
+    let waiting_plans = all_steps.len();
+    let steps: Vec<Value> = all_steps.into_iter().take(SUMMARY_LEAD_STEPS).collect();
     json!({
         "check": check,
         "queued": queued,
         "steps": steps,
+        "waiting_plans": waiting_plans,
         "last": last,
     })
 }
@@ -3391,6 +3395,7 @@ mod tests {
         assert!(lead["check"].is_null());
         assert_eq!(lead["queued"], 0);
         assert!(lead["last"].is_null());
+        assert_eq!(lead["waiting_plans"], 0);
     }
 
     #[test]
@@ -3500,6 +3505,7 @@ mod tests {
         let lead = summary_lead(None, 0, None, Some(&board));
         assert!(lead["check"].is_null());
         assert_eq!(lead["queued"], 0);
+        assert_eq!(lead["waiting_plans"], 2);
         let steps = lead["steps"].as_array().expect("steps");
         assert_eq!(steps.len(), 2, "{lead}");
         assert_eq!(
@@ -3522,6 +3528,42 @@ mod tests {
                 "header": null,
             })
         );
+    }
+
+    #[test]
+    fn summary_lead_counts_every_waiting_plan_past_the_step_cap() {
+        use crate::mnemo2::team::BoardStepView;
+        use mnemo::app::plan_board::BoardStep;
+
+        let board = BoardSnapshot {
+            plans: (1..=7)
+                .map(|index| BoardPlanView {
+                    id: format!("plan{index}"),
+                    title: format!("Plan {index}"),
+                    goal: String::new(),
+                    kind: "implementation".to_string(),
+                    status: BoardStatus::Open,
+                    closed_at_ms: None,
+                    report_path: None,
+                    steps: vec![BoardStepView {
+                        step: BoardStep {
+                            number: 1,
+                            header: Some(format!("Step {index}")),
+                            text: format!("step {index}"),
+                            done: false,
+                        },
+                        workers: Vec::new(),
+                    }],
+                })
+                .collect(),
+        };
+        let lead = summary_lead(None, 0, None, Some(&board));
+        let steps = lead["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), SUMMARY_LEAD_STEPS, "{lead}");
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step["plan_id"], format!("plan{}", index + 1));
+        }
+        assert_eq!(lead["waiting_plans"], 7);
     }
 
     #[tokio::test]

@@ -159,6 +159,10 @@ const WINDOWS_CFG_FILES: &[(&str, &str)] = &[
         "Chromium profile tests rely on Windows file locking",
     ),
     (
+        "src/codegraph/watcher.rs",
+        "notify's default Windows watcher opens each created file to classify it; the code-graph watch asks for extended notifications or drops create notifications instead",
+    ),
+    (
         "src/config/keychain.rs",
         "native OS keychain: Windows Credential Manager and macOS Keychain share one cfg \
          branch; other targets get the unsupported backend",

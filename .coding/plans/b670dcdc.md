@@ -66,11 +66,45 @@ On Windows the code-graph watcher SHALL learn whether a new entry is a file or a
 - **THEN** the watch starts without create notifications and logs one line saying so
 - **AND** a new file written there still triggers an incremental pass
 
+### code-index
+
+#### MODIFIED Requirements
+
+##### Requirement: The graph survives a restart and re-derives on drift
+The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive a restart without a full re-parse. Each pass SHALL prune the rows of deleted files, replace one changed file's symbols and refs in a single transaction, and re-resolve call and import edges from the stored refs so a symbol that moved is re-pointed without re-parsing unchanged files. The OS watcher SHALL trigger one debounced incremental pass for every create, modify and remove event it receives, and a new file SHALL trigger that pass even where the watch receives no create notifications, through the modify event its write produces. A watcher or pass failure SHALL be logged and skipped rather than fatal; an inline index repair SHALL record one structured staleness line per stale file instead of only a count.
+
+**Why:** A graph that is thrown away on every start makes the first symbol question of every session slow, and the cross-file edges are derived data that can be recomputed from stored refs far more cheaply than by parsing the tree again. A debounced watcher keeps a working tree's graph current while the user types, but it must never be able to break the session, so its failures are diagnostics. The staleness log exists because a bare reindexed-N-stale-files count cannot answer why files went stale; the log is what makes a recurring drift diagnosable.
+
+###### Scenario: A restart
+- **WHEN** Mnemo2 is restarted on an indexed project
+- **THEN** symbol questions are answered from the stored graph without a full re-parse
+
+###### Scenario: A changed file
+- **WHEN** one file changes
+- **THEN** the pass replaces its symbols and refs in one transaction
+- **AND** callers in unchanged files point at the re-derived symbols
+
+###### Scenario: A deleted file
+- **WHEN** a file is removed from the tree
+- **THEN** the pass prunes its rows
+
+###### Scenario: A new file without create notifications
+- **WHEN** a source file is written in a project whose watch receives no create notifications
+- **THEN** one incremental pass indexes it
+
+###### Scenario: The watcher fails
+- **WHEN** the file watcher or an incremental pass fails
+- **THEN** the failure is logged and the session continues
+
 ## Steps
 - [ ] 1. **Build the code-graph watcher so it never opens the files it reports** Intent: `GraphWatcher::spawn` gets its OS watcher from one new function. On Windows, that function never lets notify open a created file. Behaviour on other systems is unchanged. Files: `src/codegraph/watcher.rs` only. Contract (exact names): ```rust /// Start an OS watch on `path` that never opens the files it reports. /// (doc: why — notify's default Windows mode opens each created file /// to classify it, which breaks compilers' renames under target/) pub fn watch_without_opening<F>( handler: F, path: &Path, mode: RecursiveMode, ) -> notify::Result<RecommendedWatcher> where F: notify::EventHandler + Clone; #[cfg(windows)] fn extended_config() -> notify::Config // Config::default().with_windows_extended_information(true) #[cfg(windows)] fn no_create_config() -> notify::Config // Config::default().with_event_kinds(EventKindMask::REMOVE | EventKindMask::ALL_MODIFY) ``` Rules: - Windows (`#[cfg(windows)]` branch): 1. Call `RecommendedWatcher::new(handler.clone(), extended_config())`, then `.watch(path, mode)`. If both succeed, return that watcher. 2. If either call fails, drop the failed watcher and `eprintln!` exactly one line: `codegraph: extended watch notifications unavailable for {path} ({error}); watching without create notifications`. 3. Then call `RecommendedWatcher::new(handler, no_create_config())` and `.watch(path, mode)`, and return that result. Its error propagates unchanged, so `GraphWatcher::spawn` keeps returning `Err` when no watch can start. - Not Windows: `RecommendedWatcher::new(handler, notify::Config::default())` plus `.watch(path, mode)`, which is today's behaviour. - In `GraphWatcher::spawn`, replace the `notify::recommended_watcher(...)` call and the `watcher.watch(&root, RecursiveMode::Recursive)?` line with one `watch_without_opening(move |res| { let _ = tx.send(res); }, &root, RecursiveMode::Recursive)?` call. Nothing else in `spawn` or `debounce_loop` changes. - `is_change_kind` stays as it is: Create is still accepted on NTFS, macOS and Linux. - Add a short paragraph to the module doc comment at the top: why the watcher never lets notify open files, and the extended-then-no-create order. Traps: - `RecommendedWatcher::new` consumes the handler even when it fails, which is why `F: Clone`. The closure in `spawn` captures only the tokio `UnboundedSender`, which is `Clone`, so the closure is `Clone` too. - `EventKindMask` and `Config` are exported at the `notify` crate root (`notify::EventKindMask`, `notify::Config`). - Keep the two config helpers `#[cfg(windows)]`, so clippy reports no dead code on other systems. Tests that use them are `#[cfg(windows)]` too. - TEMP on the dev machine is on ReFS, so local test runs take the fallback path, while Windows CI on NTFS takes the extended path. Every test must pass on both. - Do not call `notify::recommended_watcher` anywhere in this file. Tests (in the existing `#[cfg(test)] mod tests` of `src/codegraph/watcher.rs`): 1. `a_new_file_is_never_opened_to_classify_it`: `#[cfg(windows)]`, plain `#[test]`, the regression test. - Handler: a `std::sync::mpsc::Sender<notify::Result<notify::Event>>` plus a gate `Arc<Mutex<Option<mpsc::Receiver<()>>>>`. On each call it sends the event. On the first call only, it `take()`s the gate receiver and waits on it with `recv_timeout` of 10 s. Cloning this handler shares the gate, so only one event ever blocks. - Build the watcher with `watch_without_opening(handler, dir, RecursiveMode::Recursive)` on a `tempdir()`. - Write `a.txt`, then wait up to 10 s for the first event; panic if none arrives. notify's thread is now blocked in the handler. - Write `b.txt`, remove `b.txt`, then release the gate. - Drain events for 2 s. - Assert that at least one event names `b.txt`, so the watcher still reports the file. - Assert that no event naming `b.txt` has kind `EventKind::Create(CreateKind::Any)`, and comment why: that kind is what notify emits when it opened the path to classify it and found it gone. 2. `the_fallback_watch_still_reports_a_new_file`: `#[cfg(windows)]`. - Build `RecommendedWatcher::new(handler, no_create_config())` directly and watch a `tempdir()`. - Write `c.txt`. - Assert that an event naming `c.txt` arrives within 10 s and that no event is a `Create`. 3. The existing `watcher_reindexes_on_new_source_file`, `watcher_reindexes_on_new_coding_artifact` and `watcher_spawns_and_indexes_outside_runtime` pass unchanged. Done checklist: - `cargo test -p mnemo --lib codegraph::watcher` passes, including both new tests on Windows. - `cargo clippy --workspace --all-targets` reports nothing new. - `cargo test --workspace --no-fail-fast` passes. - Commit on your branch. Don't touch: `src/host/memory_watcher.rs`, `src/host/config_watcher.rs`, `Cargo.toml` and `Cargo.lock` (no dependency change).
 
 ## Bug
 On Windows the code-graph watcher briefly opens every file created anywhere under the project, target/ included, so compiler and linker renames fail and Rust projects Mnemo watches lose their incremental builds.
 
+## Regression test
+a_new_file_is_never_opened_to_classify_it
+
 ## Decisions
 - 2026-12-22: no spec impact: src/host/config_watcher.rs and src/host/memory_watcher.rs are only named under Don't touch; the config-files and memory-search behaviour does not change.
+- 2026-12-22: src/codegraph/watcher.rs joins WINDOWS_CFG_FILES in tests/integration/policy.rs (kept sorted by path) with the reason "notify's default Windows watcher opens each created file to classify it; the code-graph watch asks for extended notifications or drops create notifications instead". The step may touch tests/integration/policy.rs for that one entry only. The code really differs by platform: the non-Windows branch keeps Config::default(), and the Windows tests cannot run elsewhere.

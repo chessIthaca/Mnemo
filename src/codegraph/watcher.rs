@@ -23,6 +23,16 @@
 //! The watcher is best-effort: a watcher that fails to start, a burst that
 //! races an in-progress index, or an indexing failure are all logged and
 //! skipped — the graph simply stays one pass behind, never a fatal error.
+//!
+//! On Windows the watcher never lets notify open a file it reports about:
+//! notify's default notification mode opens each created file to tell a file
+//! from a folder, which breaks compilers' renames under `target/` and throws
+//! away their incremental builds. [`watch_without_opening`] asks for extended
+//! notifications first — the kind then comes from the notification itself —
+//! and falls back to a watch without create notifications where the volume
+//! refuses them (a ReFS Dev Drive, for example); a new file still arrives
+//! there through the modify events its write produces. Other systems keep
+//! the notify defaults.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,6 +118,71 @@ fn is_change_kind(kind: &EventKind) -> bool {
     )
 }
 
+/// Start an OS watch on `path` that never opens the files it reports.
+///
+/// notify's default Windows mode opens each newly created file to learn
+/// whether it is a file or a folder (the non-extended notification carries no
+/// attributes), which breaks compilers' renames under `target/` and throws
+/// away their incremental builds. On Windows this asks for extended
+/// notifications first — the kind comes from the notification itself — and
+/// falls back to a watch without create notifications where the volume
+/// refuses them (a ReFS Dev Drive, for example), logging one line. Every
+/// other system keeps the notify defaults, because FSEvents can report a new
+/// file as a single create event.
+pub fn watch_without_opening<F>(
+    handler: F,
+    path: &Path,
+    mode: RecursiveMode,
+) -> notify::Result<RecommendedWatcher>
+where
+    F: notify::EventHandler + Clone,
+{
+    // `RecommendedWatcher::new` consumes the handler even when it fails, so
+    // the extended attempt gets a clone and the fallback the original.
+    #[cfg(windows)]
+    {
+        let extended = RecommendedWatcher::new(handler.clone(), extended_config()).and_then(
+            |mut watcher| {
+                watcher.watch(path, mode)?;
+                Ok(watcher)
+            },
+        );
+        match extended {
+            Ok(watcher) => return Ok(watcher),
+            Err(error) => eprintln!(
+                "codegraph: extended watch notifications unavailable for {} ({error}); watching without create notifications",
+                path.display()
+            ),
+        }
+        let mut watcher = RecommendedWatcher::new(handler, no_create_config())?;
+        watcher.watch(path, mode)?;
+        Ok(watcher)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut watcher = RecommendedWatcher::new(handler, notify::Config::default())?;
+        watcher.watch(path, mode)?;
+        Ok(watcher)
+    }
+}
+
+/// Extended notifications: the OS reports whether a created entry is a file or
+/// a folder in the notification itself, so nothing is opened. Needs NTFS;
+/// `watch()` refuses a ReFS Dev Drive.
+#[cfg(windows)]
+fn extended_config() -> notify::Config {
+    notify::Config::default().with_windows_extended_information(true)
+}
+
+/// Fallback for a volume that refuses extended notifications: drop create
+/// notifications before notify classifies them, so nothing is opened. New
+/// file writes still arrive as modify events.
+#[cfg(windows)]
+fn no_create_config() -> notify::Config {
+    notify::Config::default()
+        .with_event_kinds(notify::EventKindMask::REMOVE | notify::EventKindMask::ALL_MODIFY)
+}
+
 /// A running CodeGraph file watcher. Holds the OS watcher alive — dropping
 /// this struct stops watching. Construct with [`GraphWatcher::spawn`].
 pub struct GraphWatcher {
@@ -144,11 +219,14 @@ impl GraphWatcher {
         // tokio channel: `UnboundedSender::send` is a plain sync call (no
         // await), so it is safe to use directly in the watcher callback.
         let (tx, rx) = tokio_mpsc::unbounded_channel::<notify::Result<notify::Event>>();
-        let mut watcher = notify::recommended_watcher(move |res| {
-            // Best-effort: if the debounce task has gone away, drop the event.
-            let _ = tx.send(res);
-        })?;
-        watcher.watch(&root, RecursiveMode::Recursive)?;
+        let watcher = watch_without_opening(
+            move |res| {
+                // Best-effort: if the debounce task has gone away, drop the event.
+                let _ = tx.send(res);
+            },
+            &root,
+            RecursiveMode::Recursive,
+        )?;
 
         let task_root = root.clone();
         // The debounce task only borrows the graph: it holds a `Weak` and
@@ -537,6 +615,151 @@ mod tests {
         assert!(
             found,
             "a .coding/ artifact write must trigger a watcher pass"
+        );
+    }
+
+    /// Regression (Windows): notify's default non-extended mode opens each
+    /// newly created file to tell a file from a folder — every file the
+    /// compiler wrote under `target/` included — which breaks its renames and
+    /// throws away incremental builds. The watcher must classify a vanished
+    /// file without opening it, so the file never surfaces as
+    /// `Create(CreateKind::Any)` (what notify emits when its open finds the
+    /// path gone), while the change is still reported.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_is_never_opened_to_classify_it() {
+        use notify::event::CreateKind;
+        use std::sync::mpsc;
+        use std::sync::Mutex;
+
+        /// Forwards every event to the test; blocks on the first event until
+        /// the test releases the gate, so notify's thread cannot read the
+        /// next notification while `b.txt` is created and removed.
+        #[derive(Clone)]
+        struct GatedHandler {
+            tx: mpsc::Sender<notify::Result<notify::Event>>,
+            gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+        }
+
+        impl notify::EventHandler for GatedHandler {
+            fn handle_event(&mut self, event: notify::Result<notify::Event>) {
+                let _ = self.tx.send(event);
+                let gate = self.gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handler = GatedHandler {
+            tx,
+            gate: Arc::new(Mutex::new(Some(release_rx))),
+        };
+        let _watcher = watch_without_opening(handler, dir.path(), RecursiveMode::Recursive)
+            .expect("start the guarded watch");
+
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        // The first event puts notify's thread in the handler's gate, so the
+        // next two operations happen before their notifications are read.
+        let _first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a.txt must produce an event");
+
+        std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+        std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+        let _ = release_tx.send(());
+
+        // Drain for 2 s.
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(ev)) => events.push(ev),
+                Ok(Err(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let b_events: Vec<_> = events
+            .iter()
+            .filter(|ev| {
+                ev.paths
+                    .iter()
+                    .any(|p| p.file_name().is_some_and(|n| n.to_str() == Some("b.txt")))
+            })
+            .collect();
+        assert!(
+            !b_events.is_empty(),
+            "the watcher must still report the vanished b.txt"
+        );
+        // `Create(CreateKind::Any)` is what notify emits when it opened the
+        // path to classify it and found it gone — the open that must never
+        // happen.
+        assert!(
+            !b_events
+                .iter()
+                .any(|ev| matches!(ev.kind, EventKind::Create(CreateKind::Any))),
+            "a vanished file must never be reported as Create(Any): {b_events:?}"
+        );
+    }
+
+    /// The fallback watch (no create notifications) still reports a newly
+    /// written file — its write arrives as a modify, which is what makes the
+    /// fallback acceptable on a ReFS Dev Drive.
+    #[cfg(windows)]
+    #[test]
+    fn the_fallback_watch_still_reports_a_new_file() {
+        use std::sync::mpsc;
+
+        let dir = tempdir().unwrap();
+        let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+        let mut watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.send(res);
+            },
+            no_create_config(),
+        )
+        .expect("build the fallback watcher");
+        watcher
+            .watch(dir.path(), RecursiveMode::Recursive)
+            .expect("start the fallback watch");
+
+        std::fs::write(dir.path().join("c.txt"), "c").unwrap();
+
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_c = false;
+        while !saw_c && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ok(ev)) => {
+                    if ev.paths.iter().any(|p| {
+                        p.file_name().is_some_and(|n| n.to_str() == Some("c.txt"))
+                    }) {
+                        saw_c = true;
+                    }
+                    events.push(ev);
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_c, "the fallback watch must still report c.txt");
+        // Keep draining briefly to catch a late event of any other kind.
+        let drain_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < drain_deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(ev)) => events.push(ev),
+                Ok(Err(_)) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(
+            events.iter().all(|ev| !matches!(ev.kind, EventKind::Create(_))),
+            "a watch without create notifications must never emit a Create event: {events:?}"
         );
     }
 }

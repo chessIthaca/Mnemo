@@ -11570,10 +11570,10 @@
     },
     {
       "id": "4b97812c",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1797894149577,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1797895723062,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-4b97812c-20261221-232843.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -11648,9 +11648,72 @@
           "renamed": []
         }
       ],
+      "drift_hash": "f45c9b0280ca9764da2cf47a0ee407eddd05977383c9ac5a8c19d93fb8a80daa",
+      "drift_checked": {
+        "external-lead": "b5e008ac5a25052db33daa50fb7661270325310f72bec3b79dea363678cd4356"
+      },
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Only external-lead's /lead/summary requirement changes (its delta is attached). tool-suite's tools and agent-workers' behaviour are untouched: claude_code.rs is named only as a file not to edit, and mcp_server.rs changes only the read-only summary's lead object."
+    },
+    {
+      "id": "b670dcdc",
+      "status": "open",
+      "created_at_ms": 1797944534134,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "code-index",
+          "added": [
+            {
+              "requirement": "The code-graph watcher never opens the files it reports",
+              "text": "On Windows the code-graph watcher SHALL learn whether a new entry is a file or a folder from the change notification itself and SHALL NOT open any file it is told about. It SHALL ask for extended notifications first; where a volume refuses them (a ReFS Dev Drive, for example) it SHALL watch without create notifications and log one line saying so. On other systems it SHALL keep the notify defaults.",
+              "why": "The default notify 9 watcher on Windows opens every created file to tell a file from a folder. The code-graph watch covers the whole project, target/ included, so every file the compiler wrote was opened for a moment, which broke its renames and threw away incremental builds. Watching fewer folders was rejected because a recursive Windows watch cannot exclude subfolders; a newer notify was not needed because 9.0.0 has both switches.",
+              "decisions": [
+                "Extended notifications first, per watch: on NTFS they keep every event.",
+                "No create notifications as the fallback: on a ReFS Dev Drive every new file still arrives as a modify; on NTFS it would miss empty and moved-in files.",
+                "macOS and Linux keep the defaults, because FSEvents can report a new file as one create event.",
+                "Memory and config watchers keep the defaults: they never see build output."
+              ],
+              "change": "the code-graph watcher no longer opens new files on Windows",
+              "scenarios": [
+                {
+                  "name": "A file that is gone before its event is read",
+                  "when": [
+                    "a file is created and deleted in a watched project before the watcher handles its create notification"
+                  ],
+                  "then": [
+                    "the watcher never reports it as a create of unknown kind, which is what opening a missing file produces"
+                  ],
+                  "and": [
+                    "the watcher still reports a change for that file"
+                  ]
+                },
+                {
+                  "name": "A volume refuses extended notifications",
+                  "when": [
+                    "the project is on a ReFS Dev Drive"
+                  ],
+                  "then": [
+                    "the watch starts without create notifications and logs one line saying so"
+                  ],
+                  "and": [
+                    "a new file written there still triggers an incremental pass"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "src/host/config_watcher.rs and src/host/memory_watcher.rs are only named under Don't touch; the config-files and memory-search behaviour does not change."
     }
   ]
 }

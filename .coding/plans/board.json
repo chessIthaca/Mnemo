@@ -12217,14 +12217,82 @@
     },
     {
       "id": "de03fdb7",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798542614627,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798553510938,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-de03fdb7-20261229-141150.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "A version bump, minor and patch dependency updates, two workflow action pins and a changelog section; no specified behaviour changes."
+      "no_spec_impact": "A version bump, minor and patch dependency updates, two workflow action pins and a changelog section; no specified behaviour changes.",
+      "lead_check": {
+        "tip": "f0bddb5c1efd875c856dba6826455440b4f9fafd",
+        "merges": [
+          "f0bddb5c1efd875c856dba6826455440b4f9fafd"
+        ],
+        "at_ms": 1798544404833
+      },
+      "closing_verification": {
+        "text": "I exercised the release end to end on the merged tree. PR #206 merged into main as 48bb5dd2, and its Cargo.toml says 2.15.0. build.yml on main (run 52519144011) passed windows, examples and macos; on macos the test re-run step was skipped, so the tests passed. I pushed the annotated tag v2.15.0 on 48bb5dd2. Tag run 52527922841 lost its macOS runner to capacity on attempt 1, and the failed-jobs rerun passed macos and release. gh release view v2.15.0 shows the release published (not a draft, immutable) and marked Latest, with Mnemo2_2.15.0_x64_en-US.msi, _x64-setup.exe, _aarch64.dmg, mnemo2.app.zip, Mnemo2.app.tar.gz, the three .sig files and latest.json. Downloaded, latest.json reports version 2.15.0 for darwin-aarch64 and the three windows targets. The lead check on wt/mnemo at f0bddb5c passed 7 of 7.",
+        "merges": [
+          "f0bddb5c1efd875c856dba6826455440b4f9fafd"
+        ],
+        "at_ms": 1798553510818
+      }
+    },
+    {
+      "id": "cb0e3c7a",
+      "status": "open",
+      "created_at_ms": 1798558705365,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "code-index",
+          "added": [
+            {
+              "requirement": "C# code in every conditional branch is indexed",
+              "text": "The code index SHALL extract the symbols and calls of C# code in every branch of a conditional directive (`#if`, `#elif`, `#else`), each at its true line in the file, whichever branch a compiler would pick. Source positions SHALL be those of the original file.",
+              "why": "The index answers questions about the source, not about one build configuration, and a project often keeps one platform's code in an #else branch. The tree-sitter-c-sharp 0.25 grammar returns every branch after the first as one opaque token, so that code would vanish from the index without an error. Staying on the older grammar was rejected because it fails to parse far more real files; parsing each branch as its own snippet was rejected because a method outside its class parses as something else.",
+              "decisions": [
+                "Conditional directive lines are blanked with spaces before parsing, so all branches parse as sibling code and every offset stays the same.",
+                "The extractor version was raised, so existing indexes re-parse each file once by themselves."
+              ],
+              "change": "Added with the move to tree-sitter-c-sharp 0.25, whose grammar hides #elif and #else branches.",
+              "scenarios": [
+                {
+                  "name": "Classes in different branches",
+                  "when": [
+                    "a C# file declares one class under `#if`, one under `#elif` and one under `#else`"
+                  ],
+                  "then": [
+                    "the index holds all three classes, each at its own line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Methods in an #else branch of a class",
+                  "when": [
+                    "a class body has one method under `#if` and another under `#else`, and the second calls a function"
+                  ],
+                  "then": [
+                    "both are indexed as methods of that class"
+                  ],
+                  "and": [
+                    "the call is recorded from the second method"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

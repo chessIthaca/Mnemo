@@ -6187,9 +6187,9 @@ async fn a_merge_notice_states_the_close_before_the_review() {
             ]));
             let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
             let board = lead.board_handle().expect("board");
-            let plan = new_plan(&lead, &["**One** - edit src/lib.rs"]);
+            let plan = new_plan(&lead, &["**One** - edit README.md"]);
             let worker =
-                mergeable_worker(&git, &team, "longrevw01", &plan, 1, "feature.rs").await;
+                mergeable_worker(&git, &team, "longrevw01", &plan, 1, "README.md").await;
             let summary: String =
                 "the review checked the merge, the tests and the board; ".repeat(12);
             team.review(
@@ -6236,6 +6236,82 @@ async fn a_merge_notice_states_the_close_before_the_review() {
             // The plan's Progress line keeps the full merge outcome.
             let markdown = board.read_markdown(&plan).expect("plan file");
             assert!(markdown.contains(summary.trim()), "{markdown}");
+
+            team.shutdown().await;
+            lead.shutdown().await;
+        },
+    )
+    .await;
+}
+
+/// The merge notice leads with the board outcome when the close waits on the
+/// lead check: the step's done line, the cannot-close line naming the missing
+/// lead check and the line saying Mnemo started it all sit inside the first
+/// 500 characters, ahead of the bounded review line (plan 46d0c91a).
+#[tokio::test]
+async fn a_merge_notice_shows_the_lead_check_wait_first() {
+    crate::mnemo2::test_budget::within_budget("a_merge_notice_shows_the_lead_check_wait_first", async move {
+            let git = TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            let config = tempfile::tempdir().expect("config");
+            let state = tempfile::tempdir().expect("state");
+            let llm = Arc::new(ScriptedLlm::new(vec![
+                text_turn(&["worker done"]),
+                text_turn(&["lead ack"]),
+            ]));
+            let (lead, team) = open_git_team(&git, &root, &config, &state, llm).await;
+            git.commit_files(
+                root.path(),
+                "checks",
+                &[(".coding/checks.toml", "commands = [\"git rev-parse HEAD\"]\n")],
+            );
+            let plan = new_plan(&lead, &["**One** - edit src/lib.rs"]);
+            let worker =
+                mergeable_worker(&git, &team, "longrevw02", &plan, 1, "feature.rs").await;
+            team.record_check(
+                &worker.id,
+                "git rev-parse HEAD".into(),
+                "passed".into(),
+                None,
+            )
+            .await
+            .expect("record the configured check on the worker tip");
+            let summary: String =
+                "the review checked the merge, the tests and the board; ".repeat(12);
+            team.review(
+                &worker.id,
+                summary.clone(),
+                Vec::new(),
+                review_evidence(),
+            )
+            .await
+            .expect("re-review with a long summary");
+            let mut signals = team.subscribe_board();
+
+            team.merge(&worker.id).await.expect("merge");
+            let notices = drain_notices(&mut signals);
+            let notice = notices
+                .iter()
+                .find(|notice| notice.contains("is done"))
+                .unwrap_or_else(|| panic!("no board notice: {notices:?}"));
+            let head: String = notice.chars().take(500).collect();
+            assert!(
+                head.contains(&format!("Plan {plan} step 1 is done")),
+                "{notice}"
+            );
+            assert!(
+                head.contains(
+                    "no passing lead check covers this plan's 1 merge(s) yet: run team_run_checks with no worker_id"
+                ),
+                "{notice}"
+            );
+            assert!(
+                head.contains(&format!(
+                    "Plan {plan}: every step is done and the close waits on a lead check, so Mnemo started it."
+                )),
+                "{notice}"
+            );
+            assert!(notice.chars().count() > 500, "{notice}");
 
             team.shutdown().await;
             lead.shutdown().await;

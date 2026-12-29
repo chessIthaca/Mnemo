@@ -14,15 +14,17 @@
 //! because the lead replaces its `TeamRuntime` when the project changes.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mnemo::app::team_ledger::{OpenTask, PlanReview, TeamLedger};
+use mnemo::app::team_ledger::{CloseEvidence, OpenTask, PlanReview, TeamLedger};
+use mnemo::project::git_seam::Git;
 use tokio::sync::Mutex;
 
 use crate::mnemo2::dispatch_routing::DispatchRoutingRow;
-use crate::mnemo2::phase3::MergeRecord;
-use crate::mnemo2::team::{TeamRuntime, WorkerRecord, WorkerStatus};
+use crate::mnemo2::phase3::{self, MergeRecord};
+use crate::mnemo2::team::{lead_check_commands, TeamRuntime, WorkerRecord, WorkerStatus};
 
 /// The lead's team slot, shared with `LeadRuntime`.
 pub(crate) type TeamSlot = Arc<Mutex<Option<Arc<TeamRuntime>>>>;
@@ -109,6 +111,39 @@ pub(crate) fn merge_commits(workers: &[WorkerRecord], plan_id: &str) -> Vec<Stri
         .into_iter()
         .map(|merge| merge.commit.clone())
         .collect()
+}
+
+/// The close gates' evidence for `merges` (plan 46d0c91a): whether
+/// `.coding/checks.toml` configures at least one lead-check command, and
+/// whether at least one merge landed and every one changed Markdown files only
+/// against its first parent. Without a repository both flags are false, so the
+/// gates apply; a Git error counts as not Markdown-only.
+pub(crate) async fn close_evidence_for(
+    merges: Vec<String>,
+    repo: Option<(&dyn Git, &Path)>,
+) -> CloseEvidence {
+    let Some((git, root)) = repo else {
+        return CloseEvidence {
+            merges,
+            docs_only: false,
+            lead_check_configured: false,
+        };
+    };
+    let lead_check_configured = !lead_check_commands(root).is_empty();
+    let mut docs_only = !merges.is_empty();
+    for merge in &merges {
+        if !docs_only {
+            break;
+        }
+        if phase3::docs_only_change(git, root, &format!("{merge}^1"), merge).await != Ok(true) {
+            docs_only = false;
+        }
+    }
+    CloseEvidence {
+        merges,
+        docs_only,
+        lead_check_configured,
+    }
 }
 
 /// The plan's team review: blocked while a task or finding is open, otherwise
@@ -384,17 +419,37 @@ impl TeamLedger for LeadTeamLedger {
     async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
         merge_commits(&self.workers().await, plan_id)
     }
+
+    async fn close_evidence(&self, plan_id: &str) -> CloseEvidence {
+        let team = self.team.lock().await.clone();
+        match team {
+            Some(team) => team.close_evidence(plan_id).await,
+            None => CloseEvidence::default(),
+        }
+    }
 }
 
 /// A [`TeamLedger`] over a team's own record list. The team uses it to close
 /// plans after a merge, with no round trip through the lead's team slot.
 pub(crate) struct RecordsLedger {
     records: Arc<Mutex<Vec<WorkerRecord>>>,
+    repo: Option<(Arc<dyn Git>, PathBuf)>,
 }
 
 impl RecordsLedger {
     pub(crate) fn new(records: Arc<Mutex<Vec<WorkerRecord>>>) -> Self {
-        Self { records }
+        Self {
+            records,
+            repo: None,
+        }
+    }
+
+    /// Give the ledger the team's git and workspace root so the close gates
+    /// read real evidence (plan 46d0c91a). A production ledger must carry it;
+    /// without it every plan with a merge looks exempt from the lead-check gate.
+    pub(crate) fn with_repo(mut self, git: Arc<dyn Git>, root: PathBuf) -> Self {
+        self.repo = Some((git, root));
+        self
     }
 }
 
@@ -414,6 +469,15 @@ impl TeamLedger for RecordsLedger {
 
     async fn merge_commits(&self, plan_id: &str) -> Vec<String> {
         merge_commits(&self.records.lock().await, plan_id)
+    }
+
+    async fn close_evidence(&self, plan_id: &str) -> CloseEvidence {
+        let merges = self.merge_commits(plan_id).await;
+        let repo = self
+            .repo
+            .as_ref()
+            .map(|(git, root)| (git.as_ref(), root.as_path()));
+        close_evidence_for(merges, repo).await
     }
 }
 
@@ -792,5 +856,38 @@ mod tests {
         assert_eq!(ledger.live_worker_turns().await, 0);
         assert!(ledger.open_tasks("p", None).await.is_empty());
         assert!(matches!(ledger.plan_review("p", "T").await, PlanReview::Ready { .. }));
+    }
+
+    /// Without a repository the close evidence carries only the merges, so
+    /// every close gate applies (plan 46d0c91a).
+    #[tokio::test]
+    async fn close_evidence_without_a_repo_is_only_the_merges() {
+        let mut merged = worker("w1", "merged", Some("p1"), Some(0));
+        let mut merge = merge_record();
+        merge.commit = "aaa1111".into();
+        merged.merge = Some(merge);
+        let ledger = RecordsLedger::new(Arc::new(Mutex::new(vec![merged])));
+        let evidence = ledger.close_evidence("p1").await;
+        assert_eq!(evidence.merges, vec!["aaa1111".to_string()]);
+        assert!(!evidence.docs_only);
+        assert!(!evidence.lead_check_configured);
+    }
+
+    /// A merge that was reverted drops out of the close evidence (plan
+    /// 46d0c91a).
+    #[tokio::test]
+    async fn a_reverted_merge_is_not_in_the_close_evidence() {
+        let mut kept = worker("w1", "merged", Some("p1"), Some(0));
+        let mut first = merge_record();
+        first.commit = "aaa1111".into();
+        kept.merge = Some(first);
+        let mut reverted = worker("w2", "merged", Some("p1"), Some(1));
+        let mut second = merge_record();
+        second.commit = "bbb2222".into();
+        second.revert_commit = Some("ccc3333".into());
+        reverted.merge = Some(second);
+        let ledger = RecordsLedger::new(Arc::new(Mutex::new(vec![kept, reverted])));
+        let evidence = ledger.close_evidence("p1").await;
+        assert_eq!(evidence.merges, vec!["aaa1111".to_string()]);
     }
 }

@@ -103,7 +103,7 @@ rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 # (~rav1e, minutes of cold compile). Coding-only/light builds skip it and run
 # the built-in hash embedder (keyword-tier recall, status Failed when a model
 # is configured). The app (src-tauri) always selects the feature.
-fastembed = { version = "7", optional = true }
+fastembed = { version = "8", optional = true }
 
 # HTTP for embeddings fallback (Ollama /api/embed)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "stream"] }
@@ -150,7 +150,7 @@ tree-sitter-go = "0.25.0"
 tree-sitter-java = "0.23.5"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
-tree-sitter-c-sharp = "0.24.0"
+tree-sitter-c-sharp = "0.25.0"
 tree-sitter-ruby = "0.23.1"
 tree-sitter-php = "0.25.1"
 tree-sitter-html = "0.23.2"

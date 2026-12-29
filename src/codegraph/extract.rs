@@ -310,9 +310,16 @@ pub fn extract_file_with(
     lang: Lang,
     parsers: &mut ParserCache,
 ) -> FileExtract {
+    // The 0.25 C# grammar returns every branch after the first of a
+    // conditional directive as one opaque token; parse a copy with the
+    // directive lines blanked (same offsets) so every branch survives.
+    let parsed_src = match lang {
+        Lang::CSharp => blank_csharp_conditionals(source),
+        _ => std::borrow::Cow::Borrowed(source),
+    };
     let Some(tree) = parsers
         .parser(lang)
-        .and_then(|p| p.parse(source, None))
+        .and_then(|p| p.parse(parsed_src.as_ref(), None))
     else {
         // Grammar/runtime ABI mismatch or a parse failure — nothing
         // sensible to extract.
@@ -1372,6 +1379,83 @@ fn visit_c(node: tree_sitter::Node, ctx: &mut Ctx) {
 
 // ================================ C# walk ==================================
 
+/// Blank every C# conditional directive line (`#if`, `#elif`, `#else`,
+/// `#endif`) with spaces, keeping the byte length and every newline in
+/// place. The tree-sitter-c-sharp 0.25 grammar returns the branches after
+/// `#elif`/`#else` as one opaque `preproc_else` token, so without this
+/// their symbols and calls would be lost; blanked, every branch parses as
+/// ordinary sibling code at its original offsets. Other directives
+/// (`#region`, `#pragma`, ...) are left untouched.
+fn blank_csharp_conditionals(source: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = source.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut line_start = 0;
+    let mut first_line = true;
+    loop {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        if is_csharp_conditional_line(&bytes[line_start..content_end], first_line) {
+            let v = out.get_or_insert_with(|| bytes.to_vec());
+            for b in &mut v[line_start..content_end] {
+                *b = b' ';
+            }
+        }
+        first_line = false;
+        if line_end >= bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    match out {
+        Some(v) => std::borrow::Cow::Owned(
+            String::from_utf8(v).expect("blanking replaces whole lines with ASCII spaces"),
+        ),
+        None => std::borrow::Cow::Borrowed(source),
+    }
+}
+
+/// Whether `line` (one line's bytes, without its line ending) is a C#
+/// conditional directive: optional leading whitespace (and a BOM on the
+/// first line), `#`, optional spaces/tabs, then exactly one of `if`,
+/// `elif`, `else`, `endif` as a whole word (so `#iffy` and `#region` are
+/// not).
+fn is_csharp_conditional_line(line: &[u8], first_line: bool) -> bool {
+    let mut i = 0;
+    if first_line && line.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= line.len() || line[i] != b'#' {
+        return false;
+    }
+    i += 1;
+    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < line.len()
+        && (line[i].is_ascii_alphabetic() || line[i].is_ascii_digit() || line[i] == b'_')
+    {
+        i += 1;
+    }
+    matches!(
+        &line[start..i],
+        [b'i', b'f']
+            | [b'e', b'l', b'i', b'f']
+            | [b'e', b'l', b's', b'e']
+            | [b'e', b'n', b'd', b'i', b'f']
+    )
+}
+
 /// Visit a C# node's named children. Attribute lists and modifiers are
 /// fields, so declarations arrive directly; `namespace` blocks recurse.
 fn visit_csharp(node: tree_sitter::Node, ctx: &mut Ctx) {
@@ -1388,7 +1472,7 @@ fn visit_csharp(node: tree_sitter::Node, ctx: &mut Ctx) {
                 ctx.in_impl -= 1;
                 ctx.scope.pop();
             }
-            "struct_declaration" => {
+            "struct_declaration" | "union_declaration" => {
                 let name = field_text(child, "name", ctx);
                 let _id = ctx.def(&name, SymbolKind::Struct, child);
                 ctx.in_impl += 1;
@@ -1971,11 +2055,12 @@ fn is_comment_only(trimmed: &str) -> bool {
 /// legitimately target a class or a free fn. The receiver shapes per
 /// grammar: `field_expression` (Rust, C, C++), `member_expression`
 /// (TS/JS and HTML scripts), `attribute` (Python), `selector_expression`
-/// (Go), `member_access_expression` (C#).
+/// (Go), `member_access_expression` and `member_binding_expression` (C#).
 fn callee_call_kind(callee: tree_sitter::Node) -> RefKind {
     match callee.kind() {
         "field_expression" | "member_expression" | "attribute"
-        | "selector_expression" | "member_access_expression" => RefKind::MethodCall,
+        | "selector_expression" | "member_access_expression"
+        | "member_binding_expression" => RefKind::MethodCall,
         _ => RefKind::Call,
     }
 }
@@ -2934,6 +3019,160 @@ namespace App {
             .refs
             .iter()
             .any(|r| r.kind == RefKind::Import && r.name == "Linq"));
+    }
+
+    const CS_CONDITIONAL_SRC: &str = r#"
+using System;
+
+namespace N {
+#if NET5
+    public class Alpha {
+        void Run() { }
+    }
+#elif NET6
+    public class Beta {
+        void B() { }
+    }
+#else
+    public class Gamma {
+        void G() { }
+    }
+#endif
+
+    public class Both {
+#if ACTIVE
+        void First() { }
+#else
+        void Second() {
+            Helper();
+        }
+#endif
+#if OUTER
+#if INNER
+        void Nested() { }
+#endif
+        void StillOuter() { }
+#endif
+#if ATTR_A
+        [Obsolete]
+#endif
+        [Serializable]
+        void Annotated() { }
+    }
+}
+"#;
+
+    #[test]
+    fn csharp_indexes_every_conditional_branch() {
+        let f = extract_file("Cond.cs", CS_CONDITIONAL_SRC, Lang::CSharp);
+        let line_of = |needle: &str| {
+            CS_CONDITIONAL_SRC
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not in source"))
+                + 1
+        };
+        for (name, kind, needle) in [
+            ("Alpha", SymbolKind::Class, "class Alpha"),
+            ("Run", SymbolKind::Method, "void Run()"),
+            ("Beta", SymbolKind::Class, "class Beta"),
+            ("B", SymbolKind::Method, "void B()"),
+            ("Gamma", SymbolKind::Class, "class Gamma"),
+            ("G", SymbolKind::Method, "void G()"),
+            ("Both", SymbolKind::Class, "class Both"),
+            ("First", SymbolKind::Method, "void First()"),
+            ("Second", SymbolKind::Method, "void Second()"),
+            ("Nested", SymbolKind::Method, "void Nested()"),
+            ("StillOuter", SymbolKind::Method, "void StillOuter()"),
+            // Attributes are part of the method node, so it starts at the
+            // first attribute line — split from the second by a conditional.
+            ("Annotated", SymbolKind::Method, "[Obsolete]"),
+        ] {
+            let s = sym(&f, name);
+            assert_eq!(s.kind, kind, "{name} kind");
+            assert_eq!(s.start_line, line_of(needle), "{name} start_line");
+        }
+        // The class contains the methods from both of its branches.
+        let both = sym(&f, "Both").id.clone();
+        for name in ["First", "Second", "Nested", "StillOuter", "Annotated"] {
+            let child = sym(&f, name).id.clone();
+            assert!(
+                f.contains.iter().any(|(p, c)| p == &both && c == &child),
+                "Both contains {name}"
+            );
+        }
+        // The call inside the #else method is anchored to that method.
+        let second = sym(&f, "Second").id.clone();
+        assert!(f.refs.iter().any(|r| r.kind == RefKind::Call
+            && r.name == "Helper"
+            && r.from == second));
+    }
+
+    #[test]
+    fn blanking_csharp_conditionals_keeps_every_offset() {
+        let newline_positions = |s: &str| {
+            s.bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\n')
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let lf = "\u{feff}#if X\nclass A {\n}\n    # else // ü\nclass B {\n}\n  # endif // done\n#region R\n#pragma warning disable\n#iffy\n";
+        let out = blank_csharp_conditionals(lf);
+        assert_eq!(out.len(), lf.len());
+        assert_eq!(newline_positions(&out), newline_positions(lf));
+        let out_lines: Vec<&str> = out.lines().collect();
+        let src_lines: Vec<&str> = lf.lines().collect();
+        assert_eq!(out_lines.len(), src_lines.len());
+        // BOM + `#if`, a `# else` with a multi-byte comment, an indented
+        // `# endif`: blanked to one space per byte.
+        for i in [0, 3, 6] {
+            assert_eq!(out_lines[i], " ".repeat(src_lines[i].len()));
+        }
+        // Other directives and lookalikes are unchanged.
+        for i in [7, 8, 9] {
+            assert_eq!(out_lines[i], src_lines[i]);
+        }
+        // CRLF: same byte length, same newline and carriage-return offsets.
+        let crlf = "\u{feff}#if X\r\nclass A {\r\n}\r\n  #endif\r\n#region R\r\n";
+        let out = blank_csharp_conditionals(crlf);
+        assert_eq!(out.len(), crlf.len());
+        assert_eq!(newline_positions(&out), newline_positions(crlf));
+        let cr_positions = |s: &str| {
+            s.bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\r')
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cr_positions(&out), cr_positions(crlf));
+        let out_lines: Vec<&str> = out.lines().collect();
+        let src_lines: Vec<&str> = crlf.lines().collect();
+        assert_eq!(out_lines[0], " ".repeat(src_lines[0].len()));
+        assert_eq!(out_lines[3], " ".repeat(src_lines[3].len()));
+        assert_eq!(out_lines[4], src_lines[4]);
+        // Without a conditional directive the source is borrowed unchanged.
+        let plain = "class A {\n    void M() { }\n}\n#region R\n#iffy\n#pragma x\n";
+        assert!(matches!(
+            blank_csharp_conditionals(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn extracts_csharp_unions_and_conditional_calls() {
+        let src = "\npublic union Shape(Circle, Square) { public int Area() => Calc(); }\nclass User {\n    void Go() { obj?.Maybe(); }\n}\n";
+        let f = extract_file("U.cs", src, Lang::CSharp);
+        assert_eq!(sym(&f, "Shape").kind, SymbolKind::Struct);
+        assert_eq!(sym(&f, "Area").kind, SymbolKind::Method);
+        let area = sym(&f, "Area").id.clone();
+        assert!(f.refs.iter().any(|r| r.kind == RefKind::Call
+            && r.name == "Calc"
+            && r.from == area));
+        let go = sym(&f, "Go").id.clone();
+        assert!(f.refs.iter().any(|r| r.kind == RefKind::MethodCall
+            && r.name == "Maybe"
+            && r.from == go));
     }
 
     const HTML_SRC: &str = r#"<!DOCTYPE html>

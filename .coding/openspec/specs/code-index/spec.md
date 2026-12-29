@@ -103,21 +103,28 @@ Every project open SHALL show its code pass. A project with no code index yet SH
 - **THEN** both answers come from the same query layer and agree
 
 ### Requirement: The graph survives a restart and re-derives on drift
-The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive a restart without a full re-parse. Each pass SHALL prune the rows of deleted files, replace one changed file's symbols and refs in a single transaction, and re-resolve call and import edges from the stored refs so a symbol that moved is re-pointed without re-parsing unchanged files. The OS watcher SHALL trigger one debounced incremental pass for every create, modify and remove event it receives, and a new file SHALL trigger that pass even where the watch receives no create notifications, through the modify event its write produces. A watcher or pass failure SHALL be logged and skipped rather than fatal; an inline index repair SHALL record one structured staleness line per stale file instead of only a count.
+The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive a restart without a full re-parse. The one exception is an update that changes what the extractor records: the next pass SHALL then re-parse each file once and skip unchanged files again afterwards. Each pass SHALL prune the rows of deleted files, replace one changed file's symbols and refs in a single transaction, and re-resolve call and import edges from the stored refs so a symbol that moved is re-pointed without re-parsing unchanged files. The OS watcher SHALL trigger one debounced incremental pass for every create, modify and remove event it receives, and a new file SHALL trigger that pass even where the watch receives no create notifications, through the modify event its write produces. A watcher or pass failure SHALL be logged and skipped rather than fatal; an inline index repair SHALL record one structured staleness line per stale file instead of only a count.
 
-**Why:** A graph that is thrown away on every start makes the first symbol question of every session slow, and the cross-file edges are derived data that can be recomputed from stored refs far more cheaply than by parsing the tree again. A debounced watcher keeps a working tree's graph current while the user types, but it must never be able to break the session, so its failures are diagnostics. The staleness log exists because a bare reindexed-N-stale-files count cannot answer why files went stale; the log is what makes a recurring drift diagnosable.
+**Why:** A graph that is thrown away on every start makes the first symbol question of every session slow, and the cross-file edges are derived data that can be recomputed from stored refs far more cheaply than by parsing the tree again. Rows written by an older extractor would stay wrong for every file nobody edits, so each file carries the extractor version that wrote it and is re-parsed once when that version is older; asking the user to rebuild the index by hand was rejected. A debounced watcher keeps a working tree's graph current while the user types, but it must never be able to break the session, so its failures are diagnostics. The staleness log exists because a bare reindexed-N-stale-files count cannot answer why files went stale; the log is what makes a recurring drift diagnosable.
 
 **Decisions:**
 - Ref edges are re-resolved after a changed file's rows are replaced, so an unchanged file's call to a moved symbol follows it (src/codegraph/store.rs:5-20).
 - Staleness is logged as one line per file with its cause class, and the log is append-only, size-capped and rotated; a failed write is reported on stderr and swallowed (src/index_staleness.rs:5-28).
+- Each file's rows carry the extractor version that wrote them; an older version counts as stale in the next pass.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · src/codegraph/store.rs, src/codegraph/watcher.rs and src/index_staleness.rs
 - 2026-12-22 · modified · plan b670dcdc "Code-graph watcher never opens new files, so Rust builds keep their incremental cache" · a new file triggers the pass even where the watch gets no create notifications · [change](../../changes/archive/2026-12-22-b670dcdc-code-graph-watcher-never-opens-new-files/)
+- 2026-12-29 · modified · plan cb0e3c7a "tree-sitter-c-sharp 0.25: index C# code in every #if branch" · Names the one-time re-parse after an update that changes what the extractor records. · [change](../../changes/archive/2026-12-29-cb0e3c7a-tree-sitter-c-sharp-0-25-index-c-code-in/)
 
 #### Scenario: A restart
 - **WHEN** Mnemo2 is restarted on an indexed project
 - **THEN** symbol questions are answered from the stored graph without a full re-parse
+
+#### Scenario: An update changes what the extractor records
+- **WHEN** a project indexed by an older extractor version is opened
+- **THEN** the next pass re-parses each file once
+- **AND** the pass after it skips every unchanged file
 
 #### Scenario: A changed file
 - **WHEN** one file changes
@@ -160,6 +167,28 @@ On Windows the code-graph watcher SHALL learn whether a new entry is a file or a
 - **THEN** the watch starts without create notifications and logs one line saying so
 - **AND** a new file written there still triggers an incremental pass
 
+### Requirement: C# code in every conditional branch is indexed
+The code index SHALL extract the symbols and calls of C# code in every branch of a conditional directive (`#if`, `#elif`, `#else`), each at its true line in the file, whichever branch a compiler would pick. Source positions SHALL be those of the original file.
+
+**Why:** The index answers questions about the source, not about one build configuration, and a project often keeps one platform's code in an #else branch. The tree-sitter-c-sharp 0.25 grammar returns every branch after the first as one opaque token, so that code would vanish from the index without an error. Staying on the older grammar was rejected because it fails to parse far more real files; parsing each branch as its own snippet was rejected because a method outside its class parses as something else.
+
+**Decisions:**
+- Conditional directive lines are blanked with spaces before parsing, so all branches parse as sibling code and every offset stays the same.
+- The extractor version was raised, so existing indexes re-parse each file once by themselves.
+
+**History:**
+- 2026-12-29 · added · plan cb0e3c7a "tree-sitter-c-sharp 0.25: index C# code in every #if branch" · Added with the move to tree-sitter-c-sharp 0.25, whose grammar hides #elif and #else branches. · [change](../../changes/archive/2026-12-29-cb0e3c7a-tree-sitter-c-sharp-0-25-index-c-code-in/)
+
+#### Scenario: Classes in different branches
+- **WHEN** a C# file declares one class under `#if`, one under `#elif` and one under `#else`
+- **THEN** the index holds all three classes, each at its own line
+
+#### Scenario: Methods in an #else branch of a class
+- **WHEN** a class body has one method under `#if` and another under `#else`, and the second calls a function
+- **THEN** both are indexed as methods of that class
+- **AND** the call is recorded from the second method
+
 ## History
 
 - 2026-12-22 · plan b670dcdc "Code-graph watcher never opens new files, so Rust builds keep their incremental cache" · added "The code-graph watcher never opens the files it reports" — the code-graph watcher no longer opens new files on Windows; modified "The graph survives a restart and re-derives on drift" — a new file triggers the pass even where the watch gets no create notifications · [change](../../changes/archive/2026-12-22-b670dcdc-code-graph-watcher-never-opens-new-files/)
+- 2026-12-29 · plan cb0e3c7a "tree-sitter-c-sharp 0.25: index C# code in every #if branch" · added "C# code in every conditional branch is indexed" — Added with the move to tree-sitter-c-sharp 0.25, whose grammar hides #elif and #else branches.; modified "The graph survives a restart and re-derives on drift" — Names the one-time re-parse after an update that changes what the extractor records. · [change](../../changes/archive/2026-12-29-cb0e3c7a-tree-sitter-c-sharp-0-25-index-c-code-in/)

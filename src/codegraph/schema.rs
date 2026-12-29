@@ -64,9 +64,11 @@ use crate::error::Result;
 /// embedding chunk, plan d3336a8a step 9; v3: the chunk text gains the
 /// name's split words, the enclosing type and the body excerpt, so every
 /// text hash changes and every symbol re-embeds lazily, plan d3336a8a
-/// step 15). A plain index pass re-parses stamped-older files exactly
-/// once — same backfill shape as `cg_content_meta`, never perpetual.
-pub const EXTRACTOR_VERSION: i64 = 3;
+/// step 15; v4: C# symbols from every conditional branch, C# unions, and
+/// `a?.B()` as a method call, plan cb0e3c7a). A plain index pass re-parses
+/// stamped-older files exactly once — same backfill shape as
+/// `cg_content_meta`, never perpetual.
+pub const EXTRACTOR_VERSION: i64 = 4;
 
 /// Enable the same pragmas the memory store relies on: WAL (concurrent readers
 /// never block the background index writer), a busy timeout so a reader waits

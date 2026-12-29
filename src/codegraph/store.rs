@@ -486,6 +486,7 @@ impl Store {
         content: &str,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        Self::delete_content_rows(&tx, &[path])?;
         Self::upsert_entry(&tx, path, content_hash, mtime, indexed_at_ms, data, content)?;
         tx.commit()?;
         Ok(())
@@ -498,10 +499,22 @@ impl Store {
     /// are applied in the given order — the walk's sorted order, so the
     /// result is deterministic regardless of worker interleaving. A failure
     /// rolls the whole wave back (the caller falls back to per-file
-    /// application so one bad file cannot lose the wave).
+    /// application so one bad file cannot lose the wave). The old full-text
+    /// rows of the whole wave go in ONE content-table scan up front (plan
+    /// 0376c931); a path that appears twice in the wave has the earlier
+    /// entry's rows deleted again before the later entry, so the later
+    /// entry still replaces the earlier one.
     pub fn upsert_files(&mut self, entries: &[UpsertEntry], indexed_at_ms: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        Self::delete_content_rows(&tx, &paths)?;
+        let mut applied: HashSet<&str> = HashSet::with_capacity(entries.len());
         for e in entries {
+            if !applied.insert(e.path.as_str()) {
+                // The wave holds this path again: drop the rows the earlier
+                // entry wrote so the later entry replaces them.
+                Self::delete_content_rows(&tx, &[e.path.as_str()])?;
+            }
             Self::upsert_entry(
                 &tx,
                 &e.path,
@@ -540,13 +553,36 @@ impl Store {
         Ok(())
     }
 
+    /// Delete the full-text content rows of every path in `paths` with ONE
+    /// table scan (plan 0376c931). `path` is UNINDEXED in the FTS5
+    /// `cg_content` table, so every `DELETE ... WHERE path = ?1` scans every
+    /// row, and one delete per file made a full re-index take many minutes
+    /// (17m21s on this repository) while holding the store lock for ~90 s a
+    /// wave. The paths travel as one JSON array, so the statement text is
+    /// the same for every wave size and no parameter limit applies — never
+    /// string-format the list, a path may hold quotes or backslashes.
+    fn delete_content_rows(tx: &rusqlite::Transaction, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_string(paths)?;
+        tx.prepare_cached(
+            "DELETE FROM cg_content WHERE path IN (SELECT value FROM json_each(?1))",
+        )?
+        .execute(params![json])?;
+        Ok(())
+    }
+
     /// The per-file row replacement shared by [`Store::upsert_file`] and
     /// [`Store::upsert_files`]: deletes the file's old symbols/refs/edges
-    /// (both edge directions) and re-inserts symbols/refs/contains-edges +
-    /// the FTS content rows + the meta hash row, all against the caller's
-    /// open transaction. Every statement goes through the connection's
-    /// statement cache (`prepare_cached`), so the wave loop pays no
-    /// per-entry prepare (backlog 5a85e36c).
+    /// (both edge directions) and the meta rows, and re-inserts the
+    /// symbols/refs/contains-edges + the FTS content rows + the meta hash
+    /// row, all against the caller's open transaction. The caller has already
+    /// deleted the file's old `cg_content` rows in this transaction
+    /// ([`Store::delete_content_rows`]) — `path` is UNINDEXED there, so a
+    /// per-entry delete would scan the table once per file. Every statement
+    /// goes through the connection's statement cache (`prepare_cached`), so
+    /// the wave loop pays no per-entry prepare (backlog 5a85e36c).
     fn upsert_entry(
         tx: &rusqlite::Transaction,
         path: &str,
@@ -567,8 +603,6 @@ impl Store {
         tx.prepare_cached("DELETE FROM cg_symbols WHERE file = ?1")?
             .execute(params![path])?;
         tx.prepare_cached("DELETE FROM cg_refs WHERE file = ?1")?
-            .execute(params![path])?;
-        tx.prepare_cached("DELETE FROM cg_content WHERE path = ?1")?
             .execute(params![path])?;
         tx.prepare_cached("DELETE FROM cg_content_meta WHERE path = ?1")?
             .execute(params![path])?;
@@ -739,11 +773,11 @@ impl Store {
         Ok(())
     }
 
-    /// Delete one file's rows (and its edges) — used when a source file is
-    /// removed from the project. Call/import edges are refreshed by
-    /// [`Store::rebuild_edges`] afterwards.
-    pub fn remove_file(&mut self, path: &str) -> Result<()> {
-        let tx = self.conn.transaction()?;
+    /// Delete one file's non-FTS rows (its symbols/refs/edges plus the meta
+    /// rows) against the caller's open transaction. The caller has already
+    /// deleted the file's `cg_content` rows (plan 0376c931: a wave or a prune
+    /// deletes them all in one scan).
+    fn remove_file_rows(tx: &rusqlite::Transaction, path: &str) -> Result<()> {
         let ids: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM cg_symbols WHERE file = ?1")?;
             let rows = stmt.query_map(params![path], |r| r.get(0))?;
@@ -752,7 +786,6 @@ impl Store {
         tx.execute("DELETE FROM cg_files WHERE path = ?1", params![path])?;
         tx.execute("DELETE FROM cg_symbols WHERE file = ?1", params![path])?;
         tx.execute("DELETE FROM cg_refs WHERE file = ?1", params![path])?;
-        tx.execute("DELETE FROM cg_content WHERE path = ?1", params![path])?;
         tx.execute("DELETE FROM cg_content_meta WHERE path = ?1", params![path])?;
         tx.execute("DELETE FROM cg_extract_meta WHERE path = ?1", params![path])?;
         {
@@ -771,26 +804,47 @@ impl Store {
                 del_vec.execute(params![id])?;
             }
         }
+        Ok(())
+    }
+
+    /// Delete one file's rows (and its edges) — used when a source file is
+    /// removed from the project. Call/import edges are refreshed by
+    /// [`Store::rebuild_edges`] afterwards. The file's full-text rows go in
+    /// one scan with its one path (plan 0376c931).
+    pub fn remove_file(&mut self, path: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        Self::delete_content_rows(&tx, &[path])?;
+        Self::remove_file_rows(&tx, path)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Delete rows for every indexed file **not** in `present`. Returns how
     /// many files were pruned. The startup sweep that forgets deleted files.
+    /// All missing files are pruned in ONE transaction, their full-text rows
+    /// deleted in ONE content-table scan (plan 0376c931); nothing missing is
+    /// a no-op that opens no transaction.
     pub fn prune_missing(&mut self, present: &HashSet<String>) -> Result<usize> {
         let indexed: Vec<String> = {
             let mut stmt = self.conn.prepare("SELECT path FROM cg_files")?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
-        let mut pruned = 0;
-        for path in indexed {
-            if !present.contains(&path) {
-                self.remove_file(&path)?;
-                pruned += 1;
-            }
+        let missing: Vec<String> = indexed
+            .into_iter()
+            .filter(|path| !present.contains(path))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
         }
-        Ok(pruned)
+        let tx = self.conn.transaction()?;
+        let paths: Vec<&str> = missing.iter().map(String::as_str).collect();
+        Self::delete_content_rows(&tx, &paths)?;
+        for path in &missing {
+            Self::remove_file_rows(&tx, path)?;
+        }
+        tx.commit()?;
+        Ok(missing.len())
     }
 
     /// Re-derive every call/import edge from the persisted refs, replacing the
@@ -1770,6 +1824,269 @@ mod tests {
             )],
             contains: vec![("b.rs::module".to_string(), "b.rs::user::2".to_string())],
         }
+    }
+
+    /// A wave entry for a content-only file of 50 non-blank lines, each a
+    /// small function with unique identifiers — enough FTS tokens that one
+    /// content-table scan is far costlier than the rest of the statement
+    /// work, so the step count exposes a per-file scan.
+    fn scannable_entry(path: &str, tag: &str) -> UpsertEntry {
+        let content: String = (0..50)
+            .map(|i| format!("fn {tag}_{i}() {{ let value_{i} = {i}; }}\n"))
+            .collect();
+        UpsertEntry {
+            path: path.to_string(),
+            content_hash: "h1".to_string(),
+            mtime: 100,
+            data: FileData {
+                symbols: vec![],
+                refs: vec![],
+                contains: vec![],
+            },
+            content,
+        }
+    }
+
+    /// Install a SQLite progress handler (`num_ops` 1) that counts every
+    /// step and never aborts; pair with [`finish_step_count`].
+    fn start_step_count(s: &mut Store) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        s.conn
+            .progress_handler(1, Some(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                false
+            }))
+            .unwrap();
+        calls
+    }
+
+    /// Remove the progress handler installed by [`start_step_count`] and
+    /// return the steps it counted.
+    fn finish_step_count(s: &mut Store, calls: &std::sync::atomic::AtomicUsize) -> usize {
+        use std::sync::atomic::Ordering;
+        s.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        calls.load(Ordering::Relaxed)
+    }
+
+    /// A content-only wave entry whose single non-blank line carries `word`.
+    fn content_entry(path: &str, word: &str) -> UpsertEntry {
+        UpsertEntry {
+            path: path.to_string(),
+            content_hash: "h1".to_string(),
+            mtime: 100,
+            data: FileData {
+                symbols: vec![],
+                refs: vec![],
+                contains: vec![],
+            },
+            content: format!("{word}\n"),
+        }
+    }
+
+    /// Number of stored full-text rows for one path.
+    fn content_rows(s: &Store, path: &str) -> i64 {
+        s.conn
+            .query_row(
+                "SELECT COUNT(*) FROM cg_content WHERE path = ?1",
+                params![path],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Regression test (plan 0376c931): a wave deletes its old full-text rows
+    /// with ONE content-table scan, not one per file. `cg_content.path` is
+    /// UNINDEXED in the FTS5 table, so a per-file delete scanned every row
+    /// and a wave's cost grew with the square of its file count. The SQLite
+    /// step count therefore stays linear: doubling 20 files to 40 costs far
+    /// less than the 4x a per-file scan would.
+    #[test]
+    fn reindexing_a_wave_scans_the_content_rows_once() {
+        let mut steps = Vec::new();
+        for files in [20usize, 40] {
+            let mut s = Store::open_in_memory().unwrap();
+            let entries: Vec<UpsertEntry> = (0..files)
+                .map(|i| scannable_entry(&format!("f{i}.rs"), &format!("f{i}")))
+                .collect();
+            s.upsert_files(&entries, 1).unwrap();
+            let calls = start_step_count(&mut s);
+            s.upsert_files(&entries, 2).unwrap();
+            steps.push(finish_step_count(&mut s, &calls));
+            let rows: i64 = s
+                .conn
+                .query_row("SELECT COUNT(*) FROM cg_content", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                rows,
+                (files * 50) as i64,
+                "every line is still indexed once"
+            );
+        }
+        assert!(
+            (steps[1] as f64) < 2.6 * (steps[0] as f64),
+            "40 files cost {} steps vs 20 files {} steps — must stay under 2.6x",
+            steps[1],
+            steps[0]
+        );
+    }
+
+    /// A wave replaces the content rows of exactly the files it carries
+    /// (plan 0376c931): the old words of the wave's files are gone, their new
+    /// words are found, and another file's rows are untouched — including a
+    /// path with a single quote, a double quote and a backslash, which must
+    /// survive the JSON encoding.
+    #[test]
+    fn a_wave_replaces_only_its_own_content_rows() {
+        let mut s = Store::open_in_memory().unwrap();
+        let weird = "q'uo\"te\\b.rs";
+        let first = vec![
+            content_entry("a.rs", "oldalpha"),
+            content_entry(weird, "oldbravo"),
+            content_entry("c.rs", "charlie"),
+        ];
+        s.upsert_files(&first, 1).unwrap();
+
+        let wave = vec![
+            content_entry("a.rs", "newalpha"),
+            content_entry(weird, "newbravo"),
+        ];
+        s.upsert_files(&wave, 2).unwrap();
+
+        for gone in ["oldalpha", "oldbravo"] {
+            assert!(
+                s.search_content(gone, 10).unwrap().is_empty(),
+                "{gone} must be gone"
+            );
+        }
+        for found in ["newalpha", "newbravo"] {
+            assert!(
+                !s.search_content(found, 10).unwrap().is_empty(),
+                "{found} must be found"
+            );
+        }
+        // c.rs is not in the wave: its rows are untouched.
+        let hits = s.search_content("charlie", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "c.rs");
+        assert_eq!(content_rows(&s, "c.rs"), 1);
+        // One row per replaced file, and nothing under a plain "b.rs".
+        assert_eq!(content_rows(&s, "a.rs"), 1);
+        assert_eq!(content_rows(&s, weird), 1);
+        assert_eq!(content_rows(&s, "b.rs"), 0);
+    }
+
+    /// A wave that names the same path twice still ends with only the LATER
+    /// entry's content rows, once each — the same last-write-wins result as
+    /// per-file upserts (plan 0376c931).
+    #[test]
+    fn a_path_twice_in_one_wave_keeps_the_later_entry() {
+        let mut s = Store::open_in_memory().unwrap();
+        let wave = vec![
+            content_entry("a.rs", "firstonlyword"),
+            content_entry("a.rs", "secondonlyword"),
+        ];
+        s.upsert_files(&wave, 1).unwrap();
+        assert!(s.search_content("firstonlyword", 10).unwrap().is_empty());
+        assert_eq!(s.search_content("secondonlyword", 10).unwrap().len(), 1);
+        assert_eq!(
+            content_rows(&s, "a.rs"),
+            1,
+            "exactly the later entry's one row remains"
+        );
+    }
+
+    /// A wave that fails half way rolls back everything, including the
+    /// combined content-row delete done up front (plan 0376c931): every old
+    /// content row is still there and no new one leaked in.
+    #[test]
+    fn a_failed_wave_keeps_the_old_content_rows() {
+        let mut s = Store::open_in_memory().unwrap();
+        let first = vec![
+            content_entry("a.rs", "oldalpha"),
+            content_entry("bad.rs", "oldbravo"),
+        ];
+        s.upsert_files(&first, 1).unwrap();
+
+        // Two symbols sharing an id violate the cg_symbols primary key and
+        // fail the whole wave.
+        let dup = sym("bad.rs", "dup", SymbolKind::Function, 2, 5);
+        let bad_data = FileData {
+            symbols: vec![dup.clone(), dup],
+            refs: vec![],
+            contains: vec![],
+        };
+        let wave = vec![
+            content_entry("a.rs", "newalpha"),
+            UpsertEntry {
+                path: "bad.rs".to_string(),
+                content_hash: "h2".to_string(),
+                mtime: 200,
+                data: bad_data,
+                content: "newbravo\n".to_string(),
+            },
+        ];
+        assert!(s.upsert_files(&wave, 2).is_err(), "the wave must fail");
+        for old in ["oldalpha", "oldbravo"] {
+            assert_eq!(
+                s.search_content(old, 10).unwrap().len(),
+                1,
+                "{old} must survive the rollback"
+            );
+        }
+        for new in ["newalpha", "newbravo"] {
+            assert!(s.search_content(new, 10).unwrap().is_empty());
+        }
+        assert_eq!(content_rows(&s, "a.rs"), 1);
+        assert_eq!(content_rows(&s, "bad.rs"), 1);
+    }
+
+    /// Regression test (plan 0376c931): `prune_missing` deletes the content
+    /// rows of every removed file in ONE content-table scan — the same step
+    /// count comparison as the wave test, over 20 and 40 files of which all
+    /// but one are removed. The kept file's rows, symbols and contains edges
+    /// survive, and the return value is the number of removed files.
+    #[test]
+    fn pruning_many_files_scans_the_content_rows_once() {
+        let mut steps = Vec::new();
+        for files in [20usize, 40] {
+            let mut s = Store::open_in_memory().unwrap();
+            // The kept file (a.rs) carries symbols and contains edges.
+            let mut entries = vec![UpsertEntry {
+                path: "a.rs".to_string(),
+                content_hash: "h1".to_string(),
+                mtime: 100,
+                data: file_a(),
+                content: "alpha\n".to_string(),
+            }];
+            for i in 0..files - 1 {
+                entries.push(scannable_entry(&format!("f{i}.rs"), &format!("f{i}")));
+            }
+            s.upsert_files(&entries, 1).unwrap();
+            let present: HashSet<String> = ["a.rs".to_string()].into_iter().collect();
+            let calls = start_step_count(&mut s);
+            let pruned = s.prune_missing(&present).unwrap();
+            steps.push(finish_step_count(&mut s, &calls));
+            assert_eq!(pruned, files - 1, "every other file is pruned");
+            assert!(!s.search_content("alpha", 10).unwrap().is_empty());
+            assert_eq!(s.symbols_in_file_count("a.rs").unwrap(), 3);
+            let contains = s
+                .all_edges()
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == EdgeKind::Contains && e.from_id == "a.rs::module")
+                .count();
+            assert_eq!(contains, 2, "a.rs keeps its contains edges");
+            assert_eq!(content_rows(&s, "a.rs"), 1);
+        }
+        assert!(
+            (steps[1] as f64) < 2.6 * (steps[0] as f64),
+            "40 files cost {} steps vs 20 files {} steps — must stay under 2.6x",
+            steps[1],
+            steps[0]
+        );
     }
 
     #[test]

@@ -87,6 +87,7 @@ export const MNEMO2_INTERFACE_GROUPS: DependencyGroup[] = [
       npmEntry("@sveltejs/vite-plugin-svelte", "MIT"),
       npmEntry("typescript", "Apache-2.0"),
       npmEntry("svelte-check", "MIT"),
+      npmEntry("@sveltejs/ts-content-mapper", "MIT"),
       npmEntry("vitest", "MIT"),
       npmEntry("jsdom", "MIT"),
       npmEntry("@testing-library/svelte", "MIT"),

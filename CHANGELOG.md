@@ -9,6 +9,14 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+### Changed
+
+- The code graph uses tree-sitter-c-sharp 0.25, which parses more C# files without errors, and it indexes the code in every `#if`, `#elif` and `#else` branch, C# unions, and `a?.B()` calls.
+
+### Fixed
+
+- Re-indexing a large project after an update now takes seconds instead of many minutes, and code searches no longer wait minutes for it.
+
 ## [2.15.0] — 2026-12-29
 
 A plan now closes only after a full check run on all its merges and the lead's recorded end-to-end verification, and Rust builds on Windows keep their incremental cache while Mnemo watches the code.

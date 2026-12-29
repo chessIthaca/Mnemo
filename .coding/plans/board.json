@@ -12217,14 +12217,246 @@
     },
     {
       "id": "de03fdb7",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798542614627,
+      "closed_at_ms": 1798553510938,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-de03fdb7-20261229-141150.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump, minor and patch dependency updates, two workflow action pins and a changelog section; no specified behaviour changes.",
+      "lead_check": {
+        "tip": "f0bddb5c1efd875c856dba6826455440b4f9fafd",
+        "merges": [
+          "f0bddb5c1efd875c856dba6826455440b4f9fafd"
+        ],
+        "at_ms": 1798544404833
+      },
+      "closing_verification": {
+        "text": "I exercised the release end to end on the merged tree. PR #206 merged into main as 48bb5dd2, and its Cargo.toml says 2.15.0. build.yml on main (run 52519144011) passed windows, examples and macos; on macos the test re-run step was skipped, so the tests passed. I pushed the annotated tag v2.15.0 on 48bb5dd2. Tag run 52527922841 lost its macOS runner to capacity on attempt 1, and the failed-jobs rerun passed macos and release. gh release view v2.15.0 shows the release published (not a draft, immutable) and marked Latest, with Mnemo2_2.15.0_x64_en-US.msi, _x64-setup.exe, _aarch64.dmg, mnemo2.app.zip, Mnemo2.app.tar.gz, the three .sig files and latest.json. Downloaded, latest.json reports version 2.15.0 for darwin-aarch64 and the three windows targets. The lead check on wt/mnemo at f0bddb5c passed 7 of 7.",
+        "merges": [
+          "f0bddb5c1efd875c856dba6826455440b4f9fafd"
+        ],
+        "at_ms": 1798553510818
+      }
+    },
+    {
+      "id": "cb0e3c7a",
+      "status": "closed",
+      "created_at_ms": 1798558705365,
+      "closed_at_ms": 1798562499570,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-cb0e3c7a-20261229-164139.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "code-index",
+          "added": [
+            {
+              "requirement": "C# code in every conditional branch is indexed",
+              "text": "The code index SHALL extract the symbols and calls of C# code in every branch of a conditional directive (`#if`, `#elif`, `#else`), each at its true line in the file, whichever branch a compiler would pick. Source positions SHALL be those of the original file.",
+              "why": "The index answers questions about the source, not about one build configuration, and a project often keeps one platform's code in an #else branch. The tree-sitter-c-sharp 0.25 grammar returns every branch after the first as one opaque token, so that code would vanish from the index without an error. Staying on the older grammar was rejected because it fails to parse far more real files; parsing each branch as its own snippet was rejected because a method outside its class parses as something else.",
+              "decisions": [
+                "Conditional directive lines are blanked with spaces before parsing, so all branches parse as sibling code and every offset stays the same.",
+                "The extractor version was raised, so existing indexes re-parse each file once by themselves."
+              ],
+              "change": "Added with the move to tree-sitter-c-sharp 0.25, whose grammar hides #elif and #else branches.",
+              "scenarios": [
+                {
+                  "name": "Classes in different branches",
+                  "when": [
+                    "a C# file declares one class under `#if`, one under `#elif` and one under `#else`"
+                  ],
+                  "then": [
+                    "the index holds all three classes, each at its own line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Methods in an #else branch of a class",
+                  "when": [
+                    "a class body has one method under `#if` and another under `#else`, and the second calls a function"
+                  ],
+                  "then": [
+                    "both are indexed as methods of that class"
+                  ],
+                  "and": [
+                    "the call is recorded from the second method"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "code-index",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The graph survives a restart and re-derives on drift",
+              "text": "The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive a restart without a full re-parse. The one exception is an update that changes what the extractor records: the next pass SHALL then re-parse each file once and skip unchanged files again afterwards. Each pass SHALL prune the rows of deleted files, replace one changed file's symbols and refs in a single transaction, and re-resolve call and import edges from the stored refs so a symbol that moved is re-pointed without re-parsing unchanged files. The OS watcher SHALL trigger one debounced incremental pass for every create, modify and remove event it receives, and a new file SHALL trigger that pass even where the watch receives no create notifications, through the modify event its write produces. A watcher or pass failure SHALL be logged and skipped rather than fatal; an inline index repair SHALL record one structured staleness line per stale file instead of only a count.",
+              "why": "A graph that is thrown away on every start makes the first symbol question of every session slow, and the cross-file edges are derived data that can be recomputed from stored refs far more cheaply than by parsing the tree again. Rows written by an older extractor would stay wrong for every file nobody edits, so each file carries the extractor version that wrote it and is re-parsed once when that version is older; asking the user to rebuild the index by hand was rejected. A debounced watcher keeps a working tree's graph current while the user types, but it must never be able to break the session, so its failures are diagnostics. The staleness log exists because a bare reindexed-N-stale-files count cannot answer why files went stale; the log is what makes a recurring drift diagnosable.",
+              "decisions": [
+                "Ref edges are re-resolved after a changed file's rows are replaced, so an unchanged file's call to a moved symbol follows it (src/codegraph/store.rs:5-20).",
+                "Staleness is logged as one line per file with its cause class, and the log is append-only, size-capped and rotated; a failed write is reported on stderr and swallowed (src/index_staleness.rs:5-28).",
+                "Each file's rows carry the extractor version that wrote them; an older version counts as stale in the next pass."
+              ],
+              "change": "Names the one-time re-parse after an update that changes what the extractor records.",
+              "scenarios": [
+                {
+                  "name": "A restart",
+                  "when": [
+                    "Mnemo2 is restarted on an indexed project"
+                  ],
+                  "then": [
+                    "symbol questions are answered from the stored graph without a full re-parse"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "An update changes what the extractor records",
+                  "when": [
+                    "a project indexed by an older extractor version is opened"
+                  ],
+                  "then": [
+                    "the next pass re-parses each file once"
+                  ],
+                  "and": [
+                    "the pass after it skips every unchanged file"
+                  ]
+                },
+                {
+                  "name": "A changed file",
+                  "when": [
+                    "one file changes"
+                  ],
+                  "then": [
+                    "the pass replaces its symbols and refs in one transaction"
+                  ],
+                  "and": [
+                    "callers in unchanged files point at the re-derived symbols"
+                  ]
+                },
+                {
+                  "name": "A deleted file",
+                  "when": [
+                    "a file is removed from the tree"
+                  ],
+                  "then": [
+                    "the pass prunes its rows"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A new file without create notifications",
+                  "when": [
+                    "a source file is written in a project whose watch receives no create notifications"
+                  ],
+                  "then": [
+                    "one incremental pass indexes it"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The watcher fails",
+                  "when": [
+                    "the file watcher or an incremental pass fails"
+                  ],
+                  "then": [
+                    "the failure is logged and the session continues"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "3b3731cdcc27974147a81545d6ef5b6c94c56f25b7ddf752559a88cbe35d8e53",
+      "drift_checked": {
+        "code-index": "06f63c8dff70aec81b465493c9ae4ce33a7e3922e57132d5c803c29a0c373d2a"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "lead_check": {
+        "tip": "43801a378de0e13388d5adb663fcbe06f5e5edc7",
+        "merges": [
+          "acad0ade8f4452f3ee5a0bd95f9f2681175be782"
+        ],
+        "at_ms": 1798561368587
+      },
+      "closing_verification": {
+        "text": "Built a check program against the merged tree (43801a37, tree-sitter-c-sharp 0.25.0). A C# file with classes under #if, #elif and #else and methods under #if/#else: all three classes and both methods were indexed at their true lines, and the call inside the #else method was recorded from that method. A copy of this project's real code graph, written by extractor version 3: the first pass re-parsed all 5,726 files once (17m21s), symbol ids identical before and after; the second pass skipped all but 1 file (6.8 s). Cargo.lock moved only that package for this plan and has no [[patch.unused]]. Known cost: the one-time pass is slow because the full-text delete scans the whole table once per file; that was so before this plan.",
+        "merges": [
+          "acad0ade8f4452f3ee5a0bd95f9f2681175be782"
+        ],
+        "at_ms": 1798562485875
+      }
+    },
+    {
+      "id": "c55937b8",
+      "status": "closed",
+      "created_at_ms": 1798558715967,
+      "closed_at_ms": 1798561368853,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c55937b8-20261229-162248.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Dependency update only: the embedding vectors, models, dimensions and the re-embed rules stay exactly as they are.",
+      "lead_check": {
+        "tip": "43801a378de0e13388d5adb663fcbe06f5e5edc7",
+        "merges": [
+          "43801a378de0e13388d5adb663fcbe06f5e5edc7"
+        ],
+        "at_ms": 1798561368661
+      },
+      "closing_verification": {
+        "text": "Built a check program against the merged tree (43801a37, fastembed 8.1.2, tokenizers 1.0.1) and ran it on a copy of this project's real memory store with the installed jina-embeddings-v2-base-code model. 60 stored rows, embedded earlier by fastembed 7, were embedded again: 60 of 60 vectors bit-identical. Opening the store and calling reembed_if_needed started no re-embed. Two natural-language recalls returned ranked records, the fastembed question finding the bundled-embedder record first.",
+        "merges": [
+          "43801a378de0e13388d5adb663fcbe06f5e5edc7"
+        ],
+        "at_ms": 1798561146550
+      }
+    },
+    {
+      "id": "a06b3872",
+      "status": "closed",
+      "created_at_ms": 1798558726229,
+      "closed_at_ms": 1798561109146,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a06b3872-20261229-161829.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Developer tooling only: the type checker changes, the shipped frontend and its behaviour do not.",
+      "lead_check": {
+        "tip": "a4b0de9023b1b2fe92ec6de4c953866e9d4ea6c2",
+        "merges": [
+          "a4b0de9023b1b2fe92ec6de4c953866e9d4ea6c2"
+        ],
+        "at_ms": 1798560707982
+      },
+      "closing_verification": {
+        "text": "Exported the merged tree (43801a37) to a scratch folder and ran npm ci from its lockfile: TypeScript 7.1.2 installed. npm run check --workspace mnemo2 named \"experimental TypeScript 7 support, with TypeScript 7.1.2\" and gave 0 errors, 110 warnings, the same as on TypeScript 6. Planted a .svelte file with a wrong type in its script and an unknown property in its markup: both were reported at the right lines and the command failed. The vite build of the merged tree finished with 5216 modules.",
+        "merges": [
+          "a4b0de9023b1b2fe92ec6de4c953866e9d4ea6c2"
+        ],
+        "at_ms": 1798561109027
+      }
+    },
+    {
+      "id": "0376c931",
+      "status": "open",
+      "created_at_ms": 1798563623882,
       "closed_at_ms": null,
       "report_path": null,
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "A version bump, minor and patch dependency updates, two workflow action pins and a changelog section; no specified behaviour changes."
+      "no_spec_impact": "Only the cost of replacing and pruning content rows changes. The stored rows, the one-transaction rule per wave, the pruning of deleted files and every answer of the index stay as the code-index spec describes them."
     }
   ]
 }

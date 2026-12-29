@@ -14,6 +14,7 @@
     "allowImportingTsExtensions": true,
     "types": ["vite/client"]
   },
+  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper", "include": ["src/**/*"] }],
   "include": [
     "src/**/*.ts",
     "src/**/*.js",

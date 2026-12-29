@@ -12139,6 +12139,52 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A merge notice leads with the board outcome",
+              "text": "The lead notice a merge sends SHALL put the step's done line, the plan's closed or cannot-close line and the line saying Mnemo started the plan's lead check before the review summary, and SHALL shorten the review summary to at most 160 characters; the plan's Progress line SHALL keep the full merge outcome.",
+              "why": "The merge notice opened with an unbounded review summary, so the line saying whether the plan closed or what blocks it fell past the ~500 characters Claude Code's Monitor shows, and the lead had to call plan_show to learn it. Leading with the board outcome and bounding the summary keeps the actionable part visible while the plan's Progress keeps the full record. Since the last merge of a plan that merged code now usually leaves the plan waiting on its lead check, the line saying that check started is part of the board outcome too.",
+              "change": "the lead-check start line also comes before the review summary",
+              "scenarios": [
+                {
+                  "name": "The close is visible",
+                  "when": [
+                    "the last step of a plan whose merges changed Markdown files only merges with a 600-character review summary"
+                  ],
+                  "then": [
+                    "the notice's first 500 characters say the step is done and the plan is closed"
+                  ],
+                  "and": [
+                    "the review line is at most 160 characters plus its label"
+                  ]
+                },
+                {
+                  "name": "The wait is visible",
+                  "when": [
+                    "the last step of a plan that merged code merges with a 600-character review summary"
+                  ],
+                  "then": [
+                    "the notice's first 500 characters say the step is done, why the plan cannot close yet and that Mnemo started the lead check"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "check-runs",
+          "section": "Purpose",
+          "text": "How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec \"a run\" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, reports what it decided to a caller, and records a passing lead check on the plans whose merges it held, the evidence `plan-board`'s close gate reads. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.",
+          "change": "the Purpose names the passing lead check a run records for the plan close gate"
         }
       ],
       "schema": "spec-driven@1",

@@ -12293,6 +12293,17 @@
       ],
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "c55937b8",
+      "status": "open",
+      "created_at_ms": 1798558715967,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Dependency update only: the embedding vectors, models, dimensions and the re-embed rules stay exactly as they are."
     }
   ]
 }

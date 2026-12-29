@@ -198,18 +198,21 @@ When a worker's plan declared no spec impact and its diff adds public types or f
 - **AND** the merge proceeds
 
 ### Requirement: Mnemo commits the lead's bookkeeping before a merge
-Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted bookkeeping (.coding/plans, .coding/reviews, .coding/knowledge, .coding/openspec, .coding/laya and the backlog) as 'coding: bookkeeping', and MUST NOT stage or commit any other path; it SHALL never do so on main. It MUST NOT add or update the temp file of an atomic write (a name ending in .tmp). When a listed path is gone by the time it is staged, Mnemo SHALL read the status again and stage what is left, with at most three attempts; any other Git error SHALL refuse the merge or dispatch with Git's own message.
+Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted bookkeeping (.coding/plans, .coding/reviews, .coding/knowledge, .coding/openspec, .coding/laya and the backlog) as 'coding: bookkeeping', whether a change is staged or not, and MUST NOT stage or commit any other path; it SHALL never do so on main. The commit SHALL name exactly the bookkeeping paths, so that every other change the lead has staged stays staged as it was. It MUST NOT add or update the temp file of an atomic write (a name ending in .tmp), and it MUST NOT put back a bookkeeping file the lead has removed from the index and Git now ignores. When a listed path is gone by the time it is staged, Mnemo SHALL read the status again and stage what is left, with at most three attempts; any other Git error SHALL refuse the merge or dispatch with Git's own message. While a merge is in progress in the lead checkout, dirty bookkeeping SHALL refuse the dispatch before anything is staged, with a message that names the unfinished merge.
 
-**Why:** The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Background writers replace these files through a temp file while the commit runs, so a path from git status can be gone before git add, and Git then stages nothing: a dispatch was refused for a file nobody needs. Rejected: ignoring bookkeeping entirely (workers would miss plan updates), matching Git's error text (it varies and can be localized) and retrying without a limit (it would hide a real fault).
+**Why:** The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Background writers replace these files through a temp file while the commit runs, so a path from git status can be gone before git add, and Git then stages nothing: a dispatch was refused for a file nobody needs. A plain commit takes the whole index, so the lead's own staged work landed in a bookkeeping commit, and git add on a deletion that is already staged fails every time, which refused every dispatch and merge until the lead cleaned up by hand. Rejected: ignoring bookkeeping entirely (workers would miss plan updates), matching Git's error text (it varies and can be localized), retrying without a limit (it would hide a real fault), and unstaging and restaging the lead's files around the commit (a file staged and then edited would lose its staged version).
 
 **Decisions:**
 - A vanished path is recognized by comparing a fresh git status with the failed list, not by the error text.
 - Temp files still count as bookkeeping for the clean-lead check, so a stray one never blocks a merge.
 - A temp file that was committed by accident is removed by the next bookkeeping commit once it is gone from disk.
+- The commit is made by path; a path that is already fully staged is never staged again.
+- Git cannot commit by path during a merge, and a plain commit would conclude the lead's merge under the bookkeeping message, so an unfinished merge refuses the dispatch.
 
 **History:**
 - 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Mnemo commits .coding bookkeeping itself before merge and dispatch. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-29 · modified · plan 3e5baae1 "Bookkeeping commit survives a path that vanishes between status and stage" · temp files are left out and a path that vanishes before staging is retried instead of refusing the merge or dispatch · [change](../../changes/archive/2026-12-29-3e5baae1-bookkeeping-commit-survives-a-path-that-v/)
+- 2026-12-29 · modified · plan 3167ffb8 "Bookkeeping commit takes staged deletions and leaves the lead's staged files alone" · the commit names its paths: staged deletions are committed, the lead's other staged files stay staged, and an unfinished merge refuses the dispatch · [change](../../changes/archive/2026-12-29-3167ffb8-bookkeeping-commit-takes-staged-deletions/)
 
 #### Scenario: Only bookkeeping is dirty
 - **WHEN** the lead checkout has a modified .coding/plans file and the lead calls team_merge
@@ -218,6 +221,19 @@ Before merging a worker, and before creating a worker's checkout at dispatch, Mn
 #### Scenario: Source changes stay the lead's
 - **WHEN** a src file is also dirty
 - **THEN** the merge is refused as before and the src file is not committed
+
+#### Scenario: A staged source file at dispatch
+- **WHEN** the lead has staged a src file and a plan file is dirty when a worker is dispatched
+- **THEN** the 'coding: bookkeeping' commit holds the plan file and not the src file
+- **AND** the src file is still staged
+
+#### Scenario: A deletion that is already staged
+- **WHEN** a bookkeeping file was removed with git rm before a dispatch or merge
+- **THEN** the 'coding: bookkeeping' commit holds the deletion and the dispatch or merge goes on
+
+#### Scenario: A merge is in progress
+- **WHEN** a merge is unfinished in the lead checkout and bookkeeping is dirty when a worker is dispatched
+- **THEN** the dispatch is refused with a message that names the merge, and nothing is staged
 
 #### Scenario: A temp file is being written
 - **WHEN** a background writer has .coding/plans/board.json.tmp on disk while the bookkeeping is committed
@@ -293,3 +309,4 @@ When a merge ticks a step and leaves its plan with every step done except at mos
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "A merge notice leads with the board outcome" — merge notices lead with the board outcome and bound the review summary · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "The merge that leaves a plan waiting only on its lead check starts it" — the last merge of a plan starts the lead check its close needs; modified "A merge notice leads with the board outcome" — the lead-check start line also comes before the review summary · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
 - 2026-12-29 · plan 3e5baae1 "Bookkeeping commit survives a path that vanishes between status and stage" · modified "Mnemo commits the lead's bookkeeping before a merge" — temp files are left out and a path that vanishes before staging is retried instead of refusing the merge or dispatch; modified "A merge happens only on the reviewed, checked tip" — says that the lead's own bookkeeping and its temp files do not make the lead checkout unclean · [change](../../changes/archive/2026-12-29-3e5baae1-bookkeeping-commit-survives-a-path-that-v/)
+- 2026-12-29 · plan 3167ffb8 "Bookkeeping commit takes staged deletions and leaves the lead's staged files alone" · modified "Mnemo commits the lead's bookkeeping before a merge" — the commit names its paths: staged deletions are committed, the lead's other staged files stay staged, and an unfinished merge refuses the dispatch · [change](../../changes/archive/2026-12-29-3167ffb8-bookkeeping-commit-takes-staged-deletions/)

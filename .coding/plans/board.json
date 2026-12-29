@@ -11789,10 +11789,10 @@
     },
     {
       "id": "46d0c91a",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798536053028,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798542422516,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-46d0c91a-20261229-110702.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -12187,8 +12187,44 @@
           "change": "the Purpose names the passing lead check a run records for the plan close gate"
         }
       ],
+      "drift_checked": {
+        "external-lead": "6732df4d6fcfdb219dd0b37e4419aa8eb2b3511339d61183fcf3dd83d9f66a6b",
+        "merge-gate": "f817b9171ce4d6967e5aa2ab7fb9837b066cd5af29728fd1c6f1ed7be284a7b1",
+        "review-findings": "83b97d023223fc1dd2e0a65d7724f8a9fc56cf1c44dbd837e7ab2e88f1b97336",
+        "tool-suite": "2978f92aee65dd582e7805979f4039cf7f3291abe373bc2896d4f996c207f1b4",
+        "worker-brief": "9f148f8af2dccb21eb3fb67e75aff87395173b73398eae6991a298a45b0408b6"
+      },
       "schema": "spec-driven@1",
-      "sections": {}
+      "sections": {},
+      "lead_check": {
+        "tip": "b7388ec2f8ebcc22d381b1c945fb852c5881d0f4",
+        "merges": [
+          "f3b2192ce393724deffc373c8590a56097dfa339",
+          "bfb8095324924c06b7f4a2276f6e6dcf3f0cef41",
+          "b7388ec2f8ebcc22d381b1c945fb852c5881d0f4"
+        ],
+        "at_ms": 1798542348737
+      },
+      "closing_verification": {
+        "text": "I ran the gates live on the rebuilt Mnemo2 at b7388ec2, using this plan as the subject: three merges, two of them code. - With every step done and no lead check recorded, plan_step_done refused the close with both gate reasons: 'no passing lead check covers this plan's 3 merge(s) yet...' and 'no closing verification is recorded...'. - team_run_checks with no worker_id answered with the new tail ('a pass is recorded on every plan whose merges it holds'). It passed 7/7, including the slow-e2e MCP and remote suites. - Its notice then said the plan cannot close only because no closing verification is recorded, so the pass was recorded and G9 was satisfied. - This call, with no step, records the verification and should close the plan with a Close gates section. - I covered the scenarios I cannot reach live with tests on the integrated tree: the stale lead check and stale verification after a later merge, the docs-only, research and no-merge exemptions, the in-app lead, the short-verification refusal, one pass closing two plans, a failing check recording nothing, and the last merge auto-starting the lead check. The real-git check_run tier passed 29/29, and the MCP e2e test (G10 through the external lead's tools) and the board tests passed in cargo test --workspace.",
+        "merges": [
+          "f3b2192ce393724deffc373c8590a56097dfa339",
+          "bfb8095324924c06b7f4a2276f6e6dcf3f0cef41",
+          "b7388ec2f8ebcc22d381b1c945fb852c5881d0f4"
+        ],
+        "at_ms": 1798542363401
+      }
+    },
+    {
+      "id": "de03fdb7",
+      "status": "open",
+      "created_at_ms": 1798542614627,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump, minor and patch dependency updates, two workflow action pins and a changelog section; no specified behaviour changes."
     }
   ]
 }

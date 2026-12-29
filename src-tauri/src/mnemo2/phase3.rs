@@ -794,7 +794,10 @@ fn status_letters(code: &str) -> (char, char) {
 /// A temp file of an atomic write is taken only when its staged status is a
 /// deletion. A staged deletion is left out when its file is still on disk
 /// (`on_disk`), because a commit by path would read the file from the working
-/// tree and put it back.
+/// tree and put it back. A case-only rename (`R` whose source equals its path
+/// apart from ASCII letter case) is skipped entirely when `on_disk` still
+/// resolves its source, because git refuses to commit both names as aliases
+/// on a case-insensitive file system.
 fn bookkeeping_paths_to_commit(
     entries: &[StatusEntry],
     staged: &[String],
@@ -815,6 +818,13 @@ fn bookkeeping_paths_to_commit(
         }
         if index == 'D' && on_disk(&entry.path) {
             continue;
+        }
+        if index == 'R' {
+            if let Some(source) = entry.orig_path.as_deref() {
+                if source.eq_ignore_ascii_case(&entry.path) && on_disk(source) {
+                    continue;
+                }
+            }
         }
         push_once(&mut paths, &entry.path);
         if index == 'R' {
@@ -2161,9 +2171,10 @@ mod tests {
     }
 
     /// Hand-made status entries for renames: a rename inside the bookkeeping
-    /// names both paths, a rename across the bookkeeping boundary stays out,
-    /// and a rename whose bookkeeping side the caller just staged names that
-    /// path alone.
+    /// names both paths, unless its source is still on disk (a case-only
+    /// rename on a case-insensitive file system, or a really different name),
+    /// a rename across the bookkeeping boundary stays out, and a rename whose
+    /// bookkeeping side the caller just staged names that path alone.
     #[test]
     fn bookkeeping_paths_to_commit_handles_renames() {
         let entry = |code: &str, path: &str, orig: Option<&str>| StatusEntry {
@@ -2200,6 +2211,32 @@ mod tests {
         assert_eq!(
             bookkeeping_paths_to_commit(&across, &just_staged, no_files),
             vec![".coding/knowledge/notes.md".to_string()]
+        );
+
+        let case_only = [entry(
+            "R ",
+            ".coding/plans/plan.md",
+            Some(".coding/plans/Plan.md"),
+        )];
+        let case_source_on_disk = |path: &str| path == ".coding/plans/Plan.md";
+        assert!(
+            bookkeeping_paths_to_commit(&case_only, &[], case_source_on_disk).is_empty(),
+            "a case-only rename whose source still resolves is skipped"
+        );
+        assert_eq!(
+            bookkeeping_paths_to_commit(&case_only, &[], no_files),
+            vec![
+                ".coding/plans/plan.md".to_string(),
+                ".coding/plans/Plan.md".to_string(),
+            ],
+            "on a case-sensitive file system both paths are committed"
+        );
+
+        let source_on_disk = |path: &str| path == ".coding/plans/old.md";
+        assert_eq!(
+            bookkeeping_paths_to_commit(&inside, &[], source_on_disk),
+            vec![".coding/plans/new.md".to_string()],
+            "a rename whose source is still on disk takes only the new path"
         );
     }
 

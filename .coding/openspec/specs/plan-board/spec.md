@@ -507,6 +507,34 @@ plan_create and plan_update SHALL accept from_file, a project-relative path to a
 - **WHEN** from_file points outside .coding/tmp/plan-drafts or at a non-.md file
 - **THEN** the call is refused with a message naming the path
 
+### Requirement: A plan closes only after a passing lead check holds all its merges
+An implementation or bug_fixing plan that merged at least one worker change SHALL close only when a passing lead check is recorded on the plan whose merges are exactly the plan's current landed merges. The lead check SHALL be recorded by Mnemo, never by the lead. A research plan, a plan whose landed merges all changed Markdown files only, and a project whose .coding/checks.toml configures no lead-check command SHALL be exempt. A close without the record SHALL be refused with a reason that names the missing lead check, the number of merges it must hold and team_run_checks with no worker_id; a recorded pass that lacks a merge landed or reverted since SHALL be refused the same way, naming the tip it was recorded at.
+
+**Why:** The lead check is the only run of the lead-scope commands (in this repo the slow e2e suites and the kernel example build) on the integrated tree, yet it was required only through the Integration check step that plans with parallel steps get, so a plan whose steps ran one after another closed without it and a broken e2e suite surfaced only on the next pull request. Appending an Integration check step to every plan was rejected: the lead can tick a step by hand, and that step's only-undone-step rule fights with a lead's own final steps. A gate on a pass Mnemo records cannot be ticked around.
+
+**Decisions:**
+- The pass is stored on the plan's board row with its tip and the merges it held; the gate compares those merges with the plan's current ones as a set, so a later merge or a revert needs a new lead check.
+- Docs-only means every landed merge's diff against its first parent touches Markdown files only, the test the documentation-only check skip already uses; a plan that merged nothing is exempt because there is no integrated worker change to check.
+- The gate runs after the team review and the bug_fixing gate and before the knowledge nudge and the drift pass, and its reason is listed together with the closing-verification reason, so one refusal names everything missing.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · every implementation and bug_fixing plan that merged code needs a passing lead check before it closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: A one-step plan waits for the lead check
+- **WHEN** a plan with one step merges a change to a Rust file
+- **WHEN** no lead check has passed since
+- **THEN** the close is refused naming the missing lead check and team_run_checks
+- **AND** a lead check that passes at a tip holding the merge closes the plan
+
+#### Scenario: A merge after the lead check needs another
+- **WHEN** a lead check passed holding the plan's first merge
+- **WHEN** a second merge of the plan lands
+- **THEN** the close is refused saying the recorded lead check does not hold the plan's current 2 merges
+
+#### Scenario: Docs-only and research plans are exempt
+- **WHEN** every merge of a plan changed Markdown files only
+- **THEN** the plan closes without a lead check
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Closing a plan commits its spec merge" — close commits its spec files and archive folder (revised during plan); added "Every source file has one owning capability" — ownership lint with globs, warnings at plan_create and strict mode; added "Specs keep a spec-level History and prose edits go through the plan" — spec-level History section and plan-carried prose edits; added "Requirements revised during a plan keep their rejected versions" — revisions inside a plan keep superseded versions with reasons; added "A close-time drift pass gates the close" — close-time drift findings with fix or waive; added "Already-merged plans can be backfilled" — the backfill report counts only plans closed after the capability's spec was first committed (revised during plan); added "Spec changes and spec hygiene are shown in plain words" — plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -516,3 +544,4 @@ plan_create and plan_update SHALL accept from_file, a project-relative path to a
 - 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "A passing lead check ticks the Integration check step" — the merge that leaves only the Integration check step starts the lead check · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 - 2026-12-10 · plan dc48fb30 "Spec drift preview off the lead's path: background notice, spec parts, current text only, traced calls" · added "A drift check reads current text, in parts" — drift checks read current text only and check long specs in parallel parts; modified "Spec changes are previewed for contradictions when they are written" — the preview runs in the background and arrives as a lead notice · [change](../../changes/archive/2026-12-10-dc48fb30-spec-drift-preview-off-the-lead-s-path-ba/)
 - 2026-12-10 · plan 0b24b59d "Plan tools: revise via added, plan prose from a Markdown file, agent launches always found" · added "Plan prose can come from a Markdown draft file" — plan prose can be read from a Markdown draft file; modified "A refused plan is held as a draft and resumed by draft_id" — a draft holds the fields a from_file draft supplied · [change](../../changes/archive/2026-12-10-0b24b59d-plan-tools-revise-via-added-plan-prose-fr/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "A plan closes only after a passing lead check holds all its merges" — every implementation and bug_fixing plan that merged code needs a passing lead check before it closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

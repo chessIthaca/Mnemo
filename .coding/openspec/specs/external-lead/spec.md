@@ -478,6 +478,34 @@ The read-only `/lead/summary` answer SHALL carry a `lead` object with the runnin
 - **THEN** lead.steps lists five of them
 - **AND** lead.waiting_plans is 7
 
+### Requirement: An attached external lead records a closing verification before a plan closes
+While an external lead is attached, an implementation or bug_fixing plan that merged a worker change other than Markdown files SHALL close only when the lead has recorded a closing verification on it after its latest merge, saying which user scenarios and acceptance scenarios it ran end to end on the integrated tree and what it saw. The verification SHALL be stored with the plan's landed merges at the time it was recorded. A close without a verification, or with one recorded before a merge that landed since, SHALL be refused with a reason that says what to verify and that plan_step_done with closing_verification records it. Without an attached external lead the gate SHALL NOT apply.
+
+**Why:** agent.md tells the lead to re-verify the user's scenarios end to end on the integrated tree before a plan closes and says passing tests alone do not close a plan, but nothing enforced it: a lead could close a plan on green checks without ever running what the user asked for, and the review report kept no trace of what was exercised. The in-app lead follows the same rule by prompt, so the gate applies only while an external lead is attached, as the knowledge nudge does.
+
+**Decisions:**
+- The verification is stored on the plan's board row with the merges it was made on; a merge that lands afterwards makes it stale.
+- The text is checked for length only: whether it names real scenarios is left to the lead and to the review report that quotes it.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · an attached external lead must record what it verified end to end before a plan closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: The close waits for the verification
+- **WHEN** an external lead is attached
+- **WHEN** the only step of a one-step plan merges
+- **THEN** the close is refused naming plan_step_done with closing_verification
+- **AND** plan_step_done with plan_id and a closing_verification closes the plan once its lead check is recorded
+
+#### Scenario: A verification before the last merge is stale
+- **WHEN** the lead recorded a closing verification
+- **WHEN** another merge of the plan lands
+- **THEN** the close is refused saying the verification was recorded before the latest merge
+
+#### Scenario: The in-app lead is not gated
+- **WHEN** no external lead is attached
+- **WHEN** a plan's last step merges and its lead check passed
+- **THEN** the plan closes without a closing verification
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -491,3 +519,4 @@ The read-only `/lead/summary` answer SHALL carry a `lead` object with the runnin
 - 2026-12-17 · plan 5c9548c6 "Show the lead's own work (lead check, final plan steps) in the Claude Desktop Mnemo band" · added "The read-only summary shows the lead's own work" — Added the lead object to the read-only summary for the Claude Desktop band. · [change](../../changes/archive/2026-12-17-5c9548c6-show-the-lead-s-own-work-lead-check-final/)
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · modified "The read-only summary shows the lead's own work" — Added the output tail, finished commands and the last finished run for the output pane. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
 - 2026-12-21 · plan 4b97812c "Band lists only running work; waiting plans collapse to one count line" · modified "The read-only summary shows the lead's own work" — Added waiting_plans, the full count of open plans waiting on the lead, for the band's one-line count. · [change](../../changes/archive/2026-12-21-4b97812c-band-lists-only-running-work-waiting-plan/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "An attached external lead records a closing verification before a plan closes" — an attached external lead must record what it verified end to end before a plan closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

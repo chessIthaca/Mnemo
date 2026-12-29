@@ -6,17 +6,22 @@ What a Mnemo2 worker is told about its plan at dispatch, how it re-reads the pla
 ## Requirements
 
 ### Requirement: Workers get the whole plan at dispatch
-The system SHALL give every implementation worker, at dispatch, its plan's title, goal, kind, context, decisions, interfaces, acceptance scenarios, spec changes, schema sections, the step list and the full text of its own step, followed by the lead's brief, and SHALL NOT include the plan's progress notes.
+The system SHALL give every implementation worker, at dispatch, its plan's title, goal, kind, context, decisions, interfaces, acceptance scenarios, spec changes, schema sections, the step list and the full text of its own step, followed by the lead's brief, and SHALL NOT include the plan's progress notes, its recorded lead check or its closing verification.
 
-**Why:** A worker cannot read the lead branch: plan files are often uncommitted there and worker file tools are confined to their own worktree, so the dispatch header is the only copy of the plan it gets. Sending the whole plan — decisions, interfaces, scenarios, spec changes — rather than just its step lets the worker judge its step against the reason it exists without a round trip to the lead. Progress notes are left out because they change constantly and describe what the lead already knows.
+**Why:** A worker cannot read the lead branch: plan files are often uncommitted there and worker file tools are confined to their own worktree, so the dispatch header is the only copy of the plan it gets. Sending the whole plan — decisions, interfaces, scenarios, spec changes — rather than just its step lets the worker judge its step against the reason it exists without a round trip to the lead. Progress notes, the recorded lead check and the closing verification are left out because they are execution state that changes constantly and describes what the lead already knows.
 
 **History:**
 - 2026-11-05 · added · plan 3d329719 "Workers can re-read their plan: plan_read, a header reference and a…" · The system SHALL give every implementation worker, at dispatch, its plan's title, goal, kind, context, decisions,… · [change](../../changes/archive/2026-11-05-3d329719-workers-can-re-read-their-plan-plan-read/)
+- 2026-12-29 · modified · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · briefs also leave out the plan's recorded lead check and closing verification · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
 
 #### Scenario: Dispatch header
 - **WHEN** the lead dispatches a worker on step 2 of a plan with a decision and a spec change
 - **THEN** the worker's instructions contain the decision, the spec change and step 2's full text before the brief
 - **AND** they contain no progress note
+
+#### Scenario: No close evidence in the brief
+- **WHEN** the plan has a recorded lead check and a closing verification
+- **THEN** a worker's instructions contain neither
 
 ### Requirement: Workers can re-read their plan
 The system SHALL offer workers a read-only plan_read tool that returns their own plan as it stands now, or with a capability name that capability's current OpenSpec spec, and every dispatch header SHALL say so. plan_read SHALL never return another plan.
@@ -187,3 +192,4 @@ Removed 2026-12-01 by plan 4a17b387 "Let Claude Code agent workers use Mnemo's m
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Workers see the plan's spec edits" — spec edits in the worker brief · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-07 · plan 5d3e19ac "session_search for routine-tier workers, with a per-worker call count" · added "Routine-tier workers can search past sessions" — Routine workers get session_search with a per-worker call count. · [change](../../changes/archive/2026-12-07-5d3e19ac-session-search-for-routine-tier-workers-w/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · modified "Workers get the whole plan at dispatch" — briefs also leave out the plan's recorded lead check and closing verification · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

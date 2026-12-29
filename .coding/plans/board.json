@@ -11070,10 +11070,10 @@
     },
     {
       "id": "8a3f8b06",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1797556567678,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1797566474971,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-8a3f8b06-20261218-040114.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -11413,6 +11413,110 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "check-runs",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The Checks view shows the run and the line",
+              "text": "The window SHALL show what the machine's check runs and lead_runs are doing: the run on the machine now with its subject, its commands, each command's live tail, the runs that wait in line in order, and the last finished runs with each command's result and run time; a lead_run shows as its own kind, \"Lead run\". A run that stopped unexpectedly or was cancelled by a worker's stop SHALL appear with that outcome rather than as a failure, and this picture SHALL be memory-only, never part of the ledger.",
+              "why": "A run takes minutes, and without a live picture the lead cannot tell a slow run from a stuck one, or a wait in line from a run that never started. The view is fed by the same transitions that drive the notices, so the panel and the notice cannot tell different stories. It stays out of `team.json` because it is a picture of the moment — a restart must not resurrect a run that no longer exists. A lead_run shares the line, so it shares the picture; labelling it separately keeps a lead's build from reading as a worker's check.",
+              "change": "The Checks view also shows lead_runs, labelled Lead run.",
+              "scenarios": [
+                {
+                  "name": "A run is in progress",
+                  "when": [
+                    "a check run is executing"
+                  ],
+                  "then": [
+                    "the Checks view shows its subject and its commands with their live output tails"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A run waits in line",
+                  "when": [
+                    "a run is queued behind others"
+                  ],
+                  "then": [
+                    "the Checks view lists it in its place in the line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A worker is stopped mid-run",
+                  "when": [
+                    "a stop cancels a run"
+                  ],
+                  "then": [
+                    "the run shows as cancelled, naming the stopped worker"
+                  ],
+                  "and": [
+                    "it does not show as a failed run"
+                  ]
+                },
+                {
+                  "name": "A lead_run is in progress",
+                  "when": [
+                    "a lead_run is executing"
+                  ],
+                  "then": [
+                    "the Checks view shows it as a Lead run with its command and live output tail"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A run is judged on the tree it ran on",
+              "text": "A lead check run SHALL run on a snapshot of the lead branch at the tip it names, and a command that exits zero counts as passed when its before and after content trees differ only in the lead's own bookkeeping paths. When the lead branch moved while the run went on, the notice SHALL say that the result is for the older tip. A check run's result SHALL be bound to the tip it ran on, never to whatever the branch reads at the time the lead sees the notice.",
+              "why": "The lead's checkout changes while the checks run — the lead keeps writing plans, ledgers and reports — so judging a command by \"did the working tree change\" would fail every lead check run for bookkeeping no check is about. The snapshot plus the bookkeeping exception is what makes the lead check meaningful without loosening the worker rule, where any change under the checkout is a real one. Naming the tip on a moved branch is the honest half: the pass is real, it just is not a statement about what the lead branch holds now. A lead_run is not judged this way: it records nothing, so its result simply follows the exit code.",
+              "decisions": [
+                "The lead check runs in a prepared snapshot (`LEAD_SNAPSHOT_DIR`), not in the lead's own checkout; the worker check keeps the committed-tip rule and refuses a dirty checkout.",
+                "Lead bookkeeping paths are the exception the notice names, not a silent tolerance (DECISION 29b81e32)."
+              ],
+              "change": "Scoped the wording to lead check runs; a lead_run follows its exit code.",
+              "scenarios": [
+                {
+                  "name": "The lead writes while the checks run",
+                  "when": [
+                    "a lead check's command exits zero and only plan, knowledge or review files changed around it"
+                  ],
+                  "then": [
+                    "the command counts as passed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The lead branch moved",
+                  "when": [
+                    "the lead branch's tip changes during a lead check run"
+                  ],
+                  "then": [
+                    "the notice says the result is for the tip the run started on"
+                  ],
+                  "and": [
+                    "the result is not recorded against the new tip"
+                  ]
+                },
+                {
+                  "name": "A worker's checkout is dirty",
+                  "when": [
+                    "a worker's checkout has uncommitted changes"
+                  ],
+                  "then": [
+                    "the worker check does not treat them as bookkeeping"
+                  ],
+                  "and": [
+                    "the run is refused"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
       "spec_edits": [
@@ -11427,10 +11531,700 @@
           "section": "Purpose",
           "text": "How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. A lead_run is not a check run: \"a run\" in this spec means a check run, and a lead_run follows only the requirements that name it (the line, the Checks view's picture, and its own requirement); it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.",
           "change": "Purpose names lead_run as a single command on the check line, not a check run, and scopes \"a run\" to check runs."
+        },
+        {
+          "capability": "check-runs",
+          "section": "Purpose",
+          "text": "How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec \"a run\" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.",
+          "change": "Purpose names lead_run as a single command on the check line, not a check run, and scopes \"a run\" to check runs."
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "stale_statement",
+          "capability": "check-runs",
+          "excerpt": "A lead_run is not a check run: \"a run\" in this spec means a check run, and a lead_run follows only the requirements that name it (the line, the Checks view's picture, and its own requirement); it skip",
+          "explanation": "The command list requirement also names lead_run and constrains it to run only the one allowed command, so the Purpose's parenthetical enumeration of the requirements lead_run follows is no longer accurate.",
+          "status": "fixed",
+          "reason": "The Purpose edit no longer lists which requirements a lead_run follows; it says only that it follows the requirements that name it, which includes the command-list requirement."
+        },
+        {
+          "id": "d2",
+          "kind": "conflicting_requirements",
+          "capability": "check-runs",
+          "excerpt": "The window SHALL show what the machine's check runs are doing: the run on the machine now with its subject, its commands, each command's live tail, the runs that wait in line in order, and the last fi",
+          "explanation": "A lead_run is not a check run but shares the machine line and must stream into the check activity/Checks view, so scoping the view to check runs conflicts with the added lead_run requirement.",
+          "status": "fixed",
+          "reason": "The Checks view requirement is modified to cover check runs and lead_runs, with a Lead run scenario."
+        }
+      ],
+      "drift_hash": "9ba8e23eb30688bfd440c7d94c6bd6cbf197bb236f744dd9394800d17f129837",
+      "drift_checked": {
+        "check-runs": "8824260f39ec9dcf9cd5a77af2233ebd75af808991ca0c682ebf46cff7c9c194",
+        "external-lead": "cc7366326ab5b53d3bf68b08eccc600c475f0f104b58032ec5f31e162fb256c1",
+        "tool-suite": "ba2abb3986596c62c3b6bcad752891c9314d4e43d95633f76d8a9ccec05b3f96"
+      },
       "schema": "spec-driven@1",
       "sections": {}
+    },
+    {
+      "id": "4b97812c",
+      "status": "closed",
+      "created_at_ms": 1797894149577,
+      "closed_at_ms": 1797895723062,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-4b97812c-20261221-232843.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The read-only summary shows the lead's own work",
+              "text": "The read-only `/lead/summary` answer SHALL carry a `lead` object with the running check run (kind, workers, current command and its 1-based number, command count, start time, the last 40 lines of its output tail capped at 8 KiB, and the commands it already finished with status and duration) or null, the number of queued check runs, the newest finished run (kind, workers, result, times, commands, note) or null, per open plan its first unfinished step when every worker on that step is merged, stopped or cancelled or it has none (at most five such steps), and `waiting_plans`, the full number of open plans with such a step. Producing it MUST NOT attach the external lead or drain notices.",
+              "why": "The Claude Desktop band read only workers, so once the last worker merged it went empty while the lead ran the lead check, rebuild and QA; the docked output pane needs the live tail, the finished commands and the last result from the same poll. Later the band's one row per waiting plan step looked like running agents and always filled three rows with several open plans, so the band now shows one count line instead, and that count must stay right past the five listed steps. A separate route or MCP tool was rejected (the mod already polls this read-only summary, and additive keys keep older mods working); counting only the capped step list was rejected because it reads 5 with seven waiting plans.",
+              "decisions": [
+                "A step is the lead's only when no live worker holds it; steps a worker holds already show as worker rows.",
+                "Rebuilds that restart Mnemo2 are out of scope here: Mnemo2 cannot report while it is down; the rebuild script writes a log the pane reads instead.",
+                "The tail is trimmed to 40 lines / 8 KiB so a 4-second poll stays small.",
+                "`waiting_plans` counts every lead-held plan while `steps` keeps its cap of five, so mods that still draw step rows keep working; a mod reading an older summary falls back to the step count."
+              ],
+              "change": "Added waiting_plans, the full count of open plans waiting on the lead, for the band's one-line count.",
+              "scenarios": [
+                {
+                  "name": "Lead check running",
+                  "when": [
+                    "the lead check runs its third of seven commands and two runs wait"
+                  ],
+                  "then": [
+                    "the summary's lead.check has kind lead, command_number 3 and commands 7"
+                  ],
+                  "and": [
+                    "lead.check.finished lists the two finished commands with status and duration",
+                    "lead.queued is 2",
+                    "lead.check.output_tail holds at most the last 40 lines"
+                  ]
+                },
+                {
+                  "name": "Last run after it finished",
+                  "when": [
+                    "no check runs and the newest finished run passed"
+                  ],
+                  "then": [
+                    "lead.check is null and lead.last.result is passed with its commands"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Final step waits on the lead",
+                  "when": [
+                    "an open plan's last unfinished step has only a merged worker"
+                  ],
+                  "then": [
+                    "lead.steps lists that plan's id, title, step number, total steps and header"
+                  ],
+                  "and": [
+                    "lead.waiting_plans counts that plan",
+                    "the summary call leaves the external lead detached and the notice queue unchanged"
+                  ]
+                },
+                {
+                  "name": "More plans wait than the step list shows",
+                  "when": [
+                    "seven open plans each have a next step no live worker holds"
+                  ],
+                  "then": [
+                    "lead.steps lists five of them"
+                  ],
+                  "and": [
+                    "lead.waiting_plans is 7"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "f45c9b0280ca9764da2cf47a0ee407eddd05977383c9ac5a8c19d93fb8a80daa",
+      "drift_checked": {
+        "external-lead": "b5e008ac5a25052db33daa50fb7661270325310f72bec3b79dea363678cd4356"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only external-lead's /lead/summary requirement changes (its delta is attached). tool-suite's tools and agent-workers' behaviour are untouched: claude_code.rs is named only as a file not to edit, and mcp_server.rs changes only the read-only summary's lead object."
+    },
+    {
+      "id": "b670dcdc",
+      "status": "closed",
+      "created_at_ms": 1797944534134,
+      "closed_at_ms": 1797945510475,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-b670dcdc-20261222-131830.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "code-index",
+          "added": [
+            {
+              "requirement": "The code-graph watcher never opens the files it reports",
+              "text": "On Windows the code-graph watcher SHALL learn whether a new entry is a file or a folder from the change notification itself and SHALL NOT open any file it is told about. It SHALL ask for extended notifications first; where a volume refuses them (a ReFS Dev Drive, for example) it SHALL watch without create notifications and log one line saying so. On other systems it SHALL keep the notify defaults.",
+              "why": "The default notify 9 watcher on Windows opens every created file to tell a file from a folder. The code-graph watch covers the whole project, target/ included, so every file the compiler wrote was opened for a moment, which broke its renames and threw away incremental builds. Watching fewer folders was rejected because a recursive Windows watch cannot exclude subfolders; a newer notify was not needed because 9.0.0 has both switches.",
+              "decisions": [
+                "Extended notifications first, per watch: on NTFS they keep every event.",
+                "No create notifications as the fallback: on a ReFS Dev Drive every new file still arrives as a modify; on NTFS it would miss empty and moved-in files.",
+                "macOS and Linux keep the defaults, because FSEvents can report a new file as one create event.",
+                "Memory and config watchers keep the defaults: they never see build output."
+              ],
+              "change": "the code-graph watcher no longer opens new files on Windows",
+              "scenarios": [
+                {
+                  "name": "A file that is gone before its event is read",
+                  "when": [
+                    "a file is created and deleted in a watched project before the watcher handles its create notification"
+                  ],
+                  "then": [
+                    "the watcher never reports it as a create of unknown kind, which is what opening a missing file produces"
+                  ],
+                  "and": [
+                    "the watcher still reports a change for that file"
+                  ]
+                },
+                {
+                  "name": "A volume refuses extended notifications",
+                  "when": [
+                    "the project is on a ReFS Dev Drive"
+                  ],
+                  "then": [
+                    "the watch starts without create notifications and logs one line saying so"
+                  ],
+                  "and": [
+                    "a new file written there still triggers an incremental pass"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "code-index",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The graph survives a restart and re-derives on drift",
+              "text": "The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive a restart without a full re-parse. Each pass SHALL prune the rows of deleted files, replace one changed file's symbols and refs in a single transaction, and re-resolve call and import edges from the stored refs so a symbol that moved is re-pointed without re-parsing unchanged files. The OS watcher SHALL trigger one debounced incremental pass for every create, modify and remove event it receives, and a new file SHALL trigger that pass even where the watch receives no create notifications, through the modify event its write produces. A watcher or pass failure SHALL be logged and skipped rather than fatal; an inline index repair SHALL record one structured staleness line per stale file instead of only a count.",
+              "why": "A graph that is thrown away on every start makes the first symbol question of every session slow, and the cross-file edges are derived data that can be recomputed from stored refs far more cheaply than by parsing the tree again. A debounced watcher keeps a working tree's graph current while the user types, but it must never be able to break the session, so its failures are diagnostics. The staleness log exists because a bare reindexed-N-stale-files count cannot answer why files went stale; the log is what makes a recurring drift diagnosable.",
+              "change": "a new file triggers the pass even where the watch gets no create notifications",
+              "scenarios": [
+                {
+                  "name": "A restart",
+                  "when": [
+                    "Mnemo2 is restarted on an indexed project"
+                  ],
+                  "then": [
+                    "symbol questions are answered from the stored graph without a full re-parse"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A changed file",
+                  "when": [
+                    "one file changes"
+                  ],
+                  "then": [
+                    "the pass replaces its symbols and refs in one transaction"
+                  ],
+                  "and": [
+                    "callers in unchanged files point at the re-derived symbols"
+                  ]
+                },
+                {
+                  "name": "A deleted file",
+                  "when": [
+                    "a file is removed from the tree"
+                  ],
+                  "then": [
+                    "the pass prunes its rows"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A new file without create notifications",
+                  "when": [
+                    "a source file is written in a project whose watch receives no create notifications"
+                  ],
+                  "then": [
+                    "one incremental pass indexes it"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The watcher fails",
+                  "when": [
+                    "the file watcher or an incremental pass fails"
+                  ],
+                  "then": [
+                    "the failure is logged and the session continues"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "65b161c739e688b1ad15c0df990111d2a8a7cc6a53dcdb57f6289cb509f42fea",
+      "drift_checked": {
+        "code-index": "e54294f65ff1d00db0fe2874048e90ffcde96dd0cc33510d44531074962e1363"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "src/host/config_watcher.rs and src/host/memory_watcher.rs are only named under Don't touch; the config-files and memory-search behaviour does not change."
+    },
+    {
+      "id": "46d0c91a",
+      "status": "closed",
+      "created_at_ms": 1798536053028,
+      "closed_at_ms": 1798542422516,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-46d0c91a-20261229-110702.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "A plan closes only after a passing lead check holds all its merges",
+              "text": "An implementation or bug_fixing plan that merged at least one worker change SHALL close only when a passing lead check is recorded on the plan whose merges are exactly the plan's current landed merges. The lead check SHALL be recorded by Mnemo, never by the lead. A research plan, a plan whose landed merges all changed Markdown files only, and a project whose .coding/checks.toml configures no lead-check command SHALL be exempt. A close without the record SHALL be refused with a reason that names the missing lead check, the number of merges it must hold and team_run_checks with no worker_id; a recorded pass that lacks a merge landed or reverted since SHALL be refused the same way, naming the tip it was recorded at.",
+              "why": "The lead check is the only run of the lead-scope commands (in this repo the slow e2e suites and the kernel example build) on the integrated tree, yet it was required only through the Integration check step that plans with parallel steps get, so a plan whose steps ran one after another closed without it and a broken e2e suite surfaced only on the next pull request. Appending an Integration check step to every plan was rejected: the lead can tick a step by hand, and that step's only-undone-step rule fights with a lead's own final steps. A gate on a pass Mnemo records cannot be ticked around.",
+              "decisions": [
+                "The pass is stored on the plan's board row with its tip and the merges it held; the gate compares those merges with the plan's current ones as a set, so a later merge or a revert needs a new lead check.",
+                "Docs-only means every landed merge's diff against its first parent touches Markdown files only, the test the documentation-only check skip already uses; a plan that merged nothing is exempt because there is no integrated worker change to check.",
+                "The gate runs after the team review and the bug_fixing gate and before the knowledge nudge and the drift pass, and its reason is listed together with the closing-verification reason, so one refusal names everything missing."
+              ],
+              "change": "every implementation and bug_fixing plan that merged code needs a passing lead check before it closes",
+              "scenarios": [
+                {
+                  "name": "A one-step plan waits for the lead check",
+                  "when": [
+                    "a plan with one step merges a change to a Rust file",
+                    "no lead check has passed since"
+                  ],
+                  "then": [
+                    "the close is refused naming the missing lead check and team_run_checks"
+                  ],
+                  "and": [
+                    "a lead check that passes at a tip holding the merge closes the plan"
+                  ]
+                },
+                {
+                  "name": "A merge after the lead check needs another",
+                  "when": [
+                    "a lead check passed holding the plan's first merge",
+                    "a second merge of the plan lands"
+                  ],
+                  "then": [
+                    "the close is refused saying the recorded lead check does not hold the plan's current 2 merges"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Docs-only and research plans are exempt",
+                  "when": [
+                    "every merge of a plan changed Markdown files only"
+                  ],
+                  "then": [
+                    "the plan closes without a lead check"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "An attached external lead records a closing verification before a plan closes",
+              "text": "While an external lead is attached, an implementation or bug_fixing plan that merged a worker change other than Markdown files SHALL close only when the lead has recorded a closing verification on it after its latest merge, saying which user scenarios and acceptance scenarios it ran end to end on the integrated tree and what it saw. The verification SHALL be stored with the plan's landed merges at the time it was recorded. A close without a verification, or with one recorded before a merge that landed since, SHALL be refused with a reason that says what to verify and that plan_step_done with closing_verification records it. Without an attached external lead the gate SHALL NOT apply.",
+              "why": "agent.md tells the lead to re-verify the user's scenarios end to end on the integrated tree before a plan closes and says passing tests alone do not close a plan, but nothing enforced it: a lead could close a plan on green checks without ever running what the user asked for, and the review report kept no trace of what was exercised. The in-app lead follows the same rule by prompt, so the gate applies only while an external lead is attached, as the knowledge nudge does.",
+              "decisions": [
+                "The verification is stored on the plan's board row with the merges it was made on; a merge that lands afterwards makes it stale.",
+                "The text is checked for length only: whether it names real scenarios is left to the lead and to the review report that quotes it."
+              ],
+              "change": "an attached external lead must record what it verified end to end before a plan closes",
+              "scenarios": [
+                {
+                  "name": "The close waits for the verification",
+                  "when": [
+                    "an external lead is attached",
+                    "the only step of a one-step plan merges"
+                  ],
+                  "then": [
+                    "the close is refused naming plan_step_done with closing_verification"
+                  ],
+                  "and": [
+                    "plan_step_done with plan_id and a closing_verification closes the plan once its lead check is recorded"
+                  ]
+                },
+                {
+                  "name": "A verification before the last merge is stale",
+                  "when": [
+                    "the lead recorded a closing verification",
+                    "another merge of the plan lands"
+                  ],
+                  "then": [
+                    "the close is refused saying the verification was recorded before the latest merge"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The in-app lead is not gated",
+                  "when": [
+                    "no external lead is attached",
+                    "a plan's last step merges and its lead check passed"
+                  ],
+                  "then": [
+                    "the plan closes without a closing verification"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "plan_step_done records a closing verification",
+              "text": "The plan_step_done tool SHALL take an optional closing_verification of at least 40 characters after trimming, and its step SHALL be optional when closing_verification is given. It SHALL record the verification with the plan's current landed merges before it ticks a step, append it to the plan's Progress, say in its result that it was recorded, and then try the close as before. A shorter text SHALL be refused without ticking anything, and a call with neither step nor closing_verification SHALL be refused.",
+              "why": "The closing verification needs a call that the external lead already makes at the end of a plan and that tries the close, so recording it never costs a second call to retry the close. plan_step_done is that call; a plan_update field or a separate tool was rejected because neither tries the close. Making step optional covers a plan whose steps were all done by workers, where the lead has no step of its own to tick.",
+              "change": "plan_step_done takes closing_verification, with step optional",
+              "scenarios": [
+                {
+                  "name": "Recording without a step",
+                  "when": [
+                    "the lead calls plan_step_done with plan_id and a 60-character closing_verification"
+                  ],
+                  "then": [
+                    "the result says the closing verification was recorded"
+                  ],
+                  "and": [
+                    "the close is tried"
+                  ]
+                },
+                {
+                  "name": "A short verification is refused",
+                  "when": [
+                    "plan_step_done carries a step and a closing_verification shorter than 40 characters"
+                  ],
+                  "then": [
+                    "the call is refused"
+                  ],
+                  "and": [
+                    "the step stays undone"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "check-runs",
+          "added": [
+            {
+              "requirement": "A passing lead check counts for every plan whose merges it holds",
+              "text": "When a lead check passes at a tip, Mnemo SHALL record the pass on every open plan whose landed merges, at least one, the tip contains, and SHALL then try to close each such plan whose steps are all done, adding the close or the reasons it cannot close yet to the lead check's notice; a plan the Integration check tick already tried SHALL NOT be tried twice. A failing lead check SHALL record nothing. When a lead check ends and a merge asked for another, Mnemo SHALL start one more while any open plan still has a lone Integration check step or waits only on a lead check.",
+              "why": "The close gate needs a durable record of the pass: the check activity keeps only recent runs in memory, so a restart between the pass and the close would lose the evidence. Recording on every covered plan rather than only the plan whose merge started the run lets one lead check serve plans that finished together, and trying the close at once means the lead does not have to call plan_step_done only to retry it.",
+              "decisions": [
+                "The record is written without the merge lock, because the close compares merges itself; only the close attempt holds the merge lock, as the Integration check tick does."
+              ],
+              "change": "a passing lead check is recorded on every plan it covers and retries their close",
+              "scenarios": [
+                {
+                  "name": "One lead check serves two plans",
+                  "when": [
+                    "two plans have every step done and their merges in the lead tip",
+                    "a lead check passes"
+                  ],
+                  "then": [
+                    "both plans record the pass"
+                  ],
+                  "and": [
+                    "both plans close and the notice says so"
+                  ]
+                },
+                {
+                  "name": "A failing lead check records nothing",
+                  "when": [
+                    "a lead check fails"
+                  ],
+                  "then": [
+                    "no plan records a pass"
+                  ],
+                  "and": [
+                    "no plan closes"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [
+            {
+              "requirement": "The merge that leaves a plan waiting only on its lead check starts it",
+              "text": "When a merge ticks a step and leaves its plan with every step done except at most an Integration check step, and the plan's close needs a lead check that no recorded pass covers, Mnemo SHALL start the lead check itself and say so in the merge notice; when a lead check is already running the notice SHALL say that another follows; when the lead check cannot start the notice SHALL say why and name team_run_checks.",
+              "why": "With the lead check required for every plan that merged code, waiting for the lead to start it would cost a call on every plan, while the merge that completes the plan is exactly when it is due. Extending the Integration check auto-start keeps one rule for both cases; starting a lead check after every merge was rejected because a mid-plan pass is outdated by the next merge.",
+              "change": "the last merge of a plan starts the lead check its close needs",
+              "scenarios": [
+                {
+                  "name": "The last merge starts the lead check",
+                  "when": [
+                    "the only step of a one-step plan merges",
+                    "the plan's close needs a lead check"
+                  ],
+                  "then": [
+                    "the merge notice says Mnemo started the lead check"
+                  ],
+                  "and": [
+                    "its pass closes the plan"
+                  ]
+                },
+                {
+                  "name": "A docs-only plan starts none",
+                  "when": [
+                    "the last merge of a plan whose merges changed Markdown files only lands"
+                  ],
+                  "then": [
+                    "no lead check starts"
+                  ],
+                  "and": [
+                    "the plan closes at the merge"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-lifecycle",
+          "added": [
+            {
+              "requirement": "The ledger answers a plan's close evidence",
+              "text": "The team ledger SHALL answer a plan's close evidence from the worker records and the repository: the plan's landed merge commits by the landed test, oldest first; whether every one of them, at least one, changed Markdown files only against its first parent; and whether .coding/checks.toml configures any lead-check command. The answer SHALL be the same whichever ledger the close runs through, and a Git error SHALL count as a change that is not Markdown-only.",
+              "why": "A plan closes through three paths, a merge, a lead check and plan_step_done, each with its own ledger over the same records, and the close gates must not pass on one path and refuse on another. Reading the landed merges through the one landed test keeps a reverted merge out of the evidence. Storing a docs-only flag on each merge record was rejected because older records carry no flag; reading the diff when the close runs needs no migration.",
+              "change": "the ledger reports the merges, docs-only state and configured lead checks a close needs",
+              "scenarios": [
+                {
+                  "name": "A reverted merge drops out",
+                  "when": [
+                    "one of a plan's two merges was reverted"
+                  ],
+                  "then": [
+                    "the close evidence lists only the other merge"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A Git error is not docs-only",
+                  "when": [
+                    "the diff of a plan's merge cannot be read"
+                  ],
+                  "then": [
+                    "the close evidence says the plan is not docs-only"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "review-findings",
+          "added": [
+            {
+              "requirement": "A plan's review report names its close gates",
+              "text": "The review report written when a plan closes SHALL carry a Close gates section with one line for the lead check, naming the tip of the recorded pass and how many merges it held or why the plan did not need one, and one line for the closing verification, quoting the lead's text or saying why the plan did not need one.",
+              "why": "The review report is the lasting record of why a plan was allowed to close; without the gates in it, a later reader cannot tell whether the integrated tree was ever checked with the lead-scope commands or what the lead actually exercised end to end. Leaving the evidence only on the board row was rejected because the row is bookkeeping that nobody reads after the close.",
+              "change": "the closing review report records the lead check and the closing verification",
+              "scenarios": [
+                {
+                  "name": "Both gates in the report",
+                  "when": [
+                    "a plan closes with a recorded lead check and closing verification"
+                  ],
+                  "then": [
+                    "its review report has a Close gates section naming the lead check's tip and quoting the verification"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "An exemption in the report",
+                  "when": [
+                    "a docs-only plan closes"
+                  ],
+                  "then": [
+                    "its review report says both gates were not required and why"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "worker-brief",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Workers get the whole plan at dispatch",
+              "text": "The system SHALL give every implementation worker, at dispatch, its plan's title, goal, kind, context, decisions, interfaces, acceptance scenarios, spec changes, schema sections, the step list and the full text of its own step, followed by the lead's brief, and SHALL NOT include the plan's progress notes, its recorded lead check or its closing verification.",
+              "why": "A worker cannot read the lead branch: plan files are often uncommitted there and worker file tools are confined to their own worktree, so the dispatch header is the only copy of the plan it gets. Sending the whole plan — decisions, interfaces, scenarios, spec changes — rather than just its step lets the worker judge its step against the reason it exists without a round trip to the lead. Progress notes, the recorded lead check and the closing verification are left out because they are execution state that changes constantly and describes what the lead already knows.",
+              "change": "briefs also leave out the plan's recorded lead check and closing verification",
+              "scenarios": [
+                {
+                  "name": "Dispatch header",
+                  "when": [
+                    "the lead dispatches a worker on step 2 of a plan with a decision and a spec change"
+                  ],
+                  "then": [
+                    "the worker's instructions contain the decision, the spec change and step 2's full text before the brief"
+                  ],
+                  "and": [
+                    "they contain no progress note"
+                  ]
+                },
+                {
+                  "name": "No close evidence in the brief",
+                  "when": [
+                    "the plan has a recorded lead check and a closing verification"
+                  ],
+                  "then": [
+                    "a worker's instructions contain neither"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A merge notice leads with the board outcome",
+              "text": "The lead notice a merge sends SHALL put the step's done line, the plan's closed or cannot-close line and the line saying Mnemo started the plan's lead check before the review summary, and SHALL shorten the review summary to at most 160 characters; the plan's Progress line SHALL keep the full merge outcome.",
+              "why": "The merge notice opened with an unbounded review summary, so the line saying whether the plan closed or what blocks it fell past the ~500 characters Claude Code's Monitor shows, and the lead had to call plan_show to learn it. Leading with the board outcome and bounding the summary keeps the actionable part visible while the plan's Progress keeps the full record. Since the last merge of a plan that merged code now usually leaves the plan waiting on its lead check, the line saying that check started is part of the board outcome too.",
+              "change": "the lead-check start line also comes before the review summary",
+              "scenarios": [
+                {
+                  "name": "The close is visible",
+                  "when": [
+                    "the last step of a plan whose merges changed Markdown files only merges with a 600-character review summary"
+                  ],
+                  "then": [
+                    "the notice's first 500 characters say the step is done and the plan is closed"
+                  ],
+                  "and": [
+                    "the review line is at most 160 characters plus its label"
+                  ]
+                },
+                {
+                  "name": "The wait is visible",
+                  "when": [
+                    "the last step of a plan that merged code merges with a 600-character review summary"
+                  ],
+                  "then": [
+                    "the notice's first 500 characters say the step is done, why the plan cannot close yet and that Mnemo started the lead check"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "check-runs",
+          "section": "Purpose",
+          "text": "How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec \"a run\" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, reports what it decided to a caller, and records a passing lead check on the plans whose merges it held, the evidence `plan-board`'s close gate reads. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.",
+          "change": "the Purpose names the passing lead check a run records for the plan close gate"
+        }
+      ],
+      "drift_checked": {
+        "external-lead": "6732df4d6fcfdb219dd0b37e4419aa8eb2b3511339d61183fcf3dd83d9f66a6b",
+        "merge-gate": "f817b9171ce4d6967e5aa2ab7fb9837b066cd5af29728fd1c6f1ed7be284a7b1",
+        "review-findings": "83b97d023223fc1dd2e0a65d7724f8a9fc56cf1c44dbd837e7ab2e88f1b97336",
+        "tool-suite": "2978f92aee65dd582e7805979f4039cf7f3291abe373bc2896d4f996c207f1b4",
+        "worker-brief": "9f148f8af2dccb21eb3fb67e75aff87395173b73398eae6991a298a45b0408b6"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "lead_check": {
+        "tip": "b7388ec2f8ebcc22d381b1c945fb852c5881d0f4",
+        "merges": [
+          "f3b2192ce393724deffc373c8590a56097dfa339",
+          "bfb8095324924c06b7f4a2276f6e6dcf3f0cef41",
+          "b7388ec2f8ebcc22d381b1c945fb852c5881d0f4"
+        ],
+        "at_ms": 1798542348737
+      },
+      "closing_verification": {
+        "text": "I ran the gates live on the rebuilt Mnemo2 at b7388ec2, using this plan as the subject: three merges, two of them code. - With every step done and no lead check recorded, plan_step_done refused the close with both gate reasons: 'no passing lead check covers this plan's 3 merge(s) yet...' and 'no closing verification is recorded...'. - team_run_checks with no worker_id answered with the new tail ('a pass is recorded on every plan whose merges it holds'). It passed 7/7, including the slow-e2e MCP and remote suites. - Its notice then said the plan cannot close only because no closing verification is recorded, so the pass was recorded and G9 was satisfied. - This call, with no step, records the verification and should close the plan with a Close gates section. - I covered the scenarios I cannot reach live with tests on the integrated tree: the stale lead check and stale verification after a later merge, the docs-only, research and no-merge exemptions, the in-app lead, the short-verification refusal, one pass closing two plans, a failing check recording nothing, and the last merge auto-starting the lead check. The real-git check_run tier passed 29/29, and the MCP e2e test (G10 through the external lead's tools) and the board tests passed in cargo test --workspace.",
+        "merges": [
+          "f3b2192ce393724deffc373c8590a56097dfa339",
+          "bfb8095324924c06b7f4a2276f6e6dcf3f0cef41",
+          "b7388ec2f8ebcc22d381b1c945fb852c5881d0f4"
+        ],
+        "at_ms": 1798542363401
+      }
+    },
+    {
+      "id": "de03fdb7",
+      "status": "open",
+      "created_at_ms": 1798542614627,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "A version bump, minor and patch dependency updates, two workflow action pins and a changelog section; no specified behaviour changes."
     }
   ]
 }

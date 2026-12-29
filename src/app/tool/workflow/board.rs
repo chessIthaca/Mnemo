@@ -1068,9 +1068,12 @@ impl Tool for PlanListTool {
 #[derive(Debug, Deserialize)]
 struct StepDoneArgs {
     plan_id: String,
-    step: StepNumber,
+    #[serde(default)]
+    step: Option<StepNumber>,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    closing_verification: String,
 }
 
 /// `plan_step_done` — tick a lead-only step; the plan closes when complete.
@@ -1101,15 +1104,18 @@ impl Tool for PlanStepDoneTool {
             "Tick a step YOU did yourself (lead-only work). Steps handled by workers tick \
              automatically when their tasks merge; this is refused while the step has an open \
              task. When it was the last step, the plan closes with a review report if the \
-             team review passes.",
+             team review passes. With `closing_verification` it also records the lead's \
+             closing verification of the integrated tree and tries the close; `step` may be \
+             left out when only recording the verification.",
             json!({
                 "type": "object",
                 "properties": {
                     "plan_id": {"type": "string"},
-                    "step": {"type": "integer", "description": "1-based step number."},
-                    "note": {"type": "string", "description": "One line: what was done."}
+                    "step": {"type": "integer", "description": "1-based step number. Optional when closing_verification is given."},
+                    "note": {"type": "string", "description": "One line: what was done."},
+                    "closing_verification": {"type": "string", "description": "What you ran end to end on the integrated tree — the user's scenarios and the plan's acceptance scenarios — and what you saw, at least 40 characters. While an external lead is attached, an implementation or bug_fixing plan that merged code closes only after this is recorded after its latest merge; passing tests alone are not a verification."}
                 },
-                "required": ["plan_id", "step"]
+                "required": ["plan_id"]
             }),
         )
     }
@@ -1123,41 +1129,67 @@ impl Tool for PlanStepDoneTool {
             Ok(a) => a,
             Err(e) => return e,
         };
-        let number = match args.step.parse() {
-            Ok(n) if n >= 1 => n as usize,
-            Ok(_) => return ToolResult::error("step is 1-based"),
-            Err(e) => return ToolResult::error(e),
+        if args.step.is_none() && args.closing_verification.is_empty() {
+            return ToolResult::error("plan_step_done needs step, closing_verification, or both");
+        }
+        let number = match args.step {
+            Some(step) => match step.parse() {
+                Ok(n) if n >= 1 => Some(n as usize),
+                Ok(_) => return ToolResult::error("step is 1-based"),
+                Err(e) => return ToolResult::error(e),
+            },
+            None => None,
         };
-        let open = self
-            .ledger
-            .open_tasks(&args.plan_id, Some(number - 1))
-            .await;
-        if !open.is_empty() {
-            let tasks = open
-                .iter()
-                .map(|t| format!("{} ({})", t.worker_id, t.status))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return ToolResult::error(format!(
-                "plan_step_done refused: step {number} still has open team tasks: {tasks}. \
-                 Merge them (team_review, team_merge) or cancel them; the step then ticks on \
-                 its own"
+        if let Some(number) = number {
+            let open = self
+                .ledger
+                .open_tasks(&args.plan_id, Some(number - 1))
+                .await;
+            if !open.is_empty() {
+                let tasks = open
+                    .iter()
+                    .map(|t| format!("{} ({})", t.worker_id, t.status))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return ToolResult::error(format!(
+                    "plan_step_done refused: step {number} still has open team tasks: {tasks}. \
+                     Merge them (team_review, team_merge) or cancel them; the step then ticks on \
+                     its own"
+                ));
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !args.closing_verification.is_empty() {
+            let evidence = self.ledger.close_evidence(&args.plan_id).await;
+            if let Err(e) = self.board.record_closing_verification(
+                &args.plan_id,
+                &args.closing_verification,
+                &evidence.merges,
+            ) {
+                return ToolResult::error(format!("plan_step_done refused: {e}"));
+            }
+            parts.push(format!(
+                "Closing verification recorded for plan {}.",
+                args.plan_id
             ));
         }
-        let note = if args.note.trim().is_empty() {
-            "done by the lead"
-        } else {
-            args.note.trim()
-        };
-        let ticked = match self.board.tick(&args.plan_id, number - 1, note) {
-            Ok(ticked) => ticked,
-            Err(e) => return ToolResult::error(format!("plan_step_done failed: {e}")),
-        };
-        let mut output = if ticked {
-            format!("Step {number} of plan {} done.", args.plan_id)
-        } else {
-            format!("Step {number} of plan {} was already done.", args.plan_id)
-        };
+        if let Some(number) = number {
+            let note = if args.note.trim().is_empty() {
+                "done by the lead"
+            } else {
+                args.note.trim()
+            };
+            let ticked = match self.board.tick(&args.plan_id, number - 1, note) {
+                Ok(ticked) => ticked,
+                Err(e) => return ToolResult::error(format!("plan_step_done failed: {e}")),
+            };
+            parts.push(if ticked {
+                format!("Step {number} of plan {} done.", args.plan_id)
+            } else {
+                format!("Step {number} of plan {} was already done.", args.plan_id)
+            });
+        }
+        let mut output = parts.join(" ");
         match self
             .board
             .try_close(&args.plan_id, self.ledger.as_ref())
@@ -2778,6 +2810,126 @@ Add tests/import.rs with `blank_cells_keep_their_rows`.
                 .await
                 .success
         );
+    }
+
+    fn close_evidence(
+        merges: &[&str],
+        docs_only: bool,
+        lead_check_configured: bool,
+    ) -> crate::app::team_ledger::CloseEvidence {
+        crate::app::team_ledger::CloseEvidence {
+            merges: merges.iter().map(|m| m.to_string()).collect(),
+            docs_only,
+            lead_check_configured,
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_step_done_records_a_closing_verification_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+        let id = create(&board).await;
+        board.tick(&id, 0, "done").unwrap();
+        board.tick(&id, 1, "done").unwrap();
+        let ledger = Arc::new(FakeLedger::with_evidence(close_evidence(
+            &["m1"],
+            false,
+            false,
+        )));
+        let tool = PlanStepDoneTool::new(board.clone(), ledger);
+        let text = "Ran the importer scenario end to end on the merged tree and saw every row land in order.";
+        let res = tool
+            .execute(json!({"plan_id": id, "closing_verification": text}))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output.contains("Closing verification recorded"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output.contains("Plan closed"),
+            "{}",
+            res.output
+        );
+        assert_eq!(board.get(&id).unwrap().status, BoardStatus::Closed);
+    }
+
+    #[tokio::test]
+    async fn plan_step_done_needs_a_step_or_a_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let tool = PlanStepDoneTool::new(board.clone(), Arc::new(FakeLedger::passing()));
+        let res = tool.execute(json!({"plan_id": id})).await;
+        assert!(!res.success, "{}", res.output);
+        assert!(
+            res.output
+                .contains("needs step, closing_verification, or both"),
+            "{}",
+            res.output
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_step_done_names_what_the_close_still_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+        let id = create(&board).await;
+        board.tick(&id, 0, "done").unwrap();
+        let ledger = Arc::new(FakeLedger::with_evidence(close_evidence(
+            &["m1"],
+            false,
+            true,
+        )));
+        let tool = PlanStepDoneTool::new(board.clone(), ledger);
+        let res = tool
+            .execute(json!({"plan_id": id, "step": 2}))
+            .await;
+        assert!(res.success, "{}", res.output);
+        assert!(
+            res.output.contains("The plan cannot close yet"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output.contains("no closing verification is recorded"),
+            "{}",
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("no passing lead check covers this plan's 1 merge(s) yet"),
+            "{}",
+            res.output
+        );
+        assert_eq!(board.get(&id).unwrap().status, BoardStatus::Open);
+    }
+
+    #[tokio::test]
+    async fn a_refused_verification_ticks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+        let id = create(&board).await;
+        let ledger = Arc::new(FakeLedger::with_evidence(close_evidence(
+            &["m1"],
+            false,
+            false,
+        )));
+        let tool = PlanStepDoneTool::new(board.clone(), ledger);
+        let res = tool
+            .execute(json!({"plan_id": id, "step": 1, "closing_verification": "too short"}))
+            .await;
+        assert!(!res.success, "{}", res.output);
+        assert!(
+            res.output.contains("at least 40 characters"),
+            "{}",
+            res.output
+        );
+        assert!(!board.get(&id).unwrap().steps[0].done);
     }
 
     #[tokio::test]

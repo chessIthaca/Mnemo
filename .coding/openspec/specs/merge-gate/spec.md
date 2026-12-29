@@ -226,20 +226,45 @@ When team_merge would be refused only because the worker's regression proof or a
 - **THEN** nothing is merged and the notice carries the refusal
 
 ### Requirement: A merge notice leads with the board outcome
-The lead notice a merge sends SHALL put the step's done line and the plan's closed or cannot-close line before the review summary, and SHALL shorten the review summary to at most 160 characters; the plan's Progress line SHALL keep the full merge outcome.
+The lead notice a merge sends SHALL put the step's done line, the plan's closed or cannot-close line and the line saying Mnemo started the plan's lead check before the review summary, and SHALL shorten the review summary to at most 160 characters; the plan's Progress line SHALL keep the full merge outcome.
 
-**Why:** The merge notice opened with an unbounded review summary, so the line saying whether the plan closed or what blocks it fell past the ~500 characters Claude Code's Monitor shows, and the lead had to call plan_show to learn it. Leading with the board outcome and bounding the summary keeps the actionable part visible while the plan's Progress keeps the full record.
+**Why:** The merge notice opened with an unbounded review summary, so the line saying whether the plan closed or what blocks it fell past the ~500 characters Claude Code's Monitor shows, and the lead had to call plan_show to learn it. Leading with the board outcome and bounding the summary keeps the actionable part visible while the plan's Progress keeps the full record. Since the last merge of a plan that merged code now usually leaves the plan waiting on its lead check, the line saying that check started is part of the board outcome too.
 
 **History:**
 - 2026-12-08 · added · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · merge notices lead with the board outcome and bound the review summary · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-29 · modified · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · the lead-check start line also comes before the review summary · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
 
 #### Scenario: The close is visible
-- **WHEN** the last step of a plan merges with a 600-character review summary
+- **WHEN** the last step of a plan whose merges changed Markdown files only merges with a 600-character review summary
 - **THEN** the notice's first 500 characters say the step is done and the plan is closed
 - **AND** the review line is at most 160 characters plus its label
+
+#### Scenario: The wait is visible
+- **WHEN** the last step of a plan that merged code merges with a 600-character review summary
+- **THEN** the notice's first 500 characters say the step is done, why the plan cannot close yet and that Mnemo started the lead check
+
+### Requirement: The merge that leaves a plan waiting only on its lead check starts it
+When a merge ticks a step and leaves its plan with every step done except at most an Integration check step, and the plan's close needs a lead check that no recorded pass covers, Mnemo SHALL start the lead check itself and say so in the merge notice; when a lead check is already running the notice SHALL say that another follows; when the lead check cannot start the notice SHALL say why and name team_run_checks.
+
+**Why:** With the lead check required for every plan that merged code, waiting for the lead to start it would cost a call on every plan, while the merge that completes the plan is exactly when it is due. Extending the Integration check auto-start keeps one rule for both cases; starting a lead check after every merge was rejected because a mid-plan pass is outdated by the next merge.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · the last merge of a plan starts the lead check its close needs · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: The last merge starts the lead check
+- **WHEN** the only step of a one-step plan merges
+- **WHEN** the plan's close needs a lead check
+- **THEN** the merge notice says Mnemo started the lead check
+- **AND** its pass closes the plan
+
+#### Scenario: A docs-only plan starts none
+- **WHEN** the last merge of a plan whose merges changed Markdown files only lands
+- **THEN** no lead check starts
+- **AND** the plan closes at the merge
 
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec files change only through a plan" — undeclared spec file edits are refused at merge; added "A merge under no spec impact confirms behaviour signals" — behaviour signals need a confirmed reason under no spec impact; modified "A merge train checks reviewed workers together" — a passing train meets each member's checks gate only; the other merge gates, the spec gates included, still apply; Purpose: the Purpose names the spec gates: declared spec edits and the spec-impact reason · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Mnemo commits the lead's bookkeeping before a merge" — Mnemo commits .coding bookkeeping itself before merge and dispatch.; added "A merge waiting only on a running check run or proof is queued" — team_merge queues behind a running check run or regression proof.; modified "A merge happens only on the reviewed, checked tip" — A still-running check run or regression proof queues the merge instead of refusing it.; modified "A conflict halts the merge and leaves nothing behind" — States that the pre-merge bookkeeping commit stays on a conflict.; renamed "A conflict halts the merge and leaves nothing behind" → "A conflict halts the merge and leaves nothing of the worker behind" · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "A merge notice leads with the board outcome" — merge notices lead with the board outcome and bound the review summary · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "The merge that leaves a plan waiting only on its lead check starts it" — the last merge of a plan starts the lead check its close needs; modified "A merge notice leads with the board outcome" — the lead-check start line also comes before the review summary · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

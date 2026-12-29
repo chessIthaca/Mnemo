@@ -33,7 +33,7 @@ use crate::app::openspec::hygiene::HygieneReport;
 use crate::app::openspec::ownership;
 use crate::app::openspec::schema::{OpenSpecConfig, ResolvedSchema, Schema};
 use crate::app::openspec::SpecCommitter;
-use crate::app::team_ledger::{PlanReview, TeamLedger};
+use crate::app::team_ledger::{CloseEvidence, PlanReview, TeamLedger};
 use crate::app::tool::workflow::plan::{
     bug_fixing_gate, collapse_whitespace, context_issue, escape_section_markers,
     resumability_gate_error, step_issue,
@@ -51,6 +51,10 @@ pub const PLAN_READ_TOOL_GUIDANCE: &str = "Re-read this plan at any time with th
 
 /// The board file name inside the plans dir.
 const BOARD_FILE: &str = "board.json";
+
+/// Minimum length of a recorded closing verification, after collapsing
+/// whitespace.
+pub const CLOSING_VERIFICATION_MIN_CHARS: usize = 40;
 
 /// The header of the step appended when steps run in parallel.
 const INTEGRATION_HEADER: &str = "Integration check";
@@ -126,6 +130,12 @@ pub struct BoardPlan {
     /// carries one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_spec_impact: Option<String>,
+    /// The passing lead check recorded for this plan, with the merges it held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_check: Option<LeadCheckPass>,
+    /// The external lead's closing verification, with the merges it was made on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closing_verification: Option<ClosingVerification>,
     pub steps: Vec<BoardStep>,
 }
 
@@ -304,6 +314,25 @@ fn drift_kind_words(kind: DriftKind) -> &'static str {
     }
 }
 
+/// A passing lead check recorded on a plan's board row: the tip it passed at,
+/// the plan's landed merges it held, and when it was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadCheckPass {
+    pub tip: String,
+    pub merges: Vec<String>,
+    pub at_ms: u64,
+}
+
+/// The external lead's closing verification recorded on a plan's board row:
+/// what it exercised on the integrated tree, the merges it was made on, and
+/// when it was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosingVerification {
+    pub text: String,
+    pub merges: Vec<String>,
+    pub at_ms: u64,
+}
+
 /// One `board.json` row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BoardEntry {
@@ -351,6 +380,12 @@ struct BoardEntry {
     /// already recovered its spec trail is not reported as owing one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     backfills: Vec<BackfillRecord>,
+    /// The passing lead check recorded for this plan, with the merges it held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_check: Option<LeadCheckPass>,
+    /// The external lead's closing verification, with the merges it was made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing_verification: Option<ClosingVerification>,
 }
 
 /// One spec backfill of a closed plan (decision D9).
@@ -1205,6 +1240,8 @@ impl PlanBoard {
             no_spec_impact,
             declared_spec_edits: Vec::new(),
             backfills: Vec::new(),
+            lead_check: None,
+            closing_verification: None,
         };
 
         self.validate_artifacts(&resolved, &plan, &entry.spec_deltas, &entry.sections)?;
@@ -1760,6 +1797,168 @@ impl PlanBoard {
         Ok(true)
     }
 
+    /// Record a passing lead check at `tip` holding `merges` on an open plan.
+    /// `Ok(false)` when the same pass (same tip, same merge set) is already
+    /// recorded; `Ok(true)` when it was stored and noted in Progress.
+    pub fn record_lead_check(
+        &self,
+        id: &str,
+        tip: &str,
+        merges: &[String],
+    ) -> Result<bool, String> {
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let mut plan = self.load_plan(id)?;
+        let Some(entry) = board.plans.iter_mut().find(|e| e.id == id) else {
+            return Err(unknown(id));
+        };
+        require_open(entry)?;
+        let tip = tip.trim().to_string();
+        if let Some(existing) = &entry.lead_check {
+            if existing.tip == tip && same_merge_set(&existing.merges, merges) {
+                return Ok(false);
+            }
+        }
+        push_line(
+            &mut plan.progress,
+            format!(
+                "- {} lead check passed at {} with {} merge(s) of this plan in it",
+                today(),
+                take_chars(&tip, 8),
+                merges.len()
+            ),
+        );
+        entry.lead_check = Some(LeadCheckPass {
+            tip,
+            merges: merges.to_vec(),
+            at_ms: now_ms(),
+        });
+        self.save_plan(id, &plan, entry)?;
+        self.save_board(&board)?;
+        Ok(true)
+    }
+
+    /// Record the lead's closing verification of the integrated tree, with the
+    /// plan's landed `merges` it was made on. The text is trimmed and
+    /// whitespace-collapsed and refused below [`CLOSING_VERIFICATION_MIN_CHARS`]
+    /// characters.
+    pub fn record_closing_verification(
+        &self,
+        id: &str,
+        text: &str,
+        merges: &[String],
+    ) -> Result<(), String> {
+        let _guard = self.guard();
+        let mut board = self.load_board()?;
+        let mut plan = self.load_plan(id)?;
+        let Some(entry) = board.plans.iter_mut().find(|e| e.id == id) else {
+            return Err(unknown(id));
+        };
+        require_open(entry)?;
+        let text = collapse_whitespace(text);
+        if text.chars().count() < CLOSING_VERIFICATION_MIN_CHARS {
+            return Err(format!(
+                "closing_verification needs at least {CLOSING_VERIFICATION_MIN_CHARS} characters: say which user scenarios you ran end to end on the integrated tree and what you saw"
+            ));
+        }
+        push_line(
+            &mut plan.progress,
+            format!(
+                "- {} closing verification recorded: {}",
+                today(),
+                clip(&text, 200)
+            ),
+        );
+        entry.closing_verification = Some(ClosingVerification {
+            text,
+            merges: merges.to_vec(),
+            at_ms: now_ms(),
+        });
+        self.save_plan(id, &plan, entry)?;
+        self.save_board(&board)?;
+        Ok(())
+    }
+
+    /// Whether `plan_id` waits only on a lead check: it is open, every step is
+    /// done except at most its Integration check step, the lead-check gate
+    /// applies to it per `evidence`, and no recorded pass covers its merges.
+    /// Any read error is false.
+    pub fn awaits_lead_check(&self, id: &str, evidence: &CloseEvidence) -> bool {
+        let _guard = self.guard();
+        let Ok((entry, plan)) = self.load(id) else {
+            return false;
+        };
+        if entry.status != BoardStatus::Open {
+            return false;
+        }
+        let mut undone = plan.steps.iter().filter(|s| !s.done);
+        let only_integration = match undone.next() {
+            None => true,
+            Some(step) => {
+                step.header.as_deref() == Some(INTEGRATION_HEADER) && undone.next().is_none()
+            }
+        };
+        if !only_integration || lead_check_exemption(&plan, evidence).is_some() {
+            return false;
+        }
+        !entry
+            .lead_check
+            .as_ref()
+            .is_some_and(|pass| same_merge_set(&pass.merges, &evidence.merges))
+    }
+
+    /// Evaluate both close gates against the plan's stored evidence: the
+    /// `## Close gates` report lines when every gate passes, or one refusal
+    /// reason per unsatisfied gate (lead check first).
+    fn close_gates(
+        &self,
+        plan: &PlanFile,
+        entry: &BoardEntry,
+        evidence: &CloseEvidence,
+    ) -> Result<Vec<String>, Vec<String>> {
+        let mut reasons = Vec::new();
+        let mut lines = Vec::new();
+        let n = evidence.merges.len();
+        match lead_check_exemption(plan, evidence) {
+            Some(reason) => lines.push(format!("- Lead check: not required: {reason}.")),
+            None => match &entry.lead_check {
+                Some(pass) if same_merge_set(&pass.merges, &evidence.merges) => {
+                    lines.push(format!(
+                        "- Lead check: passed at {} with all {n} merge(s) of this plan in it.",
+                        take_chars(&pass.tip, 8)
+                    ));
+                }
+                Some(pass) => reasons.push(format!(
+                    "the passing lead check recorded at {} does not hold the plan's current {n} merge(s): run team_run_checks with no worker_id again",
+                    take_chars(&pass.tip, 8)
+                )),
+                None => reasons.push(format!(
+                    "no passing lead check covers this plan's {n} merge(s) yet: run team_run_checks with no worker_id (Mnemo starts it itself after the merge that leaves only the lead check missing); its pass is recorded here and the close is retried"
+                )),
+            },
+        }
+        let external = self.external_lead_attached.load(Ordering::Acquire);
+        match closing_verification_exemption(plan, evidence, external) {
+            Some(reason) => lines.push(format!("- Closing verification: not required: {reason}.")),
+            None => match &entry.closing_verification {
+                Some(verification) if same_merge_set(&verification.merges, &evidence.merges) => {
+                    lines.push(format!("- Closing verification: {}", verification.text));
+                }
+                Some(_) => reasons.push(
+                    "the closing verification was recorded before the latest merge: verify the integrated tree again and record it with plan_step_done closing_verification".to_string(),
+                ),
+                None => reasons.push(
+                    "no closing verification is recorded: re-run the user's scenarios and the plan's acceptance scenarios end to end on the integrated tree, then call plan_step_done with plan_id and closing_verification saying what you exercised and what you saw (passing tests alone are not a verification)".to_string(),
+                ),
+            },
+        }
+        if reasons.is_empty() {
+            Ok(lines)
+        } else {
+            Err(reasons)
+        }
+    }
+
     /// Close the plan when every step is done, the ledger's team review
     /// passes, and the kind gates hold: write the review report, mark the
     /// plan closed, and capture the PLAN:/BUG: digests. Closing an already
@@ -1824,6 +2023,19 @@ impl PlanBoard {
                 reasons: vec![reason],
             };
         }
+        // The close gates: a passing lead check that holds the plan's current
+        // merges, and (while an external lead is attached) the lead's closing
+        // verification of the integrated tree.
+        let evidence = ledger.close_evidence(id).await;
+        let gate_lines = match self.close_gates(&plan, &entry, &evidence) {
+            Ok(lines) => lines,
+            Err(reasons) => return CloseOutcome::Blocked { reasons },
+        };
+        let report = format!(
+            "{}\n\n## Close gates\n{}\n",
+            report.trim_end(),
+            gate_lines.join("\n")
+        );
         // An attached external lead is nudged, never blocked, when a plan
         // established nothing durable: the write belongs to the plan only when
         // the plan taught something the spec, the plan and the code cannot
@@ -3169,6 +3381,60 @@ fn mapped_artifact_source(id: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `plan` is exempt from the lead-check gate, and why.
+fn lead_check_exemption(plan: &PlanFile, evidence: &CloseEvidence) -> Option<&'static str> {
+    if plan.kind == PlanKind::Research {
+        return Some("research plans are exempt");
+    }
+    if evidence.merges.is_empty() {
+        return Some("the plan merged no worker change");
+    }
+    if evidence.docs_only {
+        return Some("every merge of this plan changed Markdown files only");
+    }
+    if !evidence.lead_check_configured {
+        return Some("no lead-check command is configured in .coding/checks.toml");
+    }
+    None
+}
+
+/// Whether `plan` is exempt from the closing-verification gate, and why.
+fn closing_verification_exemption(
+    plan: &PlanFile,
+    evidence: &CloseEvidence,
+    external_lead_attached: bool,
+) -> Option<&'static str> {
+    if plan.kind == PlanKind::Research {
+        return Some("research plans are exempt");
+    }
+    if evidence.merges.is_empty() {
+        return Some("the plan merged no worker change");
+    }
+    if evidence.docs_only {
+        return Some("every merge of this plan changed Markdown files only");
+    }
+    if !external_lead_attached {
+        return Some("no external lead is attached");
+    }
+    None
+}
+
+/// Whether two merge lists name the same commits, ignoring order and repeats.
+fn same_merge_set(a: &[String], b: &[String]) -> bool {
+    fn sorted(list: &[String]) -> Vec<&str> {
+        let mut items: Vec<&str> = list.iter().map(String::as_str).collect();
+        items.sort_unstable();
+        items.dedup();
+        items
+    }
+    sorted(a) == sorted(b)
+}
+
+/// The first `max` characters of `text`.
+fn take_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
     BoardPlan {
         id: entry.id.clone(),
@@ -3185,6 +3451,8 @@ fn board_plan(entry: &BoardEntry, plan: &PlanFile) -> BoardPlan {
         schema: entry.schema.clone(),
         sections: entry.sections.clone(),
         no_spec_impact: entry.no_spec_impact.clone(),
+        lead_check: entry.lead_check.clone(),
+        closing_verification: entry.closing_verification.clone(),
         steps: plan
             .steps
             .iter()
@@ -7492,5 +7760,315 @@ mod tests {
             let report = board.hygiene().await.expect("hygiene");
             assert_eq!(report.needs_backfill.len(), 1, "{report:?}");
         }
+    }
+
+    fn close_evidence(
+        merges: &[&str],
+        docs_only: bool,
+        lead_check_configured: bool,
+    ) -> CloseEvidence {
+        CloseEvidence {
+            merges: merges.iter().map(|m| m.to_string()).collect(),
+            docs_only,
+            lead_check_configured,
+        }
+    }
+
+    fn one_step_plan(board: &PlanBoard, title: &str) -> BoardPlan {
+        board
+            .create(PlanDraft {
+                steps: vec!["**Fix parser** — edit src/import.rs".to_string()],
+                ..draft(title)
+            })
+            .expect("create")
+    }
+
+    #[tokio::test]
+    async fn a_one_step_plan_needs_a_lead_check_and_a_closing_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+        let plan = one_step_plan(&board, "One step");
+        complete_steps(&board, &plan.id);
+        let ledger = FakeLedger::with_evidence(close_evidence(&["aaa1111"], false, true));
+
+        let CloseOutcome::Blocked { reasons } = board.try_close(&plan.id, &ledger).await else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert_eq!(
+            reasons[0],
+            "no passing lead check covers this plan's 1 merge(s) yet: run team_run_checks with no worker_id (Mnemo starts it itself after the merge that leaves only the lead check missing); its pass is recorded here and the close is retried"
+        );
+        assert_eq!(
+            reasons[1],
+            "no closing verification is recorded: re-run the user's scenarios and the plan's acceptance scenarios end to end on the integrated tree, then call plan_step_done with plan_id and closing_verification saying what you exercised and what you saw (passing tests alone are not a verification)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_lead_check_lets_the_plan_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let plan = one_step_plan(&board, "Needs lead check");
+        complete_steps(&board, &plan.id);
+        let ledger = FakeLedger::with_evidence(close_evidence(&["m1"], false, true));
+
+        let CloseOutcome::Blocked { reasons } = board.try_close(&plan.id, &ledger).await else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(
+            reasons[0].starts_with("no passing lead check covers this plan's 1 merge(s) yet"),
+            "{reasons:?}"
+        );
+        assert!(
+            board
+                .record_lead_check(&plan.id, "tip1234567890", &["m1".to_string()])
+                .unwrap()
+        );
+        let CloseOutcome::Closed { report_path, .. } = board.try_close(&plan.id, &ledger).await
+        else {
+            panic!("expected Closed");
+        };
+        let report = std::fs::read_to_string(report_path).unwrap();
+        assert!(report.contains("## Close gates"), "{report}");
+        assert!(
+            report.contains("- Lead check: passed at tip12345 with all 1 merge(s) of this plan in it."),
+            "{report}"
+        );
+        assert!(
+            report.contains("- Closing verification: not required: no external lead is attached."),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lead_check_without_the_latest_merge_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let plan = one_step_plan(&board, "Stale lead check");
+        complete_steps(&board, &plan.id);
+        board
+            .record_lead_check(&plan.id, "tip1234567890", &["m1".to_string()])
+            .unwrap();
+        let ledger = FakeLedger::with_evidence(close_evidence(&["m1", "m2"], false, true));
+
+        let CloseOutcome::Blocked { reasons } = board.try_close(&plan.id, &ledger).await else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(
+            reasons[0],
+            "the passing lead check recorded at tip12345 does not hold the plan's current 2 merge(s): run team_run_checks with no worker_id again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closing_verification_lets_the_plan_close_and_is_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+        let plan = one_step_plan(&board, "Needs verification");
+        complete_steps(&board, &plan.id);
+        let ledger = FakeLedger::with_evidence(close_evidence(&["m1"], false, false));
+
+        let CloseOutcome::Blocked { reasons } = board.try_close(&plan.id, &ledger).await else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(
+            reasons[0],
+            "no closing verification is recorded: re-run the user's scenarios and the plan's acceptance scenarios end to end on the integrated tree, then call plan_step_done with plan_id and closing_verification saying what you exercised and what you saw (passing tests alone are not a verification)"
+        );
+        let text = "Ran the importer scenario end to end on the merged tree and saw every row land in order.";
+        assert!(text.len() >= 60, "test text should be at least 60 characters");
+        board
+            .record_closing_verification(&plan.id, text, &["m1".to_string()])
+            .unwrap();
+        let CloseOutcome::Closed { report_path, .. } = board.try_close(&plan.id, &ledger).await
+        else {
+            panic!("expected Closed");
+        };
+        let report = std::fs::read_to_string(report_path).unwrap();
+        assert!(report.contains("## Close gates"), "{report}");
+        assert!(
+            report.contains("- Lead check: not required: no lead-check command is configured in .coding/checks.toml."),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("- Closing verification: {text}")),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closing_verification_before_the_latest_merge_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+        let plan = one_step_plan(&board, "Stale verification");
+        complete_steps(&board, &plan.id);
+        let text = "Ran the importer scenario end to end on the merged tree and saw every row land in order.";
+        board
+            .record_closing_verification(&plan.id, text, &["m1".to_string()])
+            .unwrap();
+        let ledger = FakeLedger::with_evidence(close_evidence(&["m1", "m2"], false, false));
+
+        let CloseOutcome::Blocked { reasons } = board.try_close(&plan.id, &ledger).await else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(
+            reasons[0],
+            "the closing verification was recorded before the latest merge: verify the integrated tree again and record it with plan_step_done closing_verification"
+        );
+    }
+
+    #[tokio::test]
+    async fn research_docs_only_and_unmerged_plans_skip_both_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        board.set_external_lead_attached(true);
+
+        let research = board
+            .create(PlanDraft {
+                kind: PlanKind::Research,
+                steps: vec!["Investigate the importer (no-code research)".to_string()],
+                ..draft("Research close")
+            })
+            .unwrap();
+        complete_steps(&board, &research.id);
+        let ledger = FakeLedger::with_evidence(close_evidence(&["m1"], false, true));
+        let CloseOutcome::Closed { report_path, .. } =
+            board.try_close(&research.id, &ledger).await
+        else {
+            panic!("a research plan closes without either gate");
+        };
+        let report = std::fs::read_to_string(report_path).unwrap();
+        assert!(
+            report.contains("- Lead check: not required: research plans are exempt."),
+            "{report}"
+        );
+        assert!(
+            report.contains("- Closing verification: not required: research plans are exempt."),
+            "{report}"
+        );
+
+        let docs = one_step_plan(&board, "Docs only");
+        complete_steps(&board, &docs.id);
+        let ledger = FakeLedger::with_evidence(close_evidence(&["m1"], true, true));
+        let CloseOutcome::Closed { report_path, .. } = board.try_close(&docs.id, &ledger).await
+        else {
+            panic!("a docs-only plan closes without either gate");
+        };
+        let report = std::fs::read_to_string(report_path).unwrap();
+        assert!(
+            report.contains(
+                "- Lead check: not required: every merge of this plan changed Markdown files only."
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "- Closing verification: not required: every merge of this plan changed Markdown files only."
+            ),
+            "{report}"
+        );
+
+        let unmerged = one_step_plan(&board, "Unmerged");
+        complete_steps(&board, &unmerged.id);
+        let ledger = FakeLedger::with_evidence(close_evidence(&[], true, true));
+        let CloseOutcome::Closed { report_path, .. } = board
+            .try_close(&unmerged.id, &ledger)
+            .await
+        else {
+            panic!("a plan that merged nothing closes without either gate");
+        };
+        let report = std::fs::read_to_string(report_path).unwrap();
+        assert!(
+            report.contains("- Lead check: not required: the plan merged no worker change."),
+            "{report}"
+        );
+        assert!(
+            report.contains("- Closing verification: not required: the plan merged no worker change."),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_short_closing_verification_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let plan = one_step_plan(&board, "Short verification");
+        let err = board
+            .record_closing_verification(
+                &plan.id,
+                &"x".repeat(CLOSING_VERIFICATION_MIN_CHARS - 1),
+                &["m1".to_string()],
+            )
+            .unwrap_err();
+        assert!(err.contains("at least 40 characters"), "{err}");
+        let got = board.get(&plan.id).unwrap();
+        assert_eq!(got.closing_verification, None);
+        let markdown = board.read_markdown(&plan.id).unwrap();
+        assert!(!markdown.contains("closing verification recorded"), "{markdown}");
+    }
+
+    #[test]
+    fn awaits_lead_check_only_when_the_lead_check_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let evidence = close_evidence(&["m1"], false, true);
+
+        let done = one_step_plan(&board, "All done");
+        complete_steps(&board, &done.id);
+        assert!(board.awaits_lead_check(&done.id, &evidence));
+        board
+            .record_lead_check(&done.id, "tip1234567890", &["m1".to_string()])
+            .unwrap();
+        assert!(!board.awaits_lead_check(&done.id, &evidence));
+
+        // A merge list in another order is the same set.
+        let reordered = one_step_plan(&board, "Reordered merges");
+        complete_steps(&board, &reordered.id);
+        let reordered_evidence = close_evidence(&["m2", "m1"], false, true);
+        board
+            .record_lead_check(&reordered.id, "tip2234567890", &["m1".to_string(), "m2".to_string()])
+            .unwrap();
+        assert!(!board.awaits_lead_check(&reordered.id, &reordered_evidence));
+
+        let integration = one_step_plan(&board, "Integration only");
+        board.ensure_integration_step(&integration.id, &[0]).unwrap();
+        board.tick(&integration.id, 0, "merged").unwrap();
+        assert!(board.awaits_lead_check(&integration.id, &evidence));
+
+        let pending = create(&board, "Another step undone");
+        board.tick(&pending.id, 0, "merged").unwrap();
+        assert!(!board.awaits_lead_check(&pending.id, &evidence));
+
+        let docs = one_step_plan(&board, "Docs only");
+        complete_steps(&board, &docs.id);
+        assert!(!board.awaits_lead_check(&docs.id, &close_evidence(&["m1"], true, true)));
+        assert!(!board.awaits_lead_check(&docs.id, &close_evidence(&["m1"], false, false)));
+    }
+
+    #[test]
+    fn a_workers_brief_leaves_out_the_close_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let plan = create(&board, "Worker brief");
+        let text = "Ran the importer scenario end to end on the merged tree and saw every row land in order.";
+        board
+            .record_lead_check(&plan.id, "tip1234567890", &["m1".to_string()])
+            .unwrap();
+        board
+            .record_closing_verification(&plan.id, text, &["m1".to_string()])
+            .unwrap();
+
+        let brief = board.brief_for(&plan.id, 1).unwrap();
+        assert!(!brief.contains("lead check passed at"), "{brief}");
+        assert!(!brief.contains("closing verification recorded"), "{brief}");
+        assert!(!brief.contains(text), "{brief}");
     }
 }

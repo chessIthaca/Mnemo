@@ -77,11 +77,23 @@ internals.
 
 ## How a task flows
 
-1. **Plan.** The lead searches project memory, then writes a plan on the board: goal, context, acceptance scenarios and a detailed spec for each step.
+[![Mnemo software factory at a glance: an idea goes to the lead, who plans it; workers build the outcome and gates check its quality, sending it back until it passes; the result is a pull request ready for review. OpenSpec holds the project's specifications: the lead drafts the change, workers build to it, and the close writes the new version. Knowledge is recalled before each plan and gains what each plan taught](docs/images/software-factory.svg)](docs/images/software-factory.svg)
+
+Workers create the outcome, and gates control its quality. **OpenSpec** documents what the product must do, and **Knowledge** is everything the project has learned: both are read before a plan and updated when it closes.
+
+### In detail
+
+[![The detailed Mnemo software factory: a prompt becomes a plan with a drafted OpenSpec change, each step goes to a worker on a tier, eleven gates and the lead's review send the work back until they pass, and the plan's close writes the new spec version and the knowledge the next plan reads](docs/images/software-factory-detail.svg)](docs/images/software-factory-detail.svg)
+
+*Open the diagram for full size. Grey steps are the lead (Claude Code or Mnemo2's own lead), blue a worker, orange Mnemo itself, purple the knowledge the next plan reads, and green the OpenSpec specifications. Red boxes are the eleven gates G1–G11, explained in the table below, and ↺ marks a loop back.*
+
+[![The eleven gates G1 to G11 in order: for each, when it runs, what must hold before the work moves on, who runs it, and where the work goes back to when it fails](docs/images/software-factory-gates.svg)](docs/images/software-factory-gates.svg)
+
+1. **Plan.** The lead searches project memory, then writes a plan on the board: goal, context, acceptance scenarios, a detailed spec for each step, and the OpenSpec requirements the plan adds or changes.
 2. **Dispatch.** Each step goes to a worker on the cheapest tier that fits: the lead picks the tier, or passes `auto` to use the hint learned from past finished steps. The worker receives the plan and its step, works in its own branch and checkout, runs the checks and commits.
 3. **Review.** The lead reads the diff before the worker's summary, runs the checks on the worker's exact commit and records a review with evidence: intent, execution, integration, test quality and residual risk. Every finding is fixed or closed with a written reason; high-risk work also needs an independent read-only audit.
-4. **Merge.** The reviewed worker merges `--no-ff` into the lead branch, and Mnemo2 removes its branch and checkout. The plan closes with a review report in `.coding/reviews/`.
-5. **Land.** The lead opens a pull request into `main`; CI must pass before it merges.
+4. **Merge.** The reviewed worker merges `--no-ff` into the lead branch, and Mnemo2 removes its branch and checkout. When the plan closes, Mnemo2 merges its spec changes into `.coding/openspec/specs/` and archives them in one `spec: close plan` commit, and writes a review report in `.coding/reviews/`.
+5. **Land.** The lead creates a pull request into `main` for a person or an agent to review.
 
 Workers cannot plan, merge, push or ask the user, and the lead cannot merge work that has not passed review. Those rails are what make cheaper worker models viable. The full policy is in [docs/REVIEW-POLICY.md](docs/REVIEW-POLICY.md).
 

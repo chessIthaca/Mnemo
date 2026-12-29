@@ -167,8 +167,25 @@ An audit worker record SHALL carry `audit_previous`, the id of the audit it cont
 - **WHEN** team.json was written before audit_previous existed
 - **THEN** every audit record loads with no previous audit
 
+### Requirement: The ledger answers a plan's close evidence
+The team ledger SHALL answer a plan's close evidence from the worker records and the repository: the plan's landed merge commits by the landed test, oldest first; whether every one of them, at least one, changed Markdown files only against its first parent; and whether .coding/checks.toml configures any lead-check command. The answer SHALL be the same whichever ledger the close runs through, and a Git error SHALL count as a change that is not Markdown-only.
+
+**Why:** A plan closes through three paths, a merge, a lead check and plan_step_done, each with its own ledger over the same records, and the close gates must not pass on one path and refuse on another. Reading the landed merges through the one landed test keeps a reverted merge out of the evidence. Storing a docs-only flag on each merge record was rejected because older records carry no flag; reading the diff when the close runs needs no migration.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · the ledger reports the merges, docs-only state and configured lead checks a close needs · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: A reverted merge drops out
+- **WHEN** one of a plan's two merges was reverted
+- **THEN** the close evidence lists only the other merge
+
+#### Scenario: A Git error is not docs-only
+- **WHEN** the diff of a plan's merge cannot be read
+- **THEN** the close evidence says the plan is not docs-only
+
 ## History
 
 - 2026-12-07 · plan cda8cd3c "A second audit of a task continues the first audit's agent" · added "A follow-up audit record names the audit it continues" — Audit records gain audit_previous. · [change](../../changes/archive/2026-12-07-cda8cd3c-a-second-audit-of-a-task-continues-the-fi/)
 - 2026-12-08 · plan 54aef4be "A hard reset must not zero Mnemo2's team ledger: sync before replace, keep the previous ledger as backup" · modified "A worker is a persisted record with one lifecycle status" — ledger saves sync before replacing and keep the previous ledger as the backup (revised during plan) · [change](../../changes/archive/2026-12-08-54aef4be-a-hard-reset-must-not-zero-mnemo2-s-team/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · modified "Deleting a worker removes its record and releases its checkout" — deletion cancels the worker's check runs and a broken checkout fails only its own worker · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "The ledger answers a plan's close evidence" — the ledger reports the merges, docs-only state and configured lead checks a close needs · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

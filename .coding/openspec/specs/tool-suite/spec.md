@@ -301,9 +301,28 @@ The PreToolUse `hint --pre-search` hook SHALL add context suggesting lead_run wh
 - **WHEN** the same command runs inside a .worktrees checkout
 - **THEN** the hook adds nothing
 
+### Requirement: plan_step_done records a closing verification
+The plan_step_done tool SHALL take an optional closing_verification of at least 40 characters after trimming, and its step SHALL be optional when closing_verification is given. It SHALL record the verification with the plan's current landed merges before it ticks a step, append it to the plan's Progress, say in its result that it was recorded, and then try the close as before. A shorter text SHALL be refused without ticking anything, and a call with neither step nor closing_verification SHALL be refused.
+
+**Why:** The closing verification needs a call that the external lead already makes at the end of a plan and that tries the close, so recording it never costs a second call to retry the close. plan_step_done is that call; a plan_update field or a separate tool was rejected because neither tries the close. Making step optional covers a plan whose steps were all done by workers, where the lead has no step of its own to tick.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · plan_step_done takes closing_verification, with step optional · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: Recording without a step
+- **WHEN** the lead calls plan_step_done with plan_id and a 60-character closing_verification
+- **THEN** the result says the closing verification was recorded
+- **AND** the close is tried
+
+#### Scenario: A short verification is refused
+- **WHEN** plan_step_done carries a step and a closing_verification shorter than 40 characters
+- **THEN** the call is refused
+- **AND** the step stays undone
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec hygiene tools are available to the lead" — new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "The waiter can follow notices without exiting" — Added wait --follow. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-08 · plan 892de584 "Workers batch their edits and reads: prompt rule plus a same-file edit nudge" · added "Back-to-back single edits to one file are nudged toward a batch" — added: a same-file single-edit streak note on file_edit's result · [change](../../changes/archive/2026-12-08-892de584-workers-batch-their-edits-and-reads-promp/)
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · added "The pre-search hint points long lead commands at lead_run" — Added the lead_run hint for long build and test commands. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "plan_step_done records a closing verification" — plan_step_done takes closing_verification, with step optional · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

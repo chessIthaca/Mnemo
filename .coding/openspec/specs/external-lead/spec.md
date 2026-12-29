@@ -441,18 +441,20 @@ The lead tool team_delete SHALL delete the named workers through the same deleti
 - **THEN** its record, checkout and branch are gone
 
 ### Requirement: The read-only summary shows the lead's own work
-The read-only `/lead/summary` answer SHALL carry a `lead` object with the running check run (kind, workers, current command and its 1-based number, command count, start time, the last 40 lines of its output tail capped at 8 KiB, and the commands it already finished with status and duration) or null, the number of queued check runs, the newest finished run (kind, workers, result, times, commands, note) or null, and, per open plan, its first unfinished step when every worker on that step is merged, stopped or cancelled or it has none. Producing it MUST NOT attach the external lead or drain notices.
+The read-only `/lead/summary` answer SHALL carry a `lead` object with the running check run (kind, workers, current command and its 1-based number, command count, start time, the last 40 lines of its output tail capped at 8 KiB, and the commands it already finished with status and duration) or null, the number of queued check runs, the newest finished run (kind, workers, result, times, commands, note) or null, per open plan its first unfinished step when every worker on that step is merged, stopped or cancelled or it has none (at most five such steps), and `waiting_plans`, the full number of open plans with such a step. Producing it MUST NOT attach the external lead or drain notices.
 
-**Why:** The Claude Desktop band read only workers, so once the last worker merged it went empty while the lead ran the lead check, rebuild and QA, and a remote user saw silence for 20+ minutes. The docked output pane needs the live tail, the finished commands and the last result from the same poll. A separate route or MCP tool was rejected: the mod already polls this read-only summary, and additive keys keep older mods working.
+**Why:** The Claude Desktop band read only workers, so once the last worker merged it went empty while the lead ran the lead check, rebuild and QA; the docked output pane needs the live tail, the finished commands and the last result from the same poll. Later the band's one row per waiting plan step looked like running agents and always filled three rows with several open plans, so the band now shows one count line instead, and that count must stay right past the five listed steps. A separate route or MCP tool was rejected (the mod already polls this read-only summary, and additive keys keep older mods working); counting only the capped step list was rejected because it reads 5 with seven waiting plans.
 
 **Decisions:**
 - A step is the lead's only when no live worker holds it; steps a worker holds already show as worker rows.
 - Rebuilds that restart Mnemo2 are out of scope here: Mnemo2 cannot report while it is down; the rebuild script writes a log the pane reads instead.
 - The tail is trimmed to 40 lines / 8 KiB so a 4-second poll stays small.
+- `waiting_plans` counts every lead-held plan while `steps` keeps its cap of five, so mods that still draw step rows keep working; a mod reading an older summary falls back to the step count.
 
 **History:**
 - 2026-12-17 · added · plan 5c9548c6 "Show the lead's own work (lead check, final plan steps) in the Claude Desktop Mnemo band" · Added the lead object to the read-only summary for the Claude Desktop band. · [change](../../changes/archive/2026-12-17-5c9548c6-show-the-lead-s-own-work-lead-check-final/)
 - 2026-12-18 · modified · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · Added the output tail, finished commands and the last finished run for the output pane. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
+- 2026-12-21 · modified · plan 4b97812c "Band lists only running work; waiting plans collapse to one count line" · Added waiting_plans, the full count of open plans waiting on the lead, for the band's one-line count. · [change](../../changes/archive/2026-12-21-4b97812c-band-lists-only-running-work-waiting-plan/)
 
 #### Scenario: Lead check running
 - **WHEN** the lead check runs its third of seven commands and two runs wait
@@ -468,7 +470,41 @@ The read-only `/lead/summary` answer SHALL carry a `lead` object with the runnin
 #### Scenario: Final step waits on the lead
 - **WHEN** an open plan's last unfinished step has only a merged worker
 - **THEN** lead.steps lists that plan's id, title, step number, total steps and header
+- **AND** lead.waiting_plans counts that plan
 - **AND** the summary call leaves the external lead detached and the notice queue unchanged
+
+#### Scenario: More plans wait than the step list shows
+- **WHEN** seven open plans each have a next step no live worker holds
+- **THEN** lead.steps lists five of them
+- **AND** lead.waiting_plans is 7
+
+### Requirement: An attached external lead records a closing verification before a plan closes
+While an external lead is attached, an implementation or bug_fixing plan that merged a worker change other than Markdown files SHALL close only when the lead has recorded a closing verification on it after its latest merge, saying which user scenarios and acceptance scenarios it ran end to end on the integrated tree and what it saw. The verification SHALL be stored with the plan's landed merges at the time it was recorded. A close without a verification, or with one recorded before a merge that landed since, SHALL be refused with a reason that says what to verify and that plan_step_done with closing_verification records it. Without an attached external lead the gate SHALL NOT apply.
+
+**Why:** agent.md tells the lead to re-verify the user's scenarios end to end on the integrated tree before a plan closes and says passing tests alone do not close a plan, but nothing enforced it: a lead could close a plan on green checks without ever running what the user asked for, and the review report kept no trace of what was exercised. The in-app lead follows the same rule by prompt, so the gate applies only while an external lead is attached, as the knowledge nudge does.
+
+**Decisions:**
+- The verification is stored on the plan's board row with the merges it was made on; a merge that lands afterwards makes it stale.
+- The text is checked for length only: whether it names real scenarios is left to the lead and to the review report that quotes it.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · an attached external lead must record what it verified end to end before a plan closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: The close waits for the verification
+- **WHEN** an external lead is attached
+- **WHEN** the only step of a one-step plan merges
+- **THEN** the close is refused naming plan_step_done with closing_verification
+- **AND** plan_step_done with plan_id and a closing_verification closes the plan once its lead check is recorded
+
+#### Scenario: A verification before the last merge is stale
+- **WHEN** the lead recorded a closing verification
+- **WHEN** another merge of the plan lands
+- **THEN** the close is refused saying the verification was recorded before the latest merge
+
+#### Scenario: The in-app lead is not gated
+- **WHEN** no external lead is attached
+- **WHEN** a plan's last step merges and its lead check passed
+- **THEN** the plan closes without a closing verification
 
 ## History
 
@@ -482,3 +518,5 @@ The read-only `/lead/summary` answer SHALL carry a `lead` object with the runnin
 - 2026-12-09 · plan 31fa0f84 "FactoryGame follow-up: Mnemo starts the Integration lead check itself, and the stale-base line only appears when files overlap" · modified "The lead sees stale bases and uncommitted lead files" — the stale-base line and hint appear only when files overlap or Git could not compare (revised during plan); modified "Lead tool replies are short by default" — the team_integrate hint rides only where a stale-base line is due · [change](../../changes/archive/2026-12-09-31fa0f84-factorygame-follow-up-mnemo-starts-the-in/)
 - 2026-12-17 · plan 5c9548c6 "Show the lead's own work (lead check, final plan steps) in the Claude Desktop Mnemo band" · added "The read-only summary shows the lead's own work" — Added the lead object to the read-only summary for the Claude Desktop band. · [change](../../changes/archive/2026-12-17-5c9548c6-show-the-lead-s-own-work-lead-check-final/)
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · modified "The read-only summary shows the lead's own work" — Added the output tail, finished commands and the last finished run for the output pane. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
+- 2026-12-21 · plan 4b97812c "Band lists only running work; waiting plans collapse to one count line" · modified "The read-only summary shows the lead's own work" — Added waiting_plans, the full count of open plans waiting on the lead, for the band's one-line count. · [change](../../changes/archive/2026-12-21-4b97812c-band-lists-only-running-work-waiting-plan/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "An attached external lead records a closing verification before a plan closes" — an attached external lead must record what it verified end to end before a plan closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

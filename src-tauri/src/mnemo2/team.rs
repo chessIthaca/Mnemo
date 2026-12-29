@@ -89,6 +89,7 @@ use remote::{RemoteWorkers, ShadowSync};
 use worker_session::SharedWorkerSession;
 
 pub use check_run::activity::CheckActivitySnapshot;
+pub(crate) use check_run::lead_check_commands;
 pub(crate) use agent_log::IMAGE_REF_PREFIX as AGENT_IMAGE_PREFIX;
 pub use agent_watch::{AgentGateView, AgentGateWorker};
 pub use deletion::{

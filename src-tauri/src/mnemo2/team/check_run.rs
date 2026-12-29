@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch, AcquireError, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use mnemo::app::backlog::BacklogStatus;
-use mnemo::app::plan_board::{CloseOutcome, PlanBoard, NO_DURABLE_RECORD_NUDGE};
-use mnemo::app::team_ledger::TeamLedger;
+use mnemo::app::plan_board::{BoardStatus, CloseOutcome, PlanBoard, NO_DURABLE_RECORD_NUDGE};
+use mnemo::app::team_ledger::{CloseEvidence, TeamLedger};
 
 use crate::mnemo2::backlog;
 use crate::mnemo2::ledger::{self, RecordsLedger};
@@ -874,6 +874,17 @@ pub(super) fn worker_scope_commands(workspace_root: &Path) -> Arc<Vec<String>> {
         &load_check_scopes(workspace_root),
         CheckAudience::Worker,
     ))
+}
+
+/// The lead-scope commands of the lead's `.coding/checks.toml`: what a lead
+/// check runs, and whether the close gate's lead check applies at all (plan
+/// 46d0c91a).
+pub(crate) fn lead_check_commands(workspace_root: &Path) -> Vec<String> {
+    scoped(
+        &load_check_commands(workspace_root),
+        &load_check_scopes(workspace_root),
+        CheckAudience::Lead,
+    )
 }
 
 /// Who a command list is for:[`scoped`] keeps the commands of its scopes.
@@ -2561,8 +2572,10 @@ impl CheckCtx {
     }
 
     /// The same run for the lead branch; nothing is recorded on any worker, but
-    /// a pass may tick a plan's Integration check step
-    /// ([`CheckCtx::tick_integration_steps`]). The commands run
+    /// a pass is recorded on every open plan whose merges its tip holds, ticks
+    /// a lone Integration check step ([`CheckCtx::tick_integration_steps`]) and
+    /// tries to close the covered plans whose steps are all done (plan
+    /// 46d0c91a). The commands run
     /// in the lead snapshot ([`LEAD_SNAPSHOT_DIR`]) put on `tip`, never in the
     /// lead checkout, so a merge that moves the branch mid-run leaves the
     /// result standing: the notice reports it for `tip` and names where the
@@ -2655,11 +2668,56 @@ impl CheckCtx {
         drop(guard);
         drop(ticket);
         // Only now, holding no claim, machine ticket or other lock: a pass is
-        // the combined-result evidence an Integration check step asks for.
+        // the combined-result evidence an Integration check step asks for, and
+        // every open plan whose merges the tip holds records it (plan 46d0c91a).
         if passed {
-            for line in self.tick_integration_steps(&tip, &branch).await {
+            let board = self.board.clone();
+            let mut recorded = Vec::new();
+            if let Some(board) = &board {
+                if let Ok(plans) = board.list() {
+                    for plan in plans
+                        .into_iter()
+                        .filter(|plan| plan.status == BoardStatus::Open)
+                    {
+                        let merges = self.plan_merges(&plan.id).await;
+                        if !self.tip_contains(&merges, &tip).await {
+                            continue;
+                        }
+                        match board.record_lead_check(&plan.id, &tip, &merges) {
+                            Ok(_) => recorded.push(plan.id),
+                            Err(err) => eprintln!(
+                                "team: could not record the passing lead check on plan {}: {err}",
+                                plan.id
+                            ),
+                        }
+                    }
+                }
+            }
+            let (tick_lines, tried) = self.tick_integration_steps(&tip, &branch).await;
+            for line in tick_lines {
                 text.push('\n');
                 text.push_str(&line);
+            }
+            if let Some(board) = board {
+                for plan_id in recorded {
+                    if tried.contains(&plan_id) {
+                        continue;
+                    }
+                    let all_done = board
+                        .get(&plan_id)
+                        .is_ok_and(|plan| plan.steps.iter().all(|step| step.done));
+                    if !all_done {
+                        continue;
+                    }
+                    let _merge = self.merge_lock.lock().await;
+                    let ledger = RecordsLedger::new(self.records.clone())
+                        .with_repo(self.git.clone(), self.workspace_root.clone());
+                    let outcome = board.try_close(&plan_id, &ledger as &dyn TeamLedger).await;
+                    for line in close_outcome_lines(&plan_id, outcome, &self.workspace_root) {
+                        text.push('\n');
+                        text.push_str(&line);
+                    }
+                }
             }
         }
         self.notice(format!("checks:lead:{}", now_key()), text);
@@ -2763,11 +2821,12 @@ impl CheckCtx {
     /// Called with no check-run claim or machine ticket held. The merge lock
     /// is held only around the tick and the close, as `after_merge` holds it;
     /// the ancestry reads run before it.
-    async fn tick_integration_steps(&self, tip: &str, branch: &str) -> Vec<String> {
+    async fn tick_integration_steps(&self, tip: &str, branch: &str) -> (Vec<String>, Vec<String>) {
         let Some(board) = self.board.clone() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut lines = Vec::new();
+        let mut tried = Vec::new();
         for (plan_id, step) in board.open_integration_steps() {
             let commits = self.plan_merges(&plan_id).await;
             if !self.tip_contains(&commits, tip).await {
@@ -2792,42 +2851,13 @@ impl CheckCtx {
             lines.push(format!(
                 "Plan {plan_id}: the Integration check step is done (this lead check covered every merge)."
             ));
-            let ledger = RecordsLedger::new(self.records.clone());
-            match board.try_close(&plan_id, &ledger as &dyn TeamLedger).await {
-                CloseOutcome::Closed {
-                    report_path,
-                    retired_notes,
-                    knowledge_nudge,
-                    spec_changes,
-                    spec_commit,
-                } => {
-                    let relative = project_relative(&self.workspace_root, &report_path);
-                    lines.push(format!("Plan {plan_id} is closed. Review report: {relative}"));
-                    for change in &spec_changes {
-                        lines.push(format!("Spec change: {change}"));
-                    }
-                    if let Some(sha) = spec_commit {
-                        lines.push(format!("Spec commit {sha}"));
-                    }
-                    if retired_notes > 0 {
-                        lines.push(format!(
-                            "{retired_notes} plan-scoped memory note(s) were retired into that report. Read them and re-store any durable fact without plan or branch references."
-                        ));
-                    }
-                    if knowledge_nudge {
-                        lines.push(NO_DURABLE_RECORD_NUDGE.to_string());
-                    }
-                }
-                CloseOutcome::Blocked { reasons } => {
-                    lines.push(format!(
-                        "Plan {plan_id} cannot close yet: {}",
-                        reasons.join("; ")
-                    ));
-                }
-                CloseOutcome::NotReady { .. } => {}
-            }
+            let ledger = RecordsLedger::new(self.records.clone())
+                .with_repo(self.git.clone(), self.workspace_root.clone());
+            tried.push(plan_id.clone());
+            let outcome = board.try_close(&plan_id, &ledger as &dyn TeamLedger).await;
+            lines.extend(close_outcome_lines(&plan_id, outcome, &self.workspace_root));
         }
-        lines
+        (lines, tried)
     }
 
     /// The merge commits the ledger still records for `plan_id`, oldest first;
@@ -2854,7 +2884,59 @@ impl CheckCtx {
     }
 }
 
+/// The notice lines of a plan's close attempt: the closed lines naming its
+/// review report and spec changes, or the reasons the close is blocked.
+/// `NotReady` (a plan with undone steps) adds nothing.
+fn close_outcome_lines(plan_id: &str, outcome: CloseOutcome, root: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    match outcome {
+        CloseOutcome::Closed {
+            report_path,
+            retired_notes,
+            knowledge_nudge,
+            spec_changes,
+            spec_commit,
+        } => {
+            let relative = project_relative(root, &report_path);
+            lines.push(format!("Plan {plan_id} is closed. Review report: {relative}"));
+            for change in &spec_changes {
+                lines.push(format!("Spec change: {change}"));
+            }
+            if let Some(sha) = spec_commit {
+                lines.push(format!("Spec commit {sha}"));
+            }
+            if retired_notes > 0 {
+                lines.push(format!(
+                    "{retired_notes} plan-scoped memory note(s) were retired into that report. Read them and re-store any durable fact without plan or branch references."
+                ));
+            }
+            if knowledge_nudge {
+                lines.push(NO_DURABLE_RECORD_NUDGE.to_string());
+            }
+        }
+        CloseOutcome::Blocked { reasons } => {
+            lines.push(format!(
+                "Plan {plan_id} cannot close yet: {}",
+                reasons.join("; ")
+            ));
+        }
+        CloseOutcome::NotReady { .. } => {}
+    }
+    lines
+}
+
 impl TeamRuntime {
+    /// The close gates' evidence for `plan_id`, read from the team's records
+    /// and its repository (plan 46d0c91a).
+    pub(crate) async fn close_evidence(&self, plan_id: &str) -> CloseEvidence {
+        let merges = ledger::merge_commits(&self.records.lock().await, plan_id);
+        ledger::close_evidence_for(
+            merges,
+            Some((self.git.as_ref(), self.workspace_root.as_path())),
+        )
+        .await
+    }
+
     fn check_ctx(&self) -> CheckCtx {
         CheckCtx {
             workspace_root: self.workspace_root.clone(),
@@ -2984,7 +3066,26 @@ impl TeamRuntime {
             .iter()
             .any(|(id, _step)| id == plan_id)
         {
-            return None;
+            let evidence = self.close_evidence(plan_id).await;
+            if !board.awaits_lead_check(plan_id, &evidence) {
+                return None;
+            }
+            return match self.start_checks(None, false, false).await {
+                Ok((answer, _ahead)) => Some(format!(
+                    "Plan {plan_id}: every step is done and the close waits on a lead check, so Mnemo started it. {answer}"
+                )),
+                Err(error) if error == LEAD_CHECK_RUNNING => {
+                    self.check_runs
+                        .lead_check_pending
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    Some(format!(
+                        "Plan {plan_id}: every step is done and the close waits on a lead check; one is already running, so Mnemo starts another when it ends."
+                    ))
+                }
+                Err(error) => Some(format!(
+                    "Plan {plan_id}: every step is done and the close waits on a lead check, but Mnemo could not start it: {error}. Run team_run_checks with no worker_id."
+                )),
+            };
         }
         match self.start_checks(None, false, false).await {
             Ok((answer, _ahead)) => Some(format!(
@@ -3013,16 +3114,36 @@ impl TeamRuntime {
         let Some(board) = self.board() else {
             return;
         };
-        let open = board.open_integration_steps();
-        if open.is_empty() {
+        let lone: Vec<String> = board
+            .open_integration_steps()
+            .into_iter()
+            .map(|(plan_id, _step)| plan_id)
+            .collect();
+        let mut waiting = lone.clone();
+        if let Ok(plans) = board.list() {
+            for plan in plans
+                .into_iter()
+                .filter(|plan| plan.status == BoardStatus::Open)
+            {
+                if waiting.contains(&plan.id) {
+                    continue;
+                }
+                let evidence = self.close_evidence(&plan.id).await;
+                if board.awaits_lead_check(&plan.id, &evidence) {
+                    waiting.push(plan.id);
+                }
+            }
+        }
+        if waiting.is_empty() {
             return;
         }
-        let plans = open
-            .iter()
-            .map(|(plan_id, _step)| plan_id.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let subject = format!("Only the Integration check step is left in plan(s) {plans}");
+        let all_lone = waiting.iter().all(|plan_id| lone.contains(plan_id));
+        let plans = waiting.join(", ");
+        let subject = if all_lone {
+            format!("Only the Integration check step is left in plan(s) {plans}")
+        } else {
+            format!("Plan(s) {plans} wait only on a lead check")
+        };
         match self.start_checks(None, false, false).await {
             Ok((answer, _ahead)) => self.notify_lead(
                 format!("integration-check:{}", now_key()),
@@ -3063,12 +3184,11 @@ impl TeamRuntime {
                 // and lead scope, plus on_request ones when asked.
                 let all = load_check_commands(&self.workspace_root);
                 let scopes = load_check_scopes(&self.workspace_root);
-                let audience = if on_request {
-                    CheckAudience::LeadOnRequest
+                let commands = if on_request {
+                    scoped(&all, &scopes, CheckAudience::LeadOnRequest)
                 } else {
-                    CheckAudience::Lead
+                    lead_check_commands(&self.workspace_root)
                 };
-                let commands = scoped(&all, &scopes, audience);
                 let mut notes = lead_scope_notes(&all, &commands, &scopes);
                 notes.extend(lane_notes(&load_check_lanes(&self.workspace_root)));
                 if commands.is_empty() {
@@ -3095,7 +3215,7 @@ impl TeamRuntime {
                 );
                 return Ok((
                     format!(
-                        "Mnemo is running the checks on a snapshot of {started}{}; a notice follows. Nothing is recorded on any worker; a pass may tick a plan's Integration check step.",
+                        "Mnemo is running the checks on a snapshot of {started}{}; a notice follows. Nothing is recorded on any worker; a pass is recorded on every plan whose merges it holds and may close them.",
                         queue_clause(ahead)
                     ),
                     ahead,
@@ -4840,6 +4960,30 @@ mod tests {
         (dirs, root, team, board, plan_id)
     }
 
+    /// A lead project whose team holds a board with one open plan of one step
+    /// and no Integration check step: one merge finishes the plan, so its close
+    /// needs the lead check gate (plan 46d0c91a).
+    async fn one_step_fixture(
+        commands: &[&str],
+    ) -> (Vec<tempfile::TempDir>, PathBuf, TeamRuntime, Arc<PlanBoard>, String) {
+        let (dirs, root, team) = lead_fixture(commands).await;
+        let board = Arc::new(PlanBoard::new(
+            root.join(".coding/plans"),
+            root.join(".coding/reviews"),
+        ));
+        let plan = board
+            .create(mnemo::app::plan_board::PlanDraft {
+                title: "One step".to_string(),
+                goal: "One step lands".to_string(),
+                context: "The one-step plan closes only after a lead check.".to_string(),
+                steps: vec!["**One** - add src/step1.rs".to_string()],
+                ..Default::default()
+            })
+            .expect("create the plan");
+        *team.board.lock().unwrap_or_else(|e| e.into_inner()) = Some(board.clone());
+        (dirs, root, team, board, plan.id)
+    }
+
     /// Land plan step `step` (0-based) as a merge would, without ticking it: a
     /// commit on the lead branch and a merged worker record naming it. The
     /// record is what `after_merge` reads.
@@ -4850,12 +4994,35 @@ mod tests {
         step: usize,
     ) -> (WorkerRecord, String) {
         let number = step + 1;
-        write(root, &format!("src/step{number}.rs"), "// landed\n");
+        land_plan_step_named(
+            root,
+            team,
+            plan_id,
+            step,
+            &format!("src/step{number}.rs"),
+            "// landed\n",
+            &format!("integStep{number}"),
+        )
+        .await
+    }
+
+    /// [`land_plan_step`] with its own file, content and worker id, so two
+    /// plans can each land a step and a docs-only merge can touch README.md.
+    async fn land_plan_step_named(
+        root: &Path,
+        team: &TeamRuntime,
+        plan_id: &str,
+        step: usize,
+        path: &str,
+        content: &str,
+        id: &str,
+    ) -> (WorkerRecord, String) {
+        let number = step + 1;
+        write(root, path, content);
         git_in(root, &["add", "-A"]);
         git_in(root, &["commit", "-qm", &format!("merge step {number}")]);
         let commit = git_in(root, &["rev-parse", "HEAD"]);
-        let id = format!("integStep{number}");
-        let mut worker = super::super::tests::worker(root, &id);
+        let mut worker = super::super::tests::worker(root, id);
         worker.plan_id = Some(plan_id.to_string());
         worker.plan_step = Some(step);
         worker.status = WorkerStatus::Merged;
@@ -5180,6 +5347,185 @@ mod tests {
         let plan = board.get(&plan_id).expect("the plan");
         assert!(!plan.steps[2].done, "{:?}", plan.steps);
         assert_eq!(plan.status.as_str(), "open");
+        team.shutdown().await;
+    }
+
+    /// A merge that ticks a one-step plan's only step tries to close it, is
+    /// refused for the missing lead check, and starts the lead check; its pass
+    /// records the tip on the plan and closes it (plan 46d0c91a).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_lead_check_pass_closes_a_one_step_plan() {
+        let (_dirs, root, team, board, plan_id) = one_step_fixture(&["git rev-parse HEAD"]).await;
+        let mut signals = team.signals.subscribe();
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 0).await;
+        team.after_merge(&worker).await;
+        let merge_notice = board_notice(&mut signals).await;
+
+        assert!(
+            merge_notice.contains(
+                "no passing lead check covers this plan's 1 merge(s) yet: run team_run_checks with no worker_id"
+            ),
+            "{merge_notice}"
+        );
+        assert!(
+            merge_notice.contains(&format!(
+                "Plan {plan_id}: every step is done and the close waits on a lead check, so Mnemo started it."
+            )),
+            "{merge_notice}"
+        );
+        let notice = lead_notice(&mut signals).await;
+        let tip = git_in(&root, &["rev-parse", "HEAD"]);
+        assert!(notice.contains("The lead branch passes the checks."), "{notice}");
+        assert!(
+            notice.contains(&format!(
+                "Plan {plan_id} is closed. Review report: .coding/reviews/"
+            )),
+            "{notice}"
+        );
+        let plan = board.get(&plan_id).expect("the plan");
+        assert_eq!(plan.status.as_str(), "closed");
+        let recorded = plan.lead_check.as_ref().expect("the lead check pass");
+        assert_eq!(recorded.tip, tip);
+        team.shutdown().await;
+    }
+
+    /// A failing lead check records no pass and closes nothing (plan 46d0c91a).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_failing_lead_check_records_no_pass() {
+        let (_dirs, root, team, board, plan_id) =
+            one_step_fixture(&["git rev-parse --verify refs/heads/no-such-branch"]).await;
+        let mut signals = team.signals.subscribe();
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 0).await;
+        team.after_merge(&worker).await;
+        let _ = board_notice(&mut signals).await;
+        let notice = lead_notice(&mut signals).await;
+
+        assert!(
+            notice.contains("The lead branch fails the checks; nothing was recorded on any worker."),
+            "{notice}"
+        );
+        let plan = board.get(&plan_id).expect("the plan");
+        assert!(plan.lead_check.is_none(), "{:?}", plan.lead_check);
+        assert_eq!(plan.status.as_str(), "open");
+        team.shutdown().await;
+    }
+
+    /// A passing lead check whose tip lacks the plan's merge records nothing
+    /// (plan 46d0c91a).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_lead_check_without_a_plan_merge_records_nothing() {
+        let (_dirs, root, team, board, plan_id) = one_step_fixture(&["git rev-parse HEAD"]).await;
+        // A local run holds the machine, so the lead run has taken its tip and
+        // waits for its turn while the plan's merge lands.
+        let (mut blocker, _) = team.check_runs.enqueue("@blocker");
+        blocker.wait(&team.config_dir).await;
+        let mut signals = team.signals.subscribe();
+        team.run_checks_tool(None).await.expect("the lead run starts");
+        let (worker, _) = land_plan_step(&root, &team, &plan_id, 0).await;
+        let _ = worker;
+        assert!(board
+            .tick(&plan_id, 0, "step 1 merged")
+            .expect("tick the merged step"));
+        drop(blocker);
+        let notice = lead_notice(&mut signals).await;
+
+        assert!(notice.contains("The lead branch passes the checks."), "{notice}");
+        assert!(!notice.contains(&format!("Plan {plan_id} is closed")), "{notice}");
+        let plan = board.get(&plan_id).expect("the plan");
+        assert!(plan.lead_check.is_none(), "{:?}", plan.lead_check);
+        assert_eq!(plan.status.as_str(), "open");
+        team.shutdown().await;
+    }
+
+    /// A plan whose only merge changed Markdown files closes at its merge and
+    /// starts no lead check (plan 46d0c91a).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_docs_only_plan_closes_at_its_merge() {
+        let (_dirs, root, team, board, plan_id) = one_step_fixture(&["git rev-parse HEAD"]).await;
+        let mut signals = team.signals.subscribe();
+        let (worker, _) = land_plan_step_named(
+            &root,
+            &team,
+            &plan_id,
+            0,
+            "README.md",
+            "seed\nmore docs\n",
+            "integStep1",
+        )
+        .await;
+        team.after_merge(&worker).await;
+        let merge_notice = board_notice(&mut signals).await;
+
+        assert!(
+            merge_notice.contains(&format!("Plan {plan_id} step 1 is done")),
+            "{merge_notice}"
+        );
+        assert!(
+            merge_notice.contains(&format!(
+                "Plan {plan_id} is closed. Review report: .coding/reviews/"
+            )),
+            "{merge_notice}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!team.check_runs.is_active(LEAD_KEY), "no lead check starts");
+        let plan = board.get(&plan_id).expect("the plan");
+        assert_eq!(plan.status.as_str(), "closed");
+        assert!(plan.lead_check.is_none(), "{:?}", plan.lead_check);
+        team.shutdown().await;
+    }
+
+    /// One passing lead check records on and closes two finished plans whose
+    /// merges its tip holds (plan 46d0c91a).
+    // Real-git tier: Mnemo's check run spawns its commands in a real checkout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn one_lead_check_closes_two_finished_plans() {
+        let (_dirs, root, team, board, first) = one_step_fixture(&["git rev-parse HEAD"]).await;
+        let second = board
+            .create(mnemo::app::plan_board::PlanDraft {
+                title: "Second one step".to_string(),
+                goal: "Another finished plan closes with the same check".to_string(),
+                context: "Two finished plans share one lead check.".to_string(),
+                steps: vec!["**One** - add src/other.rs".to_string()],
+                ..Default::default()
+            })
+            .expect("create the second plan")
+            .id;
+        merge_plan_step(&root, &team, &board, &first, 0).await;
+        let (worker, _) = land_plan_step_named(
+            &root,
+            &team,
+            &second,
+            0,
+            "src/other.rs",
+            "// other\n",
+            "integOther1",
+        )
+        .await;
+        let _ = worker;
+        assert!(board
+            .tick(&second, 0, "step 1 merged")
+            .expect("tick the second plan's step"));
+
+        let notice = run_lead_checks(&team).await;
+
+        for id in [&first, &second] {
+            assert!(
+                notice.contains(&format!("Plan {id} is closed. Review report: .coding/reviews/")),
+                "{notice}"
+            );
+            let plan = board.get(id).expect("the plan");
+            assert_eq!(plan.status.as_str(), "closed");
+            assert!(plan.lead_check.is_some(), "the pass is recorded on {id}");
+        }
         team.shutdown().await;
     }
 }

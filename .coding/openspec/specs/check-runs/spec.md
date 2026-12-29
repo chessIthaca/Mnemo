@@ -1,7 +1,7 @@
 # Check runs
 
 ## Purpose
-How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec "a run" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, and reports what it decided to a caller. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.
+How Mnemo2 runs a project's own check commands: the machine-wide line a run waits in, the slots it uses, the command list a worker, merge train or lead check run is given, the commands a change lets it skip, the refusals and notes a run reports, and the Checks view that shows the run in progress and the runs that wait. The same line also carries a lead_run: one allowed command the lead asked Mnemo to run in the lead checkout. In this spec "a run" means a check run. A lead_run follows only the requirements that name it; it skips nothing, checks no change and records nothing. `regression-proof` owns what a recorded check means (a check recorded on the tip it ran on, the one rerun that separates a flake from a failure, and the `checks.toml` file itself); this capability owns how a run is scheduled, scoped and executed, reports what it decided to a caller, and records a passing lead check on the plans whose merges it held, the evidence `plan-board`'s close gate reads. `merge-gate` owns the merge gate's decision, including the check run it demands at the merged tip.
 
 ## Requirements
 
@@ -208,8 +208,31 @@ Mnemo SHALL offer the lead a lead_run tool that runs one exact command listed in
 - **THEN** the call is refused naming [lead_run] commands in .coding/checks.toml
 - **AND** nothing queues or runs
 
+### Requirement: A passing lead check counts for every plan whose merges it holds
+When a lead check passes at a tip, Mnemo SHALL record the pass on every open plan whose landed merges, at least one, the tip contains, and SHALL then try to close each such plan whose steps are all done, adding the close or the reasons it cannot close yet to the lead check's notice; a plan the Integration check tick already tried SHALL NOT be tried twice. A failing lead check SHALL record nothing. When a lead check ends and a merge asked for another, Mnemo SHALL start one more while any open plan still has a lone Integration check step or waits only on a lead check.
+
+**Why:** The close gate needs a durable record of the pass: the check activity keeps only recent runs in memory, so a restart between the pass and the close would lose the evidence. Recording on every covered plan rather than only the plan whose merge started the run lets one lead check serve plans that finished together, and trying the close at once means the lead does not have to call plan_step_done only to retry it.
+
+**Decisions:**
+- The record is written without the merge lock, because the close compares merges itself; only the close attempt holds the merge lock, as the Integration check tick does.
+
+**History:**
+- 2026-12-29 · added · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · a passing lead check is recorded on every plan it covers and retries their close · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+
+#### Scenario: One lead check serves two plans
+- **WHEN** two plans have every step done and their merges in the lead tip
+- **WHEN** a lead check passes
+- **THEN** both plans record the pass
+- **AND** both plans close and the notice says so
+
+#### Scenario: A failing lead check records nothing
+- **WHEN** a lead check fails
+- **THEN** no plan records a pass
+- **AND** no plan closes
+
 ## History
 
 - 2026-12-04 · plan adae23e3 "A Markdown-only change still runs the checks whose [paths] claim it" · modified "A run skips the commands a change cannot affect" — a Markdown-only change now runs the commands whose [paths] globs match it · [change](../../changes/archive/2026-12-04-adae23e3-a-markdown-only-change-still-runs-the-che/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "A failed check's notice leads with the failing tests" — failed-check notices name failing tests first · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · added "The lead can run one allowed command through the check line" — Added lead_run and the command check-run kind. (revised during plan); modified "The command list follows the checks file and the audience" — Named lead_run as outside the audience rule.; modified "Check runs queue on one machine-wide line" — lead_run joins the machine-wide line. (revised during plan); modified "The Checks view shows the run and the line" — The Checks view also shows lead_runs, labelled Lead run.; modified "A run is judged on the tree it ran on" — Scoped the wording to lead check runs; a lead_run follows its exit code.; Purpose: Purpose names lead_run as a single command on the check line, not a check run.; Purpose: Purpose names lead_run as a single command on the check line, not a check run, and scopes "a run" to check runs.; Purpose: Purpose names lead_run as a single command on the check line, not a check run, and scopes "a run" to check runs. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
+- 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "A passing lead check counts for every plan whose merges it holds" — a passing lead check is recorded on every plan it covers and retries their close; Purpose: the Purpose names the passing lead check a run records for the plan close gate · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)

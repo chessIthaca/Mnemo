@@ -14,7 +14,9 @@ before implementation: `plan_create` `acceptance_scenarios`, or `plan_update`
 `add_acceptance_scenarios`. Other plans are encouraged to include it.
 `team_dispatch` rejects a high-risk dispatch whose plan has none, workers
 receive the scenarios with their plan, and the lead re-checks them on the
-integrated tree before the plan closes.
+integrated tree before the plan closes: while an external lead is attached, the
+lead records that closing verification with `plan_step_done` (see **Closing a
+plan**).
 
 ## Unanchored pass, then evidence
 
@@ -149,9 +151,31 @@ kept).
 
 ## Closing a plan
 
-After the last step merges, the lead re-checks the plan's acceptance scenarios
-on the integrated tree. The plan closes when the team review passes, and a
-review report is written to `.coding/reviews/`.
+An `implementation` or `bug_fixing` plan that merged a change other than
+Markdown closes only after two gates pass; one refusal lists everything still
+missing.
+
+- **Lead check.** A passing lead check (`team_run_checks` with no `worker_id`,
+  which runs the lead-scope commands of `.coding/checks.toml`) must be
+  recorded on the plan at a tip that holds exactly its current landed merges.
+  Mnemo records every passing lead check on the plans whose merges its tip
+  holds and starts the check itself after the merge that leaves a plan waiting
+  only on it; a later merge or a revert makes the record stale. `research`
+  plans, plans whose merges changed Markdown files only, plans that merged
+  nothing, and projects with no lead-check command in `.coding/checks.toml`
+  are exempt.
+- **Closing verification.** While an external lead is attached, the lead
+  re-checks the user's scenarios and the plan's acceptance scenarios end to end
+  on the integrated tree after the latest merge and records it with
+  `plan_step_done` (`plan_id`, `closing_verification` of at least 40 characters
+  saying what was exercised and what was seen; `step` may be left out).
+  Passing tests alone are not a verification; the gate does not apply without
+  an attached external lead.
+
+The plan closes when the team review passes and both gates pass, and a review
+report is written to `.coding/reviews/` with a `## Close gates` section naming
+the lead check's tip and merges (or the exemption) and quoting the closing
+verification (or the exemption).
 
 ## Landing on main
 

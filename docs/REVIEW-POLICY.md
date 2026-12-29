@@ -156,7 +156,7 @@ Markdown closes only after two gates pass; one refusal lists everything still
 missing.
 
 - **Lead check.** A passing lead check (`team_run_checks` with no `worker_id`,
-  which runs the lead-scope commands of `.coding/checks.toml`) must be
+  which runs  the worker-scope and lead-scope commands of `.coding/checks.toml`) must be
   recorded on the plan at a tip that holds exactly its current landed merges.
   Mnemo records every passing lead check on the plans whose merges its tip
   holds and starts the check itself after the merge that leaves a plan waiting

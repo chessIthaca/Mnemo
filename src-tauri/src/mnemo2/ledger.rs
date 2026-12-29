@@ -116,8 +116,9 @@ pub(crate) fn merge_commits(workers: &[WorkerRecord], plan_id: &str) -> Vec<Stri
 /// The close gates' evidence for `merges` (plan 46d0c91a): whether
 /// `.coding/checks.toml` configures at least one lead-check command, and
 /// whether at least one merge landed and every one changed Markdown files only
-/// against its first parent. Without a repository both flags are false, so the
-/// gates apply; a Git error counts as not Markdown-only.
+/// against its first parent. Without a repository both flags are false, which
+/// exempts the plan from the lead-check gate, so every production ledger passes
+/// one; a Git error counts as not Markdown-only.
 pub(crate) async fn close_evidence_for(
     merges: Vec<String>,
     repo: Option<(&dyn Git, &Path)>,

@@ -650,12 +650,25 @@ pub async fn require_clean_lead(git: &dyn Git, root: &Path, label: &str) -> Resu
 /// own bookkeeping.
 const LEAD_BOOKKEEPING_COMMIT: &str = "coding: bookkeeping";
 
+/// Most `stage` calls [`commit_lead_bookkeeping`] makes when bookkeeping
+/// paths keep vanishing between its status read and its stage.
+const LEAD_BOOKKEEPING_STAGE_ATTEMPTS: usize = 3;
+
 /// Commit the lead checkout's uncommitted bookkeeping paths
 /// ([`is_lead_bookkeeping`]) as `coding: bookkeeping` and return the new
 /// commit, or `None` when no bookkeeping path is dirty. Only bookkeeping
 /// paths are staged and committed: a dirty source file stays dirty and
 /// unstaged (a rename counts only when both sides are bookkeeping), and a
 /// checkout on `main` is never committed to.
+///
+/// A temp file of an atomic write (a name ending in `.tmp`) is left out, so a
+/// background writer's half-written file is never committed; a deleted temp
+/// file stays listed, so one committed by accident is still removed. A path
+/// from the status read can be gone by the time `git add` runs (a background
+/// writer renamed or deleted it), and git then stages nothing: the status is
+/// read again and a vanished path earns another attempt, at most
+/// [`LEAD_BOOKKEEPING_STAGE_ATTEMPTS`] stage calls in all. Any other git
+/// error is returned unchanged.
 pub async fn commit_lead_bookkeeping(
     git: &dyn Git,
     root: &Path,
@@ -669,18 +682,53 @@ pub async fn commit_lead_bookkeeping(
     if branch.as_deref() == Some("main") {
         return Ok(None);
     }
-    let mut paths = Vec::new();
-    for (path, source) in status_entries(git, root).await? {
-        if is_lead_bookkeeping(&path) && source.as_deref().is_none_or(is_lead_bookkeeping) {
-            paths.push(path);
+    let mut paths = lead_bookkeeping_paths(git, root).await?;
+    let mut attempt = 1;
+    loop {
+        if paths.is_empty() {
+            return Ok(None);
         }
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let error = match git.stage(root, &refs).await {
+            Ok(()) => return Ok(Some(git.commit(root, LEAD_BOOKKEEPING_COMMIT).await?)),
+            Err(error) => error,
+        };
+        // The last attempt reports its error without another status read.
+        if attempt >= LEAD_BOOKKEEPING_STAGE_ATTEMPTS {
+            return Err(error.to_string());
+        }
+        attempt += 1;
+        // A failing re-read leaves git's own stage error to be reported.
+        let Ok(remaining) = lead_bookkeeping_paths(git, root).await else {
+            return Err(error.to_string());
+        };
+        // Only a path of the failed list that is gone from the fresh status
+        // earns a retry; every path still listed means the error is real.
+        if paths.iter().all(|path| remaining.contains(path)) {
+            return Err(error.to_string());
+        }
+        paths = remaining;
     }
-    if paths.is_empty() {
-        return Ok(None);
+}
+
+/// The lead checkout's bookkeeping paths ([`is_lead_bookkeeping`]) that git
+/// status reports now. A temp file of an atomic write (a name ending in
+/// `.tmp`) is left out unless it is a working-tree deletion: then it is a
+/// temp file committed by accident, and it must still be removed.
+async fn lead_bookkeeping_paths(git: &dyn Git, root: &Path) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for entry in git.status(root, Untracked::All).await? {
+        if !(is_lead_bookkeeping(&entry.path)
+            && entry.orig_path.as_deref().is_none_or(is_lead_bookkeeping))
+        {
+            continue;
+        }
+        if entry.path.ends_with(".tmp") && !entry.code.ends_with('D') {
+            continue;
+        }
+        paths.push(entry.path);
     }
-    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    git.stage(root, &refs).await?;
-    Ok(Some(git.commit(root, LEAD_BOOKKEEPING_COMMIT).await?))
+    Ok(paths)
 }
 
 /// Every entry of `git status --porcelain -z -uall` as `(path, rename or copy
@@ -1587,6 +1635,321 @@ mod tests {
                 );
                 assert_eq!(git.tip(root.path()), before);
                 assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// A bookkeeping path that vanishes between the status read and `git add`
+    /// (a background writer renaming its temp file away) must not fail the
+    /// commit: the rest of the bookkeeping lands.
+    #[tokio::test]
+    async fn a_vanished_bookkeeping_path_does_not_fail_the_commit() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_vanished_bookkeeping_path_does_not_fail_the_commit",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[("README.md", "seed\n"), (".coding/plans/p.md", "# plan\n")],
+                );
+                let before = git.tip(root.path());
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger line\n",
+                )
+                .expect("dirty the plan");
+                std::fs::create_dir_all(root.path().join(".coding").join("reviews"))
+                    .expect("create the reviews folder");
+                std::fs::write(
+                    root.path().join(".coding").join("reviews").join("draft.md"),
+                    "# draft\n",
+                )
+                .expect("write an untracked bookkeeping file");
+                git.as_fake().remove_files_before(
+                    "stage",
+                    1,
+                    root.path(),
+                    &[".coding/reviews/draft.md"],
+                );
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("a vanished bookkeeping path does not fail the commit")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/p.md".to_string()]);
+                assert_eq!(git.as_fake().calls_to("stage").len(), 2);
+                assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// When the only bookkeeping path vanishes before it is staged there is
+    /// nothing left to commit: no empty stage, no commit, and a dirty source
+    /// file stays unstaged.
+    #[tokio::test]
+    async fn a_bookkeeping_commit_with_nothing_left_is_skipped() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_bookkeeping_commit_with_nothing_left_is_skipped",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(root.path(), "wt/lead", &[("README.md", "seed\n")]);
+                let before = git.tip(root.path());
+                std::fs::write(root.path().join("README.md"), "changed by the lead\n")
+                    .expect("dirty a source file");
+                std::fs::create_dir_all(root.path().join(".coding").join("reviews"))
+                    .expect("create the reviews folder");
+                std::fs::write(
+                    root.path().join(".coding").join("reviews").join("draft.md"),
+                    "# draft\n",
+                )
+                .expect("write an untracked bookkeeping file");
+                git.as_fake().remove_files_before(
+                    "stage",
+                    1,
+                    root.path(),
+                    &[".coding/reviews/draft.md"],
+                );
+
+                assert!(
+                    commit_lead_bookkeeping(git.as_git(), root.path())
+                        .await
+                        .expect("nothing left to commit")
+                        .is_none(),
+                    "no bookkeeping is left to commit"
+                );
+                assert_eq!(git.tip(root.path()), before);
+                assert_eq!(git.as_fake().calls_to("stage").len(), 1);
+                assert_eq!(git.status_text(root.path()).trim_end(), " M README.md");
+            },
+        )
+        .await;
+    }
+
+    /// The temp files of atomic writes are never part of the bookkeeping
+    /// commit, and a second call with only those temp files dirty is a no-op
+    /// that never calls `stage`.
+    #[tokio::test]
+    async fn atomic_write_temp_files_stay_out_of_the_bookkeeping_commit() {
+        crate::mnemo2::test_budget::within_budget(
+            "atomic_write_temp_files_stay_out_of_the_bookkeeping_commit",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[("README.md", "seed\n"), (".coding/plans/p.md", "# plan\n")],
+                );
+                let before = git.tip(root.path());
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger line\n",
+                )
+                .expect("dirty the plan");
+                let temps = [
+                    ".coding/plans/board.json.tmp",
+                    ".coding/knowledge/INDEX.md.tmp",
+                    ".coding/laya/dispatch_routing.jsonl.tmp",
+                    ".coding/backlog.tmp",
+                ];
+                for path in temps {
+                    let file = path
+                        .split('/')
+                        .fold(root.path().to_path_buf(), |dir, part| dir.join(part));
+                    std::fs::create_dir_all(file.parent().expect("parent"))
+                        .expect("create the temp folder");
+                    std::fs::write(&file, "partial\n").expect("write a temp file");
+                }
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the bookkeeping commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/p.md".to_string()]);
+                let status = git.status_text(root.path());
+                for path in temps {
+                    assert!(
+                        status.contains(&format!("?? {path}")),
+                        "the temp file {path} stays untracked: {status}"
+                    );
+                }
+                let stage_calls = git.as_fake().calls_to("stage").len();
+                assert!(
+                    commit_lead_bookkeeping(git.as_git(), root.path())
+                        .await
+                        .expect("only temp files are dirty")
+                        .is_none(),
+                    "temp files alone make no bookkeeping commit"
+                );
+                assert_eq!(git.as_fake().calls_to("stage").len(), stage_calls);
+            },
+        )
+        .await;
+    }
+
+    /// A temp file committed by accident is left out while it exists, but its
+    /// deletion is committed once it is gone from disk.
+    #[tokio::test]
+    async fn a_committed_temp_file_that_is_gone_is_removed() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_committed_temp_file_that_is_gone_is_removed",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        (".coding/plans/board.json.tmp", "{}\n"),
+                    ],
+                );
+                let before = git.tip(root.path());
+                let temp = root
+                    .path()
+                    .join(".coding")
+                    .join("plans")
+                    .join("board.json.tmp");
+                std::fs::write(&temp, "{\"a\":1}\n").expect("modify the committed temp file");
+                assert!(
+                    commit_lead_bookkeeping(git.as_git(), root.path())
+                        .await
+                        .expect("a modified temp file is no bookkeeping to commit")
+                        .is_none(),
+                    "a temp file still on disk is left out"
+                );
+                assert_eq!(git.tip(root.path()), before);
+                assert!(git.as_fake().calls_to("stage").is_empty());
+
+                std::fs::remove_file(&temp).expect("delete the temp file");
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the deletion commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/board.json.tmp".to_string()]);
+                assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// A stage error with every listed path still present is Git's own
+    /// message, returned unchanged after one attempt.
+    #[tokio::test]
+    async fn other_stage_errors_surface_unchanged() {
+        crate::mnemo2::test_budget::within_budget("other_stage_errors_surface_unchanged", async move {
+            let git = crate::mnemo2::test_git::TestGit::fake();
+            let root = tempfile::tempdir().expect("workspace");
+            git.init(
+                root.path(),
+                "wt/lead",
+                &[("README.md", "seed\n"), (".coding/plans/p.md", "# plan\n")],
+            );
+            let before = git.tip(root.path());
+            std::fs::write(
+                root.path().join(".coding").join("plans").join("p.md"),
+                "# plan\nledger line\n",
+            )
+            .expect("dirty the plan");
+            let error = mnemo::project::git_seam::GitError::Failed {
+                args: vec![
+                    "add".to_string(),
+                    "--".to_string(),
+                    ".coding/plans/p.md".to_string(),
+                ],
+                code: Some(128),
+                stderr: "fatal: Unable to create '.git/index.lock': File exists.\n"
+                    .to_string(),
+                stdout: String::new(),
+            };
+            git.as_fake().fail_next("stage", root.path(), error.clone());
+
+            let refused = commit_lead_bookkeeping(git.as_git(), root.path())
+                .await
+                .expect_err("any other git error refuses the commit");
+            assert_eq!(refused, error.to_string());
+            assert_eq!(git.as_fake().calls_to("stage").len(), 1);
+            assert_eq!(git.tip(root.path()), before);
+        })
+        .await;
+    }
+
+    /// Bookkeeping paths that keep vanishing earn at most three stage calls;
+    /// the third failure is reported without another status read.
+    #[tokio::test]
+    async fn bookkeeping_paths_that_keep_vanishing_stop_after_three_attempts() {
+        crate::mnemo2::test_budget::within_budget(
+            "bookkeeping_paths_that_keep_vanishing_stop_after_three_attempts",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[("README.md", "seed\n"), (".coding/plans/p.md", "# plan\n")],
+                );
+                let before = git.tip(root.path());
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger line\n",
+                )
+                .expect("dirty the plan");
+                let drafts = [
+                    ".coding/reviews/draft1.md",
+                    ".coding/reviews/draft2.md",
+                    ".coding/reviews/draft3.md",
+                    ".coding/reviews/draft4.md",
+                ];
+                for path in drafts {
+                    let file = path
+                        .split('/')
+                        .fold(root.path().to_path_buf(), |dir, part| dir.join(part));
+                    std::fs::create_dir_all(file.parent().expect("parent"))
+                        .expect("create the reviews folder");
+                    std::fs::write(&file, "# draft\n").expect("write a draft");
+                }
+                for (index, path) in drafts.iter().take(3).enumerate() {
+                    git.as_fake()
+                        .remove_files_before("stage", index + 1, root.path(), &[*path]);
+                }
+
+                let refused = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect_err("the third failure is reported");
+                assert!(
+                    refused.contains(".coding/reviews/draft3.md"),
+                    "the error names the third vanished path: {refused}"
+                );
+                assert_eq!(git.as_fake().calls_to("stage").len(), 3);
+                assert_eq!(git.tip(root.path()), before);
+                let status = git.status_text(root.path());
+                for line in status.lines() {
+                    assert!(
+                        line.starts_with(" M") || line.starts_with("??"),
+                        "nothing is staged: {line}"
+                    );
+                }
+                assert!(status.contains(" M .coding/plans/p.md"), "{status}");
             },
         )
         .await;

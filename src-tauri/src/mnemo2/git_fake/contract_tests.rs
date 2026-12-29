@@ -526,6 +526,16 @@ fn stage_unstage_commit<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<
         o.status(git, root, "staged deletion", Untracked::All).await;
         let missing = git.stage(root, &["never-existed.txt"]).await;
         o.kind("stage unknown path", missing);
+        write(root, "a.txt", b"a again\n");
+        let mixed = git.stage(root, &["a.txt", "never-existed.txt"]).await;
+        o.kind("stage known with unknown path", mixed);
+        o.status(git, root, "after failed mixed stage", Untracked::All)
+            .await;
+        remove(root, "a.txt");
+        let deleted = git.stage(root, &["a.txt"]).await;
+        o.kind("stage deleted a", deleted);
+        o.status(git, root, "after staging deleted a", Untracked::All)
+            .await;
         o.done()
     })
 }

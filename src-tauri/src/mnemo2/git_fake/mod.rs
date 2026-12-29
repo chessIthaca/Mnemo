@@ -879,6 +879,9 @@ impl FakeState {
         };
         let mut args = vec!["add", "--"];
         args.extend_from_slice(paths);
+        // Real `git add` is all-or-nothing: one unmatched pathspec fails the
+        // whole call and leaves the index exactly as it was.
+        let mut index = worktree.index.clone();
         for spec in specs {
             let on_disk: Vec<(&String, bool)> = walk
                 .files
@@ -886,13 +889,12 @@ impl FakeState {
                 .filter(|(path, _)| under(path, spec))
                 .map(|(path, ignored)| (path, *ignored))
                 .collect();
-            let gone: Vec<String> = worktree
-                .index
+            let gone: Vec<String> = index
                 .keys()
                 .filter(|path| under(path, spec) && !walk.files.contains_key(*path))
                 .cloned()
                 .collect();
-            if walk.files.get(spec) == Some(&true) && !worktree.index.contains_key(spec) {
+            if walk.files.get(spec) == Some(&true) && !index.contains_key(spec) {
                 return Err(failed(
                     &args,
                     1,
@@ -909,15 +911,16 @@ impl FakeState {
                 ));
             }
             for (path, ignored) in on_disk {
-                if !ignored || worktree.index.contains_key(path) {
+                if !ignored || index.contains_key(path) {
                     let bytes = read_file(&worktree.path, path)?;
-                    worktree.index.insert(path.clone(), bytes);
+                    index.insert(path.clone(), bytes);
                 }
             }
             for path in gone {
-                worktree.index.remove(&path);
+                index.remove(&path);
             }
         }
+        worktree.index = index;
         Ok(())
     }
 
@@ -1735,6 +1738,25 @@ impl FakeGit {
             let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
             state.stage(&root, &paths).expect("fake stage");
             state.commit(&root, &message).expect("fake commit");
+        });
+    }
+
+    /// Delete the repo-relative `paths` from `checkout`'s disk just before
+    /// the `nth` call of `op` under `checkout` answers: a background writer
+    /// renaming its temp file away between two calls.
+    pub(crate) fn remove_files_before(
+        &self,
+        op: &'static str,
+        nth: usize,
+        checkout: &Path,
+        paths: &[&str],
+    ) {
+        let root = checkout.to_path_buf();
+        let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+        self.before_call(op, checkout, nth, move |_state| {
+            for path in &paths {
+                std::fs::remove_file(disk_path(&root, path)).expect("remove file");
+            }
         });
     }
 

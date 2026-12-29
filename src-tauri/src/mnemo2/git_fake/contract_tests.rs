@@ -33,6 +33,7 @@
 //! | `stage` | `contract_stage_unstage_commit`, `contract_status_codes` (and setup everywhere) |
 //! | `unstage` | `contract_stage_unstage_commit` |
 //! | `commit` | `contract_commit_head_subject_resolve`, `contract_stage_unstage_commit` (and setup everywhere) |
+//! | `commit_paths` | `contract_commit_paths` |
 //! | `merge_no_ff` | `contract_merges`, `contract_ancestry` |
 //! | `merge_ff_only` | `contract_merges` |
 //! | `merge_abort` | `contract_merges` |
@@ -526,6 +527,16 @@ fn stage_unstage_commit<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<
         o.status(git, root, "staged deletion", Untracked::All).await;
         let missing = git.stage(root, &["never-existed.txt"]).await;
         o.kind("stage unknown path", missing);
+        write(root, "a.txt", b"a again\n");
+        let mixed = git.stage(root, &["a.txt", "never-existed.txt"]).await;
+        o.kind("stage known with unknown path", mixed);
+        o.status(git, root, "after failed mixed stage", Untracked::All)
+            .await;
+        remove(root, "a.txt");
+        let deleted = git.stage(root, &["a.txt"]).await;
+        o.kind("stage deleted a", deleted);
+        o.status(git, root, "after staging deleted a", Untracked::All)
+            .await;
         o.done()
     })
 }
@@ -533,6 +544,151 @@ fn stage_unstage_commit<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<
 #[tokio::test]
 async fn contract_stage_unstage_commit() {
     contract(stage_unstage_commit).await;
+}
+
+fn commit_paths<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {
+    Box::pin(async move {
+        let mut o = Observed::default();
+        let c1 = commit_all(
+            git,
+            root,
+            "seed",
+            &[
+                ("a.txt", "alpha original\n"),
+                ("b.txt", "bravo original\n"),
+                ("c.txt", "charlie original\n"),
+                ("d.txt", "delta original\n"),
+                ("e.txt", "echo original\n"),
+                ("f.txt", "foxtrot original\n"),
+                ("g.txt", "golf original\n"),
+                ("shared.txt", "shared base\n"),
+            ],
+        )
+        .await;
+        o.sha(&c1);
+
+        // 1. A staged-then-edited (MM) file stays as it is while another
+        // changed file is committed by path.
+        write(root, "a.txt", b"alpha staged\n");
+        must("stage a", git.stage(root, &["a.txt"]).await);
+        write(root, "a.txt", b"alpha worktree\n");
+        write(root, "b.txt", b"bravo worktree\n");
+        o.status(git, root, "status before case 1", Untracked::All)
+            .await;
+        let result = git.commit_paths(root, "commit b only", &["b.txt"]).await;
+        let c2 = o.kind("case 1 commit b only", result).expect("commit b");
+        o.head(git, root, "case 1 head").await;
+        let names = must("case 1 names", git.diff_names(root, &c1, &c2).await);
+        o.fact("case 1 committed", names.join(","));
+        o.status(git, root, "case 1 status", Untracked::All).await;
+
+        // 2. A deletion that is already staged is committed by path without
+        // staging it again, and another staged file stays staged.
+        remove(root, "c.txt");
+        must("stage c deletion", git.stage(root, &["c.txt"]).await);
+        write(root, "d.txt", b"delta staged\n");
+        must("stage d", git.stage(root, &["d.txt"]).await);
+        o.status(git, root, "status before case 2", Untracked::All)
+            .await;
+        let result = git
+            .commit_paths(root, "commit c deletion", &["c.txt"])
+            .await;
+        let c3 = o
+            .kind("case 2 commit c deletion", result)
+            .expect("commit deletion");
+        o.head(git, root, "case 2 head").await;
+        let names = must("case 2 names", git.diff_names(root, &c2, &c3).await);
+        o.fact("case 2 committed", names.join(","));
+        o.status(git, root, "case 2 status", Untracked::All).await;
+
+        // 3. A file staged and then edited again: the commit holds the disk
+        // version and the status is clean for it afterwards.
+        write(root, "e.txt", b"echo staged\n");
+        must("stage e", git.stage(root, &["e.txt"]).await);
+        write(root, "e.txt", b"echo worktree\n");
+        o.status(git, root, "status before case 3", Untracked::All)
+            .await;
+        let result = git.commit_paths(root, "commit e", &["e.txt"]).await;
+        let c4 = o.kind("case 3 commit e", result).expect("commit e");
+        o.head(git, root, "case 3 head").await;
+        let names = must("case 3 names", git.diff_names(root, &c3, &c4).await);
+        o.fact("case 3 committed", names.join(","));
+        o.status(git, root, "case 3 status", Untracked::All).await;
+
+        // 4. An untracked path with a changed tracked one: rejected, HEAD,
+        // index and status unchanged.
+        write(root, "f.txt", b"foxtrot changed\n");
+        write(root, "untracked.txt", b"november untracked\n");
+        o.status(git, root, "status before case 4", Untracked::All)
+            .await;
+        let result = git
+            .commit_paths(root, "bad paths", &["f.txt", "untracked.txt"])
+            .await;
+        o.kind("case 4 untracked path", result);
+        o.head(git, root, "case 4 head").await;
+        let names = must("case 4 names", git.diff_names(root, &c4, "HEAD").await);
+        o.fact("case 4 committed", names.join(","));
+        o.status(git, root, "case 4 status", Untracked::All).await;
+
+        // 5. A tracked path without any change: nothing to commit.
+        let result = git.commit_paths(root, "unchanged", &["g.txt"]).await;
+        o.kind("case 5 unchanged path", result);
+        o.head(git, root, "case 5 head").await;
+        let names = must("case 5 names", git.diff_names(root, &c4, "HEAD").await);
+        o.fact("case 5 committed", names.join(","));
+        o.status(git, root, "case 5 status", Untracked::All).await;
+
+        // 6. An empty slice while something is staged fails instead of
+        // committing the whole index.
+        let result = git.commit_paths(root, "empty paths", &[]).await;
+        o.kind("case 6 empty slice", result);
+        o.head(git, root, "case 6 head").await;
+        let names = must("case 6 names", git.diff_names(root, &c4, "HEAD").await);
+        o.fact("case 6 committed", names.join(","));
+        o.status(git, root, "case 6 status", Untracked::All).await;
+
+        // 7. During a conflicting merge: rejected, then abort.
+        remove(root, "untracked.txt");
+        let reset = git.reset_hard(root, None).await;
+        o.kind("reset before merge", reset);
+        o.status(git, root, "status before merge setup", Untracked::All)
+            .await;
+        must("switch -c theirs", git.switch_create(root, "theirs").await);
+        commit_all(git, root, "theirs", &[("shared.txt", "shared theirs\n")]).await;
+        must(
+            "checkout main",
+            git.checkout_reset_branch(root, "main", Some(&c4)).await,
+        );
+        let c5 = commit_all(git, root, "main", &[("shared.txt", "shared ours\n")]).await;
+        o.sha(&c5);
+        let conflict = must(
+            "merge theirs",
+            git.merge_no_ff(root, "theirs", "merge theirs").await,
+        );
+        o.fact("conflict", format!("{conflict:?}"));
+        let in_progress = must("merge_in_progress", git.merge_in_progress(root).await);
+        o.fact("merge in progress", in_progress.to_string());
+        o.status(git, root, "case 7 status during merge", Untracked::All)
+            .await;
+        let result = git
+            .commit_paths(root, "during merge", &["shared.txt"])
+            .await;
+        o.kind("case 7 commit during merge", result);
+        o.head(git, root, "case 7 head").await;
+        let names = must("case 7 names", git.diff_names(root, &c5, "HEAD").await);
+        o.fact("case 7 committed", names.join(","));
+        let aborted = git.merge_abort(root).await;
+        o.kind("case 7 merge --abort", aborted);
+        o.status(git, root, "case 7 status after abort", Untracked::All)
+            .await;
+        o.head(git, root, "case 7 head after abort").await;
+        o.done()
+    })
+}
+
+#[tokio::test]
+async fn contract_commit_paths() {
+    contract(commit_paths).await;
 }
 
 fn numstat_and_names<'a>(git: &'a dyn Git, root: &'a Path) -> ScenarioFuture<'a> {

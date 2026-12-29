@@ -6,9 +6,9 @@ What must be true before a worker's branch joins the lead's local working branch
 ## Requirements
 
 ### Requirement: A merge happens only on the reviewed, checked tip
-`team_merge` SHALL refuse a worker unless, at the tip being merged: the worker is `in_review` and idle; the review is recorded at that tip and carries the structured evidence its lane requires; every finding is closed as fixed or `wontfix` with a written reason; at least one check is recorded and every recorded check passed at that tip; a bug fix's regression test is proven red at that tip (or the proof is waived by a resolved `wontfix` finding); and, for `review_risk: "high"`, a completed read-only audit is linked to the same tip with the lead's written adjudication. When the only unmet condition is a check run or regression proof still running for that tip, `team_merge` SHALL queue the merge instead of refusing it, as the queued-merge requirement describes. The lead's checkout SHALL be clean and the lead idle, an audit worker SHALL be refused in every state, and a remote worker whose node holds uncommitted changes SHALL be refused before the merge.
+`team_merge` SHALL refuse a worker unless, at the tip being merged: the worker is `in_review` and idle; the review is recorded at that tip and carries the structured evidence its lane requires; every finding is closed as fixed or `wontfix` with a written reason; at least one check is recorded and every recorded check passed at that tip; a bug fix's regression test is proven red at that tip (or the proof is waived by a resolved `wontfix` finding); and, for `review_risk: "high"`, a completed read-only audit is linked to the same tip with the lead's written adjudication. When the only unmet condition is a check run or regression proof still running for that tip, `team_merge` SHALL queue the merge instead of refusing it, as the queued-merge requirement describes. The lead's checkout SHALL be clean apart from its own bookkeeping (temp files of bookkeeping writes included) and the lead idle, an audit worker SHALL be refused in every state, and a remote worker whose node holds uncommitted changes SHALL be refused before the merge.
 
-**Why:** A worker's branch is where a plan step's evidence lives, so the gate is the one place that decides the evidence is about the commit that will actually land. Every condition answers a failure that shipped before it existed. The queued exception does not weaken the gate: a queued merge runs the same validation once the run finishes, and only saves the lead a retry loop.
+**Why:** A worker's branch is where a plan step's evidence lives, so the gate is the one place that decides the evidence is about the commit that will actually land. Every condition answers a failure that shipped before it existed. The queued exception does not weaken the gate: a queued merge runs the same validation once the run finishes, and only saves the lead a retry loop. Bookkeeping is no reason to refuse because Mnemo commits it itself before the merge, and a temp file it leaves out is about to be renamed away.
 
 **Decisions:**
 - The gate is evaluated inside the merge lock, so a tip that grows between validation and the Git call cannot be merged; a failed merge re-decides lightness for the exact tip (the same lane the review used).
@@ -17,6 +17,7 @@ What must be true before a worker's branch joins the lead's local working branch
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · `validate_merge` in `src-tauri/src/mnemo2/team/merge.rs:248-314`, `validate_review_evidence`/`validate_findings` in `src-tauri/src/mnemo2/phase3.rs`, and `validate_audit_linkage` in `team/audit.rs`; plan 7f1db4c0 (the audit finishes before the merge lock)
 - 2026-12-06 · modified · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · A still-running check run or regression proof queues the merge instead of refusing it. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-29 · modified · plan 3e5baae1 "Bookkeeping commit survives a path that vanishes between status and stage" · says that the lead's own bookkeeping and its temp files do not make the lead checkout unclean · [change](../../changes/archive/2026-12-29-3e5baae1-bookkeeping-commit-survives-a-path-that-v/)
 
 #### Scenario: An open finding
 - **WHEN** a worker's review has one finding still open
@@ -40,6 +41,10 @@ What must be true before a worker's branch joins the lead's local working branch
 - **WHEN** the lead asks to merge an audit worker
 - **THEN** the merge is refused before any other gate
 - **AND** the refusal says the audit is adjudicated on its implementation worker's review
+
+#### Scenario: A stray bookkeeping temp file
+- **WHEN** the only uncommitted file in the lead checkout is .coding/backlog.tmp
+- **THEN** the merge is not refused for an unclean lead checkout
 
 ### Requirement: A merge lands the exact reviewed commit on the lead branch
 The merge SHALL merge the reviewed commit itself — never the branch name, which can advance — into the lead's current working branch with a merge commit (`--no-ff`), using the reviewed commit as the second parent. The merge SHALL NOT push, SHALL NOT merge into `main`, and SHALL NOT be started from a lead branch the lead is editing.
@@ -193,12 +198,21 @@ When a worker's plan declared no spec impact and its diff adds public types or f
 - **AND** the merge proceeds
 
 ### Requirement: Mnemo commits the lead's bookkeeping before a merge
-Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted .coding/plans, .coding/reviews and .coding/knowledge paths as 'coding: bookkeeping', and MUST NOT stage or commit any other path; it SHALL never do so on main.
+Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted bookkeeping (.coding/plans, .coding/reviews, .coding/knowledge, .coding/openspec, .coding/laya and the backlog) as 'coding: bookkeeping', whether a change is staged or not, and MUST NOT stage or commit any other path; it SHALL never do so on main. The commit SHALL name exactly the bookkeeping paths, so that every other change the lead has staged stays staged as it was. It MUST NOT add or update the temp file of an atomic write (a name ending in .tmp), and it MUST NOT put back a bookkeeping file the lead has removed from the index and Git now ignores. When a listed path is gone by the time it is staged, Mnemo SHALL read the status again and stage what is left, with at most three attempts; any other Git error SHALL refuse the merge or dispatch with Git's own message. While a merge is in progress in the lead checkout, dirty bookkeeping SHALL refuse the dispatch before anything is staged, with a message that names the unfinished merge.
 
-**Why:** The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Rejected: ignoring bookkeeping entirely (workers would miss plan updates).
+**Why:** The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Background writers replace these files through a temp file while the commit runs, so a path from git status can be gone before git add, and Git then stages nothing: a dispatch was refused for a file nobody needs. A plain commit takes the whole index, so the lead's own staged work landed in a bookkeeping commit, and git add on a deletion that is already staged fails every time, which refused every dispatch and merge until the lead cleaned up by hand. Rejected: ignoring bookkeeping entirely (workers would miss plan updates), matching Git's error text (it varies and can be localized), retrying without a limit (it would hide a real fault), and unstaging and restaging the lead's files around the commit (a file staged and then edited would lose its staged version).
+
+**Decisions:**
+- A vanished path is recognized by comparing a fresh git status with the failed list, not by the error text.
+- Temp files still count as bookkeeping for the clean-lead check, so a stray one never blocks a merge.
+- A temp file that was committed by accident is removed by the next bookkeeping commit once it is gone from disk.
+- The commit is made by path; a path that is already fully staged is never staged again.
+- Git cannot commit by path during a merge, and a plain commit would conclude the lead's merge under the bookkeeping message, so an unfinished merge refuses the dispatch.
 
 **History:**
 - 2026-12-06 · added · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · Mnemo commits .coding bookkeeping itself before merge and dispatch. · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
+- 2026-12-29 · modified · plan 3e5baae1 "Bookkeeping commit survives a path that vanishes between status and stage" · temp files are left out and a path that vanishes before staging is retried instead of refusing the merge or dispatch · [change](../../changes/archive/2026-12-29-3e5baae1-bookkeeping-commit-survives-a-path-that-v/)
+- 2026-12-29 · modified · plan 3167ffb8 "Bookkeeping commit takes staged deletions and leaves the lead's staged files alone" · the commit names its paths: staged deletions are committed, the lead's other staged files stay staged, and an unfinished merge refuses the dispatch · [change](../../changes/archive/2026-12-29-3167ffb8-bookkeeping-commit-takes-staged-deletions/)
 
 #### Scenario: Only bookkeeping is dirty
 - **WHEN** the lead checkout has a modified .coding/plans file and the lead calls team_merge
@@ -207,6 +221,32 @@ Before merging a worker, and before creating a worker's checkout at dispatch, Mn
 #### Scenario: Source changes stay the lead's
 - **WHEN** a src file is also dirty
 - **THEN** the merge is refused as before and the src file is not committed
+
+#### Scenario: A staged source file at dispatch
+- **WHEN** the lead has staged a src file and a plan file is dirty when a worker is dispatched
+- **THEN** the 'coding: bookkeeping' commit holds the plan file and not the src file
+- **AND** the src file is still staged
+
+#### Scenario: A deletion that is already staged
+- **WHEN** a bookkeeping file was removed with git rm before a dispatch or merge
+- **THEN** the 'coding: bookkeeping' commit holds the deletion and the dispatch or merge goes on
+
+#### Scenario: A merge is in progress
+- **WHEN** a merge is unfinished in the lead checkout and bookkeeping is dirty when a worker is dispatched
+- **THEN** the dispatch is refused with a message that names the merge, and nothing is staged
+
+#### Scenario: A temp file is being written
+- **WHEN** a background writer has .coding/plans/board.json.tmp on disk while the bookkeeping is committed
+- **THEN** the commit holds the other bookkeeping and not the temp file
+
+#### Scenario: A listed path vanishes before it is staged
+- **WHEN** a bookkeeping file named by git status is gone when Mnemo stages it
+- **THEN** Mnemo reads the status again and commits what is left
+- **AND** the merge or dispatch goes on
+
+#### Scenario: Another Git error
+- **WHEN** staging fails while every listed path is still there
+- **THEN** the merge or dispatch is refused with Git's own message
 
 ### Requirement: A merge waiting only on a running check run or proof is queued
 When team_merge would be refused only because the worker's regression proof or a Mnemo check run for its current tip is still running, Mnemo SHALL queue the merge, answer that it is queued, run it through the same merge gate when that run finishes, and report the result or the refusal as a notice; a tip change MUST drop the queued merge with a notice.
@@ -268,3 +308,5 @@ When a merge ticks a step and leaves its plan with every step done except at mos
 - 2026-12-06 · plan 55ffe93e "Lead round trips: follow waiter, queued merges, self-registering agents, auto bookkeeping, team_integrate at the moment of need, short replies" · added "Mnemo commits the lead's bookkeeping before a merge" — Mnemo commits .coding bookkeeping itself before merge and dispatch.; added "A merge waiting only on a running check run or proof is queued" — team_merge queues behind a running check run or regression proof.; modified "A merge happens only on the reviewed, checked tip" — A still-running check run or regression proof queues the merge instead of refusing it.; modified "A conflict halts the merge and leaves nothing behind" — States that the pre-merge bookkeeping commit stays on a conflict.; renamed "A conflict halts the merge and leaves nothing behind" → "A conflict halts the merge and leaves nothing of the worker behind" · [change](../../changes/archive/2026-12-06-55ffe93e-lead-round-trips-follow-waiter-queued-mer/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "A merge notice leads with the board outcome" — merge notices lead with the board outcome and bound the review summary · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "The merge that leaves a plan waiting only on its lead check starts it" — the last merge of a plan starts the lead check its close needs; modified "A merge notice leads with the board outcome" — the lead-check start line also comes before the review summary · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+- 2026-12-29 · plan 3e5baae1 "Bookkeeping commit survives a path that vanishes between status and stage" · modified "Mnemo commits the lead's bookkeeping before a merge" — temp files are left out and a path that vanishes before staging is retried instead of refusing the merge or dispatch; modified "A merge happens only on the reviewed, checked tip" — says that the lead's own bookkeeping and its temp files do not make the lead checkout unclean · [change](../../changes/archive/2026-12-29-3e5baae1-bookkeeping-commit-survives-a-path-that-v/)
+- 2026-12-29 · plan 3167ffb8 "Bookkeeping commit takes staged deletions and leaves the lead's staged files alone" · modified "Mnemo commits the lead's bookkeeping before a merge" — the commit names its paths: staged deletions are committed, the lead's other staged files stay staged, and an unfinished merge refuses the dispatch · [change](../../changes/archive/2026-12-29-3167ffb8-bookkeeping-commit-takes-staged-deletions/)

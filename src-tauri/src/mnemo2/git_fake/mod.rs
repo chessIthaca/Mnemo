@@ -879,6 +879,9 @@ impl FakeState {
         };
         let mut args = vec!["add", "--"];
         args.extend_from_slice(paths);
+        // Real `git add` is all-or-nothing: one unmatched pathspec fails the
+        // whole call and leaves the index exactly as it was.
+        let mut index = worktree.index.clone();
         for spec in specs {
             let on_disk: Vec<(&String, bool)> = walk
                 .files
@@ -886,13 +889,12 @@ impl FakeState {
                 .filter(|(path, _)| under(path, spec))
                 .map(|(path, ignored)| (path, *ignored))
                 .collect();
-            let gone: Vec<String> = worktree
-                .index
+            let gone: Vec<String> = index
                 .keys()
                 .filter(|path| under(path, spec) && !walk.files.contains_key(*path))
                 .cloned()
                 .collect();
-            if walk.files.get(spec) == Some(&true) && !worktree.index.contains_key(spec) {
+            if walk.files.get(spec) == Some(&true) && !index.contains_key(spec) {
                 return Err(failed(
                     &args,
                     1,
@@ -909,15 +911,16 @@ impl FakeState {
                 ));
             }
             for (path, ignored) in on_disk {
-                if !ignored || worktree.index.contains_key(path) {
+                if !ignored || index.contains_key(path) {
                     let bytes = read_file(&worktree.path, path)?;
-                    worktree.index.insert(path.clone(), bytes);
+                    index.insert(path.clone(), bytes);
                 }
             }
             for path in gone {
-                worktree.index.remove(&path);
+                index.remove(&path);
             }
         }
+        worktree.index = index;
         Ok(())
     }
 
@@ -949,23 +952,12 @@ impl FakeState {
         Ok(())
     }
 
-    fn commit(&mut self, root: &Path, message: &str) -> GitResult<String> {
-        let (r, w) = self.locate(root)?;
-        let repo = &mut self.repos[r];
-        if repo.worktrees[w].merge_head.is_some() {
-            return Err(unsupported("commit", "committing during a merge conflict"));
-        }
-        let parent = repo.head_sha(w);
-        if repo.worktrees[w].index == repo.head_tree(w) {
-            return Err(GitError::Failed {
-                args: vec!["commit".into(), "-m".into(), message.to_string()],
-                code: Some(1),
-                stderr: String::new(),
-                stdout: "nothing to commit, working tree clean".to_string(),
-            });
-        }
+    /// Record a commit of `tree` on top of the worktree's HEAD and move HEAD
+    /// to it; returns the new sha.
+    fn record_commit(&mut self, r: usize, w: usize, tree: Tree, message: &str) -> String {
+        let parent = self.repos[r].head_sha(w);
         let (sha, seq) = new_sha(&mut self.next_commit);
-        let tree = repo.worktrees[w].index.clone();
+        let repo = &mut self.repos[r];
         repo.commits.insert(
             sha.clone(),
             Commit {
@@ -976,7 +968,98 @@ impl FakeState {
             },
         );
         repo.set_head_commit(w, sha.clone());
-        Ok(sha)
+        sha
+    }
+
+    fn commit(&mut self, root: &Path, message: &str) -> GitResult<String> {
+        let (r, w) = self.locate(root)?;
+        if self.repos[r].worktrees[w].merge_head.is_some() {
+            return Err(unsupported("commit", "committing during a merge conflict"));
+        }
+        let tree = self.repos[r].worktrees[w].index.clone();
+        if tree == self.repos[r].head_tree(w) {
+            return Err(GitError::Failed {
+                args: vec!["commit".into(), "-m".into(), message.to_string()],
+                code: Some(1),
+                stderr: String::new(),
+                stdout: "nothing to commit, working tree clean".to_string(),
+            });
+        }
+        Ok(self.record_commit(r, w, tree, message))
+    }
+
+    /// `git commit -m <message> -- <paths>`: commit the working-tree state of
+    /// exactly `paths`, leaving every other staged change staged. All or
+    /// nothing: a failure leaves the index and HEAD untouched.
+    fn commit_paths(&mut self, root: &Path, message: &str, paths: &[&str]) -> GitResult<String> {
+        let (r, w) = self.locate(root)?;
+        if paths.is_empty() {
+            return Err(GitError::Failed {
+                args: vec![
+                    "commit".to_string(),
+                    "-m".to_string(),
+                    message.to_string(),
+                    "--".to_string(),
+                ],
+                code: None,
+                stderr: "no paths to commit".to_string(),
+                stdout: String::new(),
+            });
+        }
+        let mut args = vec!["commit", "-m", message, "--"];
+        args.extend_from_slice(paths);
+        let (head_tree, index, tree) = {
+            let repo = &self.repos[r];
+            if repo.worktrees[w].merge_head.is_some() {
+                return Err(failed(
+                    &args,
+                    128,
+                    "fatal: cannot do a partial commit during a merge.",
+                ));
+            }
+            let ignore = repo.ignore(w)?;
+            let worktree = &repo.worktrees[w];
+            let walk = walk(&worktree.path, &ignore)?;
+            let head_tree = repo.head_tree(w);
+            let mut index = worktree.index.clone();
+            let mut tree = head_tree.clone();
+            for spec in paths.iter().map(|path| pathspec(path)) {
+                let mut matched: BTreeSet<String> = index
+                    .keys()
+                    .filter(|path| under(path, spec))
+                    .cloned()
+                    .collect();
+                matched.extend(head_tree.keys().filter(|path| under(path, spec)).cloned());
+                if matched.is_empty() {
+                    return Err(failed(
+                        &args,
+                        1,
+                        format!("error: pathspec '{spec}' did not match any file(s) known to git"),
+                    ));
+                }
+                for path in matched {
+                    if walk.files.contains_key(&path) {
+                        let bytes = read_file(&worktree.path, &path)?;
+                        index.insert(path.clone(), bytes.clone());
+                        tree.insert(path, bytes);
+                    } else {
+                        index.remove(&path);
+                        tree.remove(&path);
+                    }
+                }
+            }
+            (head_tree, index, tree)
+        };
+        if tree == head_tree {
+            return Err(GitError::Failed {
+                args: args.iter().map(|arg| (*arg).to_string()).collect(),
+                code: Some(1),
+                stderr: String::new(),
+                stdout: "nothing to commit, working tree clean".to_string(),
+            });
+        }
+        self.repos[r].worktrees[w].index = index;
+        Ok(self.record_commit(r, w, tree, message))
     }
 
     fn merge_no_ff(&mut self, root: &Path, rev: &str, message: &str) -> GitResult<MergeOutcome> {
@@ -1738,6 +1821,25 @@ impl FakeGit {
         });
     }
 
+    /// Delete the repo-relative `paths` from `checkout`'s disk just before
+    /// the `nth` call of `op` under `checkout` answers: a background writer
+    /// renaming its temp file away between two calls.
+    pub(crate) fn remove_files_before(
+        &self,
+        op: &'static str,
+        nth: usize,
+        checkout: &Path,
+        paths: &[&str],
+    ) {
+        let root = checkout.to_path_buf();
+        let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+        self.before_call(op, checkout, nth, move |_state| {
+            for path in &paths {
+                std::fs::remove_file(disk_path(&root, path)).expect("remove file");
+            }
+        });
+    }
+
     /// Switch `root` to the existing `branch` just before the `nth` call of
     /// `op` under `root` answers: a command moving the checkout mid-run.
     pub(crate) fn checkout_branch_before(
@@ -1880,6 +1982,12 @@ impl Git for FakeGit {
 
     async fn commit(&self, root: &Path, message: &str) -> GitResult<String> {
         self.call("commit", root, |state| state.commit(root, message))
+    }
+
+    async fn commit_paths(&self, root: &Path, message: &str, paths: &[&str]) -> GitResult<String> {
+        self.call("commit_paths", root, |state| {
+            state.commit_paths(root, message, paths)
+        })
     }
 
     async fn merge_no_ff(&self, root: &Path, rev: &str, message: &str) -> GitResult<MergeOutcome> {

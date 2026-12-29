@@ -12474,10 +12474,10 @@
     },
     {
       "id": "3e5baae1",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798572339600,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798574183616,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-3e5baae1-20261229-195623.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -12635,9 +12635,158 @@
           "renamed": []
         }
       ],
+      "spec_findings": [
+        {
+          "id": "d1",
+          "kind": "conflicting_requirements",
+          "capability": "merge-gate",
+          "excerpt": "A conflicting merge SHALL be aborted, the lead branch SHALL be left clean, and the worker SHALL move to `conflict` with the conflicting paths in its error and with its review and checks cleared, so it",
+          "explanation": "The new rule allows an uncommitted bookkeeping temp file in the lead checkout and omits it from the bookkeeping commit, so a conflicting merge need not leave the lead branch clean.",
+          "status": "waived",
+          "reason": "No contradiction: the quoted rule is about the lead branch and the aborted merge, so nothing of the worker stays on it. An untracked bookkeeping temp file is not on the branch and was already tolerated in the lead checkout before this change."
+        }
+      ],
+      "drift_hash": "132b7a35b6e99974f870ef144c448250ade29e425c3f51f44bacdd889fe6ecd8",
+      "drift_checked": {
+        "merge-gate": "c1f10270053dbce61eacce9e7ac32cfd6d68a65b4dfe346d3e2e104bb5f0bc7f"
+      },
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "src-tauri/src/mnemo2/phase3.rs is governed by review-findings, but only its lead bookkeeping commit changes; how reviews are recorded and findings tracked is untouched. The changed behaviour is specified by the merge-gate delta."
+      "no_spec_impact": "src-tauri/src/mnemo2/phase3.rs is governed by review-findings, but only its lead bookkeeping commit changes; how reviews are recorded and findings tracked is untouched. The changed behaviour is specified by the merge-gate delta.",
+      "lead_check": {
+        "tip": "93045475f7d8aef8d418d30bc4c7f85c5d840d26",
+        "merges": [
+          "93045475f7d8aef8d418d30bc4c7f85c5d840d26"
+        ],
+        "at_ms": 1798573967211
+      },
+      "closing_verification": {
+        "text": "On the merged tree 93045475, in a scratch clone with real git 2.56: a thread kept replacing board.json and INDEX.md through their .tmp files while commit_lead_bookkeeping ran 100 times. The previous code refused 39 of 100 commits with the reported pathspec error and committed temp files; the merged code refused none and committed no temp file. With a review draft also being created and deleted: 62 refusals before, 0 after. The dirty README.md was never staged or committed. The test that failed in CI, dispatch_by_tier_resolves_first_model_and_lists_tiers, passed 30 of 30 runs. The other acceptance scenarios (stage error word for word after one attempt, stop after three, fake and real git agree) are covered by the merged unit and contract tests, which passed there too.",
+        "merges": [
+          "93045475f7d8aef8d418d30bc4c7f85c5d840d26"
+        ],
+        "at_ms": 1798574155256
+      }
+    },
+    {
+      "id": "3167ffb8",
+      "status": "open",
+      "created_at_ms": 1798579482255,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Mnemo commits the lead's bookkeeping before a merge",
+              "text": "Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted bookkeeping (.coding/plans, .coding/reviews, .coding/knowledge, .coding/openspec, .coding/laya and the backlog) as 'coding: bookkeeping', whether a change is staged or not, and MUST NOT stage or commit any other path; it SHALL never do so on main. The commit SHALL name exactly the bookkeeping paths, so that every other change the lead has staged stays staged as it was. It MUST NOT add or update the temp file of an atomic write (a name ending in .tmp), and it MUST NOT put back a bookkeeping file the lead has removed from the index and Git now ignores. When a listed path is gone by the time it is staged, Mnemo SHALL read the status again and stage what is left, with at most three attempts; any other Git error SHALL refuse the merge or dispatch with Git's own message. While a merge is in progress in the lead checkout, dirty bookkeeping SHALL refuse the dispatch before anything is staged, with a message that names the unfinished merge.",
+              "why": "The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Background writers replace these files through a temp file while the commit runs, so a path from git status can be gone before git add, and Git then stages nothing: a dispatch was refused for a file nobody needs. A plain commit takes the whole index, so the lead's own staged work landed in a bookkeeping commit, and git add on a deletion that is already staged fails every time, which refused every dispatch and merge until the lead cleaned up by hand. Rejected: ignoring bookkeeping entirely (workers would miss plan updates), matching Git's error text (it varies and can be localized), retrying without a limit (it would hide a real fault), and unstaging and restaging the lead's files around the commit (a file staged and then edited would lose its staged version).",
+              "decisions": [
+                "A vanished path is recognized by comparing a fresh git status with the failed list, not by the error text.",
+                "Temp files still count as bookkeeping for the clean-lead check, so a stray one never blocks a merge.",
+                "A temp file that was committed by accident is removed by the next bookkeeping commit once it is gone from disk.",
+                "The commit is made by path; a path that is already fully staged is never staged again.",
+                "Git cannot commit by path during a merge, and a plain commit would conclude the lead's merge under the bookkeeping message, so an unfinished merge refuses the dispatch."
+              ],
+              "change": "the commit names its paths: staged deletions are committed, the lead's other staged files stay staged, and an unfinished merge refuses the dispatch",
+              "scenarios": [
+                {
+                  "name": "Only bookkeeping is dirty",
+                  "when": [
+                    "the lead checkout has a modified .coding/plans file and the lead calls team_merge"
+                  ],
+                  "then": [
+                    "a 'coding: bookkeeping' commit precedes the merge commit"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Source changes stay the lead's",
+                  "when": [
+                    "a src file is also dirty"
+                  ],
+                  "then": [
+                    "the merge is refused as before and the src file is not committed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A staged source file at dispatch",
+                  "when": [
+                    "the lead has staged a src file and a plan file is dirty when a worker is dispatched"
+                  ],
+                  "then": [
+                    "the 'coding: bookkeeping' commit holds the plan file and not the src file"
+                  ],
+                  "and": [
+                    "the src file is still staged"
+                  ]
+                },
+                {
+                  "name": "A deletion that is already staged",
+                  "when": [
+                    "a bookkeeping file was removed with git rm before a dispatch or merge"
+                  ],
+                  "then": [
+                    "the 'coding: bookkeeping' commit holds the deletion and the dispatch or merge goes on"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A merge is in progress",
+                  "when": [
+                    "a merge is unfinished in the lead checkout and bookkeeping is dirty when a worker is dispatched"
+                  ],
+                  "then": [
+                    "the dispatch is refused with a message that names the merge, and nothing is staged"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A temp file is being written",
+                  "when": [
+                    "a background writer has .coding/plans/board.json.tmp on disk while the bookkeeping is committed"
+                  ],
+                  "then": [
+                    "the commit holds the other bookkeeping and not the temp file"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A listed path vanishes before it is staged",
+                  "when": [
+                    "a bookkeeping file named by git status is gone when Mnemo stages it"
+                  ],
+                  "then": [
+                    "Mnemo reads the status again and commits what is left"
+                  ],
+                  "and": [
+                    "the merge or dispatch goes on"
+                  ]
+                },
+                {
+                  "name": "Another Git error",
+                  "when": [
+                    "staging fails while every listed path is still there"
+                  ],
+                  "then": [
+                    "the merge or dispatch is refused with Git's own message"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "phase3.rs is listed under review-findings for its review-edit helpers; this plan changes only the bookkeeping commit in it, which merge-gate specifies and the delta above covers. No review or finding behaviour changes."
     }
   ]
 }

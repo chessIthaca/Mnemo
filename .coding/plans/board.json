@@ -12449,14 +12449,113 @@
     },
     {
       "id": "0376c931",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798563623882,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798565711639,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-0376c931-20261229-173511.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Only the cost of replacing and pruning content rows changes. The stored rows, the one-transaction rule per wave, the pruning of deleted files and every answer of the index stay as the code-index spec describes them."
+      "no_spec_impact": "Only the cost of replacing and pruning content rows changes. The stored rows, the one-transaction rule per wave, the pruning of deleted files and every answer of the index stay as the code-index spec describes them.",
+      "lead_check": {
+        "tip": "a7593143041058804e98d3d457a98c4108f29c9c",
+        "merges": [
+          "a7593143041058804e98d3d457a98c4108f29c9c"
+        ],
+        "at_ms": 1798565711472
+      },
+      "closing_verification": {
+        "text": "Built an optimised check program from the merged tree (a7593143) and ran it on a copy of this repository's real code graph, still at extractor version 3 with 5,736 files and 741,651 full-text rows. The full re-index took 25.2 s (17m21s before the fix). Content rows, symbols and refs compared per file before and after: 0 files differ, and the edge count is the same. Searches ran during the pass; the longest wait was 5.45 s. The second pass re-parsed 0 files in 0.17 s. Then the same graph was indexed with only src/codegraph present: 5,729 files pruned in 6.1 s, and the 7 remaining files kept their rows.",
+        "merges": [
+          "a7593143041058804e98d3d457a98c4108f29c9c"
+        ],
+        "at_ms": 1798565372776
+      }
+    },
+    {
+      "id": "3e5baae1",
+      "status": "open",
+      "created_at_ms": 1798572339600,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "merge-gate",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Mnemo commits the lead's bookkeeping before a merge",
+              "text": "Before merging a worker, and before creating a worker's checkout at dispatch, Mnemo SHALL commit the lead checkout's uncommitted bookkeeping (.coding/plans, .coding/reviews, .coding/knowledge, .coding/openspec, .coding/laya and the backlog) as 'coding: bookkeeping', and MUST NOT stage or commit any other path; it SHALL never do so on main. It MUST NOT add or update the temp file of an atomic write (a name ending in .tmp). When a listed path is gone by the time it is staged, Mnemo SHALL read the status again and stage what is left, with at most three attempts; any other Git error SHALL refuse the merge or dispatch with Git's own message.",
+              "why": "The lead was told to commit its plan bookkeeping by hand before each merge, which cost about 100 calls and commits in FactoryGame although the clean-tree check already ignores those paths; leaving them uncommitted forever was not an option either, since a dispatched worker would not see the current plan. Background writers replace these files through a temp file while the commit runs, so a path from git status can be gone before git add, and Git then stages nothing: a dispatch was refused for a file nobody needs. Rejected: ignoring bookkeeping entirely (workers would miss plan updates), matching Git's error text (it varies and can be localized) and retrying without a limit (it would hide a real fault).",
+              "decisions": [
+                "A vanished path is recognized by comparing a fresh git status with the failed list, not by the error text.",
+                "Temp files still count as bookkeeping for the clean-lead check, so a stray one never blocks a merge.",
+                "A temp file that was committed by accident is removed by the next bookkeeping commit once it is gone from disk."
+              ],
+              "change": "temp files are left out and a path that vanishes before staging is retried instead of refusing the merge or dispatch",
+              "scenarios": [
+                {
+                  "name": "Only bookkeeping is dirty",
+                  "when": [
+                    "the lead checkout has a modified .coding/plans file and the lead calls team_merge"
+                  ],
+                  "then": [
+                    "a 'coding: bookkeeping' commit precedes the merge commit"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Source changes stay the lead's",
+                  "when": [
+                    "a src file is also dirty"
+                  ],
+                  "then": [
+                    "the merge is refused as before and the src file is not committed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A temp file is being written",
+                  "when": [
+                    "a background writer has .coding/plans/board.json.tmp on disk while the bookkeeping is committed"
+                  ],
+                  "then": [
+                    "the commit holds the other bookkeeping and not the temp file"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A listed path vanishes before it is staged",
+                  "when": [
+                    "a bookkeeping file named by git status is gone when Mnemo stages it"
+                  ],
+                  "then": [
+                    "Mnemo reads the status again and commits what is left",
+                    "the merge or dispatch goes on"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Another Git error",
+                  "when": [
+                    "staging fails while every listed path is still there"
+                  ],
+                  "then": [
+                    "the merge or dispatch is refused with Git's own message"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "src-tauri/src/mnemo2/phase3.rs is governed by review-findings, but only its lead bookkeeping commit changes; how reviews are recorded and findings tracked is untouched. The changed behaviour is specified by the merge-gate delta."
     }
   ]
 }

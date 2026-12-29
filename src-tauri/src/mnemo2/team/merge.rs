@@ -1030,7 +1030,8 @@ impl TeamRuntime {
                 notice = Some(format!("tick-error:{}:{}", worker.id, now_key()));
             }
         }
-        let ledger = RecordsLedger::new(self.records.clone());
+        let ledger = RecordsLedger::new(self.records.clone())
+            .with_repo(self.git.clone(), self.workspace_root.clone());
         // `tick` released the board lock; closing reads the records again.
         match board.try_close(plan_id, &ledger as &dyn TeamLedger).await {
             CloseOutcome::Closed {

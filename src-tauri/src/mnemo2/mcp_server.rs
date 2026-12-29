@@ -5211,10 +5211,41 @@ mod tests {
                 .lead_post("/lead/notices", json!({"root": root, "mode": "drain"}))
                 .await;
             let combined = format!("{merged_text}\n{notices}");
-            assert!(combined.contains("is closed"), "{combined}");
+            // The fixture repo configures no lead-scope command in
+            // .coding/checks.toml, so the lead-check gate (G9) is exempt here;
+            // the closing-verification gate (G10) applies because an external
+            // lead is attached and the merge changed a Rust file.
             assert!(
-                combined.matches(EXTERNAL_LEAD_MEMORY_REMINDER).count() >= 2,
-                "merge result and closed notice both need the reminder: {combined}"
+                combined.contains(
+                    "no closing verification is recorded: re-run the user's scenarios and the plan's acceptance scenarios end to end on the integrated tree, then call plan_step_done with plan_id and closing_verification saying what you exercised and what you saw (passing tests alone are not a verification)"
+                ),
+                "{combined}"
+            );
+            assert!(!combined.contains("is closed"), "{combined}");
+            let recorded = fixture
+                .call(
+                    "plan_step_done",
+                    json!({
+                        "plan_id": plan_id,
+                        "closing_verification": "Ran the user's scenario end to end on the integrated tree: the plan's one step merged src/lib.rs and the review report holds what I saw."
+                    }),
+                )
+                .await;
+            let recorded_text = ok_text(&recorded);
+            assert!(
+                recorded_text
+                    .contains(&format!("Closing verification recorded for plan {plan_id}.")),
+                "{recorded_text}"
+            );
+            assert!(
+                recorded_text.contains("Plan closed; review report:"),
+                "{recorded_text}"
+            );
+            // The close moved from the merge notice to plan_step_done, so the
+            // merge result alone carries the standing reminder now.
+            assert!(
+                combined.matches(EXTERNAL_LEAD_MEMORY_REMINDER).count() >= 1,
+                "the merge result carries the reminder: {combined}"
             );
             fixture.shutdown().await;
         })

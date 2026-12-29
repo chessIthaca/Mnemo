@@ -9,13 +9,22 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.16.0] — 2026-12-29
+
+The code graph reads more C# and re-indexes large projects in seconds, and Mnemo's own bookkeeping commit no longer blocks a dispatch or takes files you have staged.
+
 ### Changed
 
-- The code graph uses tree-sitter-c-sharp 0.25, which parses more C# files without errors, and it indexes the code in every `#if`, `#elif` and `#else` branch, C# unions, and `a?.B()` calls.
+- The code graph uses tree-sitter-c-sharp 0.25, which parses more C# files without errors, and it indexes the code in every `#if`, `#elif` and `#else` branch, C# unions, and `a?.B()` calls. Every project is indexed again once after the update.
+- Dependencies: typescript 7.1.2 with @sveltejs/ts-content-mapper 0.2.2, fastembed 8.1.2, tokenizers 1.0.1 and tree-sitter-c-sharp 0.25.0.
 
 ### Fixed
 
 - Re-indexing a large project after an update now takes seconds instead of many minutes, and code searches no longer wait minutes for it.
+- Mnemo's `coding: bookkeeping` commit holds only its own files. A source file you had staged could end up in it when a worker was dispatched.
+- A plan, review or knowledge file removed with `git rm` no longer refuses every dispatch and merge.
+- A dispatch or merge is no longer refused because one of Mnemo's temporary files disappeared while it was committing its bookkeeping.
+- A dispatch no longer concludes an unfinished merge in your checkout. It is refused, with a message that names the merge.
 
 ## [2.15.0] — 2026-12-29
 

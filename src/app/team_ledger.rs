@@ -47,6 +47,21 @@ pub enum PlanReview {
     },
 }
 
+/// The evidence the board's close gates need for a plan.
+///
+/// The board cannot run Git, so the team side answers this through the
+/// ledger over the worker records and the repository. A ledger that tracks
+/// no merges returns the default (no merges), which exempts every close gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseEvidence {
+    /// The plan's landed merge commits, oldest first; reverted merges left out.
+    pub merges: Vec<String>,
+    /// At least one merge, and every one changed Markdown files only.
+    pub docs_only: bool,
+    /// `.coding/checks.toml` configures at least one lead-check command.
+    pub lead_check_configured: bool,
+}
+
 /// The lead's read-only view of its team.
 #[async_trait]
 pub trait TeamLedger: Send + Sync {
@@ -70,6 +85,15 @@ pub trait TeamLedger: Send + Sync {
     async fn merge_commits(&self, _plan_id: &str) -> Vec<String> {
         Vec::new()
     }
+
+    /// What the close gates need to know about `plan_id`'s landed merges and
+    /// the project's lead-check configuration.
+    ///
+    /// The default is no evidence (no merges), so a ledger that tracks no
+    /// merges exempts both close gates, like the `merge_commits` default.
+    async fn close_evidence(&self, _plan_id: &str) -> CloseEvidence {
+        CloseEvidence::default()
+    }
 }
 
 /// A scripted ledger for the board and policy tests.
@@ -83,6 +107,7 @@ pub(crate) mod fake {
         pub(crate) review: PlanReview,
         pub(crate) asked: Mutex<Vec<(String, Option<usize>)>>,
         pub(crate) merges: Vec<String>,
+        pub(crate) evidence: Option<CloseEvidence>,
     }
 
     impl FakeLedger {
@@ -94,6 +119,14 @@ pub(crate) mod fake {
                 },
                 asked: Mutex::new(Vec::new()),
                 merges: Vec::new(),
+                evidence: None,
+            }
+        }
+
+        pub(crate) fn with_evidence(evidence: CloseEvidence) -> Self {
+            Self {
+                evidence: Some(evidence),
+                ..Self::passing()
             }
         }
 
@@ -131,6 +164,9 @@ pub(crate) mod fake {
         }
         async fn merge_commits(&self, _plan_id: &str) -> Vec<String> {
             self.merges.clone()
+        }
+        async fn close_evidence(&self, _plan_id: &str) -> CloseEvidence {
+            self.evidence.clone().unwrap_or_default()
         }
     }
 }

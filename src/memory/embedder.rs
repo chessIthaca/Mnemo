@@ -184,7 +184,7 @@ pub struct BundledModelInfo {
 pub struct BundledEmbedder {
     /// Behind an `Arc<Mutex<_>>` so it can be cloned into the `spawn_blocking`
     /// task (`TextEmbedding` is not `Clone`) while still being handed out
-    /// mutably — fastembed 7's `TextEmbedding::embed` takes `&mut self`.
+    /// mutably — fastembed's `TextEmbedding::embed` takes `&mut self`.
     model: Arc<std::sync::Mutex<fastembed::TextEmbedding>>,
     model_id: String,
     dim: usize,
@@ -267,7 +267,7 @@ impl Embedder for BundledEmbedder {
         // async runtime is never stalled. A failure returns a zero vector
         // (matching the Embedder contract) + flips the shared status.
         let embed = tokio::task::spawn_blocking(move || {
-            // fastembed 7's `embed` takes `&mut self`; the guard is scoped to
+            // fastembed's `embed` takes `&mut self`; the guard is scoped to
             // this sync closure, so it never crosses an `.await`.
             let mut model = model.lock().expect("embedder model lock poisoned");
             model.embed(vec![text], None)
@@ -305,7 +305,7 @@ impl Embedder for BundledEmbedder {
         // One ONNX pass for the whole batch: N texts cost one inference
         // run, not N (the single-text embed does the same with one slice).
         let embed = tokio::task::spawn_blocking(move || {
-            // fastembed 7's `embed` takes `&mut self`; the guard is scoped
+            // fastembed's `embed` takes `&mut self`; the guard is scoped
             // to this sync closure, so it never crosses an `.await`.
             let mut model = model.lock().expect("embedder model lock poisoned");
             model.embed(texts, None)

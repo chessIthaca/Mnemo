@@ -181,6 +181,18 @@ pub trait Git: Send + Sync + 'static {
     async fn unstage(&self, root: &Path, paths: &[&str]) -> GitResult<()>;
     /// `git commit -m <message>`, then `rev-parse HEAD`; returns the new HEAD.
     async fn commit(&self, root: &Path, message: &str) -> GitResult<String>;
+    /// `git commit -m <message> -- <paths>`, then `rev-parse HEAD`; returns the
+    /// new HEAD. Commits the working-tree state of exactly `paths` (a path gone
+    /// from disk is committed as deleted, also when the deletion is already
+    /// staged) and leaves every other staged change staged. An empty slice is
+    /// an error, because git would read it as a plain commit of the whole
+    /// index.
+    async fn commit_paths(
+        &self,
+        root: &Path,
+        message: &str,
+        paths: &[&str],
+    ) -> GitResult<String>;
     /// `git merge --no-ff --no-edit <rev> -m <message>`. On failure:
     /// `git diff --name-only --diff-filter=U`; non-empty → `Conflict` (merge
     /// left in progress), empty → `Err(Failed)` of the merge itself.
@@ -537,6 +549,26 @@ impl Git for CliGit {
 
     async fn commit(&self, root: &Path, message: &str) -> GitResult<String> {
         run_ok(root, &["commit", "-m", message]).await?;
+        value(root, &["rev-parse", "HEAD"]).await
+    }
+
+    async fn commit_paths(&self, root: &Path, message: &str, paths: &[&str]) -> GitResult<String> {
+        if paths.is_empty() {
+            return Err(GitError::Failed {
+                args: vec![
+                    "commit".to_string(),
+                    "-m".to_string(),
+                    message.to_string(),
+                    "--".to_string(),
+                ],
+                code: None,
+                stderr: "no paths to commit".to_string(),
+                stdout: String::new(),
+            });
+        }
+        let mut args = vec!["commit", "-m", message, "--"];
+        args.extend_from_slice(paths);
+        run_ok(root, &args).await?;
         value(root, &["rev-parse", "HEAD"]).await
     }
 

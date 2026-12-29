@@ -65,6 +65,46 @@ The code index SHALL extract the symbols and calls of C# code in every branch of
 - **THEN** both are indexed as methods of that class
 - **AND** the call is recorded from the second method
 
+### code-index
+
+#### MODIFIED Requirements
+
+##### Requirement: The graph survives a restart and re-derives on drift
+The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive a restart without a full re-parse. The one exception is an update that changes what the extractor records: the next pass SHALL then re-parse each file once and skip unchanged files again afterwards. Each pass SHALL prune the rows of deleted files, replace one changed file's symbols and refs in a single transaction, and re-resolve call and import edges from the stored refs so a symbol that moved is re-pointed without re-parsing unchanged files. The OS watcher SHALL trigger one debounced incremental pass for every create, modify and remove event it receives, and a new file SHALL trigger that pass even where the watch receives no create notifications, through the modify event its write produces. A watcher or pass failure SHALL be logged and skipped rather than fatal; an inline index repair SHALL record one structured staleness line per stale file instead of only a count.
+
+**Why:** A graph that is thrown away on every start makes the first symbol question of every session slow, and the cross-file edges are derived data that can be recomputed from stored refs far more cheaply than by parsing the tree again. Rows written by an older extractor would stay wrong for every file nobody edits, so each file carries the extractor version that wrote it and is re-parsed once when that version is older; asking the user to rebuild the index by hand was rejected. A debounced watcher keeps a working tree's graph current while the user types, but it must never be able to break the session, so its failures are diagnostics. The staleness log exists because a bare reindexed-N-stale-files count cannot answer why files went stale; the log is what makes a recurring drift diagnosable.
+
+**Decisions:**
+- Ref edges are re-resolved after a changed file's rows are replaced, so an unchanged file's call to a moved symbol follows it (src/codegraph/store.rs:5-20).
+- Staleness is logged as one line per file with its cause class, and the log is append-only, size-capped and rotated; a failed write is reported on stderr and swallowed (src/index_staleness.rs:5-28).
+- Each file's rows carry the extractor version that wrote them; an older version counts as stale in the next pass.
+
+###### Scenario: A restart
+- **WHEN** Mnemo2 is restarted on an indexed project
+- **THEN** symbol questions are answered from the stored graph without a full re-parse
+
+###### Scenario: An update changes what the extractor records
+- **WHEN** a project indexed by an older extractor version is opened
+- **THEN** the next pass re-parses each file once
+- **AND** the pass after it skips every unchanged file
+
+###### Scenario: A changed file
+- **WHEN** one file changes
+- **THEN** the pass replaces its symbols and refs in one transaction
+- **AND** callers in unchanged files point at the re-derived symbols
+
+###### Scenario: A deleted file
+- **WHEN** a file is removed from the tree
+- **THEN** the pass prunes its rows
+
+###### Scenario: A new file without create notifications
+- **WHEN** a source file is written in a project whose watch receives no create notifications
+- **THEN** one incremental pass indexes it
+
+###### Scenario: The watcher fails
+- **WHEN** the file watcher or an incremental pass fails
+- **THEN** the failure is logged and the session continues
+
 ## Steps
 - [ ] 1. **Bump tree-sitter-c-sharp to 0.25.0 and blank conditional directives before parsing C#** Intent: after this step the code graph runs on the 0.25 grammar and indexes the code of every conditional branch at its true line. Files: `Cargo.toml`, `Cargo.lock`, `src/codegraph/extract.rs`, `src/codegraph/schema.rs`, `CHANGELOG.md`. 1. Dependency. In `Cargo.toml` set `tree-sitter-c-sharp = "0.25.0"`, then run `cargo update -p tree-sitter-c-sharp --precise 0.25.0`. The Cargo.lock diff must be exactly that package's `version` and `checksum` lines. 2. New private function in `src/codegraph/extract.rs`, next to the C# walk: ```rust /// `source` with every C# conditional directive line blanked (doc: why, see below) fn blank_csharp_conditionals(source: &str) -> std::borrow::Cow<'_, str> ``` - A line is a conditional directive when, after leading whitespace (and a leading BOM on the first line), it starts with `#`, then optional spaces or tabs, then exactly one of the words `if`, `elif`, `else`, `endif`. The word ends at the first character that is not an ASCII letter, digit or underscore, so `#iffy` is not a directive. - Every byte of such a line except `\r` and `\n` becomes one ASCII space. A multi-byte character becomes as many spaces as it has bytes. The result has the same byte length, and every other line is unchanged. - `#region`, `#endregion`, `#pragma`, `#define`, `#undef`, `#nullable`, `#line`, `#error` and `#warning` stay as they are. - With no conditional directive it returns `Cow::Borrowed(source)`. - The doc comment says why: the 0.25 grammar returns `#elif`/`#else` branches as one opaque token, so without blanking their symbols are lost. 3. In `extract_file_with`, for `Lang::CSharp` only, parse the blanked text. `Ctx.src` and `Ctx.lines` keep the original `source`. Other languages parse `source` exactly as today. 4. In `visit_csharp`, add `"union_declaration"` to the `struct_declaration` arm (`SymbolKind::Struct`: the compiler lowers a union to a struct). 5. In `callee_call_kind`, add `"member_binding_expression"` to the `RefKind::MethodCall` kinds, and name it next to `member_access_expression` (C#) in the doc comment. 6. In `src/codegraph/schema.rs` raise `EXTRACTOR_VERSION` from 3 to 4 and add the reason to its doc comment in the style of v1 to v3 (v4: C# symbols from every conditional branch, unions, and `a?.B()` as a method call). An existing index then re-parses each file once by itself. 7. In `CHANGELOG.md` under `## [Unreleased]`, add a `### Changed` section with one plain-language bullet: the code graph uses tree-sitter-c-sharp 0.25, which parses more C# files without errors, and it indexes the code in every `#if`, `#elif` and `#else` branch, C# unions, and `a?.B()` calls. Tests, in the existing `tests` module of `src/codegraph/extract.rs`: - `csharp_indexes_every_conditional_branch`: one source with `#if` / `#elif` / `#else` around whole classes in a namespace, an `#if` / `#else` pair around two methods inside a class, one nested `#if`, and a method whose attributes are split by `#if [A] #endif [B]`. Every class and method is found with the right kind (`Method` inside a class) and exact `start_line`. A call inside an `#else` method is a ref from that method. The class contains the methods from both of its branches. - `blanking_csharp_conditionals_keeps_every_offset`: same byte length and the same newline positions, with LF and with CRLF. Covers `# if X`, a directive with a trailing comment containing `ü`, an indented `#endif`, and a BOM before a first-line `#if`. `#region`, `#pragma` and `#iffy` lines are unchanged. A source without conditionals returns `Cow::Borrowed`. - `extracts_csharp_unions_and_conditional_calls`: `public union Shape(Circle, Square) { public int Area() => Calc(); }` gives a `Struct` named `Shape` and a `Method` named `Area`. `obj?.Maybe();` in a method is a `MethodCall` ref named `Maybe` from that method. - `extracts_csharp_symbols_and_calls` stays unchanged and passes. Order: write `csharp_indexes_every_conditional_branch` first. Run it after the bump and before the blanking, and report that it fails there because the `#elif`/`#else` symbols are missing. Then add the blanking and show it passing. Done: - The three new tests and the whole `codegraph` module pass. - `cargo test --test integration cargo_lock_keeps` passes. - All worker commands of `.coding/checks.toml` pass. - One commit on your branch. Don't touch: the fastembed line and lock entries (another plan owns them), every other file of the code graph module, and the frontend.
 

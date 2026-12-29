@@ -12787,6 +12787,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "phase3.rs is listed under review-findings for its review-edit helpers; this plan changes only the bookkeeping commit in it, which merge-gate specifies and the delta above covers. No review or finding behaviour changes."
+    },
+    {
+      "id": "6476dd45",
+      "status": "open",
+      "created_at_ms": 1798579514148,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it."
     }
   ]
 }

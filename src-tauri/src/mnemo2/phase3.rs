@@ -6,7 +6,7 @@
 
 //! Durable Phase 3 review and merge records plus local Git primitives.
 
-use mnemo::project::git_seam::{Git, Untracked};
+use mnemo::project::git_seam::{Git, StatusEntry, Untracked};
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 
@@ -656,19 +656,24 @@ const LEAD_BOOKKEEPING_STAGE_ATTEMPTS: usize = 3;
 
 /// Commit the lead checkout's uncommitted bookkeeping paths
 /// ([`is_lead_bookkeeping`]) as `coding: bookkeeping` and return the new
-/// commit, or `None` when no bookkeeping path is dirty. Only bookkeeping
-/// paths are staged and committed: a dirty source file stays dirty and
+/// commit, or `None` when no bookkeeping path is dirty. The commit names
+/// exactly the bookkeeping paths: a bookkeeping change that is already staged
+/// is committed without being staged again, and every other change the lead
+/// has staged stays staged as it was. A dirty source file stays dirty and
 /// unstaged (a rename counts only when both sides are bookkeeping), and a
 /// checkout on `main` is never committed to.
 ///
-/// A temp file of an atomic write (a name ending in `.tmp`) is left out, so a
-/// background writer's half-written file is never committed; a deleted temp
-/// file stays listed, so one committed by accident is still removed. A path
+/// A temp file of an atomic write (a name ending in `.tmp`) is staged only
+/// when it is deleted from the working tree, and committed only when its
+/// staged status is a deletion, so a background writer's half-written file is
+/// never committed while one committed by accident is still removed. A path
 /// from the status read can be gone by the time `git add` runs (a background
 /// writer renamed or deleted it), and git then stages nothing: the status is
 /// read again and a vanished path earns another attempt, at most
 /// [`LEAD_BOOKKEEPING_STAGE_ATTEMPTS`] stage calls in all. Any other git
-/// error is returned unchanged.
+/// error is returned unchanged. While a merge is in progress the commit is
+/// refused before anything is staged, because git cannot commit by path
+/// during a merge.
 pub async fn commit_lead_bookkeeping(
     git: &dyn Git,
     root: &Path,
@@ -682,15 +687,27 @@ pub async fn commit_lead_bookkeeping(
     if branch.as_deref() == Some("main") {
         return Ok(None);
     }
-    let mut paths = lead_bookkeeping_paths(git, root).await?;
+    let first = git.status(root, Untracked::All).await?;
+    let on_disk = |path: &str| root.join(path).symlink_metadata().is_ok();
+    let mut to_stage = bookkeeping_paths_to_stage(&first);
+    if to_stage.is_empty() && bookkeeping_paths_to_commit(&first, &[], on_disk).is_empty() {
+        return Ok(None);
+    }
+    if git.merge_in_progress(root).await? {
+        return Err(
+            "a merge is in progress in the lead checkout; finish it or run git merge --abort, then retry"
+                .to_string(),
+        );
+    }
+    let mut staged: Vec<String> = Vec::new();
     let mut attempt = 1;
-    loop {
-        if paths.is_empty() {
-            return Ok(None);
-        }
-        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    while !to_stage.is_empty() {
+        let refs: Vec<&str> = to_stage.iter().map(String::as_str).collect();
         let error = match git.stage(root, &refs).await {
-            Ok(()) => return Ok(Some(git.commit(root, LEAD_BOOKKEEPING_COMMIT).await?)),
+            Ok(()) => {
+                staged = to_stage.clone();
+                break;
+            }
             Err(error) => error,
         };
         // The last attempt reports its error without another status read.
@@ -699,36 +716,133 @@ pub async fn commit_lead_bookkeeping(
         }
         attempt += 1;
         // A failing re-read leaves git's own stage error to be reported.
-        let Ok(remaining) = lead_bookkeeping_paths(git, root).await else {
+        let Ok(fresh) = git.status(root, Untracked::All).await else {
             return Err(error.to_string());
         };
+        let remaining = bookkeeping_paths_to_stage(&fresh);
         // Only a path of the failed list that is gone from the fresh status
         // earns a retry; every path still listed means the error is real.
-        if paths.iter().all(|path| remaining.contains(path)) {
+        if to_stage.iter().all(|path| remaining.contains(path)) {
             return Err(error.to_string());
         }
-        paths = remaining;
+        to_stage = remaining;
     }
+    // The paths to commit come from the status after the staging; nothing was
+    // staged when there was nothing to stage or every path vanished.
+    let status = if staged.is_empty() {
+        first
+    } else {
+        git.status(root, Untracked::All).await?
+    };
+    let paths = bookkeeping_paths_to_commit(&status, &staged, on_disk);
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    Ok(Some(
+        git.commit_paths(root, LEAD_BOOKKEEPING_COMMIT, &refs)
+            .await?,
+    ))
 }
 
-/// The lead checkout's bookkeeping paths ([`is_lead_bookkeeping`]) that git
-/// status reports now. A temp file of an atomic write (a name ending in
-/// `.tmp`) is left out unless it is a working-tree deletion: then it is a
-/// temp file committed by accident, and it must still be removed.
-async fn lead_bookkeeping_paths(git: &dyn Git, root: &Path) -> Result<Vec<String>, String> {
+/// The bookkeeping paths of `entries` that still need staging: a change whose
+/// second status letter is not a space. An entry whose second letter is a
+/// space is already fully staged and is never staged again, since `git add`
+/// fails on a path that is only a staged deletion. A temp file of an atomic
+/// write (a name ending in `.tmp`) is staged only when git reports it deleted
+/// from the working tree.
+fn bookkeeping_paths_to_stage(entries: &[StatusEntry]) -> Vec<String> {
     let mut paths = Vec::new();
-    for entry in git.status(root, Untracked::All).await? {
-        if !(is_lead_bookkeeping(&entry.path)
-            && entry.orig_path.as_deref().is_none_or(is_lead_bookkeeping))
-        {
+    for entry in entries {
+        let (_, worktree) = status_letters(&entry.code);
+        if !is_bookkeeping_entry(entry) || worktree == ' ' {
             continue;
         }
-        if entry.path.ends_with(".tmp") && !entry.code.ends_with('D') {
+        if entry.path.ends_with(".tmp") && worktree != 'D' {
             continue;
         }
-        paths.push(entry.path);
+        paths.push(entry.path.clone());
     }
-    Ok(paths)
+    paths
+}
+
+/// Whether `entry` names the lead's own bookkeeping: its path and its rename
+/// or copy source, when it has one, are bookkeeping paths.
+fn is_bookkeeping_entry(entry: &StatusEntry) -> bool {
+    is_lead_bookkeeping(&entry.path)
+        && entry.orig_path.as_deref().is_none_or(is_lead_bookkeeping)
+}
+
+/// The two status letters of a porcelain entry as `(index, working tree)`;
+/// a short code reads a missing letter as a space rather than panicking.
+fn status_letters(code: &str) -> (char, char) {
+    let mut letters = code.chars();
+    (
+        letters.next().unwrap_or(' '),
+        letters.next().unwrap_or(' '),
+    )
+}
+
+/// The paths of `entries` to commit by path, each once. An entry is taken
+/// when git holds a staged change for it (the first status letter is neither
+/// a space nor `?`) and it is bookkeeping, or its path is one of `staged` (the
+/// paths the caller just staged, which git may now report as the bookkeeping
+/// side of a rename whose source lies outside the bookkeeping). A rename (`R`
+/// as first status letter) also names its source path when that is
+/// bookkeeping.
+///
+/// A temp file of an atomic write is taken only when its staged status is a
+/// deletion. A staged deletion is left out when its file is still on disk
+/// (`on_disk`), because a commit by path would read the file from the working
+/// tree and put it back. A case-only rename (`R` whose source equals its path
+/// apart from ASCII letter case) is skipped entirely when `on_disk` still
+/// resolves its source, because git refuses to commit both names as aliases
+/// on a case-insensitive file system.
+fn bookkeeping_paths_to_commit(
+    entries: &[StatusEntry],
+    staged: &[String],
+    on_disk: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for entry in entries {
+        let (index, _) = status_letters(&entry.code);
+        if index == ' ' || index == '?' {
+            continue;
+        }
+        let just_staged = staged.iter().any(|path| path == &entry.path);
+        if !is_bookkeeping_entry(entry) && !just_staged {
+            continue;
+        }
+        if entry.path.ends_with(".tmp") && index != 'D' {
+            continue;
+        }
+        if index == 'D' && on_disk(&entry.path) {
+            continue;
+        }
+        if index == 'R' {
+            if let Some(source) = entry.orig_path.as_deref() {
+                if source.eq_ignore_ascii_case(&entry.path) && on_disk(source) {
+                    continue;
+                }
+            }
+        }
+        push_once(&mut paths, &entry.path);
+        if index == 'R' {
+            if let Some(source) = entry.orig_path.as_deref() {
+                if is_lead_bookkeeping(source) && !on_disk(source) {
+                    push_once(&mut paths, source);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Push `path` unless it is already listed.
+fn push_once(paths: &mut Vec<String>, path: &str) {
+    if !paths.iter().any(|known| known == path) {
+        paths.push(path.to_string());
+    }
 }
 
 /// Every entry of `git status --porcelain -z -uall` as `(path, rename or copy
@@ -1635,6 +1749,572 @@ mod tests {
                 );
                 assert_eq!(git.tip(root.path()), before);
                 assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// A source file the lead has staged stays out of the bookkeeping commit
+    /// and stays staged as it was, also when it is staged and edited again.
+    #[tokio::test]
+    async fn a_staged_source_file_stays_out_of_the_bookkeeping_commit() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_staged_source_file_stays_out_of_the_bookkeeping_commit",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("src/lib.rs", "pub fn seed() {}\n"),
+                        (".coding/plans/p.md", "# plan\n"),
+                    ],
+                );
+                std::fs::write(
+                    root.path().join("src").join("lib.rs"),
+                    "pub fn changed() {}\n",
+                )
+                .expect("edit a source file");
+                git.stage(root.path(), &["src/lib.rs"]);
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger line\n",
+                )
+                .expect("dirty the plan");
+                let before = git.tip(root.path());
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the bookkeeping commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/p.md".to_string()]);
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("M  src/lib.rs"),
+                    "the source stays staged: {status}"
+                );
+
+                std::fs::write(
+                    root.path().join("src").join("lib.rs"),
+                    "pub fn edited() {}\n",
+                )
+                .expect("edit the staged source file again");
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger line 2\n",
+                )
+                .expect("dirty the plan again");
+                assert!(
+                    commit_lead_bookkeeping(git.as_git(), root.path())
+                        .await
+                        .expect("the bookkeeping commits again")
+                        .is_some(),
+                    "another bookkeeping commit"
+                );
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("MM src/lib.rs"),
+                    "the source stays staged and edited: {status}"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// A bookkeeping deletion that is already staged is committed by path,
+    /// never staged again, and leaves the status clean.
+    #[tokio::test]
+    async fn a_staged_bookkeeping_deletion_is_committed() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_staged_bookkeeping_deletion_is_committed",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        (".coding/plans/old.md", "# old\n"),
+                    ],
+                );
+                let before = git.tip(root.path());
+                std::fs::remove_file(root.path().join(".coding").join("plans").join("old.md"))
+                    .expect("delete the plan");
+                git.stage(root.path(), &[".coding/plans/old.md"]);
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("D  .coding/plans/old.md"),
+                    "the deletion is staged: {status}"
+                );
+
+                let stage_calls = git.as_fake().calls_to("stage").len();
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("a staged deletion commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/old.md".to_string()]);
+                assert_eq!(
+                    git.as_fake().calls_to("stage").len(),
+                    stage_calls,
+                    "the already staged deletion is never passed to git add"
+                );
+                assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// A staged deletion, an unstaged deletion, a modified and an untracked
+    /// bookkeeping file all land in one bookkeeping commit.
+    #[tokio::test]
+    async fn a_staged_deletion_and_other_bookkeeping_land_in_one_commit() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_staged_deletion_and_other_bookkeeping_land_in_one_commit",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        (".coding/plans/staged-old.md", "# staged old\n"),
+                        (".coding/plans/worktree-old.md", "# worktree old\n"),
+                        (".coding/plans/edited.md", "# edited\n"),
+                    ],
+                );
+                let before = git.tip(root.path());
+                std::fs::remove_file(
+                    root.path().join(".coding").join("plans").join("staged-old.md"),
+                )
+                .expect("delete the staged deletion");
+                git.stage(root.path(), &[".coding/plans/staged-old.md"]);
+                std::fs::remove_file(
+                    root.path()
+                        .join(".coding")
+                        .join("plans")
+                        .join("worktree-old.md"),
+                )
+                .expect("delete the unstaged deletion");
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("edited.md"),
+                    "# edited\nline\n",
+                )
+                .expect("edit the plan");
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("new.md"),
+                    "# new\n",
+                )
+                .expect("add an untracked plan");
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the bookkeeping commits")
+                    .expect("one commit");
+                let mut paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                paths.sort();
+                let mut expected = vec![
+                    ".coding/plans/edited.md".to_string(),
+                    ".coding/plans/new.md".to_string(),
+                    ".coding/plans/staged-old.md".to_string(),
+                    ".coding/plans/worktree-old.md".to_string(),
+                ];
+                expected.sort();
+                assert_eq!(paths, expected);
+                assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// A bookkeeping file staged as new and then deleted from disk (`AD`) is
+    /// dropped from the index by the staging and leaves nothing to commit.
+    #[tokio::test]
+    async fn a_staged_new_file_that_is_gone_leaves_nothing_to_commit() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_staged_new_file_that_is_gone_leaves_nothing_to_commit",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(root.path(), "wt/lead", &[("README.md", "seed\n")]);
+                let plans = root.path().join(".coding").join("plans");
+                std::fs::create_dir_all(&plans).expect("create the plans folder");
+                std::fs::write(plans.join("draft.md"), "# draft\n").expect("write the draft");
+                git.stage(root.path(), &[".coding/plans/draft.md"]);
+                std::fs::remove_file(plans.join("draft.md")).expect("delete the staged draft");
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("AD .coding/plans/draft.md"),
+                    "the new file is staged and gone: {status}"
+                );
+
+                let before = git.tip(root.path());
+                let result = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("nothing to commit is not an error");
+                assert!(result.is_none(), "nothing is committed");
+                assert_eq!(git.tip(root.path()), before, "HEAD does not move");
+                assert_eq!(git.status_text(root.path()).trim(), "");
+            },
+        )
+        .await;
+    }
+
+    /// A bookkeeping file removed from the index but kept on disk and ignored
+    /// (`git rm --cached` on an ignored file) is left out of the commit and
+    /// stays a staged deletion.
+    #[tokio::test]
+    async fn an_untracked_but_kept_bookkeeping_file_is_left_alone() {
+        crate::mnemo2::test_budget::within_budget(
+            "an_untracked_but_kept_bookkeeping_file_is_left_alone",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        (".coding/plans/board.json", "{}\n"),
+                    ],
+                );
+                git.write_exclude(root.path(), ".coding/plans/board.json\n");
+                let board = root.path().join(".coding").join("plans").join("board.json");
+                std::fs::remove_file(&board).expect("delete the board");
+                git.stage(root.path(), &[".coding/plans/board.json"]);
+                std::fs::write(&board, "{}\n").expect("put the ignored board back");
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("D  .coding/plans/board.json"),
+                    "the deletion is staged with the file on disk: {status}"
+                );
+
+                let before = git.tip(root.path());
+                let stage_calls = git.as_fake().calls_to("stage").len();
+                let result = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the kept file is not an error");
+                assert!(result.is_none(), "the kept file is never put back");
+                assert_eq!(git.tip(root.path()), before, "HEAD does not move");
+                assert_eq!(
+                    git.as_fake().calls_to("stage").len(),
+                    stage_calls,
+                    "nothing is staged"
+                );
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("D  .coding/plans/board.json"),
+                    "the deletion stays staged: {status}"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// A temp file staged by accident stays staged and out of the commit,
+    /// while a staged deletion of a committed temp file is committed.
+    #[tokio::test]
+    async fn a_staged_temp_file_stays_out_of_the_bookkeeping_commit() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_staged_temp_file_stays_out_of_the_bookkeeping_commit",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        (".coding/plans/p.md", "# plan\n"),
+                        (".coding/plans/committed.tmp", "old temp\n"),
+                    ],
+                );
+                let before = git.tip(root.path());
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("board.json.tmp"),
+                    "{\"half\":",
+                )
+                .expect("stage a stray temp file");
+                git.stage(root.path(), &[".coding/plans/board.json.tmp"]);
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\nledger\n",
+                )
+                .expect("dirty the plan");
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the bookkeeping commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/p.md".to_string()]);
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("A  .coding/plans/board.json.tmp"),
+                    "the stray temp file stays staged: {status}"
+                );
+
+                std::fs::remove_file(
+                    root.path()
+                        .join(".coding")
+                        .join("plans")
+                        .join("committed.tmp"),
+                )
+                .expect("delete the committed temp file");
+                git.stage(root.path(), &[".coding/plans/committed.tmp"]);
+                let moved_before = git.tip(root.path());
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the staged deletion commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &moved_before, &sha)
+                    .await
+                    .expect("diff names");
+                assert_eq!(paths, vec![".coding/plans/committed.tmp".to_string()]);
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("A  .coding/plans/board.json.tmp"),
+                    "the stray temp file still stays staged: {status}"
+                );
+                assert!(
+                    !status.contains("committed.tmp"),
+                    "the deletion is committed: {status}"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// A merge in progress refuses before anything is staged, because git
+    /// cannot commit by path during a merge.
+    #[tokio::test]
+    async fn a_merge_in_progress_refuses_before_staging() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_merge_in_progress_refuses_before_staging",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::fake();
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        ("shared.txt", "base\n"),
+                        (".coding/plans/p.md", "# plan\n"),
+                    ],
+                );
+                git.create_branch(root.path(), "other");
+                git.checkout_branch(root.path(), "other");
+                git.commit_files(root.path(), "other side", &[("shared.txt", "other\n")]);
+                git.checkout_branch(root.path(), "wt/lead");
+                git.commit_files(root.path(), "lead side", &[("shared.txt", "lead\n")]);
+                let outcome = git
+                    .as_git()
+                    .merge_no_ff(root.path(), "other", "merge other")
+                    .await
+                    .expect("the merge runs");
+                assert!(
+                    matches!(outcome, mnemo::project::git_seam::MergeOutcome::Conflict { .. }),
+                    "the merge conflicts: {outcome:?}"
+                );
+                std::fs::write(
+                    root.path().join(".coding").join("plans").join("p.md"),
+                    "# plan\ndirty\n",
+                )
+                .expect("dirty the plan");
+                let stage_calls = git.as_fake().calls_to("stage").len();
+
+                let error = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect_err("the merge refuses the commit");
+                assert_eq!(
+                    error,
+                    "a merge is in progress in the lead checkout; finish it or run git merge --abort, then retry"
+                );
+                assert_eq!(
+                    git.as_fake().calls_to("stage").len(),
+                    stage_calls,
+                    "nothing is staged"
+                );
+                assert!(
+                    git.as_git()
+                        .merge_in_progress(root.path())
+                        .await
+                        .expect("the merge check runs"),
+                    "the merge is still in progress"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// Hand-made status entries for renames: a rename inside the bookkeeping
+    /// names both paths, unless its source is still on disk (a case-only
+    /// rename on a case-insensitive file system, or a really different name),
+    /// a rename across the bookkeeping boundary stays out, and a rename whose
+    /// bookkeeping side the caller just staged names that path alone.
+    #[test]
+    fn bookkeeping_paths_to_commit_handles_renames() {
+        let entry = |code: &str, path: &str, orig: Option<&str>| StatusEntry {
+            code: code.to_string(),
+            path: path.to_string(),
+            orig_path: orig.map(str::to_string),
+        };
+        let no_files = |_: &str| false;
+
+        let inside = [entry(
+            "R ",
+            ".coding/plans/new.md",
+            Some(".coding/plans/old.md"),
+        )];
+        assert_eq!(
+            bookkeeping_paths_to_commit(&inside, &[], no_files),
+            vec![
+                ".coding/plans/new.md".to_string(),
+                ".coding/plans/old.md".to_string(),
+            ]
+        );
+
+        let across = [entry(
+            "R ",
+            ".coding/knowledge/notes.md",
+            Some("docs/notes.md"),
+        )];
+        assert!(
+            bookkeeping_paths_to_commit(&across, &[], no_files).is_empty(),
+            "a cross-boundary rename stays out"
+        );
+
+        let just_staged = [".coding/knowledge/notes.md".to_string()];
+        assert_eq!(
+            bookkeeping_paths_to_commit(&across, &just_staged, no_files),
+            vec![".coding/knowledge/notes.md".to_string()]
+        );
+
+        let case_only = [entry(
+            "R ",
+            ".coding/plans/plan.md",
+            Some(".coding/plans/Plan.md"),
+        )];
+        let case_source_on_disk = |path: &str| path == ".coding/plans/Plan.md";
+        assert!(
+            bookkeeping_paths_to_commit(&case_only, &[], case_source_on_disk).is_empty(),
+            "a case-only rename whose source still resolves is skipped"
+        );
+        assert_eq!(
+            bookkeeping_paths_to_commit(&case_only, &[], no_files),
+            vec![
+                ".coding/plans/plan.md".to_string(),
+                ".coding/plans/Plan.md".to_string(),
+            ],
+            "on a case-sensitive file system both paths are committed"
+        );
+
+        let source_on_disk = |path: &str| path == ".coding/plans/old.md";
+        assert_eq!(
+            bookkeeping_paths_to_commit(&inside, &[], source_on_disk),
+            vec![".coding/plans/new.md".to_string()],
+            "a rename whose source is still on disk takes only the new path"
+        );
+    }
+
+    /// On real git (`git status` reports renames): a staged rename between
+    /// two plan files, a staged deletion, an edited plan and a staged source
+    /// file end in one bookkeeping commit, and the source stays staged.
+    #[tokio::test]
+    #[ignore = "real-git tier: the gated git check runs it"]
+    async fn a_real_git_bookkeeping_commit_takes_renames_and_leaves_staged_sources() {
+        crate::mnemo2::test_budget::within_budget(
+            "a_real_git_bookkeeping_commit_takes_renames_and_leaves_staged_sources",
+            async move {
+                let git = crate::mnemo2::test_git::TestGit::Real;
+                let root = tempfile::tempdir().expect("workspace");
+                git.init(
+                    root.path(),
+                    "wt/lead",
+                    &[
+                        ("README.md", "seed\n"),
+                        ("src/lib.rs", "pub fn seed() {}\n"),
+                        (".coding/plans/stay.md", "# stay\n"),
+                        (".coding/plans/move.md", "# moved\n"),
+                        (".coding/plans/edited.md", "# edited\n"),
+                    ],
+                );
+                let before = git.tip(root.path());
+                let plans = root.path().join(".coding").join("plans");
+                std::fs::remove_file(plans.join("move.md")).expect("remove the plan's old name");
+                std::fs::write(plans.join("moved.md"), "# moved\n")
+                    .expect("write the plan's new name");
+                git.stage(
+                    root.path(),
+                    &[".coding/plans/move.md", ".coding/plans/moved.md"],
+                );
+                std::fs::remove_file(plans.join("stay.md")).expect("delete the plan");
+                git.stage(root.path(), &[".coding/plans/stay.md"]);
+                std::fs::write(plans.join("edited.md"), "# edited\nline\n")
+                    .expect("edit the plan");
+                std::fs::write(
+                    root.path().join("src").join("lib.rs"),
+                    "pub fn changed() {}\n",
+                )
+                .expect("edit the source");
+                git.stage(root.path(), &["src/lib.rs"]);
+
+                let sha = commit_lead_bookkeeping(git.as_git(), root.path())
+                    .await
+                    .expect("the bookkeeping commits")
+                    .expect("a commit was made");
+                let paths = git
+                    .as_git()
+                    .diff_names(root.path(), &before, &sha)
+                    .await
+                    .expect("diff names");
+                for expected in [
+                    ".coding/plans/edited.md",
+                    ".coding/plans/moved.md",
+                    ".coding/plans/stay.md",
+                ] {
+                    assert!(
+                        paths.iter().any(|path| path == expected),
+                        "the commit holds {expected}: {paths:?}"
+                    );
+                }
+                assert!(
+                    !paths.iter().any(|path| path == "src/lib.rs")
+                        && !paths.iter().any(|path| path == "README.md"),
+                    "the commit holds no source file: {paths:?}"
+                );
+                let status = git.status_text(root.path());
+                assert!(
+                    status.contains("M  src/lib.rs"),
+                    "the source stays staged: {status}"
+                );
+                assert!(
+                    !status.contains(".coding/"),
+                    "no bookkeeping stays dirty: {status}"
+                );
             },
         )
         .await;

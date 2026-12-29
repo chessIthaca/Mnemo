@@ -9,6 +9,25 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.15.0] — 2026-12-29
+
+A plan now closes only after a full check run on all its merges and the lead's recorded end-to-end verification, and Rust builds on Windows keep their incremental cache while Mnemo watches the code.
+
+### Added
+
+- **Close gates.** A plan closes only after a passing lead check whose tip holds all of its merges (every worker and lead command in `.coding/checks.toml`, none skipped) and, while Claude Code leads, the lead's recorded closing verification. `plan_step_done` takes `closing_verification` (at least 40 characters; `step` is then optional): what the lead exercised end to end and what it saw. A later merge or revert makes either record stale. Research plans, plans that merged only Markdown or nothing, and projects with no lead-check command are exempt. Each refusal names what is missing and the call that supplies it, and the review report ends with a `## Close gates` section.
+- Mnemo records every passing lead check on each open plan it covers and closes the finished ones, and starts the lead check itself after the merge that leaves a plan waiting only on it.
+- **Diagrams in the README.** "How a task flows" shows the software factory at a glance, the detailed flow, and a table of the eleven gates: who runs each one, and whether a failure goes back to the same worker or a new one.
+
+### Changed
+
+- The Mnemo band in Claude Code lists only running work. Plans waiting on the lead collapse into one "◆ N plans waiting" line (mnemo-workers 0.4.0), and the lead summary reports `waiting_plans`.
+- Dependencies: tokio 1.55.0, uuid 1.30.0, similar 3.3.0, thiserror 2.0.24, notify 9.0.1, tree-sitter 0.27.3, libc 0.2.192, tauri-build 2.8.1, svelte 5.63.0, vite 8.4.6, @sveltejs/vite-plugin-svelte 7.4.0, svelte-check 4.8.2, @lucide/svelte 1.96.0, dompurify 3.5.2, highlight.js 11.13.0, markdown-it 15.2.1, jsdom 31.3.0, @tauri-apps/cli 2.13.1, softprops/action-gh-release 3.1.1 and codeql-action 4.39.7.
+
+### Fixed
+
+- On Windows the code-graph watcher no longer opens newly created files. Opening them stopped the Rust compiler from saving its incremental cache, so every build started cold.
+
 ## [2.14.0] — 2026-12-18
 
 Long builds and test runs are now visible in Claude Code while they run, and OpenAI reasoning models work in workers.

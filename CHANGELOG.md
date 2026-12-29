@@ -22,7 +22,7 @@ A plan now closes only after a full check run on all its merges and the lead's r
 ### Changed
 
 - The Mnemo band in Claude Code lists only running work. Plans waiting on the lead collapse into one "◆ N plans waiting" line (mnemo-workers 0.4.0), and the lead summary reports `waiting_plans`.
-- Dependencies: tokio 1.55.0, uuid 1.30.0, similar 3.3.0, thiserror 2.0.24, notify 9.0.1, tree-sitter 0.27.3, libc 0.2.192, tauri-build 2.8.1, svelte 5.63.0, vite 8.4.6, @sveltejs/vite-plugin-svelte 7.4.0, svelte-check 4.8.2, @lucide/svelte 1.96.0, dompurify 3.5.2, highlight.js 11.13.0, markdown-it 15.2.1, jsdom 31.3.0, @tauri-apps/cli 2.13.1, softprops/action-gh-release 3.1.1 and codeql-action 4.39.7.
+- Dependencies: tokio 1.55.0, uuid 1.30.0, similar 3.3.0, thiserror 2.0.24, notify 9.0.1, tree-sitter 0.27.3, libc 0.2.192, tauri-build 2.8.1, svelte 5.63.0, vite 8.4.6, @sveltejs/vite-plugin-svelte 7.4.0, svelte-check 4.8.2, @lucide/svelte 1.96.0, dompurify 3.5.2, highlight.js 11.13.0, markdown-it 15.2.2, jsdom 31.3.0, @tauri-apps/cli 2.13.1, softprops/action-gh-release 3.1.1 and codeql-action 4.39.7.
 
 ### Fixed
 

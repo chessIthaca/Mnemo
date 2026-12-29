@@ -1,6 +1,7 @@
 +++
 title = "bundled embedder on fastembed 7 — Arc<Mutex<TextEmbedding>> invariants and the feature-gated-bump rule"
 created = "2027-01-11"
+status = "superseded"
 +++
 
 fastembed 7 port (plan 4c7cacc1, commits 7d60f41 + bb418f2 on wt/mnemo; supersedes dependabot PR #67). New invariants in src/memory/embedder.rs:

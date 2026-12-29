@@ -12242,10 +12242,10 @@
     },
     {
       "id": "cb0e3c7a",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798558705365,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798562499570,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-cb0e3c7a-20261229-164139.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -12376,30 +12376,87 @@
           "renamed": []
         }
       ],
+      "drift_hash": "3b3731cdcc27974147a81545d6ef5b6c94c56f25b7ddf752559a88cbe35d8e53",
+      "drift_checked": {
+        "code-index": "06f63c8dff70aec81b465493c9ae4ce33a7e3922e57132d5c803c29a0c373d2a"
+      },
       "schema": "spec-driven@1",
-      "sections": {}
+      "sections": {},
+      "lead_check": {
+        "tip": "43801a378de0e13388d5adb663fcbe06f5e5edc7",
+        "merges": [
+          "acad0ade8f4452f3ee5a0bd95f9f2681175be782"
+        ],
+        "at_ms": 1798561368587
+      },
+      "closing_verification": {
+        "text": "Built a check program against the merged tree (43801a37, tree-sitter-c-sharp 0.25.0). A C# file with classes under #if, #elif and #else and methods under #if/#else: all three classes and both methods were indexed at their true lines, and the call inside the #else method was recorded from that method. A copy of this project's real code graph, written by extractor version 3: the first pass re-parsed all 5,726 files once (17m21s), symbol ids identical before and after; the second pass skipped all but 1 file (6.8 s). Cargo.lock moved only that package for this plan and has no [[patch.unused]]. Known cost: the one-time pass is slow because the full-text delete scans the whole table once per file; that was so before this plan.",
+        "merges": [
+          "acad0ade8f4452f3ee5a0bd95f9f2681175be782"
+        ],
+        "at_ms": 1798562485875
+      }
     },
     {
       "id": "c55937b8",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798558715967,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798561368853,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c55937b8-20261229-162248.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Dependency update only: the embedding vectors, models, dimensions and the re-embed rules stay exactly as they are."
+      "no_spec_impact": "Dependency update only: the embedding vectors, models, dimensions and the re-embed rules stay exactly as they are.",
+      "lead_check": {
+        "tip": "43801a378de0e13388d5adb663fcbe06f5e5edc7",
+        "merges": [
+          "43801a378de0e13388d5adb663fcbe06f5e5edc7"
+        ],
+        "at_ms": 1798561368661
+      },
+      "closing_verification": {
+        "text": "Built a check program against the merged tree (43801a37, fastembed 8.1.2, tokenizers 1.0.1) and ran it on a copy of this project's real memory store with the installed jina-embeddings-v2-base-code model. 60 stored rows, embedded earlier by fastembed 7, were embedded again: 60 of 60 vectors bit-identical. Opening the store and calling reembed_if_needed started no re-embed. Two natural-language recalls returned ranked records, the fastembed question finding the bundled-embedder record first.",
+        "merges": [
+          "43801a378de0e13388d5adb663fcbe06f5e5edc7"
+        ],
+        "at_ms": 1798561146550
+      }
     },
     {
       "id": "a06b3872",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798558726229,
+      "closed_at_ms": 1798561109146,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-a06b3872-20261229-161829.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Developer tooling only: the type checker changes, the shipped frontend and its behaviour do not.",
+      "lead_check": {
+        "tip": "a4b0de9023b1b2fe92ec6de4c953866e9d4ea6c2",
+        "merges": [
+          "a4b0de9023b1b2fe92ec6de4c953866e9d4ea6c2"
+        ],
+        "at_ms": 1798560707982
+      },
+      "closing_verification": {
+        "text": "Exported the merged tree (43801a37) to a scratch folder and ran npm ci from its lockfile: TypeScript 7.1.2 installed. npm run check --workspace mnemo2 named \"experimental TypeScript 7 support, with TypeScript 7.1.2\" and gave 0 errors, 110 warnings, the same as on TypeScript 6. Planted a .svelte file with a wrong type in its script and an unknown property in its markup: both were reported at the right lines and the command failed. The vite build of the merged tree finished with 5216 modules.",
+        "merges": [
+          "a4b0de9023b1b2fe92ec6de4c953866e9d4ea6c2"
+        ],
+        "at_ms": 1798561109027
+      }
+    },
+    {
+      "id": "0376c931",
+      "status": "open",
+      "created_at_ms": 1798563623882,
       "closed_at_ms": null,
       "report_path": null,
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Developer tooling only: the type checker changes, the shipped frontend and its behaviour do not."
+      "no_spec_impact": "Only the cost of replacing and pruning content rows changes. The stored rows, the one-transaction rule per wave, the pruning of deleted files and every answer of the index stay as the code-index spec describes them."
     }
   ]
 }

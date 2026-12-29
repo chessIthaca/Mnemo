@@ -113,3 +113,5 @@ The code graph SHALL persist in `<root>/.coding/codegraph.db` and SHALL survive 
 
 ## Progress
 - 2026-12-29 step 1 done: step 1 merged: csharp025w1 (csharp025w1) on deepseek-flash, merge commit acad0ade; review: Step 1 is done as specified at 577b50c0. tree-sitter-c-sharp is 0.25.0 and Cargo.lock changed only in that package's version and checksum, which match Dependabot #202. Conditional directive lines are blanked in the text given to the C# parser only, so symbols in #elif and #else branches stay in the graph at their true lines. Unions are indexed as structs, a?.B() is a method call, and EXTRACTOR_VERSION is 4. No findings.
+- 2026-12-29 lead check passed at 43801a37 with 1 merge(s) of this plan in it
+- 2026-12-29 closing verification recorded: Built a check program against the merged tree (43801a37, tree-sitter-c-sharp 0.25.0). A C# file with classes under #if, #elif and #else and methods under #if/#else: all three classes and both methods …

@@ -859,8 +859,9 @@ mod tests {
         assert!(matches!(ledger.plan_review("p", "T").await, PlanReview::Ready { .. }));
     }
 
-    /// Without a repository the close evidence carries only the merges, so
-    /// every close gate applies (plan 46d0c91a).
+    /// Without a repository the close evidence carries only the merges: not
+    /// docs-only and no lead check configured, which exempts the lead-check
+    /// gate (plan 46d0c91a).
     #[tokio::test]
     async fn close_evidence_without_a_repo_is_only_the_merges() {
         let mut merged = worker("w1", "merged", Some("p1"), Some(0));

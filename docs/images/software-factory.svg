@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 -1760 1600 1100" width="1600" height="1100" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" fill="#1F2328">
+<title>Mnemo software factory</title>
+<defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4A4F57"/></marker><marker id="head-start" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#4A4F57"/></marker></defs>
+<rect x="-40" y="-1760" width="1600" height="1100" fill="#FFFFFF"/>
+<text x="0.0" y="-1672.0" font-size="48" text-anchor="start" xml:space="preserve"><tspan font-weight="400">Mnemo </tspan><tspan font-weight="400">software </tspan><tspan font-weight="400">factory </tspan><tspan font-weight="400">at </tspan><tspan font-weight="400">a </tspan><tspan font-weight="400">glance</tspan></text>
+<text x="0.0" y="-1632.0" font-size="16" text-anchor="start" xml:space="preserve"><tspan font-weight="400">Workers </tspan><tspan font-weight="400">create </tspan><tspan font-weight="400">the </tspan><tspan font-weight="400">outcome, </tspan><tspan font-weight="400">and </tspan><tspan font-weight="400">gates </tspan><tspan font-weight="400">control </tspan><tspan font-weight="400">its </tspan><tspan font-weight="400">quality. </tspan><tspan font-weight="400">A </tspan><tspan font-weight="400">lead </tspan><tspan font-weight="400">(Claude </tspan><tspan font-weight="400">Code </tspan><tspan font-weight="400">or </tspan><tspan font-weight="400">Mnemo2's </tspan><tspan font-weight="400">own) </tspan><tspan font-weight="400">turns </tspan><tspan font-weight="400">an </tspan><tspan font-weight="400">idea </tspan><tspan font-weight="400">into </tspan><tspan font-weight="400">a </tspan><tspan font-weight="400">plan, </tspan><tspan font-weight="400">cheap </tspan><tspan font-weight="400">workers </tspan><tspan font-weight="400">build </tspan><tspan font-weight="400">each </tspan><tspan font-weight="400">step, </tspan><tspan font-weight="400">and </tspan><tspan font-weight="400">nothing </tspan><tspan font-weight="400">moves </tspan><tspan font-weight="400">on </tspan><tspan font-weight="400">until </tspan><tspan font-weight="400">every </tspan><tspan font-weight="400">gate </tspan><tspan font-weight="400">passes.</tspan></text>
+<text x="0.0" y="-1610.4" font-size="16" text-anchor="start" xml:space="preserve"><tspan font-weight="400">Knowledge </tspan><tspan font-weight="400">is </tspan><tspan font-weight="400">what </tspan><tspan font-weight="400">the </tspan><tspan font-weight="400">project </tspan><tspan font-weight="400">has </tspan><tspan font-weight="400">learned, </tspan><tspan font-weight="400">read </tspan><tspan font-weight="400">before </tspan><tspan font-weight="400">each </tspan><tspan font-weight="400">plan </tspan><tspan font-weight="400">and </tspan><tspan font-weight="400">added </tspan><tspan font-weight="400">to </tspan><tspan font-weight="400">after </tspan><tspan font-weight="400">it. </tspan><tspan font-weight="400">OpenSpec </tspan><tspan font-weight="400">documents </tspan><tspan font-weight="400">what </tspan><tspan font-weight="400">the </tspan><tspan font-weight="400">product </tspan><tspan font-weight="400">must </tspan><tspan font-weight="400">do: </tspan><tspan font-weight="400">the </tspan><tspan font-weight="400">plan </tspan><tspan font-weight="400">drafts </tspan><tspan font-weight="400">its </tspan><tspan font-weight="400">change, </tspan><tspan font-weight="400">and </tspan><tspan font-weight="400">the </tspan><tspan font-weight="400">close </tspan><tspan font-weight="400">writes </tspan><tspan font-weight="400">the </tspan><tspan font-weight="400">new </tspan><tspan font-weight="400">version.</tspan></text>
+<text x="0.0" y="-1588.8" font-size="16" text-anchor="start" xml:space="preserve"><tspan font-weight="400">The </tspan><tspan font-weight="400">detail </tspan><tspan font-weight="400">below </tspan><tspan font-weight="400">shows </tspan><tspan font-weight="400">every </tspan><tspan font-weight="400">step, </tspan><tspan font-weight="400">loop </tspan><tspan font-weight="400">and </tspan><tspan font-weight="400">gate.</tspan></text>
+<path d="M500,-1534 q0,-6 6,-6 H914 q6,0 6,6 V-1356.0 C815.0,-1388.0 605.0,-1324.0 500,-1356.0 z" fill="#DCF1E0" stroke="#5E9C6F" stroke-width="1.4"/>
+<text x="710.0" y="-1503.6" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">OpenSpec</tspan></text>
+<text x="710.0" y="-1465.8" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">the </tspan><tspan font-weight="400">project's</tspan></text>
+<text x="710.0" y="-1428.0" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">specifications: </tspan><tspan font-weight="400">what </tspan><tspan font-weight="400">the</tspan></text>
+<text x="710.0" y="-1390.2" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">product </tspan><tspan font-weight="400">must </tspan><tspan font-weight="400">do</tspan></text>
+<rect x="0" y="-1190" width="220" height="170" rx="85.0" fill="#FFFFFF" stroke="#1F2328" stroke-width="1.6"/>
+<text x="110.0" y="-1152.6" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">Idea</tspan></text>
+<text x="110.0" y="-1114.8" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">a </tspan><tspan font-weight="400">feature</tspan></text>
+<text x="110.0" y="-1077.0" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">or </tspan><tspan font-weight="400">a</tspan></text>
+<text x="110.0" y="-1039.2" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">defect</tspan></text>
+<rect x="300" y="-1190" width="220" height="170" rx="12" fill="#ECEDF0" stroke="none"/>
+<text x="410.0" y="-1133.7" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">Lead </tspan><tspan font-weight="700">plans</tspan></text>
+<text x="410.0" y="-1095.9" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">Claude </tspan><tspan font-weight="400">Code </tspan><tspan font-weight="400">or</tspan></text>
+<text x="410.0" y="-1058.1" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">Mnemo2</tspan></text>
+<rect x="600" y="-1190" width="220" height="170" rx="12" fill="#DBE9FB" stroke="none"/>
+<text x="710.0" y="-1114.8" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">Workers </tspan><tspan font-weight="700">build</tspan></text>
+<text x="710.0" y="-1077.0" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">the </tspan><tspan font-weight="400">outcome</tspan></text>
+<rect x="1000" y="-1190" width="220" height="170" rx="12" fill="#EF6F6C" stroke="none"/>
+<text x="1110.0" y="-1114.8" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">Gates </tspan><tspan font-weight="700">check</tspan></text>
+<text x="1110.0" y="-1077.0" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">its </tspan><tspan font-weight="400">quality</tspan></text>
+<rect x="1300" y="-1190" width="220" height="170" rx="85.0" fill="#FFFFFF" stroke="#1F2328" stroke-width="1.6"/>
+<text x="1410.0" y="-1152.6" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">Pull</tspan></text>
+<text x="1410.0" y="-1114.8" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">request</tspan></text>
+<text x="1410.0" y="-1077.0" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">ready </tspan><tspan font-weight="400">for</tspan></text>
+<text x="1410.0" y="-1039.2" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">review</tspan></text>
+<path d="M500,-888 a210.0,12 0 0 1 420,0 v176 a210.0,12 0 0 1 -420,0 z" fill="#E7DDF8" stroke="#9C8BC0" stroke-width="1.4"/><path d="M500,-888 a210.0,12 0 0 0 420,0" fill="none" stroke="#9C8BC0" stroke-width="1.4"/>
+<text x="710.0" y="-822.7" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="700">Knowledge</tspan></text>
+<text x="710.0" y="-784.9" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">memory, </tspan><tspan font-weight="400">decisions, </tspan><tspan font-weight="400">bugs, </tspan><tspan font-weight="400">code</tspan></text>
+<text x="710.0" y="-747.1" font-size="28" text-anchor="middle" xml:space="preserve"><tspan font-weight="400">graph, </tspan><tspan font-weight="400">backlog</tspan></text>
+<path d="M220.0,-1105.0 L300.0,-1105.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M520.0,-1105.0 L600.0,-1105.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M820.0,-1105.0 L1000.0,-1105.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-start="url(#head-start)" marker-end="url(#head)"/>
+<path d="M1220.0,-1105.0 L1300.0,-1105.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M410.0,-1190.0 L410.0,-1440.0 L500.0,-1440.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M710.0,-1340.0 L710.0,-1190.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M1110.0,-1190.0 L1110.0,-1440.0 L920.0,-1440.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M500.0,-800.0 L410.0,-800.0 L410.0,-1020.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<path d="M1110.0,-1020.0 L1110.0,-800.0 L920.0,-800.0" fill="none" stroke="#4A4F57" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#head)"/>
+<rect x="827.2" y="-1116.0" width="165.6" height="22" rx="6" fill="#FFFFFF" stroke="#D5D8DE" stroke-width="1"/>
+<text x="910.0" y="-1100.5" font-size="13" text-anchor="middle" fill="#30353C">↺ back until it passes</text>
+<rect x="344.4" y="-1326.0" width="131.1" height="22" rx="6" fill="#FFFFFF" stroke="#D5D8DE" stroke-width="1"/>
+<text x="410.0" y="-1310.5" font-size="13" text-anchor="middle" fill="#30353C">drafts the change</text>
+<rect x="658.2" y="-1276.0" width="103.6" height="22" rx="6" fill="#FFFFFF" stroke="#D5D8DE" stroke-width="1"/>
+<text x="710.0" y="-1260.5" font-size="13" text-anchor="middle" fill="#30353C">what to build</text>
+<rect x="1020.3" y="-1326.0" width="179.4" height="22" rx="6" fill="#FFFFFF" stroke="#D5D8DE" stroke-width="1"/>
+<text x="1110.0" y="-1310.5" font-size="13" text-anchor="middle" fill="#30353C">new version at the close</text>
+<rect x="382.3" y="-921.0" width="55.3" height="22" rx="6" fill="#FFFFFF" stroke="#D5D8DE" stroke-width="1"/>
+<text x="410.0" y="-905.5" font-size="13" text-anchor="middle" fill="#30353C">recall</text>
+<rect x="1030.7" y="-921.0" width="158.7" height="22" rx="6" fill="#FFFFFF" stroke="#D5D8DE" stroke-width="1"/>
+<text x="1110.0" y="-905.5" font-size="13" text-anchor="middle" fill="#30353C">what each plan taught</text>
+</svg>

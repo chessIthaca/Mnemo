@@ -12937,6 +12937,131 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "agent-workers",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The helper finds the instance that owns the project",
+              "text": "The helper SHALL find the Mnemo2 instance that owns a project by listing the run files under `<config>/run`, pinging only the candidates whose open project contains the caller's directory, and dropping the dead ones. It MUST NOT touch the network unless a run file already names a matching project. When a command needs the project's instance and no live one owns the project, it SHALL start one, holding a lock so two helpers cannot both start it, and SHALL report a recent open failure instead of retrying it inside the freshness window. A command that needs no instance, such as `plugin-dir`, SHALL neither look one up nor start one. Every lookup SHALL fit the hook budget.",
+              "why": "A Claude Code session calls the helper on every hook, so the lookup has to be cheap and it has to be right about which window owns a folder. Reading the run files first is what keeps the common case to a directory listing; the ping is only paid for a candidate whose project actually contains the caller. The start lock matters because two hooks can fire at once and two instances on one project is the situation the instance marker exists to warn about. A command that only reads installed files must work outside every project, and Claude Code runs plugin-dir from the home directory in every session, so it must never open a window as a side effect.",
+              "decisions": [
+                "Every running Mnemo2 writes `<config>/run/mnemo2-<pid>.json`; the helper lists those, pings the matching candidates and drops the dead ones (src-tauri/mnemo2-app/src/mnemo2_mcp/instance.rs).",
+                "The hook path gets a 3 s lookup budget, a 1 s probe per candidate and one start lock that outlives a slow starter (src-tauri/mnemo2-app/src/mnemo2_mcp/instance.rs)."
+              ],
+              "change": "only commands that need the project's instance look one up or start one; plugin-dir does neither",
+              "scenarios": [
+                {
+                  "name": "A window already has the project",
+                  "when": [
+                    "a hook runs in a folder a live instance has open"
+                  ],
+                  "then": [
+                    "the helper returns that instance without starting another"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "No instance owns the project",
+                  "when": [
+                    "a command needs the instance and no live run file matches the folder"
+                  ],
+                  "then": [
+                    "the helper starts Mnemo2 for that project under the start lock"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "An instance died",
+                  "when": [
+                    "a run file's process is gone"
+                  ],
+                  "then": [
+                    "the helper drops it and does not ping it"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A command that needs no instance",
+                  "when": [
+                    "`mnemo2-mcp plugin-dir` runs in any folder while Mnemo2 is closed"
+                  ],
+                  "then": [
+                    "it answers from the installed files and no Mnemo2 starts"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "agent-workers",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The plugin and its helper are shipped, and Connect registers them",
+              "text": "On every start Mnemo SHALL write `<config>/claude-plugin` as a ready local marketplace, with the plugin files compiled into the app and the `mnemo2-mcp` helper copied from beside the running app, so an installed app carries the helper without a source build. A helper copy SHALL be put in place with one rename, so a reader never sees half a file. Settings > Claude Code SHALL show that snapshot and SHALL register the marketplace and install the plugins through the `claude` CLI only when the user asks. An existing `mnemo` marketplace that points at a source checkout or at Mnemo's GitHub repository MUST be left alone, and the page SHALL say which of the two it is. A missing helper or a failed registration SHALL be reported with the CLI's own message.",
+              "why": "A plugin the user has to copy into place by hand is a plugin most users never get: Claude Code's session is the one place the team tools are actually used, and the helper is the only way that session reaches Mnemo. Shipping both from the executable is what makes an installed Mnemo2 self-sufficient. Leaving a source-checkout marketplace alone is deliberate: a developer running Mnemo from a checkout must keep the plugin they are editing. The GitHub marketplace is left alone because it already follows the installed app, and installing from it runs a command that only the user may accept. Rejected: passing --yes from Connect.",
+              "decisions": [
+                "The plugin and the helper ship compiled into the app and are written under `<config>/claude-plugin` on every start, with the copy keeping the source's mtime because the helper's delegate rule reads it.",
+                "A `mnemo` marketplace that points at a source checkout or at Mnemo's GitHub repository is left alone.",
+                "Mnemo never accepts Claude Code's install command on the user's behalf."
+              ],
+              "change": "Connect recognizes the GitHub marketplace and leaves it alone; the helper copy lands with one rename",
+              "revised_because": "The Connect scenario read as if it also applied when a GitHub or source-checkout marketplace is already registered, where Connect runs no command.",
+              "scenarios": [
+                {
+                  "name": "A fresh install",
+                  "when": [
+                    "the app starts"
+                  ],
+                  "then": [
+                    "`<config>/claude-plugin` is a usable local marketplace with the plugin files and the helper"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Connect is pressed",
+                  "when": [
+                    "the user connects on Settings > Claude Code and Claude Code has no `mnemo` marketplace, or the app's own one"
+                  ],
+                  "then": [
+                    "the app's local marketplace is registered or updated and the plugins are installed through the `claude` CLI"
+                  ],
+                  "and": [
+                    "the page shows the resulting status"
+                  ]
+                },
+                {
+                  "name": "A developer's source marketplace",
+                  "when": [
+                    "a `mnemo` marketplace already points at a source checkout"
+                  ],
+                  "then": [
+                    "Mnemo leaves it in place"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The GitHub marketplace is registered",
+                  "when": [
+                    "a `mnemo` marketplace already points at Mnemo's GitHub repository"
+                  ],
+                  "then": [
+                    "Connect runs no command",
+                    "the page says the plugin comes from GitHub, or how to install it when it is missing"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
         }
       ],
       "schema": "spec-driven@1",

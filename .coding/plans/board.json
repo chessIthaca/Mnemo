@@ -12824,10 +12824,10 @@
     },
     {
       "id": "fa1fa029",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798655204312,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798673729498,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-fa1fa029-20261230-233529.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -13062,11 +13062,151 @@
           ],
           "removed": [],
           "renamed": []
+        },
+        {
+          "capability": "agent-workers",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The plugin installs from the GitHub marketplace",
+              "text": "The marketplace file at the root of Mnemo's repository SHALL let a user with an installed Mnemo2 install the `mnemo` plugin with its helper from GitHub. Its `mnemo` entry SHALL name the command `\".mnemo/bin/mnemo2-mcp\" plugin-dir`, which Claude Code runs from the home directory. `mnemo2-mcp plugin-dir` SHALL print exactly one line, the absolute path of the plugin folder the app wrote, and exit 0. When that folder or its helper is missing it SHALL print nothing on stdout, name the missing file and the remedy on stderr, and exit 1. It MUST NOT start Mnemo2 or change anything about the lead.",
+              "why": "The repository was already a marketplace, but the helper is not checked in, so an install from GitHub reported success and then could not connect. Asking the installed app for its own plugin folder keeps the plugin and the app on the same version without a release step. Rejected: a zip with the helpers for both systems (Claude Code on Windows starts the file without an extension and fails), checking the binaries in, and a Node launcher that Claude Code users may not be able to run.",
+              "decisions": [
+                "The plugin source is a `command` source in copy mode, because link mode is refused on Windows.",
+                "A custom MNEMO_HOME is not supported on this route; Connect covers it.",
+                "A source checkout has its own marketplace file under `mnemo2/`.",
+                "Claude Code runs the command in the background after a session has loaded its plugins, so a newer plugin is fetched by one session and used from the one after it."
+              ],
+              "change": "The GitHub marketplace installs a working plugin by asking the installed app for its plugin folder",
+              "revised_because": "The real install showed that the session which fetches a newer plugin still runs the old copy; the next one uses the new one.",
+              "scenarios": [
+                {
+                  "name": "Install with the app present",
+                  "when": [
+                    "Mnemo2 has been started once and the user installs `mnemo@mnemo` from the GitHub marketplace and accepts the command"
+                  ],
+                  "then": [
+                    "the plugin's MCP server connects"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The app is updated",
+                  "when": [
+                    "a newer Mnemo2 has written its plugin folder and a new Claude Code session starts"
+                  ],
+                  "then": [
+                    "that session fetches the newer plugin without a reinstall"
+                  ],
+                  "and": [
+                    "the session after it runs the newer plugin"
+                  ]
+                },
+                {
+                  "name": "The app was never started",
+                  "when": [
+                    "`mnemo2-mcp plugin-dir` runs and the plugin folder is missing"
+                  ],
+                  "then": [
+                    "it exits 1 with nothing on stdout and tells the user to start Mnemo2 once"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The app is not installed",
+                  "when": [
+                    "the user accepts the command on a machine without Mnemo2"
+                  ],
+                  "then": [
+                    "the install fails with the command and the system's own message",
+                    "the marketplace description names the Mnemo2 app as a requirement and where to get it"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "d78bc9087fc255c777df912c3f1bb1d37adc2dbc04542146960f549bf171b266",
+      "drift_checked": {
+        "agent-workers": "08749234b59787fac7dab5006147ce30176cee44e7b2f164b0afb2ba9308f9af"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "config-files only: step 2 names docs/CONFIGURATION.md in its \"Don't touch\" list, and no config file behaviour changes. The agent-workers change is covered by the plan's spec deltas.",
+      "lead_check": {
+        "tip": "d1036750e5a8c42ef6650f6c5f18264c40b2cc1c",
+        "merges": [
+          "a2dd7921b70fe23c6b69899744a8d5054260656a",
+          "d1036750e5a8c42ef6650f6c5f18264c40b2cc1c"
+        ],
+        "at_ms": 1798659912749
+      },
+      "closing_verification": {
+        "text": "On Windows, with the merged marketplace file and a debug helper in a throwaway home and CLAUDE_CONFIG_DIR: the user ran `claude plugin install mnemo@mnemo` in a terminal and accepted the command; it installed (exit 0), and `claude mcp list` says plugin:mnemo:mnemo Connected. After raising the plugin folder to 2.17.0, the next session fetched it and the session after that ran its hooks and MCP server from the 2.17.0 copy. On a home without Mnemo2 the same install failed with exit 1 and \"The system cannot find the path specified.\" With Mnemo2 removed after the install, sessions still start and the plugin still connects. plugin-dir without a plugin folder exits 1 with the remedy (mcp_plugin_dir_fails_before_mnemo2_ran). Not tried: macOS, and an install from GitHub itself, because the change is not on main yet.",
+        "merges": [
+          "a2dd7921b70fe23c6b69899744a8d5054260656a",
+          "d1036750e5a8c42ef6650f6c5f18264c40b2cc1c"
+        ],
+        "at_ms": 1798673713005
+      }
+    },
+    {
+      "id": "7b78e52b",
+      "status": "open",
+      "created_at_ms": 1798673986852,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "The waiter recovers only changes that really happened",
+              "text": "While it waits, `mnemo2-mcp wait` SHALL re-read the workers every five minutes and print, once, a change the lead must act on that no notice announced: a worker that completed, failed or was interrupted, a check run Mnemo finished and recorded, or a finished regression proof. It SHALL take a finished check run only from Mnemo2's own record of that run, with the run's tip and its passed and failed counts. Checks recorded by the lead or by the worker MUST NOT be reported as a finished run or marked as announced.",
+              "why": "A lost notice leaves the lead waiting forever, so the waiter needs a safety net; but a false one tells the lead to merge while the real run is still going, and marks it as announced, so a real loss would then stay silent. Recorded results cannot tell who ran them, so comparing them was wrong. Rejected: staying silent only while a run is in progress (a check recorded by hand without any run would still be announced), and a source field in the saved worker record (a format change for something only the last run needs).",
+              "decisions": [
+                "Mnemo2 keeps the last finished and recorded check run per worker in memory and reports it as `check_run` in the `/lead/reconcile` reply.",
+                "A reply without `check_run` recovers no checks line."
+              ],
+              "change": "The five-minute check announces a finished check run only from Mnemo's own record of it",
+              "scenarios": [
+                {
+                  "name": "The lead records checks by hand",
+                  "when": [
+                    "the lead records passed checks on an idle worker, whether or not Mnemo's own run is in progress"
+                  ],
+                  "then": [
+                    "the waiter prints no checks line and marks nothing as announced"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A finished run's notice was lost",
+                  "when": [
+                    "Mnemo finished and recorded a check run on a completed or reviewed worker and no notice announced it"
+                  ],
+                  "then": [
+                    "the next five-minute check prints that run's tip and its passed and failed counts once",
+                    "it names team_merge when nothing failed and team_route_fix otherwise"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
         }
       ],
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "config-files only: step 2 names docs/CONFIGURATION.md in its \"Don't touch\" list, and no config file behaviour changes. The agent-workers change is covered by the plan's spec deltas."
+      "no_spec_impact": "For check-runs, merge-gate and external-lead only: their files note a run they already finish and add one field to the waiter's internal reply; no rule those specs state changes. The changed behaviour is the tool-suite delta."
     }
   ]
 }

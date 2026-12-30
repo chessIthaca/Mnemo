@@ -12670,10 +12670,10 @@
     },
     {
       "id": "3167ffb8",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798579482255,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798583709991,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-3167ffb8-20261229-223509.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -12784,20 +12784,164 @@
           "renamed": []
         }
       ],
+      "drift_hash": "3f15765336f65d5881018010709bc4e7a36b5cf2292c29b4504450ee5d9abb89",
+      "drift_checked": {
+        "merge-gate": "d3fe7b9e402e50be2715799ae5abb98c67ca002aa90e14aa59ac36528d495ec0"
+      },
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "phase3.rs is listed under review-findings for its review-edit helpers; this plan changes only the bookkeeping commit in it, which merge-gate specifies and the delta above covers. No review or finding behaviour changes."
+      "no_spec_impact": "phase3.rs is listed under review-findings for its review-edit helpers; this plan changes only the bookkeeping commit in it, which merge-gate specifies and the delta above covers. No review or finding behaviour changes.",
+      "lead_check": {
+        "tip": "1e031a8e0f4325a6e707ced1fc191838d02c7069",
+        "merges": [
+          "1e031a8e0f4325a6e707ced1fc191838d02c7069"
+        ],
+        "at_ms": 1798583699127
+      },
+      "closing_verification": {
+        "text": "Ran the team runtime end to end on real git 2.56 in a scratch clone at 1e031a8e. (1) Lead checkout with a plan removed by git rm, a new plan and README.md staged and edited again: the dispatch went on, the 'coding: bookkeeping' commit held exactly D old.md and A note.md, README.md stayed MM with its staged version intact, and the worker's checkout lacked old.md and had note.md. (2) Conflicting merge in progress with a dirty plan: the dispatch was refused with \"could not commit the lead's bookkeeping: a merge is in progress in the lead checkout; finish it or run git merge --abort, then retry\", git status was identical before and after and MERGE_HEAD was still there. (3) team merge with a plan removed by git rm: the bookkeeping commit with the deletion landed directly under the merge commit and the lead checkout was clean. FakeGit and real git agree in contract_commit_paths. On the old source both regression tests fail; on the fix 39 of 39 phase3 tests pass, the real-git one included.",
+        "merges": [
+          "1e031a8e0f4325a6e707ced1fc191838d02c7069"
+        ],
+        "at_ms": 1798583228865
+      }
     },
     {
       "id": "6476dd45",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798579514148,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798589221331,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-6476dd45-20261230-000701.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it."
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it.",
+      "closing_verification": {
+        "text": "PR 208 merged into main as b88ad332, whose tree equals 0d4d0c62 (lead-checked at 1e031a8e, 7 of 7; only spec files changed after it). A build.yml run on 1e031a8e passed on Windows and macOS before tagging, with the macOS \"Re-run the test suite with full output\" step skipped. The annotated tag v2.16.0 on b88ad332 built the release in run 52632564188 (one rerun, because no macOS runner was available). Published release checked: not a draft, immutable, marked latest, nine files (msi, setup.exe, dmg, app.zip, app.tar.gz, three .sig files, latest.json). The app's update address releases/latest/download/latest.json serves version 2.16.0 for the same four platforms as 2.15.0, each with a signature, and the four installer downloads answer 200. The installers were not installed on a machine.",
+        "merges": [],
+        "at_ms": 1798589221008
+      }
+    },
+    {
+      "id": "fa1fa029",
+      "status": "open",
+      "created_at_ms": 1798655204312,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "agent-workers",
+          "added": [
+            {
+              "requirement": "The plugin installs from the GitHub marketplace",
+              "text": "The marketplace file at the root of Mnemo's repository SHALL let a user with an installed Mnemo2 install the `mnemo` plugin with its helper from GitHub. Its `mnemo` entry SHALL name the command `\".mnemo/bin/mnemo2-mcp\" plugin-dir`, which Claude Code runs from the home directory. `mnemo2-mcp plugin-dir` SHALL print exactly one line, the absolute path of the plugin folder the app wrote, and exit 0. When that folder or its helper is missing it SHALL print nothing on stdout, name the missing file and the remedy on stderr, and exit 1. It MUST NOT start Mnemo2 or change anything about the lead.",
+              "why": "The repository was already a marketplace, but the helper is not checked in, so an install from GitHub reported success and then could not connect. Asking the installed app for its own plugin folder keeps the plugin and the app on the same version without a release step. Rejected: a zip with the helpers for both systems (Claude Code on Windows starts the file without an extension and fails), checking the binaries in, and a Node launcher that Claude Code users may not be able to run.",
+              "decisions": [
+                "The plugin source is a `command` source in copy mode, because link mode is refused on Windows.",
+                "A custom MNEMO_HOME is not supported on this route; Connect covers it.",
+                "A source checkout has its own marketplace file under `mnemo2/`."
+              ],
+              "change": "The GitHub marketplace installs a working plugin by asking the installed app for its plugin folder",
+              "scenarios": [
+                {
+                  "name": "Install with the app present",
+                  "when": [
+                    "Mnemo2 has been started once and the user installs `mnemo@mnemo` from the GitHub marketplace and accepts the command"
+                  ],
+                  "then": [
+                    "the plugin's MCP server connects"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The app is updated",
+                  "when": [
+                    "a newer Mnemo2 has written its plugin folder and a new Claude Code session starts"
+                  ],
+                  "then": [
+                    "Claude Code picks up the newer plugin without a reinstall"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The app was never started",
+                  "when": [
+                    "`mnemo2-mcp plugin-dir` runs and the plugin folder is missing"
+                  ],
+                  "then": [
+                    "it exits 1 with nothing on stdout and tells the user to start Mnemo2 once"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "The plugin and its helper are shipped, and Connect registers them",
+              "text": "On every start Mnemo SHALL write `<config>/claude-plugin` as a ready local marketplace, with the plugin files compiled into the app and the `mnemo2-mcp` helper copied from beside the running app, so an installed app carries the helper without a source build. A helper copy SHALL be put in place with one rename, so a reader never sees half a file. Settings > Claude Code SHALL show that snapshot and SHALL register the marketplace and install the plugins through the `claude` CLI only when the user asks. An existing `mnemo` marketplace that points at a source checkout or at Mnemo's GitHub repository MUST be left alone, and the page SHALL say which of the two it is. A missing helper or a failed registration SHALL be reported with the CLI's own message.",
+              "why": "A plugin the user has to copy into place by hand is a plugin most users never get: Claude Code's session is the one place the team tools are actually used, and the helper is the only way that session reaches Mnemo. Shipping both from the executable is what makes an installed Mnemo2 self-sufficient. Leaving a source-checkout marketplace alone is deliberate: a developer running Mnemo from a checkout must keep the plugin they are editing. The GitHub marketplace is left alone because it already follows the installed app, and installing from it runs a command that only the user may accept. Rejected: passing --yes from Connect.",
+              "decisions": [
+                "The plugin and the helper ship compiled into the app and are written under `<config>/claude-plugin` on every start, with the copy keeping the source's mtime because the helper's delegate rule reads it.",
+                "A `mnemo` marketplace that points at a source checkout or at Mnemo's GitHub repository is left alone.",
+                "Mnemo never accepts Claude Code's install command on the user's behalf."
+              ],
+              "change": "Connect recognizes the GitHub marketplace and leaves it alone; the helper copy lands with one rename",
+              "scenarios": [
+                {
+                  "name": "A fresh install",
+                  "when": [
+                    "the app starts"
+                  ],
+                  "then": [
+                    "`<config>/claude-plugin` is a usable local marketplace with the plugin files and the helper"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Connect is pressed",
+                  "when": [
+                    "the user connects on Settings > Claude Code"
+                  ],
+                  "then": [
+                    "the marketplace is registered and the plugins are installed through the `claude` CLI"
+                  ],
+                  "and": [
+                    "the page shows the resulting status"
+                  ]
+                },
+                {
+                  "name": "A developer's source marketplace",
+                  "when": [
+                    "a `mnemo` marketplace already points at a source checkout"
+                  ],
+                  "then": [
+                    "Mnemo leaves it in place"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The GitHub marketplace is registered",
+                  "when": [
+                    "a `mnemo` marketplace already points at Mnemo's GitHub repository"
+                  ],
+                  "then": [
+                    "Connect runs no command",
+                    "the page says the plugin comes from GitHub, or how to install it when it is missing"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "config-files only: step 2 names docs/CONFIGURATION.md in its \"Don't touch\" list, and no config file behaviour changes. The agent-workers change is covered by the plan's spec deltas."
     }
   ]
 }

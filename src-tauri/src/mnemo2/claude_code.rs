@@ -231,22 +231,29 @@ fn remove_leftovers(dir: &Path) {
 /// hour.
 ///
 /// A younger copy may belong to a second Mnemo2 starting at the same time, so
-/// only copies past an hour are removed.
+/// only copies past an hour are removed. The age comes from the millisecond
+/// stamp in the file name, never from the modification time: a copy keeps the
+/// source's old mtime, so a copy made a moment ago would otherwise look days
+/// old. A name whose suffix is not a number, and a stamp in the future, are
+/// left alone.
 fn remove_stale_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let now = SystemTime::now();
+    let now = now_millis();
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().contains(".tmp-") {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some((_, suffix)) = name.rsplit_once(".tmp-") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.chars().all(|ch| ch.is_ascii_digit()) {
             continue;
         }
-        let age = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|time| now.duration_since(time).ok());
-        if age.is_some_and(|age| age > Duration::from_secs(3600)) {
+        let Ok(stamp) = suffix.parse::<u128>() else {
+            continue;
+        };
+        if now.checked_sub(stamp).is_some_and(|age| age > 3_600_000) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -254,10 +261,6 @@ fn remove_stale_temps(dir: &Path) {
 
 /// Put `src` in place at `dest` through `temp`: copy, stamp the modification
 /// time, then one rename over `dest`.
-///
-/// A reader never sees a half-written helper. A running helper keeps `dest`
-/// open, and Windows refuses to replace an open executable; then the old file
-/// is renamed aside, and [`remove_leftovers`] deletes it on a later install.
 fn stage_and_swap(
     src: &Path,
     temp: &Path,
@@ -269,14 +272,41 @@ fn stage_and_swap(
         .write(true)
         .open(temp)?
         .set_modified(source_time)?;
-    if std::fs::rename(temp, dest).is_ok() {
-        return Ok(());
+    swap_in(temp, dest)
+}
+
+/// Rename `temp` over `dest`, keeping the installed helper when the swap
+/// fails.
+///
+/// A reader never sees a half-written helper. A running helper keeps `dest`
+/// open, and Windows refuses to replace an open executable; then the old file
+/// is renamed aside and [`remove_leftovers`] deletes it on a later install.
+/// The old file is moved aside only while `temp` still is a file, and it is
+/// renamed back when the second rename fails, so a failed swap never leaves
+/// the folder without a helper.
+fn swap_in(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    let first = match std::fs::rename(temp, dest) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    if !temp.is_file() {
+        return Err(first);
     }
+    let mut moved_aside = None;
     if dest.exists() {
         let leftover = dest.with_file_name(format!("{HELPER_EXE}.old-{}", now_millis()));
         std::fs::rename(dest, &leftover)?;
+        moved_aside = Some(leftover);
     }
-    std::fs::rename(temp, dest)
+    match std::fs::rename(temp, dest) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(leftover) = moved_aside {
+                let _ = std::fs::rename(leftover, dest);
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Copy the app's sibling helper into `dest_dir`, keeping the source's mtime.
@@ -1027,16 +1057,40 @@ mod tests {
 
         // A crashed start's copy is removed once it is over an hour old; a
         // fresh one may be another app starting at the same time and stays.
-        let stale = dest_dir.join(format!("{HELPER_EXE}.tmp-1"));
-        let fresh = dest_dir.join(format!("{HELPER_EXE}.tmp-2"));
+        // The age comes from the stamp in the name: the fresh copy keeps a
+        // three-day-old mtime (as a real copy of the old source would) and
+        // must still be kept.
+        let now = now_millis();
+        let stale = dest_dir.join(format!("{HELPER_EXE}.tmp-{}", now - 2 * 3_600_000));
+        let fresh = dest_dir.join(format!("{HELPER_EXE}.tmp-{now}"));
         std::fs::write(&stale, "stale").unwrap();
         std::fs::write(&fresh, "fresh").unwrap();
-        set_mtime(&stale, SystemTime::now() - Duration::from_secs(7200));
+        set_mtime(
+            &fresh,
+            SystemTime::now() - Duration::from_secs(3 * 24 * 3600),
+        );
         std::fs::write(&source, "v3").unwrap();
         set_mtime(&source, modified(&dest).unwrap() + Duration::from_secs(60));
         assert!(install_helper(&source, &dest_dir).expect("third install"));
         assert!(!stale.exists(), "{}", stale.display());
         assert!(fresh.exists(), "{}", fresh.display());
+    }
+
+    #[test]
+    fn a_failed_swap_keeps_the_installed_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(HELPER_EXE);
+        let temp = dir.path().join(format!("{HELPER_EXE}.tmp-1"));
+        std::fs::write(&dest, "good").unwrap();
+        swap_in(&temp, &dest).expect_err("a missing temp copy fails the swap");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "good");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".old-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
     }
 
     #[test]

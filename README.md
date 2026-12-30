@@ -125,7 +125,7 @@ examples/             second_consumer.rs, the lean-kernel proof
 scripts/              maintenance scripts
 vendor/               patched wry — with a PATCHES.md, wired via [patch.crates-io]
 .github/workflows/    ci.yml (every pull request), build.yml (release installers), codeql.yml
-.claude-plugin/       the plugin marketplace entry for Claude Code
+.claude-plugin/       the GitHub marketplace entry for Claude Code
 rust-toolchain.toml   the pinned Rust toolchain
 agent.md              the project constitution — read by the lead and every worker
 PLAN.md               the technical-decisions log
@@ -199,6 +199,19 @@ Mnemo2 installs the plugin and its `mnemo2-mcp` helper itself, at every start, i
    ```
 
 3. Start Claude Code in the project folder (or any folder inside it) and describe what you want. Mnemo2 starts in the tray if it is not running, and mission control shows "Lead: Claude Code (external)".
+
+Or install the plugin straight from GitHub, so it always matches the Mnemo2 you have installed. This needs a Mnemo2 release newer than 2.16.0, on Windows or macOS on Apple silicon; a custom `MNEMO_HOME` is not supported on this route, and it does not work in claude.ai chat:
+
+1. Install Mnemo2 and start it once, so it has written its plugin folder.
+2. Run:
+
+   ```bash
+   claude plugin marketplace add chessIthaca/Mnemo
+   claude plugin install mnemo@mnemo
+   ```
+
+   Claude Code shows the command `".mnemo/bin/mnemo2-mcp" plugin-dir` and asks you to accept it; accept it. Each Claude Code session then picks up the plugin folder of the Mnemo2 you have installed, so an update of Mnemo2 needs no reinstall.
+3. Start Claude Code as above.
 
 On first use Claude offers to allow the Mnemo tools, so the lead does not stall on permission prompts.
 

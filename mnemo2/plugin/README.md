@@ -32,18 +32,27 @@ Before the close writes anything, a drift pass over each touched spec's merged t
 
 ## Install
 
-From an installed Mnemo2: open **Settings → Claude Code** and click **Connect Claude Code**. It adds `<config>/claude-plugin` as the `mnemo` marketplace and installs `mnemo@mnemo` (or updates both), and shows the commands it ran. Without the CLI, add that folder as a marketplace in Claude Desktop (Code tab, + then Add plugins) or run `claude plugin marketplace add <config>/claude-plugin` and `claude plugin install mnemo@mnemo`. If Claude Code already has a `mnemo` marketplace from a source checkout, Connect leaves it as it is.
+From an installed Mnemo2: open **Settings → Claude Code** and click **Connect Claude Code**. It adds `<config>/claude-plugin` as the `mnemo` marketplace and installs `mnemo@mnemo` (or updates both), and shows the commands it ran. Without the CLI, add that folder as a marketplace in Claude Desktop (Code tab, + then Add plugins) or run `claude plugin marketplace add <config>/claude-plugin` and `claude plugin install mnemo@mnemo`. If Claude Code already has a `mnemo` marketplace from a source checkout, or from Mnemo's GitHub repository, Connect leaves it as it is.
+
+From GitHub (so the plugin always matches the Mnemo2 you have installed): install Mnemo2 and start it once, then run:
+
+```bash
+claude plugin marketplace add chessIthaca/Mnemo
+claude plugin install mnemo@mnemo
+```
+
+Claude Code shows the command `".mnemo/bin/mnemo2-mcp" plugin-dir` and asks you to accept it; accept it. Every Claude Code session then asks your installed Mnemo2 for its plugin folder, so an updated Mnemo2 is picked up by the next session without a reinstall. The `mnemo-workers` band is installed separately, with `claude plugin install mnemo-workers@mnemo`. This route needs a Mnemo2 release newer than 2.16.0, on Windows or macOS on Apple silicon; it assumes the default `~/.mnemo` folder (a custom `MNEMO_HOME` is not supported — use Connect instead), and it does not work in claude.ai chat.
 
 From a source checkout (to work on the plugin):
 
-The repository root contains the marketplace file `.claude-plugin/marketplace.json`, so the marketplace is the repository itself.
+The developer marketplace file is `mnemo2/.claude-plugin/marketplace.json`; its sources are `./plugin` and `./claude-desktop-mod/mnemo-workers`.
 
-Claude Desktop: open the Code tab, choose + then Add plugins, add a marketplace from the local repository path, and install `mnemo`. The Desktop app is expected to copy the plugin the same way as the CLI.
+Claude Desktop: open the Code tab, choose + then Add plugins, add a marketplace from `<path to this repository>/mnemo2`, and install `mnemo`. The Desktop app is expected to copy the plugin the same way as the CLI.
 
 CLI:
 
 ```bash
-claude plugin marketplace add <path to this repository>
+claude plugin marketplace add <path to this repository>/mnemo2
 claude plugin install mnemo@mnemo
 ```
 
@@ -58,7 +67,7 @@ claude plugin install mnemo@mnemo
 
 To work on the plugin itself, run `claude --plugin-dir mnemo2/plugin`. That reads the folder in place, so a rebuilt `bin/mnemo2-mcp` is used on the next session start.
 
-Check the plugin files with `claude plugin validate mnemo2/plugin` and `claude plugin validate .`.
+Check the plugin files with `claude plugin validate mnemo2/plugin`, `claude plugin validate mnemo2` and `claude plugin validate .`.
 
 ## How it works
 
@@ -123,6 +132,7 @@ Mnemo2 started on demand keeps running in the system tray, and Windows locks a r
 
 - No Mnemo tools in the session: the folder is probably not inside a registered Mnemo2 project. Open it in Mnemo2, then restart the Claude session. Run `/mcp` to see whether the `mnemo` server is connected.
 - The `mnemo` server fails to start: the helper is missing from the installed copy. Restart Mnemo2 (it reinstalls the helper into `<config>/claude-plugin/plugin/bin/`) and click Connect again; for a source-checkout marketplace run `npm run build:mnemo2:native` first, then reinstall the plugin (see Install).
+- On the GitHub route, the plugin command fails because `.mnemo/bin/mnemo2-mcp` is not found or prints its usage: Mnemo2 is missing from this machine, or the installed Mnemo2 release is too old to have the `plugin-dir` subcommand. Install a release newer than 2.16.0, start it once, then start a new Claude Code session.
 - Mnemo2 does not start on demand: start it yourself and open the project. If you moved the build, rerun the native build so `bin/mnemo2-path.txt` points to the right `mnemo2`.
 - Connection lost after Mnemo2 restarted: the helper retries the lookup once and tells Claude in plain text if it still cannot connect. Restart the Claude session in that case. Stale run files in `~/.mnemo/run/` (dead process or no answer) are ignored and removed.
 - No notices while idle: check that the waiter is running (the lead starts it with Bash in the background). `mnemo2-mcp wait` run by hand prints a notice or "no events".

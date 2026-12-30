@@ -4,13 +4,17 @@
     "name": "Carsten Hess"
   },
   "metadata": {
-    "description": "Plugins for working with Mnemo2 from Claude Code."
+    "description": "Plugins for working with Mnemo2 from Claude Code. Requires the Mnemo2 app: install it from https://github.com/chessIthaca/Mnemo/releases and start it once first."
   },
   "plugins": [
     {
       "name": "mnemo",
-      "source": "./mnemo2/plugin",
-      "description": "Lead a Mnemo2 team from Claude Code: plan, dispatch workers by tier, review and merge through Mnemo2's team tools."
+      "source": {
+        "source": "command",
+        "command": "\".mnemo/bin/mnemo2-mcp\" plugin-dir",
+        "mode": "copy"
+      },
+      "description": "Lead a Mnemo2 team from Claude Code: plan, dispatch workers by tier, review and merge through Mnemo2's team tools. Requires the Mnemo2 app: install it from https://github.com/chessIthaca/Mnemo/releases and start it once first."
     },
     {
       "name": "mnemo-workers",

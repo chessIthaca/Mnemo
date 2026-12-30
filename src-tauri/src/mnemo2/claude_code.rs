@@ -22,7 +22,9 @@
 //! [`claude_code_status`] for the snapshot and [`claude_code_connect`] to
 //! register the marketplace and install the plugins through the `claude` CLI.
 //! A `mnemo` marketplace that points at a source checkout is left alone:
-//! developers keep their own.
+//! developers keep their own. One that points at Mnemo's GitHub repository is
+//! left alone too, because the plugin installed from there asks the installed
+//! app for its own plugin folder each session, so it follows the app.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -504,6 +506,10 @@ pub enum MarketplaceState {
     Missing,
     /// A marketplace named `mnemo` pointing at this app's plugin folder.
     Mnemo2,
+    /// A marketplace named `mnemo` pointing at Mnemo's GitHub repository: the
+    /// plugin from there asks the installed app for its own plugin folder, so
+    /// it follows the app by itself.
+    Published,
     /// A marketplace named `mnemo` pointing elsewhere (a source checkout).
     Other,
 }
@@ -531,6 +537,10 @@ pub struct ClaudeConnectResult {
 }
 
 /// What Claude Code's `plugin marketplace list --json` says about `mnemo`.
+///
+/// The app's own folder is checked first; next a marketplace from Mnemo's
+/// GitHub repository ([`MarketplaceState::Published`]); anything else is
+/// [`MarketplaceState::Other`].
 fn marketplace_state(
     list_json: &str,
     plugin_dir: &Path,
@@ -549,13 +559,52 @@ fn marketplace_state(
             .or_else(|| entry.get("installLocation"))
             .and_then(|path| path.as_str())
             .map(PathBuf::from);
-        let state = match &path {
-            Some(path) if same_dir(path, plugin_dir) => MarketplaceState::Mnemo2,
-            _ => MarketplaceState::Other,
+        let state = if path
+            .as_deref()
+            .is_some_and(|path| same_dir(path, plugin_dir))
+        {
+            MarketplaceState::Mnemo2
+        } else if is_published_marketplace(entry) {
+            MarketplaceState::Published
+        } else {
+            MarketplaceState::Other
         };
         return Ok((state, path.map(|path| path.display().to_string())));
     }
     Ok((MarketplaceState::Missing, None))
+}
+
+/// Mnemo's GitHub repository as a `github` source names it, lowercase.
+const PUBLISHED_REPO: &str = "chessithaca/mnemo";
+
+/// Whether a marketplace list entry names Mnemo's GitHub repository.
+///
+/// A `github` source names it in `repo`; a `git` source names its URL over
+/// https or ssh, with or without `.git` or a trailing slash. Case does not
+/// matter. A fork or another host does not match.
+fn is_published_marketplace(entry: &serde_json::Value) -> bool {
+    let text = |field: &str| entry.get(field).and_then(|value| value.as_str());
+    match text("source") {
+        Some("github") => {
+            text("repo").is_some_and(|repo| repo.eq_ignore_ascii_case(PUBLISHED_REPO))
+        }
+        Some("git") => text("url").is_some_and(is_published_repo_url),
+        _ => false,
+    }
+}
+
+/// Whether a git URL names Mnemo's GitHub repository: https or ssh, with or
+/// without `.git` or a trailing slash, in any letter case.
+fn is_published_repo_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    let repo = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    matches!(
+        repo,
+        "https://github.com/chessithaca/mnemo"
+            | "git@github.com:chessithaca/mnemo"
+            | "ssh://git@github.com/chessithaca/mnemo"
+    )
 }
 
 /// Whether two paths name the same directory: canonical when both resolve,
@@ -603,8 +652,8 @@ fn plugin_state(list_json: &str, id: &str) -> Result<(bool, Option<String>), Str
 
 /// The `claude` commands Connect runs, in order, for a state.
 ///
-/// A marketplace named `mnemo` that points elsewhere is a developer's source
-/// checkout: the plan is empty and Connect leaves it alone.
+/// A marketplace named `mnemo` that points at a source checkout or at Mnemo's
+/// GitHub repository is left alone: the plan is empty.
 fn connect_plan(
     marketplace: MarketplaceState,
     plugin_installed: bool,
@@ -613,7 +662,7 @@ fn connect_plan(
 ) -> Vec<Vec<String>> {
     let mut plan = Vec::new();
     match marketplace {
-        MarketplaceState::Other => return plan,
+        MarketplaceState::Other | MarketplaceState::Published => return plan,
         MarketplaceState::Missing => {
             let add = plugin_dir.display().to_string();
             plan.push(args(&["plugin", "marketplace", "add", add.as_str()]));
@@ -766,13 +815,36 @@ async fn status_with(config_dir: &Path, cli: Option<PathBuf>) -> ClaudeCodeStatu
     status
 }
 
+/// What Connect reports about a `mnemo` marketplace from Mnemo's GitHub
+/// repository. Connect runs no command for it: the plugin installed from
+/// there asks the installed app for its own plugin folder each session.
+fn github_connect_result(plugin_installed: bool) -> ClaudeConnectResult {
+    if plugin_installed {
+        ClaudeConnectResult {
+            ok: true,
+            message: "Claude Code uses the mnemo plugin from GitHub. It follows this Mnemo2 by itself."
+                .to_string(),
+            steps: Vec::new(),
+        }
+    } else {
+        ClaudeConnectResult {
+            ok: false,
+            message: "Claude Code knows the mnemo marketplace from GitHub, but the plugin is not installed. Run claude plugin install mnemo@mnemo in a terminal and accept the command it shows."
+                .to_string(),
+            steps: Vec::new(),
+        }
+    }
+}
+
 /// Register the local marketplace and install (or update) the `mnemo` and
 /// `mnemo-workers` plugins.
 ///
 /// A marketplace named `mnemo` that points at another folder is a developer's
-/// source checkout: Connect leaves it untouched and says so. A missing helper
-/// is guidance the page shows; a CLI call failure ends the run at that step,
-/// with every step's output preserved.
+/// source checkout: Connect leaves it untouched and says so. One that points
+/// at Mnemo's GitHub repository is left untouched too, and Connect only
+/// reports whether the plugin is installed. A missing helper is guidance the
+/// page shows; a CLI call failure ends the run at that step, with every
+/// step's output preserved.
 async fn connect_with(config_dir: &Path, cli: &Path) -> ClaudeConnectResult {
     let status = status_with(config_dir, Some(cli.to_path_buf())).await;
     if let Some(error) = status.error.as_deref() {
@@ -791,6 +863,9 @@ async fn connect_with(config_dir: &Path, cli: &Path) -> ClaudeConnectResult {
             ),
             steps: Vec::new(),
         };
+    }
+    if status.marketplace == MarketplaceState::Published {
+        return github_connect_result(status.plugin_installed);
     }
     let root = plugin_dir(config_dir);
     let helper = root.join("plugin").join("bin").join(HELPER_EXE);
@@ -1244,6 +1319,73 @@ mod tests {
             Ok((MarketplaceState::Missing, None))
         );
         assert!(marketplace_state("not json", &ours).is_err());
+
+        // A marketplace from Mnemo's GitHub repository is Published whatever
+        // folder Claude Code cloned it into.
+        let clone = dir.path().join("github-clone");
+        let entry = |source: serde_json::Value| {
+            let mut entry = serde_json::json!({
+                "name": "mnemo",
+                "path": clone.display().to_string(),
+            });
+            for (key, value) in source.as_object().unwrap() {
+                entry[key] = value.clone();
+            }
+            marketplace_state(&serde_json::json!([entry]).to_string(), &ours)
+        };
+        let published = Ok((
+            MarketplaceState::Published,
+            Some(clone.display().to_string()),
+        ));
+        assert_eq!(
+            entry(serde_json::json!({"source": "github", "repo": "chessIthaca/Mnemo"})),
+            published
+        );
+        assert_eq!(
+            entry(serde_json::json!({"source": "github", "repo": "chessithaca/MNEMO"})),
+            published
+        );
+        for url in [
+            "https://github.com/chessIthaca/Mnemo",
+            "https://github.com/chessIthaca/Mnemo.git",
+            "https://github.com/chessIthaca/Mnemo/",
+            "HTTPS://GitHub.com/ChessIthaca/Mnemo.git",
+            "git@github.com:chessIthaca/Mnemo.git",
+            "git@github.com:chessIthaca/Mnemo",
+            "ssh://git@github.com/chessIthaca/Mnemo.git",
+        ] {
+            assert_eq!(
+                entry(serde_json::json!({"source": "git", "url": url})),
+                published,
+                "{url} names Mnemo's GitHub repository"
+            );
+        }
+        for fields in [
+            serde_json::json!({"source": "github", "repo": "someone-else/Mnemo"}),
+            serde_json::json!({"source": "github", "repo": "chessIthaca/Mnemo-fork"}),
+            serde_json::json!({"source": "git", "url": "https://github.com/someone-else/Mnemo"}),
+            serde_json::json!({"source": "git", "url": "https://github.com/chessIthaca/Mnemo-fork"}),
+            serde_json::json!({"source": "git", "url": "https://notgithub.com/chessIthaca/Mnemo"}),
+            serde_json::json!({"source": "git", "url": "ssh://git@github.com/chessIthaca/Mnemo-fork.git"}),
+        ] {
+            assert_eq!(
+                entry(fields.clone()),
+                Ok((MarketplaceState::Other, Some(clone.display().to_string()))),
+                "{fields} is not Mnemo's GitHub repository"
+            );
+        }
+        // The app's own folder is checked before the repository.
+        let own_github = serde_json::json!([{
+            "name": "mnemo",
+            "path": ours.display().to_string(),
+            "source": "github",
+            "repo": "chessIthaca/Mnemo",
+        }])
+        .to_string();
+        assert_eq!(
+            marketplace_state(&own_github, &ours),
+            Ok((MarketplaceState::Mnemo2, Some(ours.display().to_string())))
+        );
     }
 
     #[test]
@@ -1297,6 +1439,26 @@ mod tests {
         );
         assert!(connect_plan(MarketplaceState::Other, true, true, &dir).is_empty());
         assert!(connect_plan(MarketplaceState::Other, false, false, &dir).is_empty());
+        assert!(connect_plan(MarketplaceState::Published, true, true, &dir).is_empty());
+        assert!(connect_plan(MarketplaceState::Published, false, false, &dir).is_empty());
+    }
+
+    #[test]
+    fn connect_leaves_the_github_marketplace_alone() {
+        let installed = github_connect_result(true);
+        assert!(installed.ok);
+        assert_eq!(
+            installed.message,
+            "Claude Code uses the mnemo plugin from GitHub. It follows this Mnemo2 by itself."
+        );
+        assert!(installed.steps.is_empty());
+        let missing = github_connect_result(false);
+        assert!(!missing.ok);
+        assert_eq!(
+            missing.message,
+            "Claude Code knows the mnemo marketplace from GitHub, but the plugin is not installed. Run claude plugin install mnemo@mnemo in a terminal and accept the command it shows."
+        );
+        assert!(missing.steps.is_empty());
     }
 
     #[test]
@@ -1324,25 +1486,49 @@ mod tests {
             );
         }
 
-        // The repository's marketplace: every source folder exists in the
-        // checkout and holds a plugin manifest.
+        // The repository's two marketplaces. The root one installs from
+        // GitHub: its `mnemo` entry prints the installed app's plugin folder,
+        // and its `mnemo-workers` entry is a relative source. The developer
+        // one under `mnemo2/` has only relative sources. Every relative source
+        // in both holds a plugin manifest.
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let text = std::fs::read_to_string(repo.join(".claude-plugin").join("marketplace.json"))
-            .unwrap();
-        let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let plugins = listed["plugins"].as_array().unwrap();
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let root_listed = read(&repo.join(".claude-plugin").join("marketplace.json"));
+        assert_eq!(root_listed["name"], "mnemo");
+        let plugins = root_listed["plugins"].as_array().unwrap();
         assert_eq!(plugins.len(), 2);
-        assert_eq!(listed["plugins"][0]["name"], "mnemo");
-        assert_eq!(listed["plugins"][1]["name"], "mnemo-workers");
-        for plugin in plugins {
-            let name = plugin["name"].as_str().unwrap();
-            let source = plugin["source"].as_str().unwrap();
-            let dir = repo.join(source.strip_prefix("./").unwrap_or(source));
-            let manifest = dir.join(".claude-plugin").join("plugin.json");
-            assert!(
-                manifest.is_file(),
-                "{name}'s source {source} has no .claude-plugin/plugin.json"
-            );
+        assert_eq!(plugins[0]["name"], "mnemo");
+        assert_eq!(
+            plugins[0]["source"],
+            serde_json::json!({
+                "source": "command",
+                "command": "\".mnemo/bin/mnemo2-mcp\" plugin-dir",
+                "mode": "copy",
+            })
+        );
+        assert_eq!(plugins[1]["name"], "mnemo-workers");
+        let developers = repo.join("mnemo2");
+        let dev_listed = read(&developers.join(".claude-plugin").join("marketplace.json"));
+        assert_eq!(dev_listed["name"], "mnemo");
+        for (base, listed) in [(repo.clone(), root_listed), (developers, dev_listed)] {
+            let plugins = listed["plugins"].as_array().unwrap();
+            assert_eq!(plugins.len(), 2);
+            assert_eq!(plugins[0]["name"], "mnemo");
+            assert_eq!(plugins[1]["name"], "mnemo-workers");
+            for plugin in plugins {
+                let name = plugin["name"].as_str().unwrap();
+                let Some(source) = plugin["source"].as_str() else {
+                    continue;
+                };
+                let dir = base.join(source.strip_prefix("./").unwrap_or(source));
+                let manifest = dir.join(".claude-plugin").join("plugin.json");
+                assert!(
+                    manifest.is_file(),
+                    "{name}'s source {source} has no .claude-plugin/plugin.json"
+                );
+            }
         }
     }
 

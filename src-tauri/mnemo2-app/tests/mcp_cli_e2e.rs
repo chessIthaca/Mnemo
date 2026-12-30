@@ -493,6 +493,44 @@ fn mcp_hook_with_explicit_arguments_runs_the_same_hook() {
 }
 
 #[test]
+fn mcp_plugin_dir_prints_one_absolute_path() {
+    let sandbox = Sandbox::new();
+    let plugin = sandbox.config.join("claude-plugin").join("plugin");
+    std::fs::create_dir_all(plugin.join(".claude-plugin")).expect("manifest dir");
+    std::fs::write(plugin.join(".claude-plugin").join("plugin.json"), "{}")
+        .expect("write manifest");
+    let helper = if cfg!(windows) { "mnemo2-mcp.exe" } else { "mnemo2-mcp" };
+    std::fs::create_dir_all(plugin.join("bin")).expect("bin dir");
+    std::fs::write(plugin.join("bin").join(helper), "helper").expect("write helper");
+
+    let run = sandbox.run(&["plugin-dir"], "");
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{:?}", run.stdout);
+    let printed = Path::new(lines[0]);
+    assert!(printed.is_absolute(), "{:?}", lines[0]);
+    assert!(!lines[0].starts_with(r"\\?\"), "{:?}", lines[0]);
+    assert_eq!(printed, dunce::canonicalize(&plugin).expect("canonical plugin dir"));
+}
+
+#[test]
+fn mcp_plugin_dir_fails_before_mnemo2_ran() {
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(&["plugin-dir"], "");
+    assert_eq!(run.code, 1, "{}", run.stderr);
+    assert!(run.stdout.is_empty(), "{:?}", run.stdout);
+    assert!(run.stderr.contains("is missing"), "{}", run.stderr);
+    assert!(run.stderr.contains("Start Mnemo2 once"), "{}", run.stderr);
+
+    // Extra arguments are a usage error, like every other bad call.
+    let run = sandbox.run(&["plugin-dir", "extra"], "");
+    assert_eq!(run.code, 2, "{}", run.stderr);
+    assert!(run.stdout.is_empty(), "{:?}", run.stdout);
+    assert!(run.stderr.contains("plugin-dir"), "{}", run.stderr);
+}
+
+#[test]
 fn mcp_wait_prints_the_notices_a_live_instance_reports() {
     let sandbox = Sandbox::new();
     let fake = FakeInstance::start(

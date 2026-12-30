@@ -184,6 +184,33 @@ fn install_error(dest: &Path, error: std::io::Error) -> String {
     format!("could not install {}: {error}", dest.display())
 }
 
+/// The installed plugin folder Claude Code copies, ready to be read.
+///
+/// Returns the absolute path of `<config>/claude-plugin/plugin` once the app
+/// has written its manifest and the helper beside it; a missing file is an
+/// error that tells the user to start Mnemo2 once. Old helper copies a
+/// replace renamed aside are deleted first, so they cannot fill Claude Code's
+/// 256 MiB copy limit; a `.tmp-` copy of an install in progress is untouched.
+pub fn ready_plugin_dir(config_dir: &Path) -> Result<PathBuf, String> {
+    let plugin = plugin_dir(config_dir).join("plugin");
+    let bin = plugin.join("bin");
+    remove_leftovers(&bin);
+    let required = [
+        plugin.join(".claude-plugin").join("plugin.json"),
+        bin.join(HELPER_EXE),
+    ];
+    for path in &required {
+        if !path.is_file() {
+            return Err(format!(
+                "Mnemo2's plugin folder is not ready: {} is missing. Start Mnemo2 once, then try again.",
+                path.display()
+            ));
+        }
+    }
+    dunce::canonicalize(&plugin)
+        .map_err(|error| format!("could not resolve {}: {error}", plugin.display()))
+}
+
 /// Best effort: delete helper copies a previous, locked replace renamed aside.
 ///
 /// A running helper keeps its file open, and Windows refuses to overwrite an
@@ -200,35 +227,115 @@ fn remove_leftovers(dir: &Path) {
     }
 }
 
+/// Best effort: delete `.tmp-` helper copies of a crashed start older than an
+/// hour.
+///
+/// A younger copy may belong to a second Mnemo2 starting at the same time, so
+/// only copies past an hour are removed. The age comes from the millisecond
+/// stamp in the file name, never from the modification time: a copy keeps the
+/// source's old mtime, so a copy made a moment ago would otherwise look days
+/// old. A name whose suffix is not a number, and a stamp in the future, are
+/// left alone.
+fn remove_stale_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = now_millis();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some((_, suffix)) = name.rsplit_once(".tmp-") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stamp) = suffix.parse::<u128>() else {
+            continue;
+        };
+        if now.checked_sub(stamp).is_some_and(|age| age > 3_600_000) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Put `src` in place at `dest` through `temp`: copy, stamp the modification
+/// time, then one rename over `dest`.
+fn stage_and_swap(
+    src: &Path,
+    temp: &Path,
+    dest: &Path,
+    source_time: SystemTime,
+) -> std::io::Result<()> {
+    std::fs::copy(src, temp)?;
+    std::fs::File::options()
+        .write(true)
+        .open(temp)?
+        .set_modified(source_time)?;
+    swap_in(temp, dest)
+}
+
+/// Rename `temp` over `dest`, keeping the installed helper when the swap
+/// fails.
+///
+/// A reader never sees a half-written helper. A running helper keeps `dest`
+/// open, and Windows refuses to replace an open executable; then the old file
+/// is renamed aside and [`remove_leftovers`] deletes it on a later install.
+/// The old file is moved aside only while `temp` still is a file, and it is
+/// renamed back when the second rename fails, so a failed swap never leaves
+/// the folder without a helper.
+fn swap_in(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    let first = match std::fs::rename(temp, dest) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    if !temp.is_file() {
+        return Err(first);
+    }
+    let mut moved_aside = None;
+    if dest.exists() {
+        let leftover = dest.with_file_name(format!("{HELPER_EXE}.old-{}", now_millis()));
+        std::fs::rename(dest, &leftover)?;
+        moved_aside = Some(leftover);
+    }
+    match std::fs::rename(temp, dest) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Some(leftover) = moved_aside {
+                let _ = std::fs::rename(leftover, dest);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Copy the app's sibling helper into `dest_dir`, keeping the source's mtime.
 ///
 /// A copy that is not older than the source is kept, so an installed helper is
-/// never replaced by a stale one. Returns true when the copy changed.
+/// never replaced by a stale one. The new copy is staged under a `.tmp-` name
+/// and put in place with one rename. Returns true when the copy changed.
 fn install_helper(src: &Path, dest_dir: &Path) -> Result<bool, String> {
     let dest = dest_dir.join(HELPER_EXE);
     std::fs::create_dir_all(dest_dir).map_err(|error| install_error(&dest, error))?;
     remove_leftovers(dest_dir);
+    remove_stale_temps(dest_dir);
     if let (Some(source), Some(installed)) = (modified(src), modified(&dest)) {
         if installed >= source {
             return Ok(false);
         }
     }
-    if std::fs::remove_file(&dest).is_err() && dest.exists() {
-        let leftover = dest.with_file_name(format!("{HELPER_EXE}.old-{}", now_millis()));
-        std::fs::rename(&dest, &leftover).map_err(|error| install_error(&dest, error))?;
-    }
-    std::fs::copy(src, &dest).map_err(|error| install_error(&dest, error))?;
     let source_time = modified(src).ok_or_else(|| {
         format!(
             "could not install {}: its modification time is unreadable",
             dest.display()
         )
     })?;
-    std::fs::File::options()
-        .write(true)
-        .open(&dest)
-        .and_then(|file| file.set_modified(source_time))
-        .map_err(|error| install_error(&dest, error))?;
+    let temp = dest_dir.join(format!("{HELPER_EXE}.tmp-{}", now_millis()));
+    let staged = stage_and_swap(src, &temp, &dest, source_time);
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    staged.map_err(|error| install_error(&dest, error))?;
     Ok(true)
 }
 
@@ -859,6 +966,131 @@ mod tests {
         install_bundled(config.path(), &exe).expect("install");
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), "v1");
         assert_eq!(modified(&installed), modified(&source));
+    }
+
+    #[test]
+    fn ready_plugin_dir_names_the_installed_plugin() {
+        let config = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        std::fs::write(app.path().join(HELPER_EXE), "v1").unwrap();
+        let exe = app.path().join("mnemo2");
+        install_bundled(config.path(), &exe).expect("install");
+        let dir = ready_plugin_dir(config.path()).expect("ready plugin dir");
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(!dir.to_string_lossy().starts_with(r"\\?\"), "{}", dir.display());
+        assert!(dir.join(".claude-plugin").join("plugin.json").is_file());
+        assert!(dir.join("bin").join(HELPER_EXE).is_file());
+        let expected = dunce::canonicalize(plugin_dir(config.path()).join("plugin")).unwrap();
+        assert_eq!(dir, expected);
+    }
+
+    #[test]
+    fn ready_plugin_dir_refuses_a_missing_or_partial_install() {
+        let config = tempfile::tempdir().unwrap();
+        let err = ready_plugin_dir(config.path()).expect_err("nothing installed");
+        let manifest = plugin_dir(config.path())
+            .join("plugin")
+            .join(".claude-plugin")
+            .join("plugin.json");
+        assert!(err.contains(&manifest.display().to_string()), "{err}");
+        assert!(err.contains("Start Mnemo2 once"), "{err}");
+
+        // Installed, but without the sibling helper the app had to copy.
+        let app = tempfile::tempdir().unwrap();
+        let exe = app.path().join("mnemo2");
+        install_bundled(config.path(), &exe).expect("install without helper");
+        let err = ready_plugin_dir(config.path()).expect_err("helper missing");
+        let helper = plugin_dir(config.path())
+            .join("plugin")
+            .join("bin")
+            .join(HELPER_EXE);
+        assert!(err.contains(&helper.display().to_string()), "{err}");
+        assert!(err.contains("Start Mnemo2 once"), "{err}");
+    }
+
+    #[test]
+    fn ready_plugin_dir_drops_leftover_helpers() {
+        let config = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        std::fs::write(app.path().join(HELPER_EXE), "v1").unwrap();
+        let exe = app.path().join("mnemo2");
+        install_bundled(config.path(), &exe).expect("install");
+        let bin = plugin_dir(config.path()).join("plugin").join("bin");
+        let old = bin.join(format!("{HELPER_EXE}.old-1"));
+        let temp = bin.join(format!("{HELPER_EXE}.tmp-1"));
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&temp, "temp").unwrap();
+        ready_plugin_dir(config.path()).expect("ready");
+        assert!(!old.exists(), "{}", old.display());
+        assert!(temp.exists(), "{}", temp.display());
+    }
+
+    #[test]
+    fn install_helper_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let source = app.path().join(HELPER_EXE);
+        let dest_dir = dir.path().join("bin");
+        let temps = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp-"))
+                .collect()
+        };
+
+        std::fs::write(&source, "v1").unwrap();
+        assert!(install_helper(&source, &dest_dir).expect("first install"));
+        let dest = dest_dir.join(HELPER_EXE);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "v1");
+        assert_eq!(modified(&dest), modified(&source));
+        assert!(temps(&dest_dir).is_empty(), "{:?}", temps(&dest_dir));
+
+        // A newer source replaces the copy the same way.
+        std::fs::write(&source, "v2").unwrap();
+        set_mtime(&source, modified(&dest).unwrap() + Duration::from_secs(60));
+        assert!(install_helper(&source, &dest_dir).expect("replace"));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "v2");
+        assert_eq!(modified(&dest), modified(&source));
+        assert!(temps(&dest_dir).is_empty(), "{:?}", temps(&dest_dir));
+
+        // A crashed start's copy is removed once it is over an hour old; a
+        // fresh one may be another app starting at the same time and stays.
+        // The age comes from the stamp in the name: the fresh copy keeps a
+        // three-day-old mtime (as a real copy of the old source would) and
+        // must still be kept.
+        let now = now_millis();
+        let stale = dest_dir.join(format!("{HELPER_EXE}.tmp-{}", now - 2 * 3_600_000));
+        let fresh = dest_dir.join(format!("{HELPER_EXE}.tmp-{now}"));
+        std::fs::write(&stale, "stale").unwrap();
+        std::fs::write(&fresh, "fresh").unwrap();
+        set_mtime(
+            &fresh,
+            SystemTime::now() - Duration::from_secs(3 * 24 * 3600),
+        );
+        std::fs::write(&source, "v3").unwrap();
+        set_mtime(&source, modified(&dest).unwrap() + Duration::from_secs(60));
+        assert!(install_helper(&source, &dest_dir).expect("third install"));
+        assert!(!stale.exists(), "{}", stale.display());
+        assert!(fresh.exists(), "{}", fresh.display());
+    }
+
+    #[test]
+    fn a_failed_swap_keeps_the_installed_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(HELPER_EXE);
+        let temp = dir.path().join(format!("{HELPER_EXE}.tmp-1"));
+        std::fs::write(&dest, "good").unwrap();
+        swap_in(&temp, &dest).expect_err("a missing temp copy fails the swap");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "good");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".old-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
     }
 
     #[test]

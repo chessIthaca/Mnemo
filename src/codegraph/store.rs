@@ -2114,6 +2114,57 @@ mod tests {
     }
 
     #[test]
+    fn touch_files_refreshes_only_file_meta() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.upsert_file_at(
+            "a.rs",
+            "h1",
+            100,
+            150,
+            &file_a(),
+            "fn caller() {}\nfn helper() {}\n",
+        )
+        .unwrap();
+        s.upsert_file_at("b.rs", "h2", 200, 250, &file_b(), "fn user() {}\n")
+            .unwrap();
+
+        let before_hits = s.search_content("helper", 10).unwrap();
+        assert_eq!(before_hits.len(), 1);
+        let before_symbols = s.all_symbols().unwrap();
+        let before_edges = s.all_edges().unwrap();
+        s.touch_files(
+            &[MetaTouch {
+                path: "a.rs".to_string(),
+                mtime: 300,
+            }],
+            400,
+        )
+        .unwrap();
+
+        let meta = s.stored_file_meta().unwrap();
+        assert_eq!(meta["a.rs"].content_hash.as_deref(), Some("h1"));
+        assert_eq!(meta["a.rs"].mtime, Some(300));
+        assert_eq!(meta["a.rs"].indexed_at_ms, Some(400));
+        assert!(meta["a.rs"].has_content);
+        assert_eq!(
+            meta["a.rs"].extract_version,
+            Some(schema::EXTRACTOR_VERSION)
+        );
+        assert_eq!(
+            meta["b.rs"].mtime,
+            Some(200),
+            "untouched files keep their meta"
+        );
+        assert_eq!(s.all_symbols().unwrap(), before_symbols);
+        assert_eq!(s.all_edges().unwrap(), before_edges);
+        assert_eq!(
+            s.search_content("helper", 10).unwrap(),
+            before_hits,
+            "meta-only refresh keeps FTS rows"
+        );
+    }
+
+    #[test]
     fn cross_file_call_edge_resolves_after_rebuild() {
         let mut s = Store::open_in_memory().unwrap();
         s.upsert_file("a.rs", "h1", 100, &file_a(), "").unwrap();

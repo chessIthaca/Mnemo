@@ -41,7 +41,7 @@ claude plugin marketplace add chessIthaca/Mnemo
 claude plugin install mnemo@mnemo
 ```
 
-Claude Code shows the command `".mnemo/bin/mnemo2-mcp" plugin-dir` and asks you to accept it; accept it. Every Claude Code session then asks your installed Mnemo2 for its plugin folder, so an updated Mnemo2 is picked up by the next session without a reinstall. The `mnemo-workers` band is installed separately, with `claude plugin install mnemo-workers@mnemo`. This route needs a Mnemo2 release newer than 2.16.0, on Windows or macOS on Apple silicon; it assumes the default `~/.mnemo` folder (a custom `MNEMO_HOME` is not supported — use Connect instead), and it does not work in claude.ai chat.
+Claude Code shows the command `".mnemo/bin/mnemo2-mcp" plugin-dir` and asks you to accept it; accept it. Every Claude Code session then asks your installed Mnemo2 for its plugin folder, so an updated Mnemo2 needs no reinstall: the first session after the update fetches the new plugin, and the one after that uses it. The `mnemo-workers` band is installed separately, with `claude plugin install mnemo-workers@mnemo`. This route needs a Mnemo2 release newer than 2.16.0, on Windows or macOS on Apple silicon; it assumes the default `~/.mnemo` folder (a custom `MNEMO_HOME` is not supported — use Connect instead), and it does not work in claude.ai chat.
 
 From a source checkout (to work on the plugin):
 

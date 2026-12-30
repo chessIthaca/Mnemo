@@ -210,7 +210,7 @@ Or install the plugin straight from GitHub, so it always matches the Mnemo2 you 
    claude plugin install mnemo@mnemo
    ```
 
-   Claude Code shows the command `".mnemo/bin/mnemo2-mcp" plugin-dir` and asks you to accept it; accept it. Each Claude Code session then picks up the plugin folder of the Mnemo2 you have installed, so an update of Mnemo2 needs no reinstall.
+   Claude Code shows the command `".mnemo/bin/mnemo2-mcp" plugin-dir` and asks you to accept it; accept it. Each Claude Code session then fetches the plugin folder of the Mnemo2 you have installed, so an update of Mnemo2 needs no reinstall: the first session after it fetches the new plugin, and the one after that uses it.
 3. Start Claude Code as above.
 
 On first use Claude offers to allow the Mnemo tools, so the lead does not stall on permission prompts.

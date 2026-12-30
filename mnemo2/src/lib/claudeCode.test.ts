@@ -54,6 +54,17 @@ describe("canConnect", () => {
   it("refuses Connect when another mnemo marketplace is registered", () => {
     expect(canConnect(status({ marketplace: "other", marketplace_path: "C:\\Mnemo" }))).toBe(false);
   });
+
+  it("refuses Connect when the GitHub marketplace is registered", () => {
+    expect(
+      canConnect(
+        status({
+          marketplace: "published",
+          marketplace_path: "C:\\Users\\me\\.claude\\plugins\\marketplaces\\mnemo",
+        }),
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("createClaudeCodeTransport", () => {

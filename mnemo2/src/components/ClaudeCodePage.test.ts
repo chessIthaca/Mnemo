@@ -64,6 +64,32 @@ describe("ClaudeCodePage", () => {
     expect(connectButton().disabled).toBe(true);
   });
 
+  it("says the GitHub plugin follows Mnemo2 when it is installed", async () => {
+    await page({
+      marketplace: "published",
+      marketplace_path: "C:\\Users\\me\\.claude\\plugins\\marketplaces\\mnemo",
+      plugin_installed: true,
+      plugin_version: "0.1.0",
+    });
+    expect(
+      screen.getByText("Claude Code uses the mnemo plugin from GitHub. It follows this Mnemo2 by itself."),
+    ).toBeTruthy();
+    expect(connectButton().disabled).toBe(true);
+  });
+
+  it("says how to install the GitHub plugin when it is not installed", async () => {
+    await page({
+      marketplace: "published",
+      marketplace_path: "C:\\Users\\me\\.claude\\plugins\\marketplaces\\mnemo",
+    });
+    expect(
+      screen.getByText(
+        "Claude Code knows the mnemo marketplace from GitHub, but the plugin is not installed. Run claude plugin install mnemo@mnemo in a terminal and accept the command it shows.",
+      ),
+    ).toBeTruthy();
+    expect(connectButton().disabled).toBe(true);
+  });
+
   it("connects, lists the steps and re-reads the status", async () => {
     const made = await page();
     made.connect.mockResolvedValueOnce({

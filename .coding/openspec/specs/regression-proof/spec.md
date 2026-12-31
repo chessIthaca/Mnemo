@@ -11,13 +11,14 @@ A defect fix SHALL ship with a regression test that reproduces the defect. When 
 **Why:** A test that passes before the fix proves nothing about the fix: it may exercise the wrong behaviour, or the defect may still be there behind it. Reversing only the change's source hunks removes the fix while leaving the test in place, so the red run measures whether the test catches this defect. Running the check in the worker's own warm checkout keeps the build cache warm, and anchoring it to the tip means the evidence is about the exact code that will be merged. A failure only counts when the test actually ran. On 2026-12-08 a test that called helpers the fix added stopped compiling once the source hunks were reversed, and the bare non-zero exit was recorded as red although the test never ran. Reverting only the fix's call site automatically was rejected, because Mnemo cannot tell a fix hunk from a helper; an honest inconclusive result that the lead resolves with a manual red check is enough.
 
 **Decisions:**
-- Only source hunks are reversed; a test file's own hunks stay applied, and `git reset --hard <tip>` restores the checkout when a reversal cannot be cleanly undone (src-tauri/src/mnemo2/team/proof.rs:5-20).
+- Only source hunks are reversed. A hunk in a test file always stays applied; a hunk in a Rust source file is sorted by the item-by-item requirement of this spec, which reverses a hunk that mixes source and test lines whole. `git reset --hard <tip>` restores the checkout when a reversal cannot be cleanly undone (src-tauri/src/mnemo2/team/proof.rs:5-20).
 - When the faithful red check would require mutating a large or costly artifact (for example regenerating `Cargo.lock`), the check MAY run against a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit, with the deviation and its evidence in the commit message (agent.md, codified 2026-09-30 with plan ad7e2311; precedent plan f0758c0d).
 - The same evidence that proves the test ran at the tip proves it ran without the fix: the [regression] table's `ran` text for cargo, which matches a FAILED line too, and the executed-test counts for vitest and node --test, which count failures.
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · agent.md's bug-fix rule, the red check in src-tauri/src/mnemo2/team/proof.rs, and the cheaper-checks change of plan f8088ffd · [change](../../changes/archive/2026-11-29-f8088ffd-mnemo-effectiveness-cheaper-checks-flake/)
 - 2026-12-09 · modified · plan c251a8ea "The regression proof counts a build failure as red" · a failing run counts as red only when it shows the regression test ran; a build failure is inconclusive · [change](../../changes/archive/2026-12-09-c251a8ea-the-regression-proof-counts-a-build-failu/)
+- 2026-12-31 · modified · plan 700f965f "The regression proof takes production code below a test-only item for test code" · the decision on source hunks points to the item-by-item rule for Rust source files · [change](../../changes/archive/2026-12-31-700f965f-the-regression-proof-takes-production-cod/)
 
 #### Scenario: A test that does not catch the defect
 - **WHEN** a worker submits a defect fix whose named regression test still passes with the source hunks reversed
@@ -204,8 +205,55 @@ When a cargo check command fails and its output shows both that rustc did not fi
 - **WHEN** checks.toml has [heal] incremental_cache = false
 - **THEN** a failure with both markers is reported as before
 
+### Requirement: The red check tells test lines from source lines item by item
+When the red check splits a change to a Rust file, it SHALL treat as test code the file's inline test module down to the end of the file, and each other `#[cfg(test)]` item to its last line, including a line that only declares a test module file; both start at the doc comments and attributes directly above the `#[cfg(test)]` line. Every other line SHALL count as source. A hunk SHALL stay applied only when every line it adds is test code, blank lines and comment lines aside; a hunk that adds nothing SHALL stay applied only when it was removed from inside test code. Any other hunk SHALL be reversed.
+
+**Why:** One boundary line per file was wrong for every file without an inline test module: the first test-only method or declared test module made all production code below it count as test code. Those hunks stayed while other files were reversed, the tree no longer built, and a sound regression test ended inconclusive, so the lead had to waive the gate by hand. Dropping the boundary for such files was rejected, because a change inside a test-only helper would then be reversed and the tests that use it would not build.
+
+**Decisions:**
+- The end of a test-only item comes from tree-sitter, which the workspace already uses for the code graph; a hand-written brace counter was rejected because strings, raw strings and lifetimes make it wrong in rare files.
+- The inline test module still runs to the end of the file, so a test file the parser cannot read never loses its tests.
+- A hunk that mixes source and test lines is reversed whole; splitting hunks was rejected as more machinery than the case is worth.
+- Blank lines and comment lines are neutral, because they never decide whether the tree builds.
+- Superseded during plan 700f965f: "When the red check splits a change to a Rust file, it SHALL treat as test code the file's inline test module down to the end of the file, and each other `#[cfg(…" — rejected because The first version let a comment line above a new test-only item turn the whole hunk into source, so the item was reversed with its tests; comments never decide whether the tree builds.
+
+**History:**
+- 2026-12-31 · added · plan 700f965f "The regression proof takes production code below a test-only item for test code" · test code is measured per #[cfg(test)] item instead of from one boundary line per file (revised during plan) · [change](../../changes/archive/2026-12-31-700f965f-the-regression-proof-takes-production-cod/)
+
+#### Scenario: A fix below a test-only method
+- **WHEN** a file has a `#[cfg(test)]` method and no inline test module
+- **WHEN** the change edits a production line below that method
+- **THEN** the red check reverses that line
+
+#### Scenario: A change inside a test-only method
+- **WHEN** the change edits a line inside a `#[cfg(test)]` method
+- **THEN** the line stays applied during the red check
+
+#### Scenario: The first test module of a file
+- **WHEN** the change appends a blank line, a comment and a new inline test module to a file
+- **THEN** the whole module stays applied, so the regression test in it still runs
+
+### Requirement: A closed proof finding stays closed only for the tip it names
+When a proof ends not red or inconclusive and the worker already carries that finding closed, Mnemo SHALL reopen it with the new result unless the closed finding names the tip the proof ran at. A closed proof finding that names no tip SHALL be reopened.
+
+**Why:** A closure describes the tip it was written for, so it must survive a rerun at that tip and must not cover a later one. A closed finding without a tip waives nothing at the merge gate, yet the old rule kept it closed for ever: the merge was refused and no rerun could bring the finding back. Treating a finding without a tip as a waiver was rejected, because it would cover commits nobody looked at.
+
+**History:**
+- 2026-12-31 · added · plan 700f965f "The regression proof takes production code below a test-only item for test code" · a closed proof finding without a tip line is reopened by the next proof · [change](../../changes/archive/2026-12-31-700f965f-the-regression-proof-takes-production-cod/)
+
+#### Scenario: A rerun at the same tip
+- **WHEN** the lead closed a proof finding that names the current tip
+- **WHEN** the proof runs again at that tip with the same result
+- **THEN** the finding stays closed
+
+#### Scenario: A closed finding without a tip
+- **WHEN** a closed proof finding names no tip
+- **WHEN** the proof ends inconclusive again
+- **THEN** the finding is open and names the tip of that proof
+
 ## History
 
 - 2026-12-09 · plan c251a8ea "The regression proof counts a build failure as red" · modified "A defect fix carries a test that fails without the fix" — a failing run counts as red only when it shows the regression test ran; a build failure is inconclusive · [change](../../changes/archive/2026-12-09-c251a8ea-the-regression-proof-counts-a-build-failu/)
 - 2026-12-09 · plan 2936814b "A hard reset must not zero the remaining state files: every temp is synced before it replaces a live file" · added "A temp that replaces a live file is synced before the rename" — added: every temp+rename replace writer syncs the temp first; a policy ratchet enforces it; Purpose: Purpose names the policy ratchets, now that the synced-temp rule joins the warning-free build there · [change](../../changes/archive/2026-12-09-2936814b-a-hard-reset-must-not-zero-the-remaining/)
 - 2026-12-10 · plan ebcbdbef "Check runs heal a broken Rust incremental cache and retry once" · added "A broken Rust build cache is healed and the command retried once" — check runs heal a broken incremental cache and retry once (revised during plan) · [change](../../changes/archive/2026-12-10-ebcbdbef-check-runs-heal-a-broken-rust-incremental/)
+- 2026-12-31 · plan 700f965f "The regression proof takes production code below a test-only item for test code" · added "The red check tells test lines from source lines item by item" — test code is measured per #[cfg(test)] item instead of from one boundary line per file (revised during plan); added "A closed proof finding stays closed only for the tip it names" — a closed proof finding without a tip line is reopened by the next proof; modified "A defect fix carries a test that fails without the fix" — the decision on source hunks points to the item-by-item rule for Rust source files · [change](../../changes/archive/2026-12-31-700f965f-the-regression-proof-takes-production-cod/)

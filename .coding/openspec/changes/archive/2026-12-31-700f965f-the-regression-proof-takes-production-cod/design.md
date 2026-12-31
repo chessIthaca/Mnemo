@@ -1,0 +1,11 @@
+## Decisions
+
+- 2026-12-31: no spec impact: For code-index only: step 1 names src/codegraph/extract.rs as an example to read and does not change it. The changed behaviour is in the regression-proof and review-findings deltas.
+- 2026-12-31: The second case (team_review drops the first detail line `tip <sha>` of a proof finding, team_merge then keeps refusing, and a repeated proof does not reopen the closed finding) is handled here as step 2. Reason: it is about 15 production lines in review.rs and proving.rs, shares no file with step 1, and blocks the same thing, a bug fix passing the proof gate. Both halves are fixed: the review keeps the stored tip line, and a closed proof finding without a tip line reopens.
+- 2026-12-31: added step 3 (Integration check) because steps 1 and 2 ran in parallel
+- 2026-12-31: Step 1, hunk rule: an added line that is blank or only a `//` comment (`///` and `//!` included) is neutral. A hunk that adds at least one other line is test code exactly when all those other lines lie in a range; a hunk that adds only neutral lines is test code when its start line lies in a range. Reason: comments never decide whether the tree builds, and 10 test-only items in this repository carry a plain `//` comment directly above `#[cfg(test)]` (rustc refuses doc comments on `thread_local!`), so a newly added seam with its comment was reversed together with the item. Ranges still never walk up over plain `//` comments.
+- 2026-12-31: This fix removes one of two reasons a proof cannot build. The other stays: a test in the change that calls a function the change adds. The original case, ba9811ac, has both. With the new rule all of its production hunks are reversed, but one of its own unit tests in check_run.rs calls note_recorded and last_recorded, so its proof would still be inconclusive. Not handled here: the red check of the regression-proof spec already calls that outcome inconclusive, and the rule for test authors is recorded as a how-to.
+
+## Interfaces
+
+- 2026-12-31: Steps 1 and 2 share no file. Step 1 owns `src-tauri/src/mnemo2/team/proof.rs`, `src-tauri/Cargo.toml` and `Cargo.lock`; step 2 owns `src-tauri/src/mnemo2/team/proving.rs`, `src-tauri/src/mnemo2/team/review.rs` and `src-tauri/src/mnemo2/team/tests/review_gate_tests.rs`. The signatures of `proof::source_hunks_patch` and `proof::is_test_path` do not change.

@@ -1547,9 +1547,16 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 /// The tip a proof finding's detail names, as its first line (finding
-/// proofPerTip): a proof finding describes the tip whose proof produced it.
+/// proofPerTip): `tip ` followed by a full commit id (at least 40 ASCII hex
+/// digits) and nothing else. A proof finding describes the tip whose proof
+/// produced it.
 pub(super) fn proof_finding_tip(finding: &Finding) -> Option<&str> {
-    finding.detail.lines().next()?.strip_prefix("tip ")
+    finding
+        .detail
+        .lines()
+        .next()?
+        .strip_prefix("tip ")
+        .filter(|tip| tip.len() >= 40 && tip.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Whether a status the claim accepts: settled, never mid-turn (finding
@@ -2019,9 +2026,9 @@ mod tests {
     }
 
     /// A closed proof finding stays closed only for the tip it names: one
-    /// without a tip line, or one naming another tip, opens again, while a
-    /// closure at the same tip and a wontfix mutant finding stay closed
-    /// (plan 700f965f step 2).
+    /// without a valid tip line, or one naming another tip, opens again,
+    /// while a closure at the same tip and a wontfix mutant finding stay
+    /// closed (plan 700f965f step 2).
     #[test]
     fn a_closed_proof_finding_without_a_tip_reopens() {
         crate::mnemo2::test_budget::within_budget_sync("a_closed_proof_finding_without_a_tip_reopens", move || {
@@ -2039,9 +2046,11 @@ mod tests {
                 category: None,
                 enforce: None,
             };
+            let new_tip = "2222222222222222222222222222222222222222";
+            let old_tip = "1111111111111111111111111111111111111111";
             let new = finding(
                 INCONCLUSIVE_ID,
-                "tip newtip\nthe proof could not decide",
+                &format!("tip {new_tip}\nthe proof could not decide"),
             );
             assert!(
                 reopen_closed(
@@ -2052,20 +2061,39 @@ mod tests {
             );
             assert!(
                 reopen_closed(
-                    &finding(INCONCLUSIVE_ID, "tip oldtip\nthe proof could not decide"),
+                    &finding(
+                        INCONCLUSIVE_ID,
+                        &format!("tip {old_tip}\nthe proof could not decide"),
+                    ),
                     &new,
                 ),
                 "a closure for another tip reopens"
             );
             assert!(
+                reopen_closed(
+                    &finding(INCONCLUSIVE_ID, "tip not a commit id\nclosed in prose"),
+                    &new,
+                ),
+                "a closed proof finding with a malformed tip line reopens"
+            );
+            assert!(
                 !reopen_closed(
-                    &finding(INCONCLUSIVE_ID, "tip newtip\nclosed at this tip"),
+                    &finding(
+                        INCONCLUSIVE_ID,
+                        &format!("tip {new_tip}\nclosed at this tip"),
+                    ),
                     &new,
                 ),
                 "a closure for the same tip stays closed"
             );
-            let mutant_old = finding("mutant-12345678", "tip oldtip\nno test catches this");
-            let mutant_new = finding("mutant-12345678", "tip newtip\nno test catches this");
+            let mutant_old = finding(
+                "mutant-12345678",
+                &format!("tip {old_tip}\nno test catches this"),
+            );
+            let mutant_new = finding(
+                "mutant-12345678",
+                &format!("tip {new_tip}\nno test catches this"),
+            );
             assert!(
                 !reopen_closed(&mutant_old, &mutant_new),
                 "a wontfix mutant finding stays closed"

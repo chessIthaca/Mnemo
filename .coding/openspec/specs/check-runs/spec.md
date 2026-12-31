@@ -230,9 +230,37 @@ When a lead check passes at a tip, Mnemo SHALL record the pass on every open pla
 - **THEN** no plan records a pass
 - **AND** no plan closes
 
+### Requirement: team_status sums up the check runs that concern the question
+team_status SHALL show the run on the machine now and the runs that wait in line, whichever worker was asked about, and at most the three newest finished runs that concern the question: for one worker its own runs, for a plan the runs of its workers and the runs that check no worker, and otherwise all runs. A finished run SHALL show its result, the counts of its passed, flaky and skipped commands, and each failed command with its whole detail. The full recent runs SHALL be returned when `include` names check_runs.
+
+**Why:** Every team_status answer carried the machine's last five runs with every passed command and the names of all tests that passed on a rerun, whichever worker was asked about: almost half of all characters team_status returned in eight days, and 95 % of one answer about a single worker. A lead acts on failures and on what is running or waiting, so those stay whole. Rejected: leaving finished runs out entirely, because a notice cut by the Monitor tool is then the only place that names the failing test.
+
+**Decisions:**
+- Names of flaky tests are not in the short form: Mnemo files them in the backlog.
+- The run on the machine always shows, because it is why another run waits.
+
+**History:**
+- 2026-12-31 · added · plan c269d250 "team_status answers short and names the parts to ask for" · team_status shows only the runs that concern the question, with passes as counts and failures in full. · [change](../../changes/archive/2026-12-31-c269d250-team-status-answers-short-and-names-the-p/)
+
+#### Scenario: One worker is asked about
+- **WHEN** the last five runs checked other workers
+- **WHEN** the lead calls team_status with a worker id that has one earlier run among the kept runs
+- **THEN** only that worker's run shows
+- **AND** no other worker's finished run shows
+
+#### Scenario: A failure stays whole
+- **WHEN** the asked worker's last run has one failed and three passed commands
+- **THEN** the failed command shows with its whole detail
+- **AND** the passed commands show as the count 3
+
+#### Scenario: The full runs on request
+- **WHEN** the lead calls team_status with include check_runs
+- **THEN** the last five runs show with every command and its run time
+
 ## History
 
 - 2026-12-04 · plan adae23e3 "A Markdown-only change still runs the checks whose [paths] claim it" · modified "A run skips the commands a change cannot affect" — a Markdown-only change now runs the commands whose [paths] globs match it · [change](../../changes/archive/2026-12-04-adae23e3-a-markdown-only-change-still-runs-the-che/)
 - 2026-12-08 · plan 9d256baa "Lead feedback from FactoryGame: rerun on the lead check, failing tests up front, team_delete, quieter stale-base, early spec conflicts, self-ticking integration step, checks.toml docs" · added "A failed check's notice leads with the failing tests" — failed-check notices name failing tests first · [change](../../changes/archive/2026-12-08-9d256baa-lead-feedback-from-factorygame-rerun-on-t/)
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · added "The lead can run one allowed command through the check line" — Added lead_run and the command check-run kind. (revised during plan); modified "The command list follows the checks file and the audience" — Named lead_run as outside the audience rule.; modified "Check runs queue on one machine-wide line" — lead_run joins the machine-wide line. (revised during plan); modified "The Checks view shows the run and the line" — The Checks view also shows lead_runs, labelled Lead run.; modified "A run is judged on the tree it ran on" — Scoped the wording to lead check runs; a lead_run follows its exit code.; Purpose: Purpose names lead_run as a single command on the check line, not a check run.; Purpose: Purpose names lead_run as a single command on the check line, not a check run, and scopes "a run" to check runs.; Purpose: Purpose names lead_run as a single command on the check line, not a check run, and scopes "a run" to check runs. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "A passing lead check counts for every plan whose merges it holds" — a passing lead check is recorded on every plan it covers and retries their close; Purpose: the Purpose names the passing lead check a run records for the plan close gate · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+- 2026-12-31 · plan c269d250 "team_status answers short and names the parts to ask for" · added "team_status sums up the check runs that concern the question" — team_status shows only the runs that concern the question, with passes as counts and failures in full. · [change](../../changes/archive/2026-12-31-c269d250-team-status-answers-short-and-names-the-p/)

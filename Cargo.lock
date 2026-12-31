@@ -3526,6 +3526,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tree-sitter",
+ "tree-sitter-rust",
  "uuid",
  "windows-sys 0.101.0",
 ]

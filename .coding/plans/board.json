@@ -13737,6 +13737,611 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Only for dispatch-routing, review-findings and tool-suite: their files here are tests whose assertions ask for a part with include, and mcp_server.rs is named only as not to be changed. The behaviour that changes is in the external-lead and check-runs deltas."
+    },
+    {
+      "id": "5c047586",
+      "status": "open",
+      "created_at_ms": 1798706022202,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "agent-workers",
+          "added": [
+            {
+              "requirement": "The directory plugin starts the installed helper through a readable launcher",
+              "text": "The tracked folder mnemo2/plugin SHALL hold no program file and SHALL start the helper of the installed Mnemo2 app through the readable script mnemo.mjs, run by Node, for its MCP server and its hooks. Without an installed helper the server SHALL offer one read-only tool that says how to install Mnemo2, and every hook SHALL end at once without output. The script MUST NOT download, write or send anything. The folder that the app writes for itself SHALL keep starting the helper directly, without Node.",
+              "why": "People who install from Anthropic's plugin directory get only the plugin folder, the helper is too large for it (a file over 5 MiB stops the validation) and a compiled program is held for a reviewer. The directory's checklist names a script started by node as the way to start a local server. Rejected: rewriting the helper in JavaScript, because two copies of one behaviour drift apart and the helper must match the installed app; and Node for the app's own copy, because Claude Code does not bring Node.",
+              "decisions": [
+                "The directory folder has no worktree hooks, because they replace Claude Code's own behaviour in every project; agents get their checkout from the prompt.",
+                "The helper is looked for beside the script, then in MNEMO_HOME, then in ~/.mnemo."
+              ],
+              "change": "The tracked plugin folder starts the installed helper through a readable Node script.",
+              "scenarios": [
+                {
+                  "name": "Mnemo2 is installed",
+                  "when": [
+                    "a person installs the plugin from the tracked folder alone and Node and Mnemo2 are present"
+                  ],
+                  "then": [
+                    "the team tools appear in a registered project"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Mnemo2 is missing",
+                  "when": [
+                    "the plugin is installed and Mnemo2 is not"
+                  ],
+                  "then": [
+                    "the server offers mnemo_setup, which names the download page"
+                  ],
+                  "and": [
+                    "no hook prints anything or fails"
+                  ]
+                },
+                {
+                  "name": "The app's own copy",
+                  "when": [
+                    "Mnemo2 writes its plugin folder"
+                  ],
+                  "then": [
+                    "the folder starts the helper directly and needs no Node"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "Launched agents register themselves",
+              "text": "While a lead is attached and the user lets Mnemo follow Claude's agents, Mnemo SHALL find a launched Claude Code agent for every agent worker or audit waiting for its launch and register it without team_agent_started, notifying the lead; a worker still unfound three minutes after dispatch SHALL get one notice asking for team_agent_started, and registering an already registered agent again MUST be a no-op. When the user does not let Mnemo follow Claude's agents, Mnemo MUST NOT list or open any file under ~/.claude/projects, and the dispatch answer SHALL ask the lead to call team_agent_started and team_agent_done. Following SHALL be on by default for a plugin connected from the app and off for a plugin from the directory.",
+              "why": "The lead called team_agent_started (and team_agent_done) for every claude_agent dispatch and audit, about 300 calls in FactoryGame, although Mnemo can already find a launched agent's transcript and follow it to its end. Rejected: removing team_agent_started (needed when the search fails). Anthropic's directory policy allows a plugin to read conversation data only as far as its function needs it, so a person who installs from the directory decides first; the two calls keep agent workers usable without it.",
+              "decisions": [
+                "The setting is follow_agents under [claude_code] in mnemo2.toml, with a switch in Settings, Claude Code."
+              ],
+              "change": "Reading Claude Code transcripts depends on a user setting, off for a plugin from the directory.",
+              "scenarios": [
+                {
+                  "name": "Agent launched",
+                  "when": [
+                    "the user lets Mnemo follow Claude's agents",
+                    "the lead launches the Agent from a claude_agent block"
+                  ],
+                  "then": [
+                    "Mnemo registers it and sends a notice"
+                  ],
+                  "and": [
+                    "the lead makes no team_agent_started call"
+                  ]
+                },
+                {
+                  "name": "Following is off",
+                  "when": [
+                    "the setting is off",
+                    "the lead launches an agent and reports it with team_agent_started and team_agent_done"
+                  ],
+                  "then": [
+                    "the worker finishes with that report"
+                  ],
+                  "and": [
+                    "no file under ~/.claude/projects was listed or opened"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "Mnemo steers Claude only when the user chose it",
+              "text": "Mnemo SHALL point Claude away from its own search tools and agents, and SHALL approve the launch of its own agents without a prompt, only while the setting prefer_mnemo is on. The setting SHALL be on by default for a plugin connected from the app and off for a plugin from the directory. While it is off, the agent gate SHALL give no decision, except that it still denies a launch that would hand an agent the wrong checkout or run an audit's prompt as another agent.",
+              "why": "Anthropic's directory policy forbids a plugin to interfere with Claude calling other tools unless the user asked for it, and its scan looks for changes to Claude's permissions. The user who leads from Claude Code wants exactly this steering, so it stays as a choice. Rejected: removing the steering for everyone, because the lead then does the workers' job and spends the user's Claude plan; and a separate plugin for the directory, because two texts drift apart.",
+              "decisions": [
+                "The setting is prefer_mnemo under [claude_code] in mnemo2.toml, with a switch in Settings, Claude Code.",
+                "A plugin from the directory never shows the one-time permission offer; its README names the rules."
+              ],
+              "change": "Steering towards Mnemo's tools and automatic launch approval became a user setting.",
+              "scenarios": [
+                {
+                  "name": "New user from the directory",
+                  "when": [
+                    "a plugin from the directory leads a project and the setting was never touched",
+                    "Claude starts one of its own agents"
+                  ],
+                  "then": [
+                    "Mnemo's hooks add no context and give no decision"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The user turns it on",
+                  "when": [
+                    "the user turns on Prefer Mnemo's tools and workers"
+                  ],
+                  "then": [
+                    "the search hint, the agent gate and the automatic approval work as for a plugin connected from the app"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A wrong launch is still stopped",
+                  "when": [
+                    "the setting is off",
+                    "an audit's prompt is launched as another agent"
+                  ],
+                  "then": [
+                    "the gate denies it and says how to launch it"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "Every Mnemo tool says what it is and whether it changes something",
+              "text": "Every tool that Mnemo offers to Claude Code SHALL carry a title and readOnlyHint, and destructiveHint when it is not read-only. A tool SHALL be marked read-only only when it changes no project file, branch, worker, plan, host or record. One tool MUST NOT mix reading and changing: team_hosts lists hosts and team_hosts_change pairs, revokes, links and unlinks them.",
+              "why": "Anthropic's directory policy requires titles and hints on every tool, and clients use them to decide what may run without asking; until now only tools that need approval had hints, and team_hosts asked for approval even to list. Rejected: deriving the hint from the approval level alone, because many tools that run without approval still change a plan or a worker.",
+              "decisions": [
+                "Becoming the lead by a first call does not count as a change; the README says that it happens."
+              ],
+              "change": "All tools carry a title and hints, and team_hosts was split.",
+              "scenarios": [
+                {
+                  "name": "Listing tools",
+                  "when": [
+                    "Claude Code lists Mnemo's tools"
+                  ],
+                  "then": [
+                    "each has a title and readOnlyHint"
+                  ],
+                  "and": [
+                    "team_status is read-only and team_delete is destructive"
+                  ]
+                },
+                {
+                  "name": "Changing a host",
+                  "when": [
+                    "the lead calls team_hosts with action revoke"
+                  ],
+                  "then": [
+                    "the call is refused and names team_hosts_change"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [
+            {
+              "requirement": "The pre-search hint points long lead commands at lead_run",
+              "text": "While the user prefers Mnemo's tools, the PreToolUse `hint --pre-search` hook SHALL add context suggesting lead_run when a Bash or PowerShell command in a registered Mnemo project starts with a known long build or test command, and MUST stay silent inside a `.worktrees` checkout, outside a registered project and for other commands. While the user does not prefer Mnemo's tools the hook MUST stay silent. It MUST NOT block the command or set a permission decision.",
+              "why": "A lead that forgets lead_run runs its builds in a shell again and the user sees nothing. A nudge in the existing non-blocking hint reaches every project's lead without a new hook; blocking was rejected because the shell command is still valid and lead_run only takes allow-listed commands. A plugin from Anthropic's directory may only steer Claude when the user asked for it, so the hint follows the user's setting.",
+              "change": "The hint is silent unless the user prefers Mnemo's tools.",
+              "scenarios": [
+                {
+                  "name": "Long build in the lead checkout",
+                  "when": [
+                    "the user prefers Mnemo's tools",
+                    "the lead runs cargo test --workspace through Bash in a registered project"
+                  ],
+                  "then": [
+                    "the hook adds context naming lead_run"
+                  ],
+                  "and": [
+                    "the command still runs"
+                  ]
+                },
+                {
+                  "name": "Worker checkout stays quiet",
+                  "when": [
+                    "the same command runs inside a .worktrees checkout"
+                  ],
+                  "then": [
+                    "the hook adds nothing"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The setting is off",
+                  "when": [
+                    "the user does not prefer Mnemo's tools",
+                    "the lead runs cargo test --workspace through Bash"
+                  ],
+                  "then": [
+                    "the hook adds nothing"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "plan_show answers short and names the parts it left out",
+              "text": "plan_show SHALL answer with the plan's goal, its steps as header lines with their state, decisions, interfaces, acceptance scenarios, the spec changes in plain words, open drift findings and the last five progress lines, and SHALL name the sections it left out. It SHALL return the sections named in `include` in full, one step's full text for `step`, and the whole plan for `full`.",
+              "why": "292 plan_show answers in eight days held 7.07 million characters, median 22,388; 28 percent was the raw spec changes that the same answer sums up in plain words, and 16 percent the context the lead had written itself. It fills the lead's context and Anthropic's directory policy asks for frugal answers. Rejected: paging, because a page number says nothing about its content.",
+              "decisions": [
+                "Same form as team_status: a short answer, `include` for the named parts."
+              ],
+              "change": "plan_show answers short and returns named sections or one step on request.",
+              "scenarios": [
+                {
+                  "name": "Default answer",
+                  "when": [
+                    "the lead calls plan_show for a plan with a long context"
+                  ],
+                  "then": [
+                    "the answer has no context text and its last line names context"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "One step",
+                  "when": [
+                    "the lead calls plan_show with step 3"
+                  ],
+                  "then": [
+                    "the answer has the full text of step 3"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Everything",
+                  "when": [
+                    "the lead calls plan_show with full true"
+                  ],
+                  "then": [
+                    "the answer is the whole plan"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "agent-workers",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A Claude Code session reaches Mnemo over one stdio bridge",
+              "text": "Where the Mnemo2 helper is installed, the plugin's MCP server SHALL be one stdio bridge that speaks newline-delimited JSON-RPC on stdin and stdout and relays it to the running Mnemo2 instance over loopback HTTP. Stdout MUST carry protocol lines only, with logs on stderr. Inside a registered project the bridge SHALL answer `initialize` itself, find or start the instance in the background, and let later requests wait for it; a `tools/list` that cannot get the instance within its wait SHALL be answered with no tools and followed by a `list_changed` when the instance is up, and a failed start MUST be answered with no tools rather than an error. Outside every registered project the bridge SHALL offer only a stub that lists the registered projects and turns the current folder into one, re-reading the registry on every request. Where the helper is not installed there is no bridge, and the directory plugin's launcher answers in its place.",
+              "why": "Claude Code gives an MCP server about thirty seconds to connect and a cold Mnemo2 start can take longer, so a bridge that simply connected on demand would time out on every cold start. Answering the handshake itself and deferring the instance is what makes the session work. A failed start answers with no tools because Claude Code ignores a later `list_changed` from a server whose listing failed; the bridge keeps looking instead, so an app the user starts by hand still brings the tools in. The stub exists because a session in a folder Mnemo does not know yet would otherwise get an unhelpful empty server. A plugin from the directory can be installed before the app, and then only its launcher can answer.",
+              "change": "The bridge rules hold where the helper is installed; without it the directory plugin's launcher answers.",
+              "scenarios": [
+                {
+                  "name": "A cold project",
+                  "when": [
+                    "the session starts in a registered project whose Mnemo2 is not running"
+                  ],
+                  "then": [
+                    "`initialize` is answered immediately"
+                  ],
+                  "and": [
+                    "the instance is found or started in the background and later tool calls reach it"
+                  ]
+                },
+                {
+                  "name": "The start fails",
+                  "when": [
+                    "the instance cannot be started (a rebuild, a project that will not open)"
+                  ],
+                  "then": [
+                    "`tools/list` is answered with no tools and no error"
+                  ],
+                  "and": [
+                    "the bridge keeps looking and brings the tools in once an instance is up"
+                  ]
+                },
+                {
+                  "name": "An unregistered folder",
+                  "when": [
+                    "the helper is installed and the session starts outside every registered project"
+                  ],
+                  "then": [
+                    "the stub offers only the two registry tools"
+                  ],
+                  "and": [
+                    "registering the folder starts its Mnemo2 and switches the session over"
+                  ]
+                }
+              ]
+            },
+            {
+              "requirement": "An agent worker's run is read from its transcript",
+              "text": "While the user lets Mnemo follow Claude's agents, Mnemo SHALL follow a registered agent worker by reading its `agent-<id>.jsonl` transcript, and every phase, stall clock, hand-back and finish decision SHALL be derived from that file. While the user does not, the phase SHALL be derived from the lead's team_agent_started and team_agent_done calls alone, and there is no stall clock and no thread. The phase MUST NOT be stored as its own field. A run that starts after a close (a resume, a continuation or a restart) SHALL be bounded by a run floor, the transcript length at the run's start, kept in the worker record, so an earlier hand-back or turn end is never read as the new run's. The same transcript SHALL be shown as the worker's thread: its assistant and user text, its tool calls with their input, its tool results with large ones capped and images kept by reference. What the derived phase and finish state are shown as, and who finishes the worker, belong to `external-lead`.",
+              "why": "An agent worker runs in the lead's runtime, so its transcript is the best evidence Mnemo can have, and a second copy of the run state would immediately disagree with it. The floor is what makes the evidence usable across runs: the same agent id keeps writing to the same file, so without a floor the previous run's hand-back reads as this run's and the worker finishes the moment it is resumed. Showing the transcript as the thread is what makes an agent worker look like a Mnemo worker in Mission Control instead of a black box. A user who does not want transcripts read still gets working agent workers from the lead's own two reports.",
+              "change": "Transcripts are read only while the user lets Mnemo follow Claude's agents; otherwise the lead's reports count.",
+              "scenarios": [
+                {
+                  "name": "A first run",
+                  "when": [
+                    "a registered agent writes its first record"
+                  ],
+                  "then": [
+                    "the run starts at that record and the earlier file, if any, is not part of it"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A resumed agent",
+                  "when": [
+                    "the lead resumes a finished agent with SendMessage and it writes again"
+                  ],
+                  "then": [
+                    "the run floor is the transcript length at the resume"
+                  ],
+                  "and": [
+                    "the earlier hand-back is not read as this run's"
+                  ]
+                },
+                {
+                  "name": "A restart",
+                  "when": [
+                    "Mnemo restarts while an agent worker runs"
+                  ],
+                  "then": [
+                    "the watcher resumes from the record's run floor instead of the file's start"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The thread in Mission Control",
+                  "when": [
+                    "the worker's thread is opened"
+                  ],
+                  "then": [
+                    "it shows the transcript's text, tool calls with their input and tool results, with large results capped and images by reference"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Following is off",
+                  "when": [
+                    "the lead calls team_agent_started for a worker while following is off"
+                  ],
+                  "then": [
+                    "the worker's phase is running until team_agent_done"
+                  ],
+                  "and": [
+                    "no transcript is opened"
+                  ]
+                }
+              ]
+            },
+            {
+              "requirement": "An agent that ran outside its pool is folded back onto its branch",
+              "text": "When an agent worked in a folder other than its worker's pool, Mnemo SHALL, when the agent finishes, fold its commits onto the worker's branch only as a clean fast-forward. While the user lets Mnemo follow Claude's agents, the folder SHALL come from the transcript's `cwd` and Mnemo SHALL name it when the agent is registered; otherwise Mnemo SHALL find it at team_agent_done through the agent's `worktree-agent-<id>` branch in the project's repository. Anything that is not a clean fast-forward SHALL be reported to the lead and MUST NOT be forced. A folded folder and its branch SHALL be removed. A first `cwd` in the lead's own checkout SHALL NOT be treated as a stray folder.",
+              "why": "When Claude Code cannot use the folder the WorktreeCreate hook answers, or the plugin has no such hook, the agent can land in Claude Code's own `.claude/worktrees/agent-<id>` on a `worktree-agent-<id>` branch, and its work would be invisible to the worker, its checks and its merge. Folding it is safe only as a fast-forward: a divergent branch means someone else moved the worker's branch, and forcing that would silently discard one side. Naming the folder at registration is what tells the lead where the agent actually is before it finishes. Without the transcript, Git still knows the branch by the agent's id.",
+              "change": "Without transcripts the stray folder is found through the agent's branch in Git.",
+              "scenarios": [
+                {
+                  "name": "A stray worktree",
+                  "when": [
+                    "the agent's transcript `cwd` is Claude Code's own worktree for the agent"
+                  ],
+                  "then": [
+                    "registration names that folder to the lead"
+                  ],
+                  "and": [
+                    "at the finish its commits are folded onto the worker's branch as a fast-forward"
+                  ]
+                },
+                {
+                  "name": "A stray worktree without transcripts",
+                  "when": [
+                    "following is off",
+                    "the agent committed on worktree-agent-<id> and the lead calls team_agent_done"
+                  ],
+                  "then": [
+                    "its commits are folded onto the worker's branch as a fast-forward"
+                  ],
+                  "and": [
+                    "no transcript is opened"
+                  ]
+                },
+                {
+                  "name": "A divergent branch",
+                  "when": [
+                    "the stray branch and the worker's branch have diverged"
+                  ],
+                  "then": [
+                    "nothing is forced and the lead is told"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The lead's own checkout",
+                  "when": [
+                    "the transcript's first `cwd` is the lead's checkout"
+                  ],
+                  "then": [
+                    "it is not treated as a stray folder and no registration note is sent"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A continued audit agent finishes the new audit record",
+              "text": "When the lead continues an earlier audit agent for a follow-up audit, Mnemo SHALL finish the follow-up audit record with the new report, leaving the earlier audit record unchanged, and SHALL run the read-only checkout check on the follow-up audit's own checkout. The report SHALL come from the agent's transcript, followed from the point of continuation, while the user lets Mnemo follow Claude's agents, and otherwise from the lead's team_agent_done call for the follow-up audit.",
+              "why": "Without binding the continued run to the new record, the watcher would revive or re-finish the closed earlier audit and the new one would wait forever; checking the old checkout would pass an audit that changed files in the new one. A user who does not want transcripts read must still be able to finish such an audit, and the lead has its report.",
+              "change": "Without transcripts the lead's team_agent_done brings the follow-up audit's report.",
+              "scenarios": [
+                {
+                  "name": "Continued run reports",
+                  "when": [
+                    "the continued agent writes its report after the continuation"
+                  ],
+                  "then": [
+                    "the follow-up audit is finished with that report"
+                  ],
+                  "and": [
+                    "the earlier audit keeps its old report and stays closed"
+                  ]
+                },
+                {
+                  "name": "Following is off",
+                  "when": [
+                    "following is off and the lead calls team_agent_done with the follow-up audit's id and the agent's report"
+                  ],
+                  "then": [
+                    "the follow-up audit is finished with that report after its checkout check"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The lead finishes a Claude Code agent worker",
+              "text": "While the user lets Mnemo follow Claude's agents, a worker handed to a Claude Code agent SHALL be finished by Mnemo when its registered agent hands back its report in the current run (a SubagentHandback call in its transcript), with that hand-back's message as its report, marking the worker completed and delivering the finished notice to the external lead. An agent whose transcript says it finished without a hand-back in the current run SHALL NOT be finished at once, because it may be waiting on its own background work; it SHALL be finished with its last message as the report only after it stays without a hand-back and without new transcript lines for the stall window. The lead MAY still call team_agent_done to report a failed run or to replace the report; after Mnemo finished the same run it SHALL NOT deliver a second notice. While the user does not let Mnemo follow Claude's agents, the lead's team_agent_done call SHALL finish the worker. While such a worker is working and the user prefers Mnemo's tools, the agent gate SHALL allow the lead's Agent calls without asking; otherwise Claude Code's own permission rules decide.",
+              "why": "An agent worker runs in the lead's own runtime, so Mnemo cannot see it finish by itself, and a worker left at \"working\" holds its pool and its plan step open. With transcripts Mnemo finishes the worker itself when the run ended or the agent handed back its report, so a crash or a stopped agent cannot leave the worker stuck; without them team_agent_done records the report. Approving launches without a prompt is a change to the user's permissions, so it depends on the user's choice.",
+              "change": "Finishing by transcript and approving launches depend on the two user settings.",
+              "scenarios": [
+                {
+                  "name": "Agent worker reaches review",
+                  "when": [
+                    "the lead's agent committed in the worker's worktree",
+                    "the agent hands back its report"
+                  ],
+                  "then": [
+                    "the worker is completed with the hand-back message as its report"
+                  ],
+                  "and": [
+                    "one finished notice reaches the lead",
+                    "team_check, team_review and team_merge work as for any worker"
+                  ]
+                },
+                {
+                  "name": "Agent waits on its own background work",
+                  "when": [
+                    "the agent's transcript says it finished",
+                    "it has not handed back a report in the current run"
+                  ],
+                  "then": [
+                    "the worker is not finished yet"
+                  ],
+                  "and": [
+                    "no finished notice is sent until it hands back or stays idle for the stall window"
+                  ]
+                },
+                {
+                  "name": "Lead reports after Mnemo finished the run",
+                  "when": [
+                    "Mnemo finished an agent worker's run",
+                    "the lead calls team_agent_done with a report for that run"
+                  ],
+                  "then": [
+                    "the worker keeps its completed state with the lead's report"
+                  ],
+                  "and": [
+                    "no second finished notice is sent"
+                  ]
+                },
+                {
+                  "name": "Gate lets the agent run",
+                  "when": [
+                    "an agent-tier worker is working and the user prefers Mnemo's tools",
+                    "the gate-agent hook asks about subagent_type general-purpose"
+                  ],
+                  "then": [
+                    "the decision is allow"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "Claude Code asks",
+                  "when": [
+                    "an agent-tier worker is working and the user does not prefer Mnemo's tools",
+                    "the gate-agent hook asks about subagent_type general-purpose"
+                  ],
+                  "then": [
+                    "the hook gives no decision"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Every Mnemo tool says what it is and whether it changes something",
+              "text": "Every tool that Mnemo offers to Claude Code SHALL carry a title and readOnlyHint, and destructiveHint when it is not read-only. A tool offered to Claude Code SHALL be marked read-only only when it changes no project file, branch, worker, plan, host or record. A tool offered to Claude Code MUST NOT mix reading and changing: team_hosts lists hosts and team_hosts_change pairs, revokes, links and unlinks them. The tools of Mnemo's own agents, such as git, are not covered.",
+              "why": "Anthropic's directory policy requires titles and hints on every tool, and clients use them to decide what may run without asking; until now only tools that need approval had hints, and team_hosts asked for approval even to list. Rejected: deriving the hint from the approval level alone, because many tools that run without approval still change a plan or a worker.",
+              "decisions": [
+                "Becoming the lead by a first call does not count as a change; the README says that it happens."
+              ],
+              "change": "All tools offered to Claude Code carry a title and hints, and team_hosts was split.",
+              "revised_because": "The rule about one tool not mixing reading and changing read as if it also covered the workers' own git tool, which Claude Code never sees.",
+              "scenarios": [
+                {
+                  "name": "Listing tools",
+                  "when": [
+                    "Claude Code lists Mnemo's tools"
+                  ],
+                  "then": [
+                    "each has a title and readOnlyHint"
+                  ],
+                  "and": [
+                    "team_status is read-only and team_delete is destructive"
+                  ]
+                },
+                {
+                  "name": "Changing a host",
+                  "when": [
+                    "the lead calls team_hosts with action revoke"
+                  ],
+                  "then": [
+                    "the call is refused and names team_hosts_change"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only for dispatch-routing, remote-workers and regression-proof: dispatch.rs changes one sentence of the claude_agent answer, remote_tests.rs is adapted to the split team_hosts tool, and checks.toml gains one command. Their rules stay; the changed behaviour is in the deltas for agent-workers, external-lead, tool-suite and plan-board."
     }
   ]
 }

@@ -326,7 +326,7 @@ async fn agent_watch_prices_an_opus_agent_in_team_status() {
         // Looked at twice: the agent's part never counts twice.
         for _ in 0..2 {
             let result = team
-                .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": "agentCost01"}))
+                .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": "agentCost01", "include": ["agent"]}))
                 .await;
             assert!(result.success, "{}", result.output);
             let parsed: serde_json::Value = serde_json::from_str(&result.output).expect("status json");

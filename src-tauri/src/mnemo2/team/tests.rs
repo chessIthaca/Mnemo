@@ -1914,7 +1914,7 @@ async fn start_agent(team: &TeamRuntime, worker_id: &str, extra: serde_json::Val
 
 async fn status_agent(team: &TeamRuntime, worker_id: &str) -> serde_json::Value {
     let result = team
-        .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": worker_id}))
+        .handle_lead_host_tool("team_status", serde_json::json!({"worker_id": worker_id, "include": ["agent"]}))
         .await;
     assert!(result.success, "{}", result.output);
     let parsed: serde_json::Value = serde_json::from_str(&result.output).expect("status json");

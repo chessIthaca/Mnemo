@@ -1,0 +1,12 @@
+team_status answers with what a lead acts on and lists in `more` which parts it left out; `include` returns exactly those parts in full. The same short worker entry goes into the other team tool answers.
+
+Why. The user reported on 2026-12-31 that team_status returns pages of old check results even for one worker, which fills the context of every lead session, and proposed a multi-part answer: short first, more on request. Measured the same day over 12 lead transcripts of eight days: 1,023 team_status calls returned 7.35 million characters. Almost half of that is `check_activity`: the machine's last five check runs with every passed command and the name of every test that failed once and passed on the rerun, repeated in every answer whichever worker was asked about. For one worker it was 73 % of the answer; in one call 13,781 of 14,481 characters. A trial of the short form below on the recorded answers returned 70 % less text in total, and 81 % less for one worker (median 4,728 to 852 characters).
+
+Decision. Nothing gets lost: every part that the short answer cuts can be asked for by name, and `detail: true` keeps returning the whole record. The parts are the existing `include` parameter, extended; no new tool and no paging. Paging was rejected because a page number says nothing about what is on it, while a named part does.
+
+How it works today, all in src-tauri/src/mnemo2/team/:
+- lead_tools.rs: the team_status tool spec (~line 200), its handler (~line 1199), `status_views` (~1638), `STATUS_LONG_FIELDS`, `status_include`, `without_long_fields` (~2022), `worker_status_view` (~2103), `team_status_result` (~2210), `worker_answer` (~2251, the answer of team_check, team_review, team_merge, team_message, team_stop and others).
+- check_activity.rs: `CheckActivity::compact` builds the `check_activity` object for team_status only. The Checks view in the window uses `snapshot()`, which must not change.
+- `ToolResult.data` keeps the full records for internal callers and must not change.
+
+Verification: `cargo test -p mnemo-app --features mnemo2 --lib mnemo2::team`, `cargo test -p mnemo-app --features mnemo2 --lib mnemo2::runtime`, `cargo test -p mnemo-app --features mnemo2 --lib mnemo2::mcp_server`, `cargo clippy --workspace --all-targets`. The machine is often busy with another project's builds, so a test that only exceeds its 10 second budget is run again alone before it counts as a failure.

@@ -681,6 +681,15 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
                 "the compact entry carries {oversized}: {entry}"
             );
         }
+        // `name` equal to the id and `routing` are left out; `more` names the
+        // parts the short entry left out (plan c269d250).
+        assert!(entry.get("name").is_none(), "{entry}");
+        assert!(entry.get("routing").is_none(), "{entry}");
+        assert_eq!(
+            answer["more"],
+            json!(["findings", "checks", "review"]),
+            "{answer}"
+        );
         // Only the open finding, and only its identity.
         let findings = entry["findings"].as_array().expect("findings");
         assert_eq!(findings.len(), 1);
@@ -718,6 +727,13 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
         assert_eq!(merged_entry["status"], "merged");
         assert_eq!(merged_entry["merge"]["commit"], "abcdef0123456789");
         assert!(merged_entry.get("review").is_none(), "{merged_entry}");
+        assert_eq!(merged_entry["kind"], "implementation");
+        for key in ["tier", "branch", "worktree", "findings", "checks", "brief"] {
+            assert!(
+                merged_entry.get(key).is_none(),
+                "the merged entry carries {key}: {merged_entry}"
+            );
+        }
 
         // `detail` returns the record as before, transcripts aside.
         let full = team_status_answer(&team, json!({"detail": true})).await;
@@ -738,6 +754,9 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
             entry.get("transcript").is_none(),
             "transcripts stay out: {entry}"
         );
+        // `detail` carries the worker parts whole but names only `check_runs`
+        // in `more` (none here: the machine ran no check).
+        assert!(full.get("more").is_none(), "{full}");
 
         // The worker_id filter works in both forms; an unknown id still fails.
         for detail in [false, true] {
@@ -757,6 +776,412 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
         team.shutdown().await;
     })
     .await;
+}
+
+/// `more` names the parts the default `team_status` answer left out, in
+/// `STATUS_PARTS` order, and is absent when the workers have none of them
+/// (plan c269d250).
+#[tokio::test]
+async fn team_status_names_the_parts_it_left_out() {
+    crate::mnemo2::test_budget::within_budget("team_status_names_the_parts_it_left_out", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let mut reviewed = reviewed_worker(root.path(), "00000001000000000001");
+        reviewed.review_risk = "high".to_string();
+        let team = open_test_team(&git, root.path(), state.path(), vec![reviewed]).await;
+        let answer = team_status_answer(&team, json!({})).await;
+        assert_eq!(
+            answer["more"],
+            json!(["findings", "checks", "review"]),
+            "{answer}"
+        );
+        // `review_risk` is in the short entry only when it is high.
+        assert_eq!(answer["result"][0]["review_risk"], "high", "{answer}");
+        team.shutdown().await;
+
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let plain = worker(root.path(), "00000001000000000002");
+        let team = open_test_team(&git, root.path(), state.path(), vec![plain]).await;
+        let answer = team_status_answer(&team, json!({})).await;
+        assert!(answer.get("more").is_none(), "{answer}");
+        assert!(
+            answer["result"][0].get("review_risk").is_none(),
+            "{answer}"
+        );
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// Every worker part named in `include` comes back exactly as `detail`
+/// returns it, for an open and a merged worker, and `more` no longer names
+/// it (plan c269d250).
+#[tokio::test]
+async fn team_status_include_returns_each_part_like_detail() {
+    crate::mnemo2::test_budget::within_budget("team_status_include_returns_each_part_like_detail", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let open = reviewed_worker(root.path(), "00000001000000000001");
+        let mut merged = merged_worker(root.path(), "00000001000000000002");
+        merged.opening_prompt = Some("the merged opening prompt".to_string());
+        merged.brief = "the merged brief".to_string();
+        merged.findings = open.findings.clone();
+        merged.checks = open.checks.clone();
+        merged.review = open.review.clone();
+        let team = open_test_team(&git, root.path(), state.path(), vec![open, merged]).await;
+        for part in crate::mnemo2::team::lead_tools::STATUS_PARTS {
+            if part == "check_runs" {
+                continue;
+            }
+            let included = team_status_answer(&team, json!({"include": [part]})).await;
+            let detail =
+                team_status_answer(&team, json!({"detail": true, "include": [part]})).await;
+            let included_entries = included["result"].as_array().expect("workers");
+            let detail_entries = detail["result"].as_array().expect("workers");
+            assert_eq!(included_entries.len(), 2, "{included}");
+            for (index, (with, full)) in
+                included_entries.iter().zip(detail_entries.iter()).enumerate()
+            {
+                assert_eq!(
+                    with.get(part),
+                    full.get(part),
+                    "worker {index}, part {part}: include {with} vs detail {full}"
+                );
+            }
+            if let Some(more) = included.get("more").and_then(Value::as_array) {
+                assert!(
+                    !more.iter().any(|name| name == part),
+                    "more still names {part}: {included}"
+                );
+            }
+        }
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A merged worker's short entry holds only its identity, plan step, merge
+/// commit and any error, and is under 400 characters (plan c269d250).
+#[tokio::test]
+async fn a_merged_worker_is_one_short_entry() {
+    crate::mnemo2::test_budget::within_budget("a_merged_worker_is_one_short_entry", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let reviewed = reviewed_worker(root.path(), "00000001000000000001");
+        let mut with_error = merged_worker(root.path(), "00000001000000000001");
+        with_error.error =
+            Some("merged, but its worktree cleanup did not finish: removed".to_string());
+        with_error.model = Some("scripted-a".to_string());
+        with_error.plan_id = Some("plan0001".to_string());
+        with_error.plan_step = Some(2);
+        with_error.findings = reviewed.findings;
+        with_error.checks = reviewed.checks;
+        with_error.review = reviewed.review;
+        with_error.brief = "the whole brief ".repeat(40);
+        with_error.opening_prompt = Some("the whole opening prompt ".repeat(40));
+        let plain = merged_worker(root.path(), "00000001000000000002");
+        let team =
+            open_test_team(&git, root.path(), state.path(), vec![with_error, plain]).await;
+        let answer = team_status_answer(&team, json!({})).await;
+        let entries = answer["result"].as_array().expect("workers");
+        let entry = &entries[0];
+        let allowed = [
+            "error", "id", "kind", "merge", "model", "plan_id", "plan_step", "status",
+        ];
+        for key in entry.as_object().expect("object").keys() {
+            assert!(
+                allowed.contains(&key.as_str()),
+                "unexpected key {key}: {entry}"
+            );
+        }
+        assert_eq!(
+            entry["error"],
+            "merged, but its worktree cleanup did not finish: removed"
+        );
+        assert_eq!(entry["merge"]["commit"], "abcdef0123456789");
+        assert!(
+            entry.to_string().len() < 400,
+            "the merged entry is {} chars: {entry}",
+            entry.to_string().len()
+        );
+        assert!(entries[1].get("error").is_none(), "{}", entries[1]);
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// `team_status` for one worker stays short even when five recent runs of
+/// other workers each carry fifty flaky test names, and names none of them
+/// (plan c269d250).
+#[tokio::test]
+async fn team_status_for_one_worker_stays_short_with_a_busy_check_history() {
+    crate::mnemo2::test_budget::within_budget("team_status_for_one_worker_stays_short_with_a_busy_check_history", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let reviewed = reviewed_worker(root.path(), "00000001000000000001");
+        let team = open_test_team(&git, root.path(), state.path(), vec![reviewed]).await;
+        let flaky: Vec<String> = (0..50)
+            .map(|index| format!("flaky_test_name_{index}"))
+            .collect();
+        for index in 0..5 {
+            crate::mnemo2::team::check_run::activity::push_flaky_run(
+                &team.check_runs.activity,
+                &format!("other{index:03}"),
+                &format!("tip{index:04}"),
+                &flaky,
+            );
+        }
+        let answer =
+            team_status_answer(&team, json!({"worker_id": "00000001000000000001"})).await;
+        let text = answer.to_string();
+        assert!(
+            text.len() < 1_500,
+            "the answer is {} characters: {text}",
+            text.len()
+        );
+        for index in 0..5 {
+            assert!(!text.contains(&format!("other{index:03}")), "{text}");
+        }
+        for name in &flaky {
+            assert!(
+                !text.contains(name.as_str()),
+                "flaky test name leaked: {name}"
+            );
+        }
+        let full = team_status_answer(
+            &team,
+            json!({"worker_id": "00000001000000000001", "include": ["check_runs"]}),
+        )
+        .await;
+        assert_eq!(
+            full["check_activity"]["recent"].as_array().map(Vec::len),
+            Some(5),
+            "{full}"
+        );
+        // `detail` carries the whole record; only the full check runs are left
+        // out and named in `more`.
+        let detail = team_status_answer(
+            &team,
+            json!({"worker_id": "00000001000000000001", "detail": true}),
+        )
+        .await;
+        assert_eq!(detail["more"], json!(["check_runs"]), "{detail}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A team_review answer shows at most 160 characters of a long review
+/// summary, and `data` keeps the whole summary (plan c269d250).
+#[tokio::test]
+async fn a_review_answer_does_not_repeat_the_whole_summary() {
+    crate::mnemo2::test_budget::within_budget("a_review_answer_does_not_repeat_the_whole_summary", async move {
+        use crate::mnemo2::dispatch_routing::RoutingMode;
+        let fixture = review_fixture(RoutingMode::Off, "summary000001").await;
+        let summary = "s".repeat(2_000);
+        let args = json!({
+            "worker_id": fixture.record.id,
+            "summary": summary,
+            "findings": [],
+            "evidence": serde_json::to_value(evidence()).expect("evidence"),
+        });
+        let answer = fixture.team.handle_lead_host_tool("team_review", args).await;
+        assert!(answer.success, "{answer:?}");
+        let parsed: Value = serde_json::from_str(&answer.output).expect("JSON answer");
+        let short = parsed["result"]["review"]["summary"]
+            .as_str()
+            .expect("the review summary");
+        assert!(
+            short.chars().count() <= 161,
+            "{} chars: {short}",
+            short.chars().count()
+        );
+        assert!(short.ends_with('…'), "{short}");
+        let data_summary = answer
+            .data
+            .as_ref()
+            .expect("data")
+            .get("review")
+            .and_then(|review| review.get("summary"))
+            .and_then(Value::as_str)
+            .expect("the whole summary in data");
+        assert_eq!(data_summary.len(), 2_000);
+        fixture.team.shutdown().await;
+    })
+    .await;
+}
+
+/// `short_entry` trims the agent, caps `stale_overlap` at five names and cuts
+/// the review summary to 160 characters on character boundaries; `include`
+/// puts the full parts back (plan c269d250).
+#[test]
+fn the_short_entry_cuts_the_agent_and_the_overlap() {
+    crate::mnemo2::test_budget::within_budget_sync("the_short_entry_cuts_the_agent_and_the_overlap", move || {
+        let names: Vec<String> = (0..7).map(|index| format!("src/file_{index}.rs")).collect();
+        let summary = "é".repeat(200);
+        let full_agent = json!({
+            "id": "a1b2c3",
+            "transcript": "transcript.jsonl",
+            "last_activity_ms": 1700000000000_u128,
+            "tool_calls": 7,
+            "tokens": 1200,
+            "input_tokens": 900,
+            "output_tokens": 300,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 20,
+            "started_ms": 1699999999000_u128,
+            "cost_micros": 4200,
+            "cost_note": "estimate",
+            "finished": false,
+            "stalled": false,
+            "waiting_on_background": false,
+        });
+        let full = json!({
+            "id": "worker01",
+            "status": "in_review",
+            "agent": full_agent,
+            "stale_overlap": names,
+            "routing": {"hint_tier": "routine", "routed_by": "laya"},
+            "review": {"summary": summary, "tip": "abcdef01", "lane": "review"},
+            "findings": [],
+            "checks": [],
+        });
+        let mut compact = full.clone();
+        compact["name"] = json!("worker01");
+
+        let short = crate::mnemo2::team::lead_tools::short_entry(&compact, &full, &[]);
+        assert!(short.get("routing").is_none(), "{short}");
+        assert_eq!(short["stale_overlap"], json!(names[..5]), "{short}");
+        assert_eq!(short["stale_overlap_more"], 2, "{short}");
+        let mut agent_keys: Vec<String> = short["agent"]
+            .as_object()
+            .expect("the agent object")
+            .keys()
+            .cloned()
+            .collect();
+        agent_keys.sort();
+        assert_eq!(
+            agent_keys,
+            [
+                "finished",
+                "id",
+                "last_activity_ms",
+                "stalled",
+                "tokens",
+                "tool_calls",
+                "transcript"
+            ],
+            "{short}"
+        );
+        assert_eq!(
+            short["review"]["summary"],
+            json!(format!("{}…", "é".repeat(160))),
+            "{short}"
+        );
+
+        let mut waiting = full.clone();
+        waiting["agent"]["waiting_on_background"] = json!(true);
+        let mut waiting_compact = waiting.clone();
+        waiting_compact["name"] = json!("worker01");
+        let short_waiting =
+            crate::mnemo2::team::lead_tools::short_entry(&waiting_compact, &waiting, &[]);
+        assert_eq!(
+            short_waiting["agent"]["waiting_on_background"], true,
+            "{short_waiting}"
+        );
+
+        let include = vec![
+            "agent".to_string(),
+            "stale_overlap".to_string(),
+            "routing".to_string(),
+        ];
+        let included = crate::mnemo2::team::lead_tools::short_entry(&compact, &full, &include);
+        assert_eq!(included["agent"], full["agent"], "{included}");
+        assert_eq!(
+            included["stale_overlap"], full["stale_overlap"],
+            "{included}"
+        );
+        assert_eq!(included["routing"], full["routing"], "{included}");
+        assert!(included.get("stale_overlap_more").is_none(), "{included}");
+    });
+}
+
+/// A `team_status` answer for one plan shows only its workers' check runs,
+/// not another plan's (plan c269d250).
+#[tokio::test]
+async fn team_status_for_a_plan_shows_its_workers_runs() {
+    crate::mnemo2::test_budget::within_budget("team_status_for_a_plan_shows_its_workers_runs", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let first_id = "00000001000000000001";
+        let second_id = "00000001000000000002";
+        let mut first = worker(root.path(), first_id);
+        first.plan_id = Some("planone".to_string());
+        first.plan_step = Some(1);
+        let mut second = worker(root.path(), second_id);
+        second.plan_id = Some("plantwo".to_string());
+        second.plan_step = Some(1);
+        let team = open_test_team(&git, root.path(), state.path(), vec![first, second]).await;
+        let flaky = vec!["flaky_test_name".to_string()];
+        crate::mnemo2::team::check_run::activity::push_flaky_run(
+            &team.check_runs.activity,
+            first_id,
+            "tip00001",
+            &flaky,
+        );
+        crate::mnemo2::team::check_run::activity::push_flaky_run(
+            &team.check_runs.activity,
+            second_id,
+            "tip00002",
+            &flaky,
+        );
+        let answer = team_status_answer(&team, json!({"plan_id": "planone"})).await;
+        let recent = answer["check_activity"]["recent"]
+            .as_array()
+            .expect("recent runs");
+        assert_eq!(recent.len(), 1, "{answer}");
+        assert_eq!(recent[0]["worker_ids"], json!([first_id]), "{answer}");
+        let text = answer.to_string();
+        assert!(!text.contains(second_id), "{text}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A plain status view (no `detail`) leaves the worker's conversation out;
+/// `detail` keeps it and the record parts are equal (plan c269d250).
+#[test]
+fn a_plain_status_view_leaves_the_conversation_out() {
+    crate::mnemo2::test_budget::within_budget_sync("a_plain_status_view_leaves_the_conversation_out", move || {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut record = worker(dir.path(), "plainview01");
+        let marker = "unique-conversation-marker";
+        record.transcript = std::sync::Arc::new(mnemo::headless::Transcript {
+            messages: vec![mnemo::provider::Message::text(
+                mnemo::provider::Role::User,
+                marker,
+            )],
+        });
+        let plain = crate::mnemo2::team::lead_tools::status_record_view(&record, false);
+        let full = crate::mnemo2::team::lead_tools::status_record_view(&record, true);
+        assert!(!plain.to_string().contains(marker), "{plain}");
+        assert!(full.to_string().contains(marker), "{full}");
+        for part in ["findings", "checks", "review"] {
+            assert_eq!(plain.get(part), full.get(part), "part {part}");
+        }
+    });
 }
 
 /// Every team tool answers with the same compact worker entry the lead

@@ -9,6 +9,19 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.17.1] — 2026-12-31
+
+Mnemo answers Claude Code much more briefly when it asks about the team, so a session spends fewer tokens on it.
+
+### Changed
+
+- `team_status` answers are much shorter: about two thirds less text on 1,022 recorded answers. They show what the lead acts on, `more` names the parts left out, and `include` returns exactly those. Check runs of other workers no longer come with a question about one worker.
+- The other team tools, such as `team_review` and `team_merge`, answer with the same short worker entry.
+
+### Fixed
+
+- Two Mnemo windows that start at the same moment no longer share a temporary file when they update the `mnemo2-mcp` helper, so one cannot disturb the copy of the other.
+
 ## [2.17.0] — 2026-12-31
 
 The Claude Code plugin can be installed straight from GitHub, and Mnemo's proof of a bug fix's regression test gets stuck less often.

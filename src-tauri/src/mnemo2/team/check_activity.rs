@@ -45,6 +45,9 @@ pub(in super::super) const TAIL_BYTES: usize = 64 * 1024;
 /// How many recent runs `team_status`'s compact `check_activity` carries.
 const COMPACT_RECENT: usize = 5;
 
+/// How many recent runs `team_status`'s short `check_activity` carries.
+const BRIEF_RECENT: usize = 3;
+
 /// The note a run that stopped without finishing carries.
 const STOPPED: &str = "the check run stopped unexpectedly";
 
@@ -288,6 +291,43 @@ impl CheckActivity {
         value
     }
 
+    /// Whether the machine has a run on it now or a finished run recorded,
+    /// for `team_status`'s `more` list.
+    pub(in super::super) fn has_run(&self) -> bool {
+        let state = self.lock();
+        state.running.is_some() || !state.recent.is_empty()
+    }
+
+    /// The short picture for `team_status` (plan c269d250): the line and the
+    /// run on the machine now, plus at most the three newest finished runs
+    /// that concern the question. `compact` keeps the full recent runs for
+    /// `include: ["check_runs"]`.
+    pub(in super::super) fn brief(&self, scope: BriefScope<'_>) -> Value {
+        let snapshot = self.snapshot();
+        let recent: Vec<Value> = snapshot
+            .recent
+            .iter()
+            .filter(|run| brief_run_in_scope(run, &scope))
+            .take(BRIEF_RECENT)
+            .map(brief_run)
+            .collect();
+        let mut value = serde_json::Map::new();
+        value.insert(
+            "queue".to_string(),
+            serde_json::to_value(&snapshot.queue).unwrap_or(Value::Null),
+        );
+        value.insert(
+            "running".to_string(),
+            snapshot
+                .running
+                .as_ref()
+                .map(brief_running)
+                .unwrap_or(Value::Null),
+        );
+        value.insert("recent".to_string(), Value::Array(recent));
+        Value::Object(value)
+    }
+
     /// `key` (a worker id, the lead's, or lead_run's) took a place at the end
     /// of the line.
     pub(in super::super) fn queued(&self, key: &str) {
@@ -517,6 +557,120 @@ impl CheckActivity {
     }
 }
 
+/// Which finished runs `team_status`'s short `check_activity` carries.
+pub(in super::super) enum BriefScope<'a> {
+    /// One worker: only runs that name it.
+    Worker(&'a str),
+    /// One plan: the answer's workers' runs and runs that name no worker.
+    Plan(&'a [String]),
+    /// Every run.
+    All,
+}
+
+/// Whether `run` concerns the question `scope` asks.
+fn brief_run_in_scope(run: &RunSummary, scope: &BriefScope<'_>) -> bool {
+    match scope {
+        BriefScope::Worker(id) => run.worker_ids.iter().any(|worker| worker == id),
+        BriefScope::Plan(workers) => {
+            run.worker_ids.is_empty()
+                || run
+                    .worker_ids
+                    .iter()
+                    .any(|worker| workers.iter().any(|id| id == worker))
+        }
+        BriefScope::All => true,
+    }
+}
+
+/// The first eight characters of a tip, cut on a character boundary.
+fn tip_short(tip: &str) -> String {
+    tip.chars().take(8).collect()
+}
+
+/// One failed command with its whole detail.
+fn brief_failed(summary: &CommandSummary) -> Value {
+    serde_json::json!({
+        "command": summary.command,
+        "detail": summary.detail,
+    })
+}
+
+/// The short form of the run on the machine now.
+fn brief_running(running: &RunningCheck) -> Value {
+    let failed: Vec<Value> = running
+        .finished
+        .iter()
+        .filter(|summary| summary.status == "failed")
+        .map(brief_failed)
+        .collect();
+    let now: Vec<&str> = running
+        .running_commands
+        .iter()
+        .map(|command| command.command.as_str())
+        .collect();
+    let mut view = serde_json::json!({
+        "kind": running.kind,
+        "tip": running.tip,
+        "started_ms": running.started_ms,
+        "commands": running.commands.len(),
+        "finished": running.finished.len(),
+        "now": now,
+    });
+    if let Some(object) = view.as_object_mut() {
+        if !running.worker_ids.is_empty() {
+            object.insert("worker_ids".to_string(), serde_json::json!(running.worker_ids));
+        }
+        if !failed.is_empty() {
+            object.insert("failed".to_string(), Value::Array(failed));
+        }
+    }
+    view
+}
+
+/// The short form of one finished run.
+fn brief_run(run: &RunSummary) -> Value {
+    let tip = run
+        .tip
+        .as_deref()
+        .or(run.train_sha.as_deref())
+        .or(run.lead_tip.as_deref())
+        .map(tip_short);
+    let failed: Vec<Value> = run
+        .commands
+        .iter()
+        .filter(|command| command.status == "failed")
+        .map(brief_failed)
+        .collect();
+    let mut view = serde_json::json!({
+        "kind": run.kind,
+        "result": run.result,
+        "tip": tip,
+        "finished_ms": run.finished_ms,
+    });
+    if let Some(object) = view.as_object_mut() {
+        if !run.worker_ids.is_empty() {
+            object.insert("worker_ids".to_string(), serde_json::json!(run.worker_ids));
+        }
+        for (name, status) in [("passed", "passed"), ("flaky", "flaky"), ("skipped", "skipped")] {
+            let count = run
+                .commands
+                .iter()
+                .filter(|command| command.status == status)
+                .count();
+            if count > 0 {
+                object.insert(name.to_string(), serde_json::json!(count));
+            }
+        }
+        if !failed.is_empty() {
+            object.insert("failed".to_string(), Value::Array(failed));
+        }
+        if let Some(note) = &run.note {
+            object.insert("note".to_string(), serde_json::json!(note));
+        }
+    }
+    view
+}
+
 /// The running run's handle. Dropping it unfinished (a panic or a cancel)
 /// records the run as failed.
 pub(in super::super) struct ActivityRun {
@@ -573,8 +727,41 @@ pub(in super::super) fn describe(snapshot: &CheckActivitySnapshot) -> Value {
     })
 }
 
+/// Record one finished worker run whose one command flaked on `flaky`, for
+/// the `team_status` short-form tests.
+#[cfg(test)]
+pub(in super::super) fn push_flaky_run(activity: &CheckActivity, worker_id: &str, tip: &str, flaky: &[String]) {
+    let report = RunReport {
+        outcomes: vec![super::CommandOutcome {
+            command: "cargo test".to_string(),
+            passed: true,
+            headline: "exit 0, 1.0s".to_string(),
+            failing: String::new(),
+            changed_files: false,
+            skipped: false,
+            flaky: flaky.to_vec(),
+            rerun_output: String::new(),
+            full_output: None,
+        }],
+        missing: Vec::new(),
+        notes: Vec::new(),
+    };
+    let run = activity.begin(
+        RunSubject {
+            kind: CheckRunKind::Worker,
+            worker_ids: vec![worker_id.to_string()],
+            tip: Some(tip.to_string()),
+            train_sha: None,
+            lead_tip: None,
+        },
+        &[],
+    );
+    run.finish(Ok(&report));
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::CommandOutcome;
     use super::*;
     use serde_json::json;
 
@@ -733,6 +920,192 @@ mod tests {
         assert_eq!(recent.len(), RECENT_RUNS);
         assert_eq!(recent[0].worker_ids, vec!["w24".to_string()]);
         assert_eq!(recent[0].result, "error");
+        });
+    }
+
+    /// A `CommandOutcome` with the given status, for the short-form tests.
+    fn brief_outcome(command: &str, status: &str, detail: &str, flaky: &[String]) -> CommandOutcome {
+        CommandOutcome {
+            command: command.to_string(),
+            passed: matches!(status, "passed" | "skipped" | "flaky"),
+            headline: detail.to_string(),
+            failing: String::new(),
+            changed_files: false,
+            skipped: status == "skipped",
+            flaky: flaky.to_vec(),
+            rerun_output: String::new(),
+            full_output: None,
+        }
+    }
+
+    /// One finished run of `worker` whose tip is `tip`.
+    fn brief_worker_run(activity: &CheckActivity, worker: &str, tip: &str) {
+        let run = activity.begin(
+            RunSubject {
+                kind: CheckRunKind::Worker,
+                worker_ids: vec![worker.to_string()],
+                tip: Some(tip.to_string()),
+                train_sha: None,
+                lead_tip: None,
+            },
+            &[],
+        );
+        run.finish(Err("no checks"));
+    }
+
+    #[test]
+    fn brief_counts_passes_and_keeps_failures_in_full() {
+        within_budget_sync("brief_counts_passes_and_keeps_failures_in_full", || {
+            let activity = CheckActivity::default();
+            let flaky: Vec<String> = (0..50).map(|index| format!("test_flaky_{index}")).collect();
+            let failure = "exit 1, 2.0s: thread 'tests::one' panicked at src/x.rs:1";
+            let report = RunReport {
+                outcomes: vec![
+                    brief_outcome("pass one", "passed", "exit 0, 1.0s", &[]),
+                    brief_outcome("pass two", "passed", "exit 0, 1.0s", &[]),
+                    brief_outcome("flaky one", "flaky", "passed on rerun", &flaky),
+                    brief_outcome("skip one", "skipped", "skipped: documentation-only change", &[]),
+                    brief_outcome("fail one", "failed", failure, &[]),
+                ],
+                missing: Vec::new(),
+                notes: Vec::new(),
+            };
+            let run = activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Worker,
+                    worker_ids: vec!["w1".to_string()],
+                    tip: Some("w1tip000".to_string()),
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &[],
+            );
+            run.finish(Ok(&report));
+            let brief = activity.brief(BriefScope::Worker("w1"));
+            let recent = &brief["recent"][0];
+            assert_eq!(recent["passed"], 2);
+            assert_eq!(recent["flaky"], 1);
+            assert_eq!(recent["skipped"], 1);
+            assert_eq!(recent["result"], "failed");
+            assert_eq!(recent["failed"].as_array().expect("failed commands").len(), 1);
+            assert_eq!(recent["failed"][0]["command"], "fail one");
+            assert_eq!(recent["failed"][0]["detail"], failure);
+            let text = brief.to_string();
+            for name in &flaky {
+                assert!(!text.contains(name.as_str()), "flaky name leaked: {name}");
+            }
+        });
+    }
+
+    #[test]
+    fn brief_shows_only_the_asked_workers_runs() {
+        within_budget_sync("brief_shows_only_the_asked_workers_runs", || {
+            let activity = CheckActivity::default();
+            brief_worker_run(&activity, "a", "a0000001");
+            brief_worker_run(&activity, "b", "b0000001");
+            let lead = activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Lead,
+                    worker_ids: Vec::new(),
+                    tip: None,
+                    train_sha: None,
+                    lead_tip: Some("lead0001".to_string()),
+                },
+                &[],
+            );
+            lead.finish(Err("no checks"));
+            brief_worker_run(&activity, "a", "a0000002");
+
+            let tips = |brief: &Value| -> Vec<String> {
+                brief["recent"]
+                    .as_array()
+                    .expect("recent")
+                    .iter()
+                    .map(|run| run["tip"].as_str().expect("tip").to_string())
+                    .collect()
+            };
+
+            let worker = activity.brief(BriefScope::Worker("a"));
+            assert_eq!(
+                tips(&worker),
+                vec!["a0000002".to_string(), "a0000001".to_string()]
+            );
+
+            let plan = activity.brief(BriefScope::Plan(&["a".to_string()]));
+            assert_eq!(
+                tips(&plan),
+                vec![
+                    "a0000002".to_string(),
+                    "lead0001".to_string(),
+                    "a0000001".to_string()
+                ]
+            );
+
+            let all = activity.brief(BriefScope::All);
+            assert_eq!(
+                tips(&all),
+                vec![
+                    "a0000002".to_string(),
+                    "lead0001".to_string(),
+                    "b0000001".to_string()
+                ]
+            );
+
+            // Five runs: still at most three, newest first.
+            let many = CheckActivity::default();
+            for index in 0..5 {
+                brief_worker_run(&many, "a", &format!("tip{index:05}"));
+            }
+            let brief = many.brief(BriefScope::Worker("a"));
+            assert_eq!(
+                tips(&brief),
+                vec![
+                    "tip00004".to_string(),
+                    "tip00003".to_string(),
+                    "tip00002".to_string()
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn brief_running_counts_commands_and_names_the_one_that_runs() {
+        within_budget_sync("brief_running_counts_commands_and_names_the_one_that_runs", || {
+            let activity = CheckActivity::default();
+            let commands = [
+                "cargo test".to_string(),
+                "npm test".to_string(),
+                "cargo clippy".to_string(),
+            ];
+            let run = activity.begin(
+                RunSubject {
+                    kind: CheckRunKind::Worker,
+                    worker_ids: vec!["b".to_string()],
+                    tip: Some("b0000001".to_string()),
+                    train_sha: None,
+                    lead_tip: None,
+                },
+                &commands,
+            );
+            let progress = run.progress();
+            progress(CheckProgress::CommandStarted { index: 0, command: "cargo test" });
+            progress(CheckProgress::CommandStarted { index: 1, command: "npm test" });
+            progress(CheckProgress::CommandFinished {
+                index: 1,
+                command: "npm test",
+                passed: true,
+                elapsed: std::time::Duration::from_millis(5),
+            });
+            let brief = activity.brief(BriefScope::Worker("a"));
+            let running = &brief["running"];
+            assert!(running.is_object(), "{brief}");
+            assert_eq!(running["kind"], "worker");
+            assert_eq!(running["worker_ids"], json!(["b"]));
+            assert_eq!(running["commands"], 3);
+            assert_eq!(running["finished"], 1);
+            assert_eq!(running["now"], json!(["cargo test"]));
+            assert!(running.get("failed").is_none());
+            run.finish(Err("done"));
         });
     }
 }

@@ -9,9 +9,14 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.17.1] — 2026-12-31
+
+Mnemo answers Claude Code much more briefly when it asks about the team, so a session spends fewer tokens on it.
+
 ### Changed
 
-- `team_status` answers are much shorter. They show what the lead acts on, `more` names the parts left out, and `include` returns exactly those. Check runs of other workers no longer come with a question about one worker.
+- `team_status` answers are much shorter: about two thirds less text on 1,022 recorded answers. They show what the lead acts on, `more` names the parts left out, and `include` returns exactly those. Check runs of other workers no longer come with a question about one worker.
+- The other team tools, such as `team_review` and `team_merge`, answer with the same short worker entry.
 
 ## [2.17.0] — 2026-12-31
 

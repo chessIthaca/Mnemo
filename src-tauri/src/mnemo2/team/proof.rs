@@ -333,53 +333,244 @@ fn plain_path(raw: &str) -> String {
 }
 
 /// The one-based line of the `#[cfg(test)]` that opens a file's inline test
-/// module: the first `#[cfg(test)]` whose next line, past blank lines and
-/// other attributes (`#[...]`), starts with `mod `. Other `#[cfg(test)]` items above it (a test seam in production
-/// code) do not start the test code. Without such a line the first
-/// `#[cfg(test)]` of any kind is used.
+/// module: the first `#[cfg(test)]` whose item — the text after it on the
+/// same line, or the next non-blank, non-attribute line past blank lines and
+/// other attributes — starts with `mod ` and is not a declaration ending in
+/// `;` (before any trailing `//` comment). A `#[cfg(test)]` on any other item
+/// (a test-only method or constant, or a `mod tests;` declaration) does not
+/// open the module.
 fn cfg_test_line(text: &str) -> Option<u32> {
     let lines: Vec<&str> = text.lines().collect();
     let is_cfg = |line: &&str| line.trim_start().starts_with("#[cfg(test)]");
-    let module = lines.iter().enumerate().position(|(index, line)| {
-        is_cfg(line)
-            && lines[index + 1..]
-                .iter()
-                .find(|next| !next.trim().is_empty() && !next.trim().starts_with("#["))
-                .is_some_and(|next| next.trim().starts_with("mod "))
-    });
-    module
-        .or_else(|| lines.iter().position(is_cfg))
+    lines
+        .iter()
+        .enumerate()
+        .position(|(index, line)| {
+            if !is_cfg(line) {
+                return false;
+            }
+            let rest = line.trim_start()["#[cfg(test)]".len()..].trim();
+            let item = if !rest.is_empty() && !rest.starts_with("//") {
+                rest
+            } else {
+                match lines[index + 1..]
+                    .iter()
+                    .find(|next| !next.trim().is_empty() && !next.trim().starts_with("#["))
+                {
+                    Some(next) => next.trim(),
+                    None => return false,
+                }
+            };
+            let item = item.split("//").next().unwrap_or(item).trim_end();
+            item.starts_with("mod ") && !item.ends_with(';')
+        })
         .map(|index| index as u32 + 1)
 }
 
-/// The new-side start line of a hunk header (`@@ -a,b +c,d @@`).
-fn hunk_new_start(hunk: &[String]) -> Option<u32> {
-    let header = hunk.first()?;
-    let new_side = header.split_whitespace().find(|piece| piece.starts_with('+'))?;
-    new_side.trim_start_matches('+').split(',').next()?.parse().ok()
+/// The one-based, inclusive last line of a tree-sitter node. A node that ends
+/// at column 0 ends on the line before its end row (a doc comment can carry
+/// the newline of the next line).
+fn node_last_line(node: tree_sitter::Node) -> u32 {
+    let end = node.end_position();
+    let start = node.start_position();
+    let line = if end.column == 0 && end.row > start.row {
+        end.row as u32
+    } else {
+        end.row as u32 + 1
+    };
+    line.max(start.row as u32 + 1)
 }
 
-/// Keep a hunk of a section: `true` when it is a source hunk, `false` when it
-/// lies in the tip file's inline test module.
-fn keep_hunk(boundary: Option<u32>, hunk: &[String]) -> bool {
-    match (boundary, hunk_new_start(hunk)) {
-        (Some(boundary), Some(start)) => start < boundary,
-        // No boundary (no `#[cfg(test)]` in the tip file, or a header we cannot
-        // read) keeps the hunk: a source hunk left behind only weakens the
-        // proof, while a test hunk kept would delete the test itself.
-        _ => true,
+/// The first of the `///` and `#[` lines directly above `attribute_line`
+/// (one-based), stopping at a blank line, a plain `//` comment or any other
+/// line.
+fn attribute_range_start(lines: &[&str], attribute_line: u32) -> u32 {
+    let mut start = attribute_line;
+    let mut index = attribute_line as usize - 1;
+    while index > 0 {
+        let above = lines[index - 1].trim_start();
+        if above.starts_with("///") || above.starts_with("#[") {
+            start -= 1;
+            index -= 1;
+        } else {
+            break;
+        }
     }
+    start
+}
+
+/// The test ranges tree-sitter finds for the `#[cfg(test)]` items above
+/// `module` (the inline module's line, or `None` for a file without one):
+/// an item's range starts at the doc comments and attributes directly above
+/// its `#[cfg(test)]` and ends on the item's last line — the item being the
+/// next sibling that is not an attribute or comment, or the parent node for
+/// an attribute inside a `match_arm`, `field_initializer` or
+/// `shorthand_field_initializer`. An attribute with no item after it runs to
+/// the end of the file, and one whose next sibling is an error node covers
+/// only its own lines. `None` when the Rust parser cannot be set up, so only
+/// the inline module counts then.
+fn parsed_test_ranges(text: &str, module: Option<u32>) -> Option<Vec<(u32, u32)>> {
+    let mut parser = tree_sitter::Parser::new();
+    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(text, None)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut ranges = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+        if node.kind() != "attribute_item" {
+            continue;
+        }
+        if node.utf8_text(text.as_bytes()).ok() != Some("#[cfg(test)]") {
+            continue;
+        }
+        let attribute_line = node.start_position().row as u32 + 1;
+        if module.is_some_and(|module| attribute_line >= module) {
+            continue;
+        }
+        let start = attribute_range_start(&lines, attribute_line);
+        if let Some(parent) = node.parent() {
+            if matches!(
+                parent.kind(),
+                "match_arm" | "field_initializer" | "shorthand_field_initializer"
+            ) {
+                ranges.push((start, node_last_line(parent)));
+                continue;
+            }
+        }
+        let mut sibling = node.next_sibling();
+        loop {
+            match sibling {
+                None => {
+                    ranges.push((start, u32::MAX));
+                    break;
+                }
+                Some(next)
+                    if matches!(
+                        next.kind(),
+                        "attribute_item" | "line_comment" | "block_comment"
+                    ) =>
+                {
+                    sibling = next.next_sibling();
+                }
+                Some(next) if next.kind() == "ERROR" => {
+                    ranges.push((start, node_last_line(node)));
+                    break;
+                }
+                Some(item) => {
+                    ranges.push((start, node_last_line(item)));
+                    break;
+                }
+            }
+        }
+    }
+    Some(ranges)
+}
+
+/// The one-based, inclusive line ranges of a Rust file's test code: the
+/// inline test module from the doc comments and attributes directly above its
+/// `#[cfg(test)]` to `u32::MAX`, plus every other `#[cfg(test)]` item above it
+/// from the doc comments and attributes directly above the attribute to the
+/// item's last line.
+fn test_ranges(text: &str) -> Vec<(u32, u32)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let module = cfg_test_line(text);
+    let mut ranges = Vec::new();
+    if let Some(line) = module {
+        ranges.push((attribute_range_start(&lines, line), u32::MAX));
+    }
+    if let Some(items) = parsed_test_ranges(text, module) {
+        ranges.extend(items);
+    }
+    ranges.sort_unstable();
+    ranges
+}
+
+/// Whether `line` (one-based) lies in one of the test `ranges`.
+fn in_test_ranges(ranges: &[(u32, u32)], line: u32) -> bool {
+    ranges
+        .iter()
+        .any(|(start, end)| (*start..=*end).contains(&line))
+}
+
+/// The new-side start line and count of a hunk header (`@@ -a,b +c,d @@`); an
+/// omitted count means one line.
+fn hunk_new_range(hunk: &[String]) -> Option<(u32, u32)> {
+    let header = hunk.first()?;
+    let new_side = header.split_whitespace().find(|piece| piece.starts_with('+'))?;
+    let mut parts = new_side.trim_start_matches('+').split(',');
+    let start = parts.next()?.parse().ok()?;
+    let count = match parts.next() {
+        Some(text) => text.parse().ok()?,
+        None => 1,
+    };
+    Some((start, count))
+}
+
+/// Keep a hunk of a section: `true` when it is a source hunk, `false` when
+/// it is test code. `ranges` are the tip file's test line ranges.
+///
+/// Blank lines and comment lines (`//`, `///` and `//!`) are neutral and
+/// never decide a hunk. A hunk that adds at least one other line is test code
+/// only when every one of those lines lies in a range; a hunk that adds only
+/// blank or comment lines is test code when its new start line lies in a
+/// range; a pure deletion (`d` is 0) is test code when a range holds both the
+/// line before it and the line after it. A hunk that mixes source and test
+/// lines stays a source hunk.
+fn keep_hunk(ranges: &[(u32, u32)], hunk: &[String]) -> bool {
+    let Some((start, count)) = hunk_new_range(hunk) else {
+        // A header we cannot read keeps the hunk: a source hunk left behind
+        // only weakens the proof, while a test hunk kept would delete the
+        // test itself.
+        return true;
+    };
+    if ranges.is_empty() {
+        return true;
+    }
+    if count == 0 {
+        return !(in_test_ranges(ranges, start) && in_test_ranges(ranges, start + 1));
+    }
+    let mut added = Vec::new();
+    let mut line = start;
+    for body in hunk.iter().skip(1) {
+        if let Some(text) = body.strip_prefix('+') {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                added.push(line);
+            }
+            line += 1;
+        } else if body.starts_with(' ') {
+            // Diff context (the proof's diff is -U0, but a context line still
+            // advances the new-side line number).
+            line += 1;
+        }
+        // A removed line (or a `\ No newline` note) does not advance the
+        // new-side line number.
+    }
+    if added.is_empty() {
+        return !in_test_ranges(ranges, start);
+    }
+    !added.iter().all(|line| in_test_ranges(ranges, *line))
 }
 
 /// Reduce a `git diff --no-color --no-ext-diff -U0 <base> <tip>` to the source
-/// hunks only: test files are dropped whole, hunks of a file's inline test
-/// module (`#[cfg(test)]` and below in the tip file) are dropped, and binary
-/// sections are dropped too — a binary change has no hunks to split and cannot
-/// be reverted hunk-wise, so keeping it would fail the whole reverse-apply.
+/// hunks only: test files are dropped whole, hunks of a file's test code are
+/// dropped, and binary sections are dropped too — a binary change has no hunks
+/// to split and cannot be reverted hunk-wise, so keeping it would fail the
+/// whole reverse-apply.
 ///
-/// `tip_file` reads the tip's text for a repository-relative path so the
-/// boundary is measured on the file as it will be after the reverse-apply,
-/// not on the base.
+/// A Rust file's test code is its inline test module from the doc comments
+/// and attributes directly above its `#[cfg(test)]` to the end of the file,
+/// plus every other `#[cfg(test)]` item from the doc comments and attributes
+/// directly above it to the item's last line. Every other line is source;
+/// blank and comment lines are neutral when a hunk is sorted. `tip_file`
+/// reads the tip's text for a repository-relative path so the test ranges are
+/// measured on the file as it will be after the reverse-apply, not on the
+/// base.
 pub fn source_hunks_patch(diff: &str, tip_file: &dyn Fn(&str) -> Option<String>) -> String {
     let mut patch = String::new();
     for section in diff_sections(diff) {
@@ -399,15 +590,16 @@ pub fn source_hunks_patch(diff: &str, tip_file: &dyn Fn(&str) -> Option<String>)
             }
             continue;
         }
-        let boundary = path
+        let ranges = path
             .as_deref()
             .filter(|path| path.ends_with(".rs"))
             .and_then(tip_file)
-            .and_then(|text| cfg_test_line(&text));
+            .map(|text| test_ranges(&text))
+            .unwrap_or_default();
         let kept: Vec<&Vec<String>> = section
             .hunks
             .iter()
-            .filter(|hunk| keep_hunk(boundary, hunk))
+            .filter(|hunk| keep_hunk(&ranges, hunk))
             .collect();
         if kept.is_empty() {
             continue;
@@ -3611,6 +3803,461 @@ mod tests {
         assert!(patch.contains("a/scripts/run.sh"), "{patch}");
         assert!(patch.contains("new mode 100755"), "{patch}");
         assert!(!patch.contains("b/tests/run.sh"), "{patch}");
+    }
+
+    /// A production fix below a documented test-only method, in a file with no
+    /// inline test module, stays in the source patch: only the method and its
+    /// doc comment are test code.
+    #[test]
+    fn a_fix_below_a_test_only_method_stays_in_the_source_patch() {
+        crate::mnemo2::test_budget::within_budget_sync("a_fix_below_a_test_only_method_stays_in_the_source_patch", move || {
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -9 +9 @@\n",
+                "-        2\n",
+                "+        3\n",
+                "@@ -13 +13 @@\n",
+                "-        0\n",
+                "+        1\n",
+            );
+            let tip = [
+                "impl Thing {",
+                "    pub fn live(&self) -> u32 {",
+                "        1",
+                "    }",
+                "",
+                "    /// A test-only seam.",
+                "    #[cfg(test)]",
+                "    pub fn seam(&self) -> u32 {",
+                "        3",
+                "    }",
+                "",
+                "    pub fn fixed(&self) -> u32 {",
+                "        1",
+                "    }",
+                "}",
+            ]
+            .join("\n");
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| tip.clone())
+            });
+            assert!(patch.contains("+        1"), "{patch}");
+            assert!(!patch.contains("+        3"), "{patch}");
+        })
+    }
+
+    /// A `#[cfg(test)]` item ends on its own last line: a change inside the
+    /// item is test code, a change below the item is source. The forms cover
+    /// an unbalanced brace in a string, a multi-line static, a declared test
+    /// module, an outer module block, a `thread_local!`, a struct field and a
+    /// statement inside a function body.
+    #[test]
+    fn a_test_only_item_ends_where_the_item_ends() {
+        crate::mnemo2::test_budget::within_budget_sync("a_test_only_item_ends_where_the_item_ends", move || {
+            let cases: Vec<(&str, Vec<&str>, u32, u32)> = vec![
+                (
+                    "string with an unbalanced brace",
+                    vec![
+                        "#[cfg(test)]",
+                        "fn helper() {",
+                        "    let s = \"}\";",
+                        "    let t = 1;",
+                        "}",
+                        "fn after() {",
+                        "    let x = 0;",
+                        "}",
+                    ],
+                    4,
+                    7,
+                ),
+                (
+                    "two-line static",
+                    vec![
+                        "#[cfg(test)]",
+                        "static SEAM: &[u32] = &[",
+                        "    1,",
+                        "];",
+                        "fn after() {",
+                        "    let x = 0;",
+                        "}",
+                    ],
+                    3,
+                    6,
+                ),
+                (
+                    "declared test module",
+                    vec![
+                        "#[cfg(test)]",
+                        "mod tests;",
+                        "fn after() {",
+                        "    let x = 0;",
+                        "}",
+                    ],
+                    2,
+                    4,
+                ),
+                (
+                    "outer module block",
+                    vec![
+                        "#[cfg(test)]",
+                        "pub(crate) mod fake {",
+                        "    pub fn inner() {",
+                        "        let y = 0;",
+                        "    }",
+                        "}",
+                        "fn after() {",
+                        "    let x = 0;",
+                        "}",
+                    ],
+                    4,
+                    8,
+                ),
+                (
+                    "thread_local!",
+                    vec![
+                        "#[cfg(test)]",
+                        "thread_local! {",
+                        "    static SEAM: u32 = 1;",
+                        "}",
+                        "fn after() {",
+                        "    let x = 0;",
+                        "}",
+                    ],
+                    3,
+                    6,
+                ),
+                (
+                    "struct field",
+                    vec![
+                        "struct Seams {",
+                        "    #[cfg(test)]",
+                        "    seam: u32,",
+                        "    live: u32,",
+                        "}",
+                    ],
+                    3,
+                    4,
+                ),
+                (
+                    "statement inside a function",
+                    vec![
+                        "fn run() {",
+                        "    let a = 1;",
+                        "    #[cfg(test)]",
+                        "    let b = 2;",
+                        "    let c = 3;",
+                        "}",
+                    ],
+                    4,
+                    5,
+                ),
+                (
+                    "match arm",
+                    vec![
+                        "fn pick(v: u32) -> u32 {",
+                        "    match v {",
+                        "        0 => 1,",
+                        "        #[cfg(test)]",
+                        "        1 => 2,",
+                        "        2 => 3,",
+                        "        _ => 0,",
+                        "    }",
+                        "}",
+                    ],
+                    5,
+                    6,
+                ),
+                (
+                    "struct literal field",
+                    vec![
+                        "struct Seams {",
+                        "    seam: u32,",
+                        "    live: u32,",
+                        "}",
+                        "fn build() -> Seams {",
+                        "    Seams {",
+                        "        #[cfg(test)]",
+                        "        seam: 1,",
+                        "        live: 2,",
+                        "    }",
+                        "}",
+                    ],
+                    8,
+                    9,
+                ),
+                (
+                    "enum variant",
+                    vec![
+                        "enum Kind {",
+                        "    Live,",
+                        "    #[cfg(test)]",
+                        "    Seam(u32),",
+                        "}",
+                        "fn after() -> u32 {",
+                        "    0",
+                        "}",
+                    ],
+                    4,
+                    7,
+                ),
+                (
+                    "mod tests; with a trailing comment",
+                    vec![
+                        "#[cfg(test)]",
+                        "mod tests; // in tests.rs",
+                        "fn after() {",
+                        "    let x = 0;",
+                        "}",
+                    ],
+                    2,
+                    4,
+                ),
+                (
+                    "attribute and declared module on one line",
+                    vec![
+                        "#[cfg(test)] mod tests;",
+                        "mod other {",
+                        "    pub fn live() -> u32 {",
+                        "        1",
+                        "    }",
+                        "}",
+                    ],
+                    1,
+                    4,
+                ),
+            ];
+            for (name, lines, item_change, below_change) in cases {
+                let tip = lines.join("\n");
+                let diff = format!(
+                    "diff --git a/src/sample.rs b/src/sample.rs\nindex 1111111..2222222 100644\n--- a/src/sample.rs\n+++ b/src/sample.rs\n@@ -{item_change} +{item_change} @@\n-let old_item = 0;\n+let test_only_change = 1;\n@@ -{below_change} +{below_change} @@\n-let old_source = 0;\n+let source_change = 1;\n"
+                );
+                let patch = source_hunks_patch(&diff, &|rel| {
+                    (rel == "src/sample.rs").then(|| tip.clone())
+                });
+                assert!(!patch.contains("test_only_change"), "{name}: {patch}");
+                assert!(patch.contains("source_change"), "{name}: {patch}");
+            }
+        })
+    }
+
+    /// New test code stays out of the source patch whatever line its hunk
+    /// starts on: an added blank line, doc comment, attribute and method; an
+    /// added blank line and whole first test module; a plain `//` comment with
+    /// `#[cfg(test)]` and a `thread_local!`; a blank line, doc comment,
+    /// `#[rustfmt::skip]`, `#[cfg(test)]` and first test module; but a hunk
+    /// that mixes a production line with a test-only item stays source.
+    #[test]
+    fn new_test_code_is_kept_whatever_line_its_hunk_starts_on() {
+        crate::mnemo2::test_budget::within_budget_sync("new_test_code_is_kept_whatever_line_its_hunk_starts_on", move || {
+            let method_tip = [
+                "impl Thing {",
+                "    pub fn live(&self) -> u32 {",
+                "        1",
+                "    }",
+                "",
+                "    /// Test seam.",
+                "    #[cfg(test)]",
+                "    pub fn seam(&self) -> u32 {",
+                "        2",
+                "    }",
+                "}",
+            ]
+            .join("\n");
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -4,0 +5,6 @@\n",
+                "+\n",
+                "+    /// Test seam.\n",
+                "+    #[cfg(test)]\n",
+                "+    pub fn seam(&self) -> u32 {\n",
+                "+        2\n",
+                "+    }\n",
+            );
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| method_tip.clone())
+            });
+            assert!(!patch.contains("seam"), "{patch}");
+
+            let module_tip = [
+                "pub fn live() -> u32 {",
+                "    1",
+                "}",
+                "",
+                "#[cfg(test)]",
+                "mod tests {",
+                "    #[test]",
+                "    fn fails_without_fix() {",
+                "        assert!(false);",
+                "    }",
+                "}",
+            ]
+            .join("\n");
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -3,0 +4,8 @@\n",
+                "+\n",
+                "+#[cfg(test)]\n",
+                "+mod tests {\n",
+                "+    #[test]\n",
+                "+    fn fails_without_fix() {\n",
+                "+        assert!(false);\n",
+                "+    }\n",
+                "+}\n",
+            );
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| module_tip.clone())
+            });
+            assert!(!patch.contains("fails_without_fix"), "{patch}");
+
+            let mixed_tip = [
+                "impl Thing {",
+                "    pub fn live(&self) -> u32 {",
+                "        1",
+                "    }",
+                "    pub fn fixed(&self) -> u32 {",
+                "        0",
+                "    }",
+                "    #[cfg(test)]",
+                "    pub fn seam(&self) -> u32 {",
+                "        2",
+                "    }",
+                "}",
+            ]
+            .join("\n");
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -4,0 +5,7 @@\n",
+                "+    pub fn fixed(&self) -> u32 {\n",
+                "+        0\n",
+                "+    }\n",
+                "+    #[cfg(test)]\n",
+                "+    pub fn seam(&self) -> u32 {\n",
+                "+        2\n",
+                "+    }\n",
+            );
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| mixed_tip.clone())
+            });
+            assert!(patch.contains("pub fn fixed"), "{patch}");
+            assert!(patch.contains("pub fn seam"), "{patch}");
+            let comment_tip = [
+                "fn live() -> u32 {",
+                "    1",
+                "}",
+                "// Test seam.",
+                "#[cfg(test)]",
+                "thread_local! {",
+                "    static SEAM: u32 = 1;",
+                "}",
+            ]
+            .join("\n");
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -3,0 +4,5 @@\n",
+                "+// Test seam.\n",
+                "+#[cfg(test)]\n",
+                "+thread_local! {\n",
+                "+    static SEAM: u32 = 1;\n",
+                "+}\n",
+            );
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| comment_tip.clone())
+            });
+            assert!(!patch.contains("SEAM"), "{patch}");
+
+            let skipped_module_tip = [
+                "pub fn live() -> u32 {",
+                "    1",
+                "}",
+                "",
+                "/// Tests.",
+                "#[rustfmt::skip]",
+                "#[cfg(test)]",
+                "mod tests {",
+                "    #[test]",
+                "    fn fails_without_fix() {",
+                "        assert!(false);",
+                "    }",
+                "}",
+            ]
+            .join("\n");
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -3,0 +4,10 @@\n",
+                "+\n",
+                "+/// Tests.\n",
+                "+#[rustfmt::skip]\n",
+                "+#[cfg(test)]\n",
+                "+mod tests {\n",
+                "+    #[test]\n",
+                "+    fn fails_without_fix() {\n",
+                "+        assert!(false);\n",
+                "+    }\n",
+                "+}\n",
+            );
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| skipped_module_tip.clone())
+            });
+            assert!(!patch.contains("fails_without_fix"), "{patch}");
+        })
+    }
+
+    /// A pure deletion counts by the lines around it: inside a test-only item
+    /// it is test code, directly above or below the item it is source.
+    #[test]
+    fn a_deletion_counts_by_the_lines_around_it() {
+        crate::mnemo2::test_budget::within_budget_sync("a_deletion_counts_by_the_lines_around_it", move || {
+            let tip = [
+                "fn before() {",
+                "    let a = 1;",
+                "}",
+                "#[cfg(test)]",
+                "fn helper() {",
+                "    let b = 2;",
+                "    let c = 3;",
+                "}",
+                "fn after() {",
+                "    let d = 4;",
+                "}",
+            ]
+            .join("\n");
+            let diff = concat!(
+                "diff --git a/src/thing.rs b/src/thing.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/thing.rs\n",
+                "+++ b/src/thing.rs\n",
+                "@@ -4 +3,0 @@\n",
+                "-let deleted_above = 1;\n",
+                "@@ -7 +6,0 @@\n",
+                "-let deleted_inside = 2;\n",
+                "@@ -9 +8,0 @@\n",
+                "-let deleted_below = 3;\n",
+            );
+            let patch = source_hunks_patch(diff, &|rel| {
+                (rel == "src/thing.rs").then(|| tip.clone())
+            });
+            assert!(patch.contains("deleted_above"), "{patch}");
+            assert!(!patch.contains("deleted_inside"), "{patch}");
+            assert!(patch.contains("deleted_below"), "{patch}");
+        })
     }
 
     #[test]

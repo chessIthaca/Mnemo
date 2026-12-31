@@ -1548,7 +1548,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
 
 /// The tip a proof finding's detail names, as its first line (finding
 /// proofPerTip): a proof finding describes the tip whose proof produced it.
-fn proof_finding_tip(finding: &Finding) -> Option<&str> {
+pub(super) fn proof_finding_tip(finding: &Finding) -> Option<&str> {
     finding.detail.lines().next()?.strip_prefix("tip ")
 }
 
@@ -1569,9 +1569,10 @@ fn claimable_status(status: &WorkerStatus) -> bool {
 
 /// Whether a closed finding re-opens for this run's result.
 ///
-/// A proof finding (finding staleWaiver) re-opens only when the tip its
-/// detail names differs from the tip the new result names — a wontfix written
-/// for one tip must survive a tool re-run at that same tip.
+/// A proof finding (finding staleWaiver) re-opens unless its detail's tip line
+/// names the same tip the new result names — a closure written for one tip
+/// must survive a tool re-run at that same tip, and a closed finding naming
+/// no tip reopens, because it waives nothing in `merge_inputs`.
 ///
 /// A mutant finding (finding mutantWontfixReopen) re-opens when it was closed
 /// `fixed` and is reported again: the fix did not hold. A mutant finding the
@@ -1580,8 +1581,10 @@ fn claimable_status(status: &WorkerStatus) -> bool {
 /// the same change again reports nothing new.
 fn reopen_closed(existing: &Finding, finding: &Finding) -> bool {
     if matches!(finding.id.as_str(), NOT_RED_ID | INCONCLUSIVE_ID) {
-        return proof_finding_tip(existing)
-            .is_some_and(|closed_tip| Some(closed_tip) != proof_finding_tip(finding));
+        return match proof_finding_tip(existing) {
+            Some(closed_tip) => Some(closed_tip) != proof_finding_tip(finding),
+            None => true,
+        };
     }
     existing.status != "wontfix"
 }
@@ -2013,5 +2016,60 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// A closed proof finding stays closed only for the tip it names: one
+    /// without a tip line, or one naming another tip, opens again, while a
+    /// closure at the same tip and a wontfix mutant finding stay closed
+    /// (plan 700f965f step 2).
+    #[test]
+    fn a_closed_proof_finding_without_a_tip_reopens() {
+        crate::mnemo2::test_budget::within_budget_sync("a_closed_proof_finding_without_a_tip_reopens", move || {
+            let finding = |id: &str, detail: &str| Finding {
+                id: id.to_string(),
+                severity: "low".to_string(),
+                title: "The regression test could not be proven red".to_string(),
+                detail: detail.to_string(),
+                file: "src/fix.rs".to_string(),
+                line: 0,
+                status: "wontfix".to_string(),
+                fix_commit: None,
+                evidence: None,
+                justification: Some("the harness cannot run this red".to_string()),
+                category: None,
+                enforce: None,
+            };
+            let new = finding(
+                INCONCLUSIVE_ID,
+                "tip newtip\nthe proof could not decide",
+            );
+            assert!(
+                reopen_closed(
+                    &finding(INCONCLUSIVE_ID, "the lead closed it without a tip"),
+                    &new,
+                ),
+                "a closed proof finding with no tip line reopens"
+            );
+            assert!(
+                reopen_closed(
+                    &finding(INCONCLUSIVE_ID, "tip oldtip\nthe proof could not decide"),
+                    &new,
+                ),
+                "a closure for another tip reopens"
+            );
+            assert!(
+                !reopen_closed(
+                    &finding(INCONCLUSIVE_ID, "tip newtip\nclosed at this tip"),
+                    &new,
+                ),
+                "a closure for the same tip stays closed"
+            );
+            let mutant_old = finding("mutant-12345678", "tip oldtip\nno test catches this");
+            let mutant_new = finding("mutant-12345678", "tip newtip\nno test catches this");
+            assert!(
+                !reopen_closed(&mutant_old, &mutant_new),
+                "a wontfix mutant finding stays closed"
+            );
+        });
     }
 }

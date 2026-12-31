@@ -769,7 +769,7 @@ async fn dispatch_routing_survives_a_real_worker_start() {
         assert_eq!(routing.hint_tier, None);
         assert_eq!(routing.routed_by, "lead");
         assert_eq!(routing.ran_tier.as_deref(), Some("routine"));
-        let status = team.handle_lead_host_tool("team_status", serde_json::json!({})).await;
+        let status = team.handle_lead_host_tool("team_status", serde_json::json!({"include": ["routing"]})).await;
         assert!(status.success, "{}", status.output);
         let status: serde_json::Value = serde_json::from_str(&status.output).expect("status JSON");
         let workers = status["result"].as_array().expect("workers");

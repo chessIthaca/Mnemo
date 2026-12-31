@@ -88,6 +88,21 @@ const LEAD_CHECK_RUNNING: &str =
 /// The tip a claimed run checks and the commands it records there.
 type RunAt = (String, Vec<String>);
 
+/// The last check run Mnemo finished and recorded for a worker, kept in
+/// memory only for the waiter's five-minute check.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct RecordedRun {
+    /// The tip the run checked.
+    pub(super) tip: String,
+    /// The commands that passed, a skipped one included.
+    pub(super) passed: usize,
+    /// The failed outcomes plus the commands that returned no result.
+    pub(super) failed: usize,
+    /// When the run was recorded, in milliseconds since the epoch; makes a
+    /// second run at the same tip a change.
+    pub(super) finished_ms: u64,
+}
+
 /// The worker ids (or [`LEAD_KEY`]) whose check runs are in progress.
 ///
 /// A worker whose checks run must not merge, take a message, resume or get a
@@ -121,6 +136,9 @@ pub(super) struct CheckRuns {
     /// call queued behind the run ([`super::merge::QueuedCalls`]) knows the
     /// run is for the tip it waits on.
     runs_at: Arc<StdMutex<HashMap<String, RunAt>>>,
+    /// The last check run Mnemo finished and recorded per worker, for the
+    /// waiter's five-minute check (memory only).
+    recorded: Arc<StdMutex<HashMap<String, RecordedRun>>>,
     /// Woken whenever a claim is released, so a queued lead call runs as soon
     /// as the run ends.
     released: Arc<tokio::sync::Notify>,
@@ -145,6 +163,7 @@ impl Default for CheckRuns {
             saved: SavedQueue::default(),
             activity: CheckActivity::default(),
             runs_at: Arc::default(),
+            recorded: Arc::default(),
             released: Arc::default(),
             lead_check_pending: Arc::default(),
             #[cfg(test)]
@@ -177,6 +196,33 @@ impl CheckRuns {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
+            .cloned()
+    }
+
+    /// Note the last check run Mnemo finished and recorded for `worker_id`.
+    pub(super) fn note_recorded(&self, worker_id: &str, tip: &str, report: &RunReport) {
+        let passed = report.outcomes.iter().filter(|outcome| outcome.passed).count();
+        let failed = report.outcomes.len() - passed + report.missing.len();
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                worker_id.to_string(),
+                RecordedRun {
+                    tip: tip.to_string(),
+                    passed,
+                    failed,
+                    finished_ms: phase3::now_ms() as u64,
+                },
+            );
+    }
+
+    /// The last check run Mnemo finished and recorded for `worker_id`, if any.
+    pub(super) fn last_recorded(&self, worker_id: &str) -> Option<RecordedRun> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(worker_id)
             .cloned()
     }
 
@@ -2249,6 +2295,9 @@ impl CheckCtx {
                         .await
                         .err();
                     }
+                    if problem.is_none() {
+                        self.check_runs.note_recorded(worker_id, &tip, &report);
+                    }
                     let next = match (&problem, report.all_passed()) {
                         (Some(error), _) => format!("The results could not be recorded: {error}"),
                         (None, true) => "Merge it with team_merge.".to_string(),
@@ -2552,6 +2601,9 @@ impl CheckCtx {
                     "team: could not sync the shadow of {worker_id} onto the tip its checks measured: {error}"
                 ),
             }
+        }
+        if problem.is_none() {
+            self.check_runs.note_recorded(worker_id, tip, report);
         }
         let next = match (&problem, report.all_passed()) {
             (Some(error), _) => {
@@ -5527,5 +5579,40 @@ mod tests {
             assert!(plan.lead_check.is_some(), "the pass is recorded on {id}");
         }
         team.shutdown().await;
+    }
+
+    /// A recorded run counts a skipped command as passed and a command that
+    /// returned no result as failed.
+    #[test]
+    fn a_recorded_run_counts_missing_commands_as_failed() {
+        crate::mnemo2::test_budget::within_budget_sync("a_recorded_run_counts_missing_commands_as_failed", move || {
+            let outcome = |command: &str, passed: bool, skipped: bool| CommandOutcome {
+                command: command.to_string(),
+                passed,
+                headline: "exit 0, 0.1s".to_string(),
+                failing: String::new(),
+                changed_files: false,
+                skipped,
+                flaky: Vec::new(),
+                rerun_output: String::new(),
+                full_output: None,
+            };
+            let report = RunReport {
+                outcomes: vec![
+                    outcome("cargo fmt --check", true, false),
+                    outcome("cargo clippy --workspace", true, true),
+                    outcome("cargo test --workspace", false, false),
+                ],
+                missing: vec!["npm test".to_string()],
+                notes: Vec::new(),
+            };
+            let runs = CheckRuns::default();
+            runs.note_recorded("w1", "abcdef01", &report);
+            let recorded = runs.last_recorded("w1").expect("the run was noted");
+            assert_eq!(recorded.tip, "abcdef01");
+            assert_eq!(recorded.passed, 2, "a skipped command counts as passed");
+            assert_eq!(recorded.failed, 2, "the failed command and the missing one");
+            assert!(runs.last_recorded("nope").is_none());
+        });
     }
 }

@@ -143,6 +143,18 @@ mod merge_train {
                 assert!(detail.ends_with(&format!(" with {other}")), "{detail}");
                 shas.push(train_sha_of(check));
             }
+            let view = team.reconcile_view().await;
+            let member = view["workers"]
+                .as_array()
+                .and_then(|workers| {
+                    workers.iter().find(|member| member["id"] == worker.id.as_str())
+                })
+                .expect("the member in the view");
+            assert_eq!(
+                member["check_run"]["tip"].as_str(),
+                Some(tip.as_str()),
+                "its check_run names its own tip: {member}"
+            );
         }
         shas.dedup();
         assert_eq!(shas.len(), 1, "one train: {shas:?}");

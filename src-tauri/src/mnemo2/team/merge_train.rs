@@ -887,6 +887,9 @@ impl CheckCtx {
                     .await
                     .err();
             }
+            if problem.is_none() {
+                self.check_runs.note_recorded(&worker_id, &tip, report);
+            }
             let next = match problem {
                 Some(error) => format!("The results could not be recorded: {error}"),
                 None => format!(

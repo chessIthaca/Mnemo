@@ -319,6 +319,27 @@ The plan_step_done tool SHALL take an optional closing_verification of at least 
 - **THEN** the call is refused
 - **AND** the step stays undone
 
+### Requirement: The waiter recovers only changes that really happened
+While it waits, `mnemo2-mcp wait` SHALL re-read the workers every five minutes and print, once, a change the lead must act on that no notice announced: a worker that completed, failed or was interrupted, a check run Mnemo finished and recorded, or a finished regression proof. It SHALL take a finished check run only from Mnemo2's own record of that run, with the run's tip and its passed and failed counts. Checks recorded by the lead or by the worker MUST NOT be reported as a finished run or marked as announced.
+
+**Why:** A lost notice leaves the lead waiting forever, so the waiter needs a safety net; but a false one tells the lead to merge while the real run is still going, and marks it as announced, so a real loss would then stay silent. Recorded results cannot tell who ran them, so comparing them was wrong. Rejected: staying silent only while a run is in progress (a check recorded by hand without any run would still be announced), and a source field in the saved worker record (a format change for something only the last run needs).
+
+**Decisions:**
+- Mnemo2 keeps the last finished and recorded check run per worker in memory and reports it as `check_run` in the `/lead/reconcile` reply.
+- A reply without `check_run` recovers no checks line.
+
+**History:**
+- 2026-12-31 · added · plan 7b78e52b "The waiter announces only check runs Mnemo finished" · The five-minute check announces a finished check run only from Mnemo's own record of it · [change](../../changes/archive/2026-12-31-7b78e52b-the-waiter-announces-only-check-runs-mnem/)
+
+#### Scenario: The lead records checks by hand
+- **WHEN** the lead records passed checks on an idle worker, whether or not Mnemo's own run is in progress
+- **THEN** the waiter prints no checks line and marks nothing as announced
+
+#### Scenario: A finished run's notice was lost
+- **WHEN** Mnemo finished and recorded a check run on a completed or reviewed worker and no notice announced it
+- **THEN** the next five-minute check prints that run's tip and its passed and failed counts once
+- **AND** it names team_merge when nothing failed and team_route_fix otherwise
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec hygiene tools are available to the lead" — new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -326,3 +347,4 @@ The plan_step_done tool SHALL take an optional closing_verification of at least 
 - 2026-12-08 · plan 892de584 "Workers batch their edits and reads: prompt rule plus a same-file edit nudge" · added "Back-to-back single edits to one file are nudged toward a batch" — added: a same-file single-edit streak note on file_edit's result · [change](../../changes/archive/2026-12-08-892de584-workers-batch-their-edits-and-reads-promp/)
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · added "The pre-search hint points long lead commands at lead_run" — Added the lead_run hint for long build and test commands. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "plan_step_done records a closing verification" — plan_step_done takes closing_verification, with step optional · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+- 2026-12-31 · plan 7b78e52b "The waiter announces only check runs Mnemo finished" · added "The waiter recovers only changes that really happened" — The five-minute check announces a finished check run only from Mnemo's own record of it · [change](../../changes/archive/2026-12-31-7b78e52b-the-waiter-announces-only-check-runs-mnem/)

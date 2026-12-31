@@ -345,8 +345,10 @@ all live. Setup and day-to-day use are in
 
 - **Plugin.** `mnemo2/plugin/` is the "mnemo" Claude Code plugin (an MCP
   server, hooks and the `mnemo-lead`/`mnemo-plan`/`mnemo-review`/`mnemo-status`
-  skills). The repository root is its local marketplace
-  (`.claude-plugin/marketplace.json`).
+  skills). The repository root's `.claude-plugin/marketplace.json` is the
+  marketplace installed from GitHub (its `mnemo` entry prints the installed
+  app's plugin folder); `mnemo2/.claude-plugin/marketplace.json` is the
+  developer marketplace for a source checkout.
 - **Helper.** `mnemo2-mcp` is a console binary built next to `mnemo2`.
   `npm run build:mnemo2:native` copies it into `mnemo2/plugin/bin/` and
   `~/.mnemo/bin/`.

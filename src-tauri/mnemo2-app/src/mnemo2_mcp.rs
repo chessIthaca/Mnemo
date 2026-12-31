@@ -16,7 +16,10 @@
 //!   when a worker reports; `wait --follow` prints each notice as one line and
 //!   keeps running (Claude Code's Monitor tool wakes the lead per line);
 //! - `quit [--force] [--timeout <s>]` asks every running Mnemo2 to leave (the
-//!   rebuild script needs it) and waits until it has.
+//!   rebuild script needs it) and waits until it has;
+//! - `plugin-dir` prints the absolute path of the plugin folder the installed
+//!   Mnemo2 wrote, for Claude Code to copy when the plugin is installed from
+//!   GitHub. It only reads installed files: it never starts Mnemo2.
 //!
 //! It is deliberately small and synchronous (no Tauri, no async runtime): the
 //! hooks run on every tool call.
@@ -57,7 +60,8 @@ const USAGE: &str = "usage: mnemo2-mcp serve\n       \
     mnemo2-mcp gate-agent\n       \
     mnemo2-mcp team-summary [--json] [--cwd <dir>]\n       \
     mnemo2-mcp show-worker <worker_id> [--cwd <dir>]\n       \
-    mnemo2-mcp quit [--force] [--timeout <seconds>]";
+    mnemo2-mcp quit [--force] [--timeout <seconds>]\n       \
+    mnemo2-mcp plugin-dir";
 
 /// Default `wait` timeout, in seconds.
 const DEFAULT_WAIT_S: u64 = 1800;
@@ -282,6 +286,25 @@ fn main() -> ExitCode {
             let env = Env::from_process();
             match summary::show_worker(&env, rest) {
                 Ok(()) => ExitCode::SUCCESS,
+                Err(reason) => {
+                    eprintln!("{reason}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        // `plugin-dir` runs in place: it reads the installed plugin folder
+        // only, so it never delegates to another copy and never starts
+        // Mnemo2 (Claude Code runs it in the home directory every session).
+        "plugin-dir" => {
+            if !rest.is_empty() {
+                return usage();
+            }
+            let config_dir = mnemo::config::resolve_config_dir(None);
+            match mnemo_app::mnemo2::claude_code::ready_plugin_dir(&config_dir) {
+                Ok(dir) => {
+                    print_line(&dir.display().to_string());
+                    ExitCode::SUCCESS
+                }
                 Err(reason) => {
                     eprintln!("{reason}");
                     ExitCode::FAILURE

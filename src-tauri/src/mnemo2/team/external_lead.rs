@@ -1431,7 +1431,8 @@ impl TeamRuntime {
 
     /// What the waiter's five-minute check reads (read-only): every worker's
     /// state (id, status, turn, review tip, merge commit, each check's name,
-    /// result and tip) and what the notices pushed so far announced.
+    /// result and tip, the last check run Mnemo finished and recorded) and
+    /// what the notices pushed so far announced.
     pub async fn reconcile_view(&self) -> serde_json::Value {
         let workers: Vec<serde_json::Value> = self
             .records
@@ -1454,6 +1455,7 @@ impl TeamRuntime {
                             "tip": check.tip,
                         }))
                         .collect::<Vec<_>>(),
+                    "check_run": self.check_runs.last_recorded(&worker.id),
                 })
             })
             .collect();

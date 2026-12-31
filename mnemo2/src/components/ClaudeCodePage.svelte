@@ -13,9 +13,10 @@
    * mnemo2-mcp helper and the ready plugin folder), what Claude Code itself
    * reports (the CLI, the mnemo marketplace, the installed plugin), and the
    * Connect button that registers the plugin with the `claude` CLI. A machine
-   * whose `mnemo` marketplace already points elsewhere (a source checkout) is
-   * left alone — Connect disables itself and the page says so — and the
-   * manual path (Claude Desktop, or the two commands) works without the CLI.
+   * whose `mnemo` marketplace already points elsewhere (a source checkout) or
+   * at Mnemo's GitHub repository is left alone — Connect disables itself and
+   * the page says so — and the manual path (Claude Desktop, or the two
+   * commands) works without the CLI.
    */
   let { transport }: { transport: ClaudeCodeTransport } = $props();
 
@@ -71,6 +72,11 @@
 
   /** The Plugin row: what Claude Code knows about the mnemo plugin today. */
   function pluginText(current: ClaudeCodeStatus): string {
+    if (current.marketplace === "published") {
+      return current.plugin_installed
+        ? "Claude Code uses the mnemo plugin from GitHub. It follows this Mnemo2 by itself."
+        : "Claude Code knows the mnemo marketplace from GitHub, but the plugin is not installed. Run claude plugin install mnemo@mnemo in a terminal and accept the command it shows.";
+    }
     if (current.marketplace === "other") {
       return `Claude Code uses the mnemo plugin from ${current.marketplace_path} (a source checkout). Connect leaves it as it is.`;
     }

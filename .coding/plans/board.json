@@ -13156,10 +13156,10 @@
     },
     {
       "id": "7b78e52b",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798673986852,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798677294740,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-7b78e52b-20261231-003454.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -13204,9 +13204,315 @@
           "renamed": []
         }
       ],
+      "drift_hash": "1cd9100544df36984b450f69bb55e06410ec73fc5ecccdbf671ae73d08b31c60",
+      "drift_checked": {
+        "tool-suite": "4d873cfff9b0a41cfceb8e10ba6a2eb21ac1ed1996e5882cc5b5caba2528a21d"
+      },
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "For check-runs, merge-gate and external-lead only: their files note a run they already finish and add one field to the waiter's internal reply; no rule those specs state changes. The changed behaviour is the tool-suite delta."
+      "no_spec_impact": "For check-runs, merge-gate and external-lead only: their files note a run they already finish and add one field to the waiter's internal reply; no rule those specs state changes. The changed behaviour is the tool-suite delta.",
+      "lead_check": {
+        "tip": "a3ed687f4404af347310174f47efdf41893a9044",
+        "merges": [
+          "a3ed687f4404af347310174f47efdf41893a9044"
+        ],
+        "at_ms": 1798677284200
+      },
+      "closing_verification": {
+        "text": "Ran the real mnemo2-mcp built from the merged tree a3ed687f (`wait --timeout 330`, real five-minute interval, throwaway MNEMO_HOME) against a stand-in for Mnemo2's lead routes. (1) Two checks recorded by hand on a completed worker, no finished run: it prints \"no events after 330 s\" and acknowledges nothing. (2) The same checks plus a finished run whose notice was lost: it prints the recovered line with the run's own \"4 passed, 0 failed\" and acknowledges w1|checks|abcdef01 once. (3) Control, the installed 2.16.0 helper in situation 1: it prints the false \"2 passed, 0 failed (recovered)\" line and acknowledges it. The server's side is covered by reconcile_view_reports_only_a_run_mnemo_finished on a real team: team_check leaves check_run null, Mnemo's own run fills it. Not tried: a live Mnemo2 window with the new build, because that needs a rebuild and restart.",
+        "merges": [
+          "a3ed687f4404af347310174f47efdf41893a9044"
+        ],
+        "at_ms": 1798677137932
+      }
+    },
+    {
+      "id": "700f965f",
+      "status": "closed",
+      "created_at_ms": 1798677767133,
+      "closed_at_ms": 1798687943185,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-700f965f-20261231-033223.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "regression-proof",
+          "added": [
+            {
+              "requirement": "The red check tells test lines from source lines item by item",
+              "text": "When the red check splits a change to a Rust file, it SHALL treat as test code the file's inline test module down to the end of the file, and each other `#[cfg(test)]` item from the doc comments and attributes directly above it to the item's last line, including a line that only declares a test module file. Every other line SHALL count as source. A hunk SHALL stay applied only when every non-blank line it adds is test code; a hunk that adds nothing SHALL stay applied only when it was removed from inside test code. Any other hunk SHALL be reversed.",
+              "why": "One boundary line per file was wrong for every file without an inline test module: the first test-only method or declared test module made all production code below it count as test code. Those hunks stayed while other files were reversed, the tree no longer built, and a sound regression test ended inconclusive, so the lead had to waive the gate by hand. Dropping the boundary for such files was rejected, because a change inside a test-only helper would then be reversed and the tests that use it would not build.",
+              "decisions": [
+                "The end of a test-only item comes from tree-sitter, which the workspace already uses for the code graph; a hand-written brace counter was rejected because strings, raw strings and lifetimes make it wrong in rare files.",
+                "The inline test module still runs to the end of the file, so a test file the parser cannot read never loses its tests.",
+                "A hunk that mixes source and test lines is reversed whole; splitting hunks was rejected as more machinery than the case is worth."
+              ],
+              "change": "test code is measured per #[cfg(test)] item instead of from one boundary line per file",
+              "scenarios": [
+                {
+                  "name": "A fix below a test-only method",
+                  "when": [
+                    "a file has a `#[cfg(test)]` method and no inline test module",
+                    "the change edits a production line below that method"
+                  ],
+                  "then": [
+                    "the red check reverses that line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A change inside a test-only method",
+                  "when": [
+                    "the change edits a line inside a `#[cfg(test)]` method"
+                  ],
+                  "then": [
+                    "the line stays applied during the red check"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The first test module of a file",
+                  "when": [
+                    "the change appends a blank line and a new inline test module to a file"
+                  ],
+                  "then": [
+                    "the whole module stays applied, so the regression test in it still runs"
+                  ],
+                  "and": []
+                }
+              ]
+            },
+            {
+              "requirement": "A closed proof finding stays closed only for the tip it names",
+              "text": "When a proof ends not red or inconclusive and the worker already carries that finding closed, Mnemo SHALL reopen it with the new result unless the closed finding names the tip the proof ran at. A closed proof finding that names no tip SHALL be reopened.",
+              "why": "A closure describes the tip it was written for, so it must survive a rerun at that tip and must not cover a later one. A closed finding without a tip waives nothing at the merge gate, yet the old rule kept it closed for ever: the merge was refused and no rerun could bring the finding back. Treating a finding without a tip as a waiver was rejected, because it would cover commits nobody looked at.",
+              "change": "a closed proof finding without a tip line is reopened by the next proof",
+              "scenarios": [
+                {
+                  "name": "A rerun at the same tip",
+                  "when": [
+                    "the lead closed a proof finding that names the current tip",
+                    "the proof runs again at that tip with the same result"
+                  ],
+                  "then": [
+                    "the finding stays closed"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A closed finding without a tip",
+                  "when": [
+                    "a closed proof finding names no tip",
+                    "the proof ends inconclusive again"
+                  ],
+                  "then": [
+                    "the finding is open and names the tip of that proof"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "review-findings",
+          "added": [
+            {
+              "requirement": "A review keeps the tip of a proof finding it restates",
+              "text": "When the lead's review names a proof finding the worker already carries (`regression-*` or `mutant-*`) and the lead's detail does not start with a `tip <sha>` line, the review SHALL store the finding with the carried `tip <sha>` line in front of the lead's text. A detail that already starts with a tip line, and every other finding, SHALL be stored as sent.",
+              "why": "A review replaces the finding list, so a lead who restated a proof finding in their own words silently removed the tip it belonged to. The merge gate reads that line to decide whether a wontfix waives the proof for this tip, so the written waiver counted for nothing and the merge stayed refused. Refusing such a review was rejected: the lead's text is valid, and only the machine's own line has to survive.",
+              "change": "a restated proof finding keeps its tip line",
+              "scenarios": [
+                {
+                  "name": "A restated proof finding",
+                  "when": [
+                    "the worker carries `regression-proof-inconclusive` with a tip line",
+                    "the lead's review names that id with a detail of their own"
+                  ],
+                  "then": [
+                    "the stored detail starts with the same tip line, followed by the lead's text"
+                  ],
+                  "and": [
+                    "a wontfix with a reason then waives the proof at that tip"
+                  ]
+                },
+                {
+                  "name": "An ordinary finding",
+                  "when": [
+                    "the review names a finding that is no proof finding"
+                  ],
+                  "then": [
+                    "its detail is stored exactly as sent"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "regression-proof",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "The red check tells test lines from source lines item by item",
+              "text": "When the red check splits a change to a Rust file, it SHALL treat as test code the file's inline test module down to the end of the file, and each other `#[cfg(test)]` item to its last line, including a line that only declares a test module file; both start at the doc comments and attributes directly above the `#[cfg(test)]` line. Every other line SHALL count as source. A hunk SHALL stay applied only when every line it adds is test code, blank lines and comment lines aside; a hunk that adds nothing SHALL stay applied only when it was removed from inside test code. Any other hunk SHALL be reversed.",
+              "why": "One boundary line per file was wrong for every file without an inline test module: the first test-only method or declared test module made all production code below it count as test code. Those hunks stayed while other files were reversed, the tree no longer built, and a sound regression test ended inconclusive, so the lead had to waive the gate by hand. Dropping the boundary for such files was rejected, because a change inside a test-only helper would then be reversed and the tests that use it would not build.",
+              "decisions": [
+                "The end of a test-only item comes from tree-sitter, which the workspace already uses for the code graph; a hand-written brace counter was rejected because strings, raw strings and lifetimes make it wrong in rare files.",
+                "The inline test module still runs to the end of the file, so a test file the parser cannot read never loses its tests.",
+                "A hunk that mixes source and test lines is reversed whole; splitting hunks was rejected as more machinery than the case is worth.",
+                "Blank lines and comment lines are neutral, because they never decide whether the tree builds."
+              ],
+              "change": "test code is measured per #[cfg(test)] item instead of from one boundary line per file",
+              "revised_because": "The first version let a comment line above a new test-only item turn the whole hunk into source, so the item was reversed with its tests; comments never decide whether the tree builds.",
+              "scenarios": [
+                {
+                  "name": "A fix below a test-only method",
+                  "when": [
+                    "a file has a `#[cfg(test)]` method and no inline test module",
+                    "the change edits a production line below that method"
+                  ],
+                  "then": [
+                    "the red check reverses that line"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A change inside a test-only method",
+                  "when": [
+                    "the change edits a line inside a `#[cfg(test)]` method"
+                  ],
+                  "then": [
+                    "the line stays applied during the red check"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "The first test module of a file",
+                  "when": [
+                    "the change appends a blank line, a comment and a new inline test module to a file"
+                  ],
+                  "then": [
+                    "the whole module stays applied, so the regression test in it still runs"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "regression-proof",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A defect fix carries a test that fails without the fix",
+              "text": "A defect fix SHALL ship with a regression test that reproduces the defect. When a plan names that test, Mnemo SHALL run a red check against the worker's own tip: reverse the change's source hunks in the worker's warm checkout, keep the change's test hunks applied, run the named test, and require it to fail without the source hunks. The failing run SHALL count as red only when its output shows the named test itself ran; a run that fails without running it, because the build fails once the source hunks are gone or the test is no longer found, SHALL be inconclusive, and the reason SHALL say that the test did not run. A test that still passes SHALL NOT be recorded as proof, and a tip whose named test has not been shown red SHALL NOT report regression proof. The checkout SHALL be restored to the tip after the check.",
+              "why": "A test that passes before the fix proves nothing about the fix: it may exercise the wrong behaviour, or the defect may still be there behind it. Reversing only the change's source hunks removes the fix while leaving the test in place, so the red run measures whether the test catches this defect. Running the check in the worker's own warm checkout keeps the build cache warm, and anchoring it to the tip means the evidence is about the exact code that will be merged. A failure only counts when the test actually ran. On 2026-12-08 a test that called helpers the fix added stopped compiling once the source hunks were reversed, and the bare non-zero exit was recorded as red although the test never ran. Reverting only the fix's call site automatically was rejected, because Mnemo cannot tell a fix hunk from a helper; an honest inconclusive result that the lead resolves with a manual red check is enough.",
+              "decisions": [
+                "Only source hunks are reversed. A hunk in a test file always stays applied; a hunk in a Rust source file is sorted by the item-by-item requirement of this spec, which reverses a hunk that mixes source and test lines whole. `git reset --hard <tip>` restores the checkout when a reversal cannot be cleanly undone (src-tauri/src/mnemo2/team/proof.rs:5-20).",
+                "When the faithful red check would require mutating a large or costly artifact (for example regenerating `Cargo.lock`), the check MAY run against a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit, with the deviation and its evidence in the commit message (agent.md, codified 2026-09-30 with plan ad7e2311; precedent plan f0758c0d).",
+                "The same evidence that proves the test ran at the tip proves it ran without the fix: the [regression] table's `ran` text for cargo, which matches a FAILED line too, and the executed-test counts for vitest and node --test, which count failures."
+              ],
+              "change": "the decision on source hunks points to the item-by-item rule for Rust source files",
+              "scenarios": [
+                {
+                  "name": "A test that does not catch the defect",
+                  "when": [
+                    "a worker submits a defect fix whose named regression test still passes with the source hunks reversed"
+                  ],
+                  "then": [
+                    "the tip carries no regression proof"
+                  ],
+                  "and": [
+                    "the completion and the review see that the test was not shown red"
+                  ]
+                },
+                {
+                  "name": "A test that proves the fix",
+                  "when": [
+                    "the named test fails on the reversed source hunks and passes on the tip"
+                  ],
+                  "then": [
+                    "the red outcome is recorded against that tip"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "A costly artifact",
+                  "when": [
+                    "the faithful red check would regenerate a large or costly artifact"
+                  ],
+                  "then": [
+                    "the check runs on a gitignored doctored copy under `.coding/tmp/redcheck/` swapped in by a temporary uncommitted pointer edit"
+                  ],
+                  "and": [
+                    "the commit message states the deviation and carries the evidence"
+                  ]
+                },
+                {
+                  "name": "A test that cannot build without the fix",
+                  "when": [
+                    "the named test calls a helper the change adds",
+                    "the run without the source hunks fails to compile"
+                  ],
+                  "then": [
+                    "the proof is inconclusive, not red"
+                  ],
+                  "and": [
+                    "its reason says the test did not run without the change's source hunks"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "70305ccfbe366cb99e4f078f4d7849a35bb5ef273f5249a2329a56a2d72e6e6f",
+      "drift_checked": {
+        "regression-proof": "c6b2a11c9189be0c586f060e916601b04cc30a2352ec70e20ffcad0de193d96b",
+        "review-findings": "4dd86033e4020876818ecb8f8c4ca07b53784ad5fc6d70fe48e1b1396f939248"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "For code-index only: step 1 names src/codegraph/extract.rs as an example to read and does not change it. The changed behaviour is in the regression-proof and review-findings deltas.",
+      "lead_check": {
+        "tip": "dc5e1510d71de04f1612eb99fccfa5982c50a03e",
+        "merges": [
+          "0fc192ae247654db237b75275dd4e4568a332e4c",
+          "dc5e1510d71de04f1612eb99fccfa5982c50a03e"
+        ],
+        "at_ms": 1798687912919
+      },
+      "closing_verification": {
+        "text": "Run in a scratch clone on real changes, outside Mnemo's checkouts. (1) A fix below a test-only item: the merged source_hunks_patch (run at 0fc192ae; proof.rs is the same at dc5e1510) was given the -U0 diffs of two real fixes. For ba9811ac, the reported case, 17 of 28 hunks are reversed, including those in external_lead.rs and merge_train.rs that the old rule left behind; for 1631cc5d 7 of 9, including the helpers below the lone #[cfg(test)] item in review.rs that had just made the running Mnemo's own proof inconclusive. (2) Test code stays: the hunks left out are only test files and inline test modules. (3) The reversed trees: 1631cc5d builds and both of its tests fail on their own assertions. ba9811ac still does not build, because one of its own unit tests in check_run.rs calls two methods the fix adds; with that one test left out it builds and checks_the_lead_recorded_get_no_recovered_notice fails on its assertion. So this fix alone would not have made that proof red. (4) Restated proof finding, on dc5e1510 with a real git repository: an inconclusive proof, a review in the lead's own words, team merge refused while the finding is open, then a wontfix with a reason; the stored detail keeps its tip line and the merge goes through. (5) Closed finding without a tip: a_closed_proof_finding_without_a_tip_reopens passes on dc5e1510. The proof, proving, proof_tests and review_gate_tests modules with ignored tests on dc5e1510: 129 passed and 7 merge tests hit the 10 s test budget in a parallel run on a loaded machine; all 7 passed when run one at a time. Correction to the earlier version of this record: the lead check was still queued then, so it was not the cause of that load.",
+        "merges": [
+          "0fc192ae247654db237b75275dd4e4568a332e4c",
+          "dc5e1510d71de04f1612eb99fccfa5982c50a03e"
+        ],
+        "at_ms": 1798686169436
+      }
+    },
+    {
+      "id": "8bee1994",
+      "status": "open",
+      "created_at_ms": 1798700729745,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it."
     }
   ]
 }

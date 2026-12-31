@@ -2194,3 +2194,121 @@ async fn merge_warns_on_unowned_files() {
     })
     .await;
 }
+
+/// A review that restates a proof finding keeps the stored tip line the
+/// finding belongs to, so the waiver still names its tip; a detail the lead
+/// already starts with a real `tip <sha>` line, and an ordinary finding's
+/// detail, are stored as sent, while a sentence that merely starts with
+/// "tip " still gets the stored line (plan 700f965f step 2).
+#[tokio::test]
+async fn a_review_that_restates_a_proof_finding_keeps_its_tip() {
+    crate::mnemo2::test_budget::within_budget("a_review_that_restates_a_proof_finding_keeps_its_tip", async move {
+        use crate::mnemo2::dispatch_routing::RoutingMode;
+        let fixture = review_fixture(RoutingMode::Off, "prooftip00001").await;
+        let stored_tip = "1111111111111111111111111111111111111111";
+        let mut carried = open_finding("regression-proof-inconclusive");
+        carried.severity = "low".to_string();
+        carried.detail = format!("tip {stored_tip}\nthe proof could not decide");
+        fixture
+            .team
+            .update_worker(&fixture.record.id, |worker| {
+                worker.findings.push(carried);
+            })
+            .await;
+        let mut restated = open_finding("regression-proof-inconclusive");
+        restated.detail = "the proof could not decide without the fix".to_string();
+        fixture
+            .team
+            .review(
+                &fixture.record.id,
+                "lead's review".into(),
+                vec![restated],
+                evidence(),
+            )
+            .await
+            .expect("record the review");
+        let worker = fixture.team.worker(&fixture.record.id).await.expect("worker");
+        let finding = worker
+            .findings
+            .iter()
+            .find(|finding| finding.id == "regression-proof-inconclusive")
+            .expect("the restated proof finding is stored");
+        assert_eq!(
+            finding.detail,
+            format!("tip {stored_tip}\nthe proof could not decide without the fix"),
+            "the stored tip line stays in front of the lead's text"
+        );
+        // A lead's sentence that merely starts with "tip " is not a tip line.
+        let mut sentence = open_finding("regression-proof-inconclusive");
+        sentence.detail = "tip 1111111 does not build without the fix".to_string();
+        fixture
+            .team
+            .review(
+                &fixture.record.id,
+                "lead's review with a sentence starting with tip".into(),
+                vec![sentence],
+                evidence(),
+            )
+            .await
+            .expect("record the review");
+        let worker = fixture.team.worker(&fixture.record.id).await.expect("worker");
+        let finding = worker
+            .findings
+            .iter()
+            .find(|finding| finding.id == "regression-proof-inconclusive")
+            .expect("the proof finding is stored");
+        assert_eq!(
+            finding.detail,
+            format!("tip {stored_tip}\ntip 1111111 does not build without the fix"),
+            "a sentence starting with tip still gets the stored tip line"
+        );
+        let lead_tip = "2222222222222222222222222222222222222222";
+        let mut with_tip = open_finding("regression-proof-inconclusive");
+        with_tip.detail = format!("tip {lead_tip}\nthe lead's own note");
+        fixture
+            .team
+            .review(
+                &fixture.record.id,
+                "lead's review with its own tip".into(),
+                vec![with_tip],
+                evidence(),
+            )
+            .await
+            .expect("record the review");
+        let worker = fixture.team.worker(&fixture.record.id).await.expect("worker");
+        let finding = worker
+            .findings
+            .iter()
+            .find(|finding| finding.id == "regression-proof-inconclusive")
+            .expect("the proof finding is stored");
+        assert_eq!(
+            finding.detail,
+            format!("tip {lead_tip}\nthe lead's own note"),
+            "a lead's detail that starts with a tip line is stored as sent"
+        );
+        let mut ordinary = open_finding("finding1");
+        ordinary.detail = "the whole ordinary detail".to_string();
+        fixture
+            .team
+            .review(
+                &fixture.record.id,
+                "lead's review with an ordinary finding".into(),
+                vec![ordinary],
+                evidence(),
+            )
+            .await
+            .expect("record the review");
+        let worker = fixture.team.worker(&fixture.record.id).await.expect("worker");
+        let finding = worker
+            .findings
+            .iter()
+            .find(|finding| finding.id == "finding1")
+            .expect("the ordinary finding is stored");
+        assert_eq!(
+            finding.detail, "the whole ordinary detail",
+            "an ordinary finding's detail is stored as sent"
+        );
+        fixture.team.shutdown().await;
+    })
+    .await;
+}

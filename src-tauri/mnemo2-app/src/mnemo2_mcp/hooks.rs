@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use std::collections::BTreeMap;
-
 use crate::instance::{
     call, canonical, find_instance, find_instance_for_hook, registered_root, root_body, Env,
     Instance, HOOK_TIMEOUT,
@@ -1317,10 +1315,8 @@ fn reply_notices(reply: &Value) -> Vec<String> {
 pub const RECOVERED_PREFIX: &str =
     "[TeamManager notice — not the human] (recovered by the waiter's 5-minute check)";
 
-/// The check names that record a regression proof or a mutation check; not
-/// the project's own commands.
+/// The check name that records a regression proof; not a project command.
 const PROOF_CHECK: &str = "regression test fails without the fix";
-const MUTATION_CHECK_PREFIX: &str = "mutation:";
 
 /// `/lead/reconcile`: the workers' state and what the notices announced, and
 /// `ack` keys to record as announced. Read-only otherwise. `None` when no
@@ -1378,52 +1374,27 @@ struct Recovered {
     key: String,
 }
 
-/// The latest result per command of the project's own checks at `tip`.
-fn results_at(worker: Option<&Value>, tip: &str) -> BTreeMap<String, String> {
-    let mut results = BTreeMap::new();
-    for check in worker
-        .and_then(|worker| worker.get("checks"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let (Some(name), Some(status)) = (
-            check.get("name").and_then(Value::as_str),
-            check.get("status").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if check.get("tip").and_then(Value::as_str) == Some(tip) && !is_proof_check(name) {
-            results.insert(name.to_string(), status.to_string());
-        }
-    }
-    results
-}
-
-fn is_proof_check(name: &str) -> bool {
-    name == PROOF_CHECK || name.starts_with(MUTATION_CHECK_PREFIX)
-}
-
 fn short_tip(tip: &str) -> &str {
     tip.get(..8).unwrap_or(tip)
 }
 
 /// Whether the lead still acts on a worker's check results in this status.
 ///
-/// A worker's own `run_checks` records its checks during its turn, with no
-/// "checks" notice queued for them, so recovering a finished run is the safety
-/// net for a lead that missed it. That is only useful while the lead still has
-/// something to do with the result — reviewing and merging (`completed`,
-/// `in_review`). A merged (or merging, or still working) worker needs no
-/// checks or proof line.
+/// A check run Mnemo finished and recorded leaves a checks notice, so
+/// recovering it is the safety net for a lead that missed it. That is only
+/// useful while the lead still has something to do with the result — reviewing
+/// and merging (`completed`, `in_review`). A merged (or merging, or still
+/// working) worker needs no checks or proof line.
 fn acts_on_check_results(status: &str) -> bool {
     matches!(status, "completed" | "in_review")
 }
 
 /// What changed between two reads that the lead must act on (a worker became
-/// completed, failed or interrupted; a check run on a tip finished; a
-/// regression proof finished) and that no notice added since `before`
-/// announced. Anything else (activity, tokens, the review) is ignored.
+/// completed, failed or interrupted; a check run Mnemo finished and recorded on
+/// a tip; a regression proof finished) and that no notice added since `before`
+/// announced. A finished check run is Mnemo's own record of it (the worker's
+/// `check_run`), never the `checks` results the lead or the worker recorded.
+/// Anything else (activity, tokens, the review) is ignored.
 fn recover_changes(before: &Baseline, now: &Baseline) -> Vec<Recovered> {
     let announced: Vec<&str> = now
         .announced
@@ -1469,39 +1440,29 @@ fn recover_changes(before: &Baseline, now: &Baseline) -> Vec<Recovered> {
             }
         }
         // Only a worker the lead still acts on gets a recovered checks or proof
-        // line: a worker records its own run_checks during its turn (no checks
-        // notice exists to recover) and a merged one needs nothing.
+        // line: a merged one needs nothing.
         if acts_on_check_results(&new_status) {
-            // The newest project check on the worker is the run that just ended.
-            let new_checks = worker.get("checks").and_then(Value::as_array);
-            let latest_tip = new_checks
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|check| {
-                    check
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| !is_proof_check(name))
-                })
-                .and_then(|check| check.get("tip").and_then(Value::as_str));
-            if let Some(tip) = latest_tip {
-                let results = results_at(Some(worker), tip);
-                if results != results_at(old, tip) && !covered(format!("{id}|checks|{}", short_tip(tip))) {
-                    let failed = results.values().filter(|status| *status != "passed").count();
-                    let passed = results.len() - failed;
-                    let next = if failed == 0 {
-                        "Merge it with team_merge."
-                    } else {
-                        "Route the failures with team_route_fix."
-                    };
-                    found.push(Recovered {
-                        line: format!(
-                            "worker_id={id} Mnemo's checks for {id} at {} finished: {passed} passed, {failed} failed (recovered). {next}",
-                            short_tip(tip)
-                        ),
-                        key: format!("{id}|checks|{}", short_tip(tip)),
-                    });
+            // A finished check run is Mnemo's own record of it; results recorded
+            // by the lead or the worker carry no such record.
+            if let Some(run) = worker.get("check_run").filter(|run| run.is_object()) {
+                if let Some(tip) = run.get("tip").and_then(Value::as_str) {
+                    let old_run = old.and_then(|worker| worker.get("check_run"));
+                    if old_run != Some(run) && !covered(format!("{id}|checks|{}", short_tip(tip))) {
+                        let passed = run.get("passed").and_then(Value::as_u64).unwrap_or(0);
+                        let failed = run.get("failed").and_then(Value::as_u64).unwrap_or(0);
+                        let next = if failed == 0 {
+                            "Merge it with team_merge."
+                        } else {
+                            "Route the failures with team_route_fix."
+                        };
+                        found.push(Recovered {
+                            line: format!(
+                                "worker_id={id} Mnemo's checks for {id} at {} finished: {passed} passed, {failed} failed (recovered). {next}",
+                                short_tip(tip)
+                            ),
+                            key: format!("{id}|checks|{}", short_tip(tip)),
+                        });
+                    }
                 }
             }
             // A proof is a check named PROOF_CHECK that the earlier read lacked.

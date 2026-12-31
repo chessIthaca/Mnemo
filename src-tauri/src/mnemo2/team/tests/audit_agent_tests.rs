@@ -890,6 +890,56 @@ async fn a_docs_only_worker_records_skipped_checks_without_running_them() {
     .await;
 }
 
+/// Only a check run Mnemo itself finished and recorded is reported as the
+/// worker's `check_run`: a check the lead recorded by hand is not.
+#[tokio::test]
+async fn reconcile_view_reports_only_a_run_mnemo_finished() {
+    crate::mnemo2::test_budget::within_budget("reconcile_view_reports_only_a_run_mnemo_finished", async move {
+        let (_root, _state, team, id, _git) = docs_skip_fixture(
+            "docsRun01",
+            &[("README.md", "changed\n")],
+        )
+        .await;
+        let tip = {
+            let worker = team.worker(&id).await.expect("worker");
+            phase3::tip(&*team.git, &worker.worktree).await.expect("worker tip")
+        };
+        let recorded = team
+            .handle_lead_host_tool(
+                "team_check",
+                json!({"worker_id": id, "name": "cargo test", "status": "passed"}),
+            )
+            .await;
+        assert!(recorded.success, "{}", recorded.output);
+        let in_view = |view: &Value| {
+            view["workers"]
+                .as_array()
+                .and_then(|workers| {
+                    workers.iter().find(|worker| worker["id"] == id.as_str()).cloned()
+                })
+                .expect("the worker in the view")
+        };
+        let before = in_view(&team.reconcile_view().await);
+        assert!(
+            before["check_run"].is_null(),
+            "a hand-recorded check leaves no finished run: {before}"
+        );
+        let (_notice, checks, _tip) = run_worker_checks_for_test(&team, &id).await;
+        assert_eq!(checks.len(), 2, "{checks:?}");
+        assert!(
+            checks.iter().any(|check| check.name == "mnemo-no-such-tool --version"),
+            "{checks:?}"
+        );
+        let after = in_view(&team.reconcile_view().await);
+        assert_eq!(after["check_run"]["tip"], tip.as_str(), "{after}");
+        assert_eq!(after["check_run"]["passed"], 1, "{after}");
+        assert_eq!(after["check_run"]["failed"], 0, "{after}");
+        assert!(after["check_run"]["finished_ms"].as_u64().is_some(), "{after}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
 /// One code file among Markdown changes runs every command.
 // Real-git tier: the check run spawns its commands (PowerShell on Windows), real processes that do not fit the budget in the parallel run.
 #[tokio::test]

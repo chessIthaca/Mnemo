@@ -9,6 +9,27 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.17.0] — 2026-12-31
+
+The Claude Code plugin can be installed straight from GitHub, and Mnemo's proof of a bug fix's regression test gets stuck less often.
+
+### Added
+
+- **Plugin from GitHub.** `claude plugin marketplace add chessIthaca/Mnemo` and then `claude plugin install mnemo@mnemo` install the Claude Code plugin. Claude Code takes the plugin from the Mnemo2 on your computer, so an updated Mnemo2 brings its plugin along without a reinstall. This needs Mnemo2 2.17.0 or newer, started once, on Windows or on macOS on Apple silicon, with the default `~/.mnemo` folder. It does not work in claude.ai chat.
+- `mnemo2-mcp plugin-dir` prints the folder of the plugin that the installed Mnemo2 wrote. The GitHub install uses it.
+
+### Changed
+
+- **Settings → Claude Code** recognizes a plugin installed from GitHub, and **Connect Claude Code** leaves that marketplace as it is.
+- Developers add the marketplace of a source checkout from its `mnemo2` folder, no longer from the repository root.
+
+### Fixed
+
+- Checks that the lead or a worker recorded are no longer announced to Claude Code as a check run that Mnemo finished.
+- Mnemo's proof that a regression test fails without its fix no longer takes normal Rust code for test code because it stands below a `#[cfg(test)]` item. Such a proof could not decide, and the merge was refused.
+- Restating a proof finding in a review no longer keeps the merge blocked after you close the finding as `wontfix` with a reason.
+- An update of the `mnemo2-mcp` helper is swapped in with one rename, so Claude Code never starts a half-copied helper, and a failed swap keeps the old one.
+
 ## [2.16.0] — 2026-12-29
 
 The code graph reads more C# and re-indexes large projects in seconds, and Mnemo's own bookkeeping commit no longer blocks a dispatch or takes files you have staged.

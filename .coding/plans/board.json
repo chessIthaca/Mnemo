@@ -13514,11 +13514,11 @@
       "sections": {},
       "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it.",
       "lead_check": {
-        "tip": "0c4466eb1c2108cefc61ef73a17d94d21225c037",
+        "tip": "1592940870baac1f976506c0800fb0b9aca797bc",
         "merges": [
           "4f444ea50a44dfd22a189a67af811c7a5da667e9"
         ],
-        "at_ms": 1798707853380
+        "at_ms": 1798713851307
       }
     },
     {
@@ -14371,7 +14371,25 @@
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plan that built it."
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plan that built it.",
+      "lead_check": {
+        "tip": "1592940870baac1f976506c0800fb0b9aca797bc",
+        "merges": [
+          "1592940870baac1f976506c0800fb0b9aca797bc"
+        ],
+        "at_ms": 1798713851391
+      }
+    },
+    {
+      "id": "df567d22",
+      "status": "open",
+      "created_at_ms": 1798715353984,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The agent-workers spec already requires that a helper copy lands with one rename and a reader never sees half a file; this keeps that promise when two apps start at once and changes no rule."
     }
   ]
 }

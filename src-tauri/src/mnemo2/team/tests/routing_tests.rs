@@ -128,7 +128,7 @@ async fn shadow_logs_the_hint_and_runs_the_lead_tier() {
                 ..
             } if tier == "routine" && ran == "routine"
         ));
-        let status = team_status_answer(&fixture.team, json!({})).await;
+        let status = team_status_answer(&fixture.team, json!({"include": ["routing"]})).await;
         assert_eq!(status["result"][0]["routing"]["hint_tier"], "routine");
         fixture.team.shutdown().await;
     })

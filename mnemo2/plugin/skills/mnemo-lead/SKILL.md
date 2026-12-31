@@ -26,7 +26,7 @@ Each habit saves a round trip or a chunk of context, and a tool answers it, so n
 3. Put the full evidence (`intent`, `execution`, `integration`, `test_quality`, `residual_risk`) into the first `team_review` of a tip, so a missing field never costs a second review.
 4. Never retry or poll a call that answered `queued` or "wait for its notice": the notice comes by itself.
 5. Keep one `wait --follow` waiter running under the Monitor tool; never start a second.
-6. Read `plan_show` once per worker, not every round, and pass `team_status` `detail`/`include` only when you need them.
+6. Read `plan_show` once per worker, not every round. `team_status` answers short and its `more` names the parts it left out; ask for one of them with `include` instead of `detail`.
 
 ## First use: the permission offer
 
@@ -248,7 +248,7 @@ Mnemo2 sends lead notices that start with "[TeamManager notice — not the human
 - "failed: ...": it includes the last tool errors, so read them before choosing. A tool problem is not fixed by a stronger model. See Failures below.
 - "has cost about $N so far": one worker passed the cost alert ($2.00 by default, then at each doubling; `cost_notice_usd` in `[routing]` of mnemo2.toml, 0 turns it off). The worker keeps running: check it is not stuck, and steer or stop it if the spend is not justified.
 - "Routing nudge: ..." or "Auto escalation switched worker ...": escalation advice, see Escalation notices above.
-- "Mnemo ran the checks for <id>", or "Mnemo ran the checks on <branch> at <tip>" for the lead check: the result of `team_run_checks`, one line per command, the failing commands first and their failing tests named. Merge when all passed; otherwise route the failures with `team_route_fix`. A passing lead check is recorded on every open plan whose merges its tip holds and its notice adds each such plan's closed or cannot-close line; a failing one records nothing. A failing cargo test is rerun once, on the lead check too: a test that then passes counts as passed and becomes a `Flaky test:` backlog item. `team_status` has the full detail.
+- "Mnemo ran the checks for <id>", or "Mnemo ran the checks on <branch> at <tip>" for the lead check: the result of `team_run_checks`, one line per command, the failing commands first and their failing tests named. Merge when all passed; otherwise route the failures with `team_route_fix`. A passing lead check is recorded on every open plan whose merges its tip holds and its notice adds each such plan's closed or cannot-close line; a failing one records nothing. A failing cargo test is rerun once, on the lead check too: a test that then passes counts as passed and becomes a `Flaky test:` backlog item. `team_status` with `include` `check_runs` has the full detail.
 - "The queued team_merge (or team_route_fix) for <id> ...": a call you made while a check run or proof held the worker ran after it, through the same gates. It says merged (or routed), or carries the refusal with what to do; "Mnemo dropped the queued ..." means the tip moved, so review the new tip and call again.
 - "<id> moved to tier <tier>, which runs as a Claude Code agent": Mnemo handed a worker's step to your agent. Launch your `Agent` with the block at the end of the notice (with `isolation: "worktree"`).
 - "has written nothing for N minutes": an agent worker's agent fell silent; check it, continue it with `SendMessage`, or mark the run failed with `team_agent_done`. When an agent ends, Mnemo finishes its worker and the ordinary "finished its turn" notice carries the agent's last message.

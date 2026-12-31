@@ -9,6 +9,9 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+### Changed
+
+- `team_status` answers are much shorter. They show what the lead acts on, `more` names the parts left out, and `include` returns exactly those. Check runs of other workers no longer come with a question about one worker.
 ## [2.17.0] — 2026-12-31
 
 The Claude Code plugin can be installed straight from GitHub, and Mnemo's proof of a bug fix's regression test gets stuck less often.

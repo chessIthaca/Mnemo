@@ -24,6 +24,7 @@ use crate::mnemo2::phase3::{self, ReviewEvidence};
 
 use super::agent_watch;
 use super::audit::{audit_agent_started_refusal, AuditDispatch};
+use super::check_run::activity::BriefScope;
 use super::claude_node::{ClaudeStatusAnswer, CLAUDE_STATUS};
 use super::control::ResumeChoice;
 use super::deletion::worker_checkout;
@@ -198,12 +199,12 @@ impl TeamRuntime {
             },
             HostToolSpec {
                 name: "team_status".to_string(),
-                description: "Read authoritative TeamManager state for every worker or one exact returned worker_id. This is the only worker lifecycle/ID authority; never infer status from Git, worktrees, timestamps, or files. Pass plan_id to see one plan's workers. Each worker is a compact entry by default (id, name, status, kind, tier, model, plan, branch, worktree, error, pending, open findings, checks, review summary, merge commit, cost, last activity); pass detail true for the full record with all review evidence (its opening prompt and brief only when include names them). The answer also carries `lead`: whether Claude Code leads the team (kind external, attached true), idled out after a silent spell (attached false, idle_since_ms set), or the in-app lead leads (kind in_app). Ask when you need it; status is not pushed.".to_string(),
+                description: "Read authoritative TeamManager state for every worker or one exact returned worker_id. This is the only worker lifecycle/ID authority; never infer status from Git, worktrees, timestamps, or files. Pass plan_id to see one plan's workers. The answer is short: each worker is a short entry with what the lead acts on. `more` names the parts left out of it; call again with `include` and those names to get exactly those parts, in full (`opening_prompt` and `brief` can be included too). Pass detail true for the whole record. The answer also carries `lead`: whether Claude Code leads the team (kind external, attached true), idled out after a silent spell (attached false, idle_since_ms set), or the in-app lead leads (kind in_app). Ask when you need it; status is not pushed.".to_string(),
                 parameters: json!({"type":"object","properties":{
                     "worker_id":{"type":"string"},
                     "plan_id":{"type":"string","description":"Only the workers dispatched on this board plan."},
-                    "detail":{"type":"boolean","description":"Return each worker's full record instead of the compact entry (without its opening prompt and brief)."},
-                    "include":{"type":"array","items":{"type":"string","enum":["opening_prompt","brief"]},"description":"With detail: also return these long fields of the record."}
+                    "detail":{"type":"boolean","description":"Return each worker's whole record instead of the short entry."},
+                    "include":{"type":"array","items":{"type":"string","enum":STATUS_PARTS},"description":"Names in `more` (or opening_prompt, brief) to return in full beside the short entry; with detail, also return opening_prompt and brief."}
                 }}),
                 safety: SafetyLevel::AutoRun,
                 timeout_ms: Some(10_000),
@@ -1205,7 +1206,8 @@ impl TeamRuntime {
             let in_plan = |worker: &WorkerRecord| {
                 plan_id.is_none_or(|id| worker.plan_id.as_deref() == Some(id))
             };
-            let result = match args.get("worker_id").and_then(Value::as_str) {
+            let worker_id = args.get("worker_id").and_then(Value::as_str);
+            let result = match worker_id {
                 Some(id) => self
                     .worker(id)
                     .await
@@ -1218,20 +1220,37 @@ impl TeamRuntime {
                     .filter(|w| in_plan(w))
                     .collect::<Vec<_>>()),
             };
-            // The compact entry is the default because the answer lands in the
-            // lead's own context; `detail` asks for the whole record.
+            // The short entry is the default because the answer lands in the
+            // lead's own context; `detail` asks for the whole record and
+            // `include` brings back named parts in full.
             let detail = args.get("detail").and_then(Value::as_bool).unwrap_or(false);
             let include = status_include(&args);
-            let result = match result {
-                Ok(workers) => Ok(self.status_views(&workers, detail).await),
-                Err(err) => Err(err),
+            let (result, answer_workers) = match result {
+                Ok(workers) => {
+                    let ids: Vec<String> = workers.iter().map(|worker| worker.id.clone()).collect();
+                    (Ok(self.status_views(&workers, detail).await), ids)
+                }
+                Err(err) => (Err(err), Vec::new()),
             };
+            let check_activity = if include.iter().any(|name| name == "check_runs") {
+                self.check_runs.activity.compact()
+            } else {
+                let scope = match worker_id {
+                    Some(id) => BriefScope::Worker(id),
+                    None if plan_id.is_some() => BriefScope::Plan(&answer_workers),
+                    None => BriefScope::All,
+                };
+                self.check_runs.activity.brief(scope)
+            };
+            let has_runs = self.check_runs.activity.has_run();
             return team_status_result(
                 result,
                 self.lead_status(),
-                self.check_runs.activity.compact(),
+                detail,
+                check_activity,
                 self.spec_hygiene_line().await,
                 &include,
+                has_runs,
             );
         }
         if name == "session_search" {
@@ -1633,13 +1652,15 @@ impl TeamRuntime {
         .await
     }
 
-    /// The status views `team_status` answers, each with its `stale_base`
-    /// when the branch lacks lead commits.
+    /// The status views `team_status` answers: each worker's whole record and
+    /// its compact entry, each with its derived `agent`, `cost_micros`,
+    /// `agent_phase`, `stale_base` and `stale_overlap` (and the compact
+    /// entry's `hint`) already added.
     fn status_views<'a>(
         &'a self,
         workers: &'a [WorkerRecord],
         detail: bool,
-    ) -> BoxFuture<'a, Vec<Value>> {
+    ) -> BoxFuture<'a, Vec<StatusView>> {
         Box::pin(async move {
             let mut views = Vec::with_capacity(workers.len());
             for worker in workers {
@@ -1651,46 +1672,55 @@ impl TeamRuntime {
                     None
                 };
                 let worker = resumed.as_ref().unwrap_or(worker);
-                let mut view = worker_status_view(worker, detail);
                 let agent = self.agent_view(worker).await;
-                if let Some(object) = view.as_object_mut() {
-                    if let Some(agent) = &agent {
+                let agent_view = agent.as_ref().map(|agent| {
+                    // The record was read before this look priced it.
+                    let total = match (worker.cost_micros, agent.cost.micros) {
+                        (None, None) => None,
+                        (session, agent) => {
+                            Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0)))
+                        }
+                    };
+                    (agent.to_json(), total)
+                });
+                let phase = agent_watch::agent_phase(worker, agent.as_ref());
+                let stale = self.stale_base(worker).await;
+                let mut full = worker_status_view(worker, true);
+                let mut compact = worker_status_view(worker, false);
+                for view in [&mut full, &mut compact] {
+                    let Some(object) = view.as_object_mut() else {
+                        continue;
+                    };
+                    if let Some((agent_view, total)) = &agent_view {
                         // `waiting_on_background` rides in the agent object.
-                        object.insert("agent".to_string(), agent.to_json());
-                        // The record was read before this look priced it.
-                        let total = match (worker.cost_micros, agent.cost.micros) {
-                            (None, None) => None,
-                            (session, agent) => {
-                                Some(session.unwrap_or(0).saturating_add(agent.unwrap_or(0)))
-                            }
-                        };
+                        object.insert("agent".to_string(), agent_view.clone());
                         object.insert("cost_micros".to_string(), json!(total));
                     }
                     // Derived, never stored: the record has no such field.
-                    if let Some(phase) = agent_watch::agent_phase(worker, agent.as_ref()) {
+                    if let Some(phase) = &phase {
                         object.insert("agent_phase".to_string(), json!(phase));
                     }
-                }
-                if let (Some(stale), Some(object)) =
-                    (self.stale_base(worker).await, view.as_object_mut())
-                {
-                    object.insert("stale_base".to_string(), json!(stale.missing));
-                    // The files the lead also changed ride next to the count,
-                    // so the lead sees what may break without a line to read.
-                    if !stale.overlap.is_empty() {
-                        object.insert("stale_overlap".to_string(), json!(stale.overlap));
+                    if let Some(stale) = &stale {
+                        object.insert("stale_base".to_string(), json!(stale.missing));
+                        // The files the lead also changed ride next to the
+                        // count, so the lead sees what may break without a line.
+                        if !stale.overlap.is_empty() {
+                            object.insert("stale_overlap".to_string(), json!(stale.overlap));
+                        }
                     }
-                    // The hint rides where the lead looks, and only where a
-                    // stale-base line is due — overlapping files, or a git
-                    // error (never in `detail`, which is the whole record).
-                    if !detail && stale_base_line(&stale, &worker.id).is_some() {
+                }
+                // The hint rides where the lead looks, and only where a
+                // stale-base line is due — overlapping files, or a git error
+                // (never in `detail`, which is the whole record).
+                if let (Some(stale), Some(object)) = (&stale, compact.as_object_mut()) {
+                    if !detail && stale_base_line(stale, &worker.id).is_some() {
                         object.insert(
                             "hint".to_string(),
                             json!(integrate_call(&worker.id, &stale.lead_branch)),
                         );
                     }
                 }
-                views.push(view);
+                views.push(StatusView { full, compact });
             }
             views
         })
@@ -2019,12 +2049,22 @@ fn without_transcripts(value: &mut Value) {
     }
 }
 
-/// The long record fields `team_status` with `detail` leaves out unless its
-/// `include` names them (plan 55ffe93e step 5): a worker's opening prompt and
-/// brief repeat the plan, and the lead already has both.
-pub(super) const STATUS_LONG_FIELDS: [&str; 2] = ["opening_prompt", "brief"];
+/// The parts of a worker's `team_status` record that `include` can ask for,
+/// in the order `more` names them (plan c269d250). `check_runs` asks for the
+/// machine's full recent check runs instead of the short summary.
+pub(super) const STATUS_PARTS: [&str; 9] = [
+    "opening_prompt",
+    "brief",
+    "findings",
+    "checks",
+    "review",
+    "routing",
+    "agent",
+    "stale_overlap",
+    "check_runs",
+];
 
-/// The `include` names of a `team_status` call that are [`STATUS_LONG_FIELDS`].
+/// The `include` names of a `team_status` call that are [`STATUS_PARTS`].
 fn status_include(args: &Value) -> Vec<String> {
     args.get("include")
         .and_then(Value::as_array)
@@ -2032,21 +2072,27 @@ fn status_include(args: &Value) -> Vec<String> {
             names
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|name| STATUS_LONG_FIELDS.contains(name))
+                .filter(|name| STATUS_PARTS.contains(name))
                 .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Drop each worker entry's [`STATUS_LONG_FIELDS`] that `include` does not
-/// name. The compact entry carries none of them, so only `detail` changes.
+/// The record fields `team_status` with `detail` leaves out unless `include`
+/// names them (plan 55ffe93e step 5): a worker's opening prompt and brief
+/// repeat the plan, and the lead already has both.
+const DETAIL_LONG_FIELDS: [&str; 2] = ["opening_prompt", "brief"];
+
+/// Drop each worker entry's [`DETAIL_LONG_FIELDS`] that `include` does not
+/// name. The short entry adds only the parts `include` names, so only `detail`
+/// changes here.
 fn without_long_fields(entries: &mut Value, include: &[String]) {
     let Value::Array(entries) = entries else {
         return;
     };
     for object in entries.iter_mut().filter_map(Value::as_object_mut) {
-        for field in STATUS_LONG_FIELDS {
+        for field in DETAIL_LONG_FIELDS {
             if !include.iter().any(|name| name == field) {
                 object.remove(field);
             }
@@ -2095,6 +2141,127 @@ fn valid_host_name(name: &str) -> bool {
 /// session, with the old routing budget kept as headroom.
 pub(super) fn team_dispatch_timeout_ms() -> u64 {
     48_000
+}
+
+/// One worker's status views: the whole record and today's compact entry,
+/// each with the derived fields already added (plan c269d250).
+struct StatusView {
+    /// The whole record (`detail: true`), with `agent`, `cost_micros`,
+    /// `agent_phase`, `stale_base` and `stale_overlap` added.
+    full: Value,
+    /// Today's compact entry, with the same derived fields and `hint`.
+    compact: Value,
+}
+
+/// The short worker entry `team_status` answers with and the other team tools
+/// put in their replies (plan c269d250): what the lead acts on.
+///
+/// `compact` is today's compact view with its `agent` and stale fields already
+/// added; `full` is the whole record view with the same fields, which
+/// `include` draws each named part from. `check_runs` is not a worker part.
+fn short_entry(compact: &Value, full: &Value, include: &[String]) -> Value {
+    let mut entry = compact.clone();
+    let Some(object) = entry.as_object_mut() else {
+        return entry;
+    };
+    let merged = object.get("status").and_then(Value::as_str) == Some("merged");
+    if merged {
+        // A merged worker keeps only what the lead acts on: who it is, its
+        // plan step and merge commit, and an error such as a cleanup that did
+        // not finish ("merged, but ...").
+        let keep = [
+            "id", "kind", "status", "model", "plan_id", "plan_step", "merge", "error",
+        ];
+        object.retain(|key, value| keep.contains(&key.as_str()) && !value.is_null());
+    } else {
+        // Null fields say nothing; an empty findings or checks list does, so
+        // those stay.
+        object.retain(|_, value| !value.is_null());
+        if object.get("name") == object.get("id") {
+            object.remove("name");
+        }
+        // `routing` is a part the lead asks for with `include`.
+        object.remove("routing");
+        if let Some(review) = object.get_mut("review").and_then(Value::as_object_mut) {
+            let summary = review
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(short_summary);
+            let tip = review.get("tip").cloned();
+            let lane = review.get("lane").cloned();
+            let mut short = serde_json::Map::new();
+            if let Some(summary) = summary {
+                short.insert("summary".to_string(), json!(summary));
+            }
+            if let Some(tip) = tip {
+                short.insert("tip".to_string(), tip);
+            }
+            if let Some(lane) = lane {
+                short.insert("lane".to_string(), lane);
+            }
+            *review = short;
+        }
+        if let Some(agent) = object.get_mut("agent").and_then(Value::as_object_mut) {
+            let keep = [
+                "id",
+                "transcript",
+                "last_activity_ms",
+                "tool_calls",
+                "tokens",
+                "finished",
+                "stalled",
+            ];
+            let waiting =
+                agent.get("waiting_on_background").and_then(Value::as_bool) == Some(true);
+            agent.retain(|key, value| {
+                (keep.contains(&key.as_str()) || key == "waiting_on_background")
+                    && !value.is_null()
+            });
+            if !waiting {
+                agent.remove("waiting_on_background");
+            }
+        }
+        let more = object
+            .get("stale_overlap")
+            .and_then(Value::as_array)
+            .map(|overlap| overlap.len().saturating_sub(5))
+            .filter(|more| *more > 0);
+        if let Some(more) = more {
+            if let Some(overlap) = object.get_mut("stale_overlap").and_then(Value::as_array_mut) {
+                overlap.truncate(5);
+            }
+            object.insert("stale_overlap_more".to_string(), json!(more));
+        }
+        if full.get("review_risk").and_then(Value::as_str) == Some("high") {
+            object.insert("review_risk".to_string(), json!("high"));
+        }
+    }
+    // A named part comes back whole, as `detail` returns it, for an open and a
+    // merged worker alike.
+    for part in STATUS_PARTS {
+        if part == "check_runs" || !include.iter().any(|name| name == part) {
+            continue;
+        }
+        if let Some(value) = full.get(part) {
+            object.insert(part.to_string(), value.clone());
+        }
+    }
+    if include.iter().any(|name| name == "stale_overlap") {
+        object.remove("stale_overlap_more");
+    }
+    entry
+}
+
+/// A review summary cut to 160 characters with `…` at the end when it was
+/// longer, cut on a character boundary.
+fn short_summary(summary: &str) -> String {
+    let mut chars = summary.chars();
+    let head: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        summary.to_string()
+    }
 }
 
 /// One worker as `team_status` reports it: the compact entry the lead reads
@@ -2208,31 +2375,98 @@ pub(super) fn worker_status_view(worker: &WorkerRecord, detail: bool) -> Value {
 /// existing readers expect) with the lead's own state next to it, plus the
 /// OpenSpec hygiene line when the project has any (decision D10).
 fn team_status_result(
-    result: Result<Vec<Value>, String>,
+    result: Result<Vec<StatusView>, String>,
     lead: TeamLeadStatus,
+    detail: bool,
     check_activity: Value,
     spec_hygiene: Option<String>,
     include: &[String],
+    has_runs: bool,
 ) -> ToolResult {
-    let entries = match result {
-        Ok(entries) => entries,
+    let views = match result {
+        Ok(views) => views,
         Err(err) => return team_tool_error(err),
     };
-    let data = Value::Array(entries);
-    let mut reported = data.clone();
+    // `data` keeps what it always carried for internal callers: the whole
+    // record on `detail`, the compact entry otherwise.
+    let data = Value::Array(
+        views
+            .iter()
+            .map(|view| {
+                if detail {
+                    view.full.clone()
+                } else {
+                    view.compact.clone()
+                }
+            })
+            .collect(),
+    );
+    let mut reported = Value::Array(
+        views
+            .iter()
+            .map(|view| {
+                if detail {
+                    view.full.clone()
+                } else {
+                    short_entry(&view.compact, &view.full, include)
+                }
+            })
+            .collect(),
+    );
     without_transcripts(&mut reported);
-    without_long_fields(&mut reported, include);
+    if detail {
+        without_long_fields(&mut reported, include);
+    }
+    // The parts left out of this answer, in `STATUS_PARTS` order. Without
+    // `detail` that is each worker part some answered worker has; `check_runs`
+    // is named on `detail` too, whose `check_activity` is the short form.
+    let mut more: Vec<&str> = Vec::new();
+    for part in STATUS_PARTS {
+        if include.iter().any(|name| name == part) {
+            continue;
+        }
+        let named = match part {
+            "opening_prompt" | "brief" => false,
+            "check_runs" => has_runs,
+            _ => {
+                !detail
+                    && views
+                        .iter()
+                        .any(|view| part_present(view.full.get(part)))
+            }
+        };
+        if named {
+            more.push(part);
+        }
+    }
     let mut payload = json!({
         "action": "team_status",
         "result": reported,
         "lead": lead,
         "check_activity": check_activity,
     });
-    if let (Some(line), Some(object)) = (spec_hygiene, payload.as_object_mut()) {
-        object.insert("spec_hygiene".to_string(), Value::String(line));
+    if let Some(object) = payload.as_object_mut() {
+        if let Some(line) = spec_hygiene {
+            object.insert("spec_hygiene".to_string(), Value::String(line));
+        }
+        if !more.is_empty() {
+            object.insert("more".to_string(), json!(more));
+        }
     }
     let output = serde_json::to_string(&payload).unwrap_or_else(|_| "team_status".to_string());
     ToolResult::success(output).with_data(data)
+}
+
+/// Whether a record field is present enough for `more` to name it: not null
+/// and not empty.
+fn part_present(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
 }
 
 /// The one failure every team tool answers with: the lead reads the message,
@@ -2249,7 +2483,8 @@ pub(super) fn team_tool_error(err: String) -> ToolResult {
 /// record for internal callers. `team_status` with `detail: true` serves the
 /// whole record in the text when the lead asks for it.
 fn worker_answer(worker: &WorkerRecord, action: &str) -> ToolResult {
-    let mut reported = worker_status_view(worker, false);
+    let data = serde_json::to_value(worker).unwrap_or(Value::Null);
+    let mut reported = short_entry(&worker_status_view(worker, false), &data, &[]);
     without_transcripts(&mut reported);
     let output = serde_json::to_string(&json!({"action": action, "result": reported}))
         .unwrap_or_else(|_| action.to_string());
@@ -2258,7 +2493,6 @@ fn worker_answer(worker: &WorkerRecord, action: &str) -> ToolResult {
     } else {
         format!("{output}\n{}", worker.spec_warnings.join("\n"))
     };
-    let data = serde_json::to_value(worker).unwrap_or(Value::Null);
     ToolResult::success(output).with_data(data)
 }
 

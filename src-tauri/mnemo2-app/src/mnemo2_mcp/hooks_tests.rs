@@ -1484,7 +1484,7 @@ type SharedBoard = Arc<std::sync::Mutex<Board>>;
 fn board_worker(status: &str, extra: Value) -> Value {
     let mut worker = json!({
         "id": "w1", "status": status, "turn": "1.1",
-        "review_tip": null, "merge": null, "checks": [],
+        "review_tip": null, "merge": null, "checks": [], "check_run": null,
     });
     if let (Some(map), Some(more)) = (worker.as_object_mut(), extra.as_object()) {
         map.extend(more.clone());
@@ -1497,6 +1497,11 @@ fn four_passed_checks(tip: &str) -> Value {
         .iter()
         .map(|name| json!({ "name": name, "status": "passed", "tip": tip }))
         .collect::<Vec<_>>())
+}
+
+/// What Mnemo2 reports as the last check run it finished and recorded.
+fn recorded_run(tip: &str, passed: u64, failed: u64, finished_ms: u64) -> Value {
+    json!({ "tip": tip, "passed": passed, "failed": failed, "finished_ms": finished_ms })
 }
 
 fn board_with(worker: Value) -> SharedBoard {
@@ -1560,7 +1565,10 @@ fn the_waiter_recovers_a_missed_checks_notice() {
     let board = board_with(board_worker("completed", json!({})));
     let _server = board_server(&sandbox, &board);
     change_board_soon(&board, |board| {
-        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+        board.workers = vec![board_worker(
+            "completed",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 1000) }),
+        )];
     });
     let env = quick_env(&sandbox);
     let started = Instant::now();
@@ -1584,7 +1592,10 @@ fn the_waiter_does_not_repeat_a_delivered_notice() {
     let _server = board_server(&sandbox, &board);
     // The real notice reached the lead: the change and its announcement.
     change_board_soon(&board, |board| {
-        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+        board.workers = vec![board_worker(
+            "completed",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 1000) }),
+        )];
         board.announced.push((1, "w1|checks|abcdef01".to_string()));
     });
     assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
@@ -1607,7 +1618,10 @@ fn a_merged_worker_gets_no_recovered_checks_notice() {
     // merged by the next check, and no checks notice was queued for its own
     // run_checks. There is nothing left for the lead to do with them.
     change_board_soon(&board, |board| {
-        board.workers = vec![board_worker("merged", json!({ "checks": four_passed_checks(TIP) }))];
+        board.workers = vec![board_worker(
+            "merged",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 1000) }),
+        )];
     });
     assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
 }
@@ -1626,12 +1640,30 @@ fn checks_recorded_while_working_get_no_recovered_notice() {
 }
 
 #[test]
+fn checks_the_lead_recorded_get_no_recovered_notice() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // The lead records passed checks with team_check while Mnemo's own run for
+    // the same tip is still going: no finished run is reported, so the waiter
+    // recovers nothing and marks nothing as announced.
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+    });
+    assert_eq!(wait(&quick_env(&sandbox), 2, None), "no events after 2 s");
+    assert!(board.lock().expect("board").announced.is_empty());
+}
+
+#[test]
 fn an_in_review_worker_still_gets_a_missed_checks_notice() {
     let sandbox = Sandbox::new();
     let board = board_with(board_worker("in_review", json!({})));
     let _server = board_server(&sandbox, &board);
     change_board_soon(&board, |board| {
-        board.workers = vec![board_worker("in_review", json!({ "checks": four_passed_checks(TIP) }))];
+        board.workers = vec![board_worker(
+            "in_review",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 1000) }),
+        )];
     });
     assert_eq!(
         wait(&quick_env(&sandbox), 30, None),
@@ -1641,6 +1673,75 @@ fn an_in_review_worker_still_gets_a_missed_checks_notice() {
     );
     let announced = board.lock().expect("board").announced.clone();
     assert_eq!(announced, vec![(1, "w1|checks|abcdef01".to_string())]);
+}
+
+#[test]
+fn a_run_finishing_after_hand_recorded_checks_is_still_recovered() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    // The lead records checks by hand first: nothing is recovered for them.
+    let hand = Arc::clone(&board);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        hand.lock().expect("board").workers =
+            vec![board_worker("completed", json!({ "checks": four_passed_checks(TIP) }))];
+        std::thread::sleep(Duration::from_millis(400));
+        hand.lock().expect("board").workers = vec![board_worker(
+            "completed",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 1000) }),
+        )];
+    });
+    let text = wait(&quick_env(&sandbox), 30, None);
+    assert_eq!(
+        text,
+        format!(
+            "{RECOVERED_PREFIX}\nworker_id=w1 Mnemo's checks for w1 at abcdef01 finished: 4 passed, 0 failed (recovered). Merge it with team_merge."
+        )
+    );
+    let announced = board.lock().expect("board").announced.clone();
+    assert_eq!(announced, vec![(1, "w1|checks|abcdef01".to_string())]);
+}
+
+#[test]
+fn a_failed_run_is_recovered_with_the_fix_as_the_next_move() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker("completed", json!({})));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker(
+            "completed",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 3, 1, 1000) }),
+        )];
+    });
+    assert_eq!(
+        wait(&quick_env(&sandbox), 30, None),
+        format!(
+            "{RECOVERED_PREFIX}\nworker_id=w1 Mnemo's checks for w1 at abcdef01 finished: 3 passed, 1 failed (recovered). Route the failures with team_route_fix."
+        )
+    );
+}
+
+#[test]
+fn a_second_run_at_the_same_tip_is_recovered() {
+    let sandbox = Sandbox::new();
+    let board = board_with(board_worker(
+        "completed",
+        json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 1000) }),
+    ));
+    let _server = board_server(&sandbox, &board);
+    change_board_soon(&board, |board| {
+        board.workers = vec![board_worker(
+            "completed",
+            json!({ "checks": four_passed_checks(TIP), "check_run": recorded_run(TIP, 4, 0, 2000) }),
+        )];
+    });
+    assert_eq!(
+        wait(&quick_env(&sandbox), 30, None),
+        format!(
+            "{RECOVERED_PREFIX}\nworker_id=w1 Mnemo's checks for w1 at abcdef01 finished: 4 passed, 0 failed (recovered). Merge it with team_merge."
+        )
+    );
 }
 
 #[test]

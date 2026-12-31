@@ -13228,10 +13228,10 @@
     },
     {
       "id": "700f965f",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798677767133,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798687943185,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-700f965f-20261231-033223.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -13478,9 +13478,41 @@
           "renamed": []
         }
       ],
+      "drift_hash": "70305ccfbe366cb99e4f078f4d7849a35bb5ef273f5249a2329a56a2d72e6e6f",
+      "drift_checked": {
+        "regression-proof": "c6b2a11c9189be0c586f060e916601b04cc30a2352ec70e20ffcad0de193d96b",
+        "review-findings": "4dd86033e4020876818ecb8f8c4ca07b53784ad5fc6d70fe48e1b1396f939248"
+      },
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "For code-index only: step 1 names src/codegraph/extract.rs as an example to read and does not change it. The changed behaviour is in the regression-proof and review-findings deltas."
+      "no_spec_impact": "For code-index only: step 1 names src/codegraph/extract.rs as an example to read and does not change it. The changed behaviour is in the regression-proof and review-findings deltas.",
+      "lead_check": {
+        "tip": "dc5e1510d71de04f1612eb99fccfa5982c50a03e",
+        "merges": [
+          "0fc192ae247654db237b75275dd4e4568a332e4c",
+          "dc5e1510d71de04f1612eb99fccfa5982c50a03e"
+        ],
+        "at_ms": 1798687912919
+      },
+      "closing_verification": {
+        "text": "Run in a scratch clone on real changes, outside Mnemo's checkouts. (1) A fix below a test-only item: the merged source_hunks_patch (run at 0fc192ae; proof.rs is the same at dc5e1510) was given the -U0 diffs of two real fixes. For ba9811ac, the reported case, 17 of 28 hunks are reversed, including those in external_lead.rs and merge_train.rs that the old rule left behind; for 1631cc5d 7 of 9, including the helpers below the lone #[cfg(test)] item in review.rs that had just made the running Mnemo's own proof inconclusive. (2) Test code stays: the hunks left out are only test files and inline test modules. (3) The reversed trees: 1631cc5d builds and both of its tests fail on their own assertions. ba9811ac still does not build, because one of its own unit tests in check_run.rs calls two methods the fix adds; with that one test left out it builds and checks_the_lead_recorded_get_no_recovered_notice fails on its assertion. So this fix alone would not have made that proof red. (4) Restated proof finding, on dc5e1510 with a real git repository: an inconclusive proof, a review in the lead's own words, team merge refused while the finding is open, then a wontfix with a reason; the stored detail keeps its tip line and the merge goes through. (5) Closed finding without a tip: a_closed_proof_finding_without_a_tip_reopens passes on dc5e1510. The proof, proving, proof_tests and review_gate_tests modules with ignored tests on dc5e1510: 129 passed and 7 merge tests hit the 10 s test budget in a parallel run on a loaded machine; all 7 passed when run one at a time. Correction to the earlier version of this record: the lead check was still queued then, so it was not the cause of that load.",
+        "merges": [
+          "0fc192ae247654db237b75275dd4e4568a332e4c",
+          "dc5e1510d71de04f1612eb99fccfa5982c50a03e"
+        ],
+        "at_ms": 1798686169436
+      }
+    },
+    {
+      "id": "8bee1994",
+      "status": "open",
+      "created_at_ms": 1798700729745,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it."
     }
   ]
 }

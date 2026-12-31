@@ -287,7 +287,6 @@ impl CheckActivity {
                     command.remove("output_tail");
                 }
             }
-
         }
         value
     }
@@ -517,7 +516,6 @@ impl CheckActivity {
                     .find(|summary| summary.command == command)
                     .and_then(|summary| summary.duration_ms)
             };
-
             let (result, commands, note) = match report {
                 Ok(report) => (
                     if report.all_passed() { "passed" } else { "failed" },
@@ -771,7 +769,6 @@ mod tests {
 
     #[test]
     fn the_output_tail_is_capped() {
-
         within_budget_sync("the_output_tail_is_capped", || {
         let mut tail = String::new();
         for line in 0..500 {

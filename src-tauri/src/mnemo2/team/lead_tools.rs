@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mnemo::app::history_db::HistoryDb;
-use mnemo::headless::HostToolSpec;
+use mnemo::headless::{HostToolSpec, Transcript};
 use mnemo::memory::transcript_index::{
     SyncReport, TranscriptHit, TranscriptIndex, TranscriptSource,
 };
@@ -1685,7 +1685,7 @@ impl TeamRuntime {
                 });
                 let phase = agent_watch::agent_phase(worker, agent.as_ref());
                 let stale = self.stale_base(worker).await;
-                let mut full = worker_status_view(worker, true);
+                let mut full = status_record_view(worker, detail);
                 let mut compact = worker_status_view(worker, false);
                 for view in [&mut full, &mut compact] {
                     let Some(object) = view.as_object_mut() else {
@@ -2159,7 +2159,7 @@ struct StatusView {
 /// `compact` is today's compact view with its `agent` and stale fields already
 /// added; `full` is the whole record view with the same fields, which
 /// `include` draws each named part from. `check_runs` is not a worker part.
-fn short_entry(compact: &Value, full: &Value, include: &[String]) -> Value {
+pub(super) fn short_entry(compact: &Value, full: &Value, include: &[String]) -> Value {
     let mut entry = compact.clone();
     let Some(object) = entry.as_object_mut() else {
         return entry;
@@ -2262,6 +2262,21 @@ fn short_summary(summary: &str) -> String {
     } else {
         summary.to_string()
     }
+}
+
+/// One worker's record view for `team_status`: with `detail` the whole record
+/// (the conversation included, as `data` keeps it), otherwise a copy whose
+/// conversation is empty. A plain `status` answer only looks up the named
+/// parts in this view, so serializing the conversation there would copy every
+/// worker's transcript on every call (plan c269d250). Cloning a record shares
+/// its conversation, so the copy is cheap.
+pub(super) fn status_record_view(worker: &WorkerRecord, detail: bool) -> Value {
+    if detail {
+        return worker_status_view(worker, true);
+    }
+    let mut plain = worker.clone();
+    plain.transcript = Arc::new(Transcript::default());
+    worker_status_view(&plain, true)
 }
 
 /// One worker as `team_status` reports it: the compact entry the lead reads

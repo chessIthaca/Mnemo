@@ -778,7 +778,6 @@ async fn team_status_is_compact_by_default_and_full_on_detail() {
     .await;
 }
 
-
 /// `more` names the parts the default `team_status` answer left out, in
 /// `STATUS_PARTS` order, and is absent when the workers have none of them
 /// (plan c269d250).
@@ -919,7 +918,6 @@ async fn a_merged_worker_is_one_short_entry() {
     .await;
 }
 
-
 /// `team_status` for one worker stays short even when five recent runs of
 /// other workers each carry fifty flaky test names, and names none of them
 /// (plan c269d250).
@@ -970,6 +968,14 @@ async fn team_status_for_one_worker_stays_short_with_a_busy_check_history() {
             Some(5),
             "{full}"
         );
+        // `detail` carries the whole record; only the full check runs are left
+        // out and named in `more`.
+        let detail = team_status_answer(
+            &team,
+            json!({"worker_id": "00000001000000000001", "detail": true}),
+        )
+        .await;
+        assert_eq!(detail["more"], json!(["check_runs"]), "{detail}");
         team.shutdown().await;
     })
     .await;
@@ -1013,6 +1019,169 @@ async fn a_review_answer_does_not_repeat_the_whole_summary() {
         fixture.team.shutdown().await;
     })
     .await;
+}
+
+/// `short_entry` trims the agent, caps `stale_overlap` at five names and cuts
+/// the review summary to 160 characters on character boundaries; `include`
+/// puts the full parts back (plan c269d250).
+#[test]
+fn the_short_entry_cuts_the_agent_and_the_overlap() {
+    crate::mnemo2::test_budget::within_budget_sync("the_short_entry_cuts_the_agent_and_the_overlap", move || {
+        let names: Vec<String> = (0..7).map(|index| format!("src/file_{index}.rs")).collect();
+        let summary = "é".repeat(200);
+        let full_agent = json!({
+            "id": "a1b2c3",
+            "transcript": "transcript.jsonl",
+            "last_activity_ms": 1700000000000_u128,
+            "tool_calls": 7,
+            "tokens": 1200,
+            "input_tokens": 900,
+            "output_tokens": 300,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 20,
+            "started_ms": 1699999999000_u128,
+            "cost_micros": 4200,
+            "cost_note": "estimate",
+            "finished": false,
+            "stalled": false,
+            "waiting_on_background": false,
+        });
+        let full = json!({
+            "id": "worker01",
+            "status": "in_review",
+            "agent": full_agent,
+            "stale_overlap": names,
+            "routing": {"hint_tier": "routine", "routed_by": "laya"},
+            "review": {"summary": summary, "tip": "abcdef01", "lane": "review"},
+            "findings": [],
+            "checks": [],
+        });
+        let mut compact = full.clone();
+        compact["name"] = json!("worker01");
+
+        let short = crate::mnemo2::team::lead_tools::short_entry(&compact, &full, &[]);
+        assert!(short.get("routing").is_none(), "{short}");
+        assert_eq!(short["stale_overlap"], json!(names[..5]), "{short}");
+        assert_eq!(short["stale_overlap_more"], 2, "{short}");
+        let mut agent_keys: Vec<String> = short["agent"]
+            .as_object()
+            .expect("the agent object")
+            .keys()
+            .cloned()
+            .collect();
+        agent_keys.sort();
+        assert_eq!(
+            agent_keys,
+            [
+                "finished",
+                "id",
+                "last_activity_ms",
+                "stalled",
+                "tokens",
+                "tool_calls",
+                "transcript"
+            ],
+            "{short}"
+        );
+        assert_eq!(
+            short["review"]["summary"],
+            json!(format!("{}…", "é".repeat(160))),
+            "{short}"
+        );
+
+        let mut waiting = full.clone();
+        waiting["agent"]["waiting_on_background"] = json!(true);
+        let mut waiting_compact = waiting.clone();
+        waiting_compact["name"] = json!("worker01");
+        let short_waiting =
+            crate::mnemo2::team::lead_tools::short_entry(&waiting_compact, &waiting, &[]);
+        assert_eq!(
+            short_waiting["agent"]["waiting_on_background"], true,
+            "{short_waiting}"
+        );
+
+        let include = vec![
+            "agent".to_string(),
+            "stale_overlap".to_string(),
+            "routing".to_string(),
+        ];
+        let included = crate::mnemo2::team::lead_tools::short_entry(&compact, &full, &include);
+        assert_eq!(included["agent"], full["agent"], "{included}");
+        assert_eq!(
+            included["stale_overlap"], full["stale_overlap"],
+            "{included}"
+        );
+        assert_eq!(included["routing"], full["routing"], "{included}");
+        assert!(included.get("stale_overlap_more").is_none(), "{included}");
+    });
+}
+
+/// A `team_status` answer for one plan shows only its workers' check runs,
+/// not another plan's (plan c269d250).
+#[tokio::test]
+async fn team_status_for_a_plan_shows_its_workers_runs() {
+    crate::mnemo2::test_budget::within_budget("team_status_for_a_plan_shows_its_workers_runs", async move {
+        let git = TestGit::fake();
+        let root = tempfile::tempdir().expect("workspace");
+        let state = tempfile::tempdir().expect("state");
+        init_git(&git, root.path());
+        let first_id = "00000001000000000001";
+        let second_id = "00000001000000000002";
+        let mut first = worker(root.path(), first_id);
+        first.plan_id = Some("planone".to_string());
+        first.plan_step = Some(1);
+        let mut second = worker(root.path(), second_id);
+        second.plan_id = Some("plantwo".to_string());
+        second.plan_step = Some(1);
+        let team = open_test_team(&git, root.path(), state.path(), vec![first, second]).await;
+        let flaky = vec!["flaky_test_name".to_string()];
+        crate::mnemo2::team::check_run::activity::push_flaky_run(
+            &team.check_runs.activity,
+            first_id,
+            "tip00001",
+            &flaky,
+        );
+        crate::mnemo2::team::check_run::activity::push_flaky_run(
+            &team.check_runs.activity,
+            second_id,
+            "tip00002",
+            &flaky,
+        );
+        let answer = team_status_answer(&team, json!({"plan_id": "planone"})).await;
+        let recent = answer["check_activity"]["recent"]
+            .as_array()
+            .expect("recent runs");
+        assert_eq!(recent.len(), 1, "{answer}");
+        assert_eq!(recent[0]["worker_ids"], json!([first_id]), "{answer}");
+        let text = answer.to_string();
+        assert!(!text.contains(second_id), "{text}");
+        team.shutdown().await;
+    })
+    .await;
+}
+
+/// A plain status view (no `detail`) leaves the worker's conversation out;
+/// `detail` keeps it and the record parts are equal (plan c269d250).
+#[test]
+fn a_plain_status_view_leaves_the_conversation_out() {
+    crate::mnemo2::test_budget::within_budget_sync("a_plain_status_view_leaves_the_conversation_out", move || {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut record = worker(dir.path(), "plainview01");
+        let marker = "unique-conversation-marker";
+        record.transcript = std::sync::Arc::new(mnemo::headless::Transcript {
+            messages: vec![mnemo::provider::Message::text(
+                mnemo::provider::Role::User,
+                marker,
+            )],
+        });
+        let plain = crate::mnemo2::team::lead_tools::status_record_view(&record, false);
+        let full = crate::mnemo2::team::lead_tools::status_record_view(&record, true);
+        assert!(!plain.to_string().contains(marker), "{plain}");
+        assert!(full.to_string().contains(marker), "{full}");
+        for part in ["findings", "checks", "review"] {
+            assert_eq!(plain.get(part), full.get(part), "part {part}");
+        }
+    });
 }
 
 /// Every team tool answers with the same compact worker entry the lead

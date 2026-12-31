@@ -13514,19 +13514,19 @@
       "sections": {},
       "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it.",
       "lead_check": {
-        "tip": "4f444ea50a44dfd22a189a67af811c7a5da667e9",
+        "tip": "0c4466eb1c2108cefc61ef73a17d94d21225c037",
         "merges": [
           "4f444ea50a44dfd22a189a67af811c7a5da667e9"
         ],
-        "at_ms": 1798703559359
+        "at_ms": 1798707853380
       }
     },
     {
       "id": "c269d250",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798704573635,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798708159458,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c269d250-20261231-090919.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -13734,9 +13734,28 @@
           "renamed": []
         }
       ],
+      "drift_hash": "4e0cacbd397c152c49f61751ee416ffb00c178c0583be5cd412060438baad5fc",
+      "drift_checked": {
+        "check-runs": "2b03fd013b13878f3fded2ce0d5d4c16e4b31bc6f09ba044afa86881e8247afb",
+        "external-lead": "c60746353ff78f62d5a1094a9dd32acf61766d7e04a39ef5621b7d97e70c1c57"
+      },
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Only for dispatch-routing, review-findings and tool-suite: their files here are tests whose assertions ask for a part with include, and mcp_server.rs is named only as not to be changed. The behaviour that changes is in the external-lead and check-runs deltas."
+      "no_spec_impact": "Only for dispatch-routing, review-findings and tool-suite: their files here are tests whose assertions ask for a part with include, and mcp_server.rs is named only as not to be changed. The behaviour that changes is in the external-lead and check-runs deltas.",
+      "lead_check": {
+        "tip": "0c4466eb1c2108cefc61ef73a17d94d21225c037",
+        "merges": [
+          "0c4466eb1c2108cefc61ef73a17d94d21225c037"
+        ],
+        "at_ms": 1798707853465
+      },
+      "closing_verification": {
+        "text": "Ran the merged code (0c4466eb) from an exported copy, outside the repository. (1) 1,022 real team_status answers of the last 8 days went through short_entry, the short check_activity and team_status_result: 7,385,713 characters became 2,448,672 (67% less); one worker 79% less (median 4,728 to 919), one plan 72%, all workers 63%, detail 41%. A comparison of every answer found no loss: same workers in the same order, every non-empty field of 2,149 open entries is kept or named in `more`, the 639 merged entries keep their merge and error, every failed command of the shown runs kept its whole detail, and the running check always shows. (2) A copy of this project's real team file with its folders rewritten, opened as a team: the plain answer is 1,889 characters against 72,636 with detail; 30 existing parts asked for with include equal the ones detail returns. (3) Read a real one-worker answer as a lead: 12,899 characters became about 1,000 and still held status, branch, checkout, findings and checks with their tip. Lead check at 0c4466eb: 7 passed, some tests flaky and passed on their rerun.",
+        "merges": [
+          "0c4466eb1c2108cefc61ef73a17d94d21225c037"
+        ],
+        "at_ms": 1798708140719
+      }
     },
     {
       "id": "5c047586",
@@ -14342,6 +14361,17 @@
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Only for dispatch-routing, remote-workers and regression-proof: dispatch.rs changes one sentence of the claude_agent answer, remote_tests.rs is adapted to the split team_hosts tool, and checks.toml gains one command. Their rules stay; the changed behaviour is in the deltas for agent-workers, external-lead, tool-suite and plan-board."
+    },
+    {
+      "id": "c23c0bb2",
+      "status": "open",
+      "created_at_ms": 1798711473930,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plan that built it."
     }
   ]
 }

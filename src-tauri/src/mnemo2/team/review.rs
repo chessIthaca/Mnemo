@@ -347,7 +347,9 @@ impl TeamRuntime {
             // finding belongs to, so a waiver still names its tip (plan
             // 700f965f step 2).
             for finding in &mut merged {
-                if !is_proof_finding_id(&finding.id) || proof_finding_tip(finding).is_some() {
+                if !is_proof_finding_id(&finding.id)
+                    || detail_starts_with_tip_line(&finding.detail)
+                {
                     continue;
                 }
                 let Some(stored) = worker
@@ -922,6 +924,17 @@ impl TeamRuntime {
 /// `mutant-*`): those findings carry the tip their proof ran at.
 fn is_proof_finding_id(id: &str) -> bool {
     id.starts_with("regression-") || id.starts_with("mutant-")
+}
+
+/// Whether `detail`'s first line is a `tip <sha>` line: `tip ` followed by a
+/// full commit id (at least 40 ASCII hex digits) and nothing else. A lead's
+/// sentence that merely starts with `tip ` is not a tip line.
+fn detail_starts_with_tip_line(detail: &str) -> bool {
+    detail
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("tip "))
+        .is_some_and(|tip| tip.len() >= 40 && tip.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// The open finding `finding_id` of `worker`, or the refusal a routed fix of

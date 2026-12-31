@@ -26,6 +26,7 @@ use super::audit::validate_audit_linkage;
 use super::findings_ledger;
 use super::nudge::{claim_nudge, deliver_nudge, pending_fix_downshift, route_fix_brief};
 use super::persistence::TeamPersistence;
+use super::proving::proof_finding_tip;
 use super::pump::save_workers;
 use super::record::{
     agent_worker_refusal, append_inbox, ChangeSource, InboxEntry,
@@ -341,14 +342,35 @@ impl TeamRuntime {
             let named: std::collections::HashSet<String> =
                 findings.iter().map(|finding| finding.id.clone()).collect();
             let mut merged = findings;
+            // A review replaces the finding list: when the lead restates a
+            // proof finding in their own words, keep the tip line the stored
+            // finding belongs to, so a waiver still names its tip (plan
+            // 700f965f step 2).
+            for finding in &mut merged {
+                if !is_proof_finding_id(&finding.id) || proof_finding_tip(finding).is_some() {
+                    continue;
+                }
+                let Some(stored) = worker
+                    .findings
+                    .iter()
+                    .find(|stored| stored.id == finding.id)
+                else {
+                    continue;
+                };
+                if proof_finding_tip(stored).is_none() {
+                    continue;
+                }
+                if let Some(line) = stored.detail.lines().next() {
+                    finding.detail = format!("{line}\n{}", finding.detail);
+                }
+            }
             merged.extend(
                 worker
                     .findings
                     .iter()
                     .filter(|finding| {
                         finding.status == "open"
-                            && (finding.id.starts_with("regression-")
-                                || finding.id.starts_with("mutant-"))
+                            && is_proof_finding_id(&finding.id)
                             && !named.contains(&finding.id)
                     })
                     .cloned(),
@@ -894,6 +916,12 @@ impl TeamRuntime {
         self.ensure_agent_watch().await;
         self.worker(&worker.id).await
     }
+}
+
+/// Whether `id` names a finding Mnemo2's proofs generate (`regression-*` or
+/// `mutant-*`): those findings carry the tip their proof ran at.
+fn is_proof_finding_id(id: &str) -> bool {
+    id.starts_with("regression-") || id.starts_with("mutant-")
 }
 
 /// The open finding `finding_id` of `worker`, or the refusal a routed fix of

@@ -181,6 +181,12 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
+/// A stamp of this app's own: milliseconds plus process id, so two apps
+/// starting in the same millisecond never pick the same temporary name.
+fn own_stamp() -> String {
+    format!("{}-{}", now_millis(), std::process::id())
+}
+
 /// The one error shape every helper install reports.
 fn install_error(dest: &Path, error: std::io::Error) -> String {
     format!("could not install {}: {error}", dest.display())
@@ -233,11 +239,12 @@ fn remove_leftovers(dir: &Path) {
 /// hour.
 ///
 /// A younger copy may belong to a second Mnemo2 starting at the same time, so
-/// only copies past an hour are removed. The age comes from the millisecond
-/// stamp in the file name, never from the modification time: a copy keeps the
-/// source's old mtime, so a copy made a moment ago would otherwise look days
-/// old. A name whose suffix is not a number, and a stamp in the future, are
-/// left alone.
+/// only copies past an hour are removed. The age comes from the leading
+/// millisecond stamp in the file name (`.tmp-<ms>` written by 2.17.0, or
+/// `.tmp-<ms>-<pid>` written since), never from the modification time: a copy
+/// keeps the source's old mtime, so a copy made a moment ago would otherwise
+/// look days old. A name whose suffix does not start with a number, and a
+/// stamp in the future, are left alone.
 fn remove_stale_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -249,10 +256,11 @@ fn remove_stale_temps(dir: &Path) {
         let Some((_, suffix)) = name.rsplit_once(".tmp-") else {
             continue;
         };
-        if suffix.is_empty() || !suffix.chars().all(|ch| ch.is_ascii_digit()) {
+        let stamp_part = suffix.split('-').next().unwrap_or("");
+        if stamp_part.is_empty() || !stamp_part.chars().all(|ch| ch.is_ascii_digit()) {
             continue;
         }
-        let Ok(stamp) = suffix.parse::<u128>() else {
+        let Ok(stamp) = stamp_part.parse::<u128>() else {
             continue;
         };
         if now.checked_sub(stamp).is_some_and(|age| age > 3_600_000) {
@@ -296,7 +304,7 @@ fn swap_in(temp: &Path, dest: &Path) -> std::io::Result<()> {
     }
     let mut moved_aside = None;
     if dest.exists() {
-        let leftover = dest.with_file_name(format!("{HELPER_EXE}.old-{}", now_millis()));
+        let leftover = dest.with_file_name(format!("{HELPER_EXE}.old-{}", own_stamp()));
         std::fs::rename(dest, &leftover)?;
         moved_aside = Some(leftover);
     }
@@ -315,7 +323,8 @@ fn swap_in(temp: &Path, dest: &Path) -> std::io::Result<()> {
 ///
 /// A copy that is not older than the source is kept, so an installed helper is
 /// never replaced by a stale one. The new copy is staged under a `.tmp-` name
-/// and put in place with one rename. Returns true when the copy changed.
+/// of this app's own and put in place with one rename. Returns true when the
+/// copy changed.
 fn install_helper(src: &Path, dest_dir: &Path) -> Result<bool, String> {
     let dest = dest_dir.join(HELPER_EXE);
     std::fs::create_dir_all(dest_dir).map_err(|error| install_error(&dest, error))?;
@@ -332,7 +341,7 @@ fn install_helper(src: &Path, dest_dir: &Path) -> Result<bool, String> {
             dest.display()
         )
     })?;
-    let temp = dest_dir.join(format!("{HELPER_EXE}.tmp-{}", now_millis()));
+    let temp = dest_dir.join(format!("{HELPER_EXE}.tmp-{}", own_stamp()));
     let staged = stage_and_swap(src, &temp, &dest, source_time);
     if staged.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -1137,8 +1146,11 @@ mod tests {
         // must still be kept.
         let now = now_millis();
         let stale = dest_dir.join(format!("{HELPER_EXE}.tmp-{}", now - 2 * 3_600_000));
+        let stale_with_pid =
+            dest_dir.join(format!("{HELPER_EXE}.tmp-{}-4242", now - 2 * 3_600_000));
         let fresh = dest_dir.join(format!("{HELPER_EXE}.tmp-{now}"));
         std::fs::write(&stale, "stale").unwrap();
+        std::fs::write(&stale_with_pid, "stale with pid").unwrap();
         std::fs::write(&fresh, "fresh").unwrap();
         set_mtime(
             &fresh,
@@ -1148,7 +1160,38 @@ mod tests {
         set_mtime(&source, modified(&dest).unwrap() + Duration::from_secs(60));
         assert!(install_helper(&source, &dest_dir).expect("third install"));
         assert!(!stale.exists(), "{}", stale.display());
+        assert!(!stale_with_pid.exists(), "{}", stale_with_pid.display());
         assert!(fresh.exists(), "{}", fresh.display());
+    }
+
+    #[test]
+    fn installs_in_the_same_millisecond_keep_their_own_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let source = app.path().join(HELPER_EXE);
+        let dest_dir = dir.path().join("bin");
+        std::fs::write(&source, "v1").unwrap();
+        assert!(install_helper(&source, &dest_dir).expect("first install"));
+        let dest = dest_dir.join(HELPER_EXE);
+        std::fs::write(&source, "v2").unwrap();
+        set_mtime(&source, modified(&dest).unwrap() + Duration::from_secs(60));
+
+        // Another app starting in the same millisecond would stage its own copy
+        // under one of these names; every one of those copies must survive.
+        let now = now_millis();
+        let others: Vec<PathBuf> = (0..3000)
+            .map(|offset| dest_dir.join(format!("{HELPER_EXE}.tmp-{}", now + offset)))
+            .collect();
+        for path in &others {
+            std::fs::write(path, "other").unwrap();
+        }
+        assert!(install_helper(&source, &dest_dir).expect("second install"));
+        let missing: Vec<String> = others
+            .iter()
+            .filter(|path| !path.exists())
+            .map(|path| path.display().to_string())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

@@ -2377,6 +2377,66 @@ fn run_git(root: &std::path::Path, args: &[&str]) {
     );
 }
 
+#[test]
+fn opening_a_project_keeps_task_texts_and_screenshots_out_of_git() {
+    crate::mnemo2::test_budget::within_budget_sync("opening_a_project_keeps_task_texts_and_screenshots_out_of_git", move || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).expect("git output is UTF-8")
+        };
+        git(&["init", "--quiet"]);
+        for (rel, body) in [
+            (".coding/tmp/agent-prompts/worker01.md", "the private task text"),
+            (".coding/browser/screenshots/page.png", "not really a png"),
+            (".coding/plans/abcd1234.md", "# a plan"),
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+            std::fs::write(&path, body).expect("write the scratch file");
+        }
+        // A user's own exclude line, deliberately without a trailing newline:
+        // Mnemo must terminate it rather than glue its header onto it.
+        let exclude = root.join(".git").join("info").join("exclude");
+        std::fs::create_dir_all(exclude.parent().expect("info dir")).expect("create info dir");
+        std::fs::write(&exclude, "mine.txt").expect("write the user exclude");
+
+        ignore_project_caches(&root);
+
+        let status = git(&["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(
+            status.replace("\r\n", "\n").trim_end(),
+            "?? .coding/plans/abcd1234.md",
+            "only the plan stays visible to git; task texts and screenshots are ignored"
+        );
+
+        let after = std::fs::read(&exclude).expect("read the exclude file");
+        assert!(
+            String::from_utf8_lossy(&after)
+                .lines()
+                .any(|line| line == "mine.txt"),
+            "the user's own line survives on its own line: {}",
+            String::from_utf8_lossy(&after)
+        );
+        ignore_project_caches(&root);
+        let again = std::fs::read(&exclude).expect("read the exclude file again");
+        assert_eq!(
+            again, after,
+            "opening the project a second time leaves the exclude file byte-identical"
+        );
+    });
+}
+
 fn git_status(git: &TestGit, root: &std::path::Path) -> String {
     git.status_text(root)
 }

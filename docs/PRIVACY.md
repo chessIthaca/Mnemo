@@ -32,7 +32,7 @@ These files can quote your requests and your code. **Once you push, everyone who
 - pictures you attach to the backlog
 - the workers' copies of your project, in the `.worktrees` folder next to `.coding`
 
-**Scratch files.** Task texts for Claude Code agents (`.coding/tmp/`) and screenshots of web pages (`.coding/browser/`) are not committed by Mnemo. It does not tell Git to ignore them either. If you add all files to Git by hand, they can be included.
+**Scratch files.** Task texts for Claude Code agents (`.coding/tmp/`) and screenshots of web pages (`.coding/browser/`) are not committed either. Mnemo tells Git to ignore both folders each time it opens a project. Version 2.17.1 and older did not always do that. If you added all files to Git by hand with one of those versions, check whether these folders are in your repository.
 
 ### What is in the logs
 

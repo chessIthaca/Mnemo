@@ -535,6 +535,33 @@ An implementation or bug_fixing plan that merged at least one worker change SHAL
 - **WHEN** every merge of a plan changed Markdown files only
 - **THEN** the plan closes without a lead check
 
+### Requirement: plan_show answers short and names the parts it left out
+plan_show SHALL answer with the plan's goal, every step as its header line with its state, decisions, interfaces, acceptance scenarios, the spec changes in plain words, the drift findings and the last five progress entries, and its last line SHALL name the sections it left out. It SHALL print a section named in `include` whole, the step named in `step` in full, and the whole plan for `full`. It MUST refuse an unknown section name or step number with the names or the number of steps the plan has.
+
+**Why:** 292 plan_show answers in eight days held 7.07 million characters, median 22,388; 28 percent was the raw spec changes that the same answer sums up in plain words, and 16 percent the context the lead had written itself. It fills the lead's context and forces compactions. Rejected: paging, because a page number says nothing about its content, and shortening without naming what is missing, because the lead would take the short answer for the whole plan.
+
+**Decisions:**
+- Same form as team_status: a short answer, and `include` for the named parts.
+- `include` and `step` extend the short answer, so one call gives a reviewer the step in full beside the decisions and interfaces.
+- A left-out section of at most 300 characters is printed, because naming it would cost a second call for nothing.
+
+**History:**
+- 2027-01-01 · added · plan 7a5a3c09 "Shorter plan answers and lead guide, tool titles, and a privacy page" · plan_show answers short, names the parts it left out, and returns them on include, step or full. · [change](../../changes/archive/2027-01-01-7a5a3c09-shorter-plan-answers-and-lead-guide-tool/)
+
+#### Scenario: Default answer
+- **WHEN** the lead calls plan_show for a plan with a long context
+- **THEN** the answer has no context text
+- **AND** its last line names context
+
+#### Scenario: One step for a review
+- **WHEN** the lead calls plan_show with step 2
+- **THEN** the answer has the full text of step 2 and the headers of the other steps
+- **AND** it also holds the decisions and interfaces
+
+#### Scenario: Everything
+- **WHEN** the lead calls plan_show with full true
+- **THEN** the answer is the whole plan
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Closing a plan commits its spec merge" — close commits its spec files and archive folder (revised during plan); added "Every source file has one owning capability" — ownership lint with globs, warnings at plan_create and strict mode; added "Specs keep a spec-level History and prose edits go through the plan" — spec-level History section and plan-carried prose edits; added "Requirements revised during a plan keep their rejected versions" — revisions inside a plan keep superseded versions with reasons; added "A close-time drift pass gates the close" — close-time drift findings with fix or waive; added "Already-merged plans can be backfilled" — the backfill report counts only plans closed after the capability's spec was first committed (revised during plan); added "Spec changes and spec hygiene are shown in plain words" — plain-words spec changes and hygiene report · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -545,3 +572,4 @@ An implementation or bug_fixing plan that merged at least one worker change SHAL
 - 2026-12-10 · plan dc48fb30 "Spec drift preview off the lead's path: background notice, spec parts, current text only, traced calls" · added "A drift check reads current text, in parts" — drift checks read current text only and check long specs in parallel parts; modified "Spec changes are previewed for contradictions when they are written" — the preview runs in the background and arrives as a lead notice · [change](../../changes/archive/2026-12-10-dc48fb30-spec-drift-preview-off-the-lead-s-path-ba/)
 - 2026-12-10 · plan 0b24b59d "Plan tools: revise via added, plan prose from a Markdown file, agent launches always found" · added "Plan prose can come from a Markdown draft file" — plan prose can be read from a Markdown draft file; modified "A refused plan is held as a draft and resumed by draft_id" — a draft holds the fields a from_file draft supplied · [change](../../changes/archive/2026-12-10-0b24b59d-plan-tools-revise-via-added-plan-prose-fr/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "A plan closes only after a passing lead check holds all its merges" — every implementation and bug_fixing plan that merged code needs a passing lead check before it closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
+- 2027-01-01 · plan 7a5a3c09 "Shorter plan answers and lead guide, tool titles, and a privacy page" · added "plan_show answers short and names the parts it left out" — plan_show answers short, names the parts it left out, and returns them on include, step or full. · [change](../../changes/archive/2027-01-01-7a5a3c09-shorter-plan-answers-and-lead-guide-tool/)

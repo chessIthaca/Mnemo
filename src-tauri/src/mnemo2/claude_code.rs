@@ -56,6 +56,30 @@ const PLUGIN_FILES: &[(&str, &str)] = &[
         include_str!("../../../mnemo2/plugin/skills/mnemo-lead/SKILL.md"),
     ),
     (
+        "skills/mnemo-lead/references/agent-tiers.md",
+        include_str!("../../../mnemo2/plugin/skills/mnemo-lead/references/agent-tiers.md"),
+    ),
+    (
+        "skills/mnemo-lead/references/checks.md",
+        include_str!("../../../mnemo2/plugin/skills/mnemo-lead/references/checks.md"),
+    ),
+    (
+        "skills/mnemo-lead/references/memory.md",
+        include_str!("../../../mnemo2/plugin/skills/mnemo-lead/references/memory.md"),
+    ),
+    (
+        "skills/mnemo-lead/references/merge-gates.md",
+        include_str!("../../../mnemo2/plugin/skills/mnemo-lead/references/merge-gates.md"),
+    ),
+    (
+        "skills/mnemo-lead/references/notices.md",
+        include_str!("../../../mnemo2/plugin/skills/mnemo-lead/references/notices.md"),
+    ),
+    (
+        "skills/mnemo-lead/references/worker-hosts.md",
+        include_str!("../../../mnemo2/plugin/skills/mnemo-lead/references/worker-hosts.md"),
+    ),
+    (
         "skills/mnemo-plan/SKILL.md",
         include_str!("../../../mnemo2/plugin/skills/mnemo-plan/SKILL.md"),
     ),
@@ -1258,6 +1282,56 @@ mod tests {
             found, embedded,
             "a file under mnemo2/plugin is missing from PLUGIN_FILES"
         );
+    }
+
+    /// The lead skill's text as the app ships it.
+    fn lead_skill() -> &'static str {
+        PLUGIN_FILES
+            .iter()
+            .find(|(path, _)| *path == "skills/mnemo-lead/SKILL.md")
+            .map(|(_, text)| *text)
+            .expect("the lead skill is shipped")
+    }
+
+    #[test]
+    fn the_lead_skill_stays_short() {
+        // The skill is loaded whole at every start and after every compaction.
+        // A rule for a special case belongs in a file under references/.
+        let size = lead_skill().len();
+        assert!(
+            size <= 20_000,
+            "the lead skill is {size} bytes; move a special case to references/"
+        );
+    }
+
+    #[test]
+    fn every_reference_file_is_named_and_shipped() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mnemo2/plugin/skills/mnemo-lead/references");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        on_disk.sort();
+        assert!(!on_disk.is_empty(), "the lead skill has reference files");
+
+        let mut shipped: Vec<String> = PLUGIN_FILES
+            .iter()
+            .filter_map(|(path, _)| path.strip_prefix("skills/mnemo-lead/references/"))
+            .map(str::to_string)
+            .collect();
+        shipped.sort();
+        assert_eq!(on_disk, shipped, "PLUGIN_FILES ships every reference file");
+
+        let mut named: Vec<String> = lead_skill()
+            .split("`references/")
+            .skip(1)
+            .filter_map(|rest| rest.split('`').next())
+            .map(str::to_string)
+            .collect();
+        named.sort();
+        named.dedup();
+        assert_eq!(on_disk, named, "SKILL.md names exactly the reference files that exist");
     }
 
     #[test]

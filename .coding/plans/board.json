@@ -13505,20 +13505,27 @@
     },
     {
       "id": "8bee1994",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798700729745,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798753904738,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-8bee1994-20261231-215144.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it.",
       "lead_check": {
-        "tip": "1592940870baac1f976506c0800fb0b9aca797bc",
+        "tip": "863d6f3724f9ced001db778f47e7ca55c61f1eb8",
         "merges": [
           "4f444ea50a44dfd22a189a67af811c7a5da667e9"
         ],
-        "at_ms": 1798713851307
+        "at_ms": 1798717570517
+      },
+      "closing_verification": {
+        "text": "Release v2.17.0 checked as published: the same nine files as 2.16.0, latest.json 2.17.0 for windows nsis, msi and darwin-aarch64, tag on the merged main commit 55a59abf. The plugin install was then run for real in a throwaway home and Claude Code config folder: claude plugin marketplace add chessIthaca/Mnemo cloned 55a59abf, a non-interactive install was refused, and claude plugin install mnemo@mnemo showed the command \".mnemo/bin/mnemo2-mcp plugin-dir\" and asked first. After the user typed y it reported \"Installed plugin: mnemo@mnemo (scope: user)\", installed_plugins.json names version 2.17.0-a8f052c426b8, and claude mcp list says plugin:mnemo:mnemo Connected. Limits: Windows only, and the helper and plugin files in the throwaway home were laid out by hand from the release's code, not by the published installer.",
+        "merges": [
+          "4f444ea50a44dfd22a189a67af811c7a5da667e9"
+        ],
+        "at_ms": 1798753904255
       }
     },
     {
@@ -13759,11 +13766,11 @@
     },
     {
       "id": "5c047586",
-      "status": "open",
+      "status": "abandoned",
       "created_at_ms": 1798706022202,
-      "closed_at_ms": null,
+      "closed_at_ms": 1798823487133,
       "report_path": null,
-      "abandon_reason": null,
+      "abandon_reason": "Anthropic's plugin directory accepts plugins with hooks or a local server only from Verified companies, and the user has none (portal check and the user's answer, 2027-01-01). The user chose the smaller plan 7a5a3c09 instead, which carries over the short plan_show, the shorter lead guide, the tool titles and the privacy page. Nothing of this plan was dispatched. Its Decisions hold the portal's findings, in case the directory is taken up again with a company.",
       "spec_deltas": [
         {
           "capability": "agent-workers",
@@ -14364,32 +14371,204 @@
     },
     {
       "id": "c23c0bb2",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798711473930,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798739845563,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c23c0bb2-20261231-175725.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plan that built it.",
       "lead_check": {
-        "tip": "1592940870baac1f976506c0800fb0b9aca797bc",
+        "tip": "863d6f3724f9ced001db778f47e7ca55c61f1eb8",
         "merges": [
           "1592940870baac1f976506c0800fb0b9aca797bc"
         ],
-        "at_ms": 1798713851391
+        "at_ms": 1798717570599
+      },
+      "closing_verification": {
+        "text": "Release v2.17.1 checked as published: gh release view shows it as neither draft nor prerelease, with the same nine files as v2.17.0, and releases/latest points to it. The published latest.json says 2.17.1 for windows nsis, msi and darwin-aarch64, the same platforms as before, each with a signature and a v2.17.1 link, and carries the changelog text. The exe, msi, dmg and tar.gz links answer 200 with the listed sizes. The tag points at f128a6c3, whose tree equals the tested commit 863d6f37 (lead check 7 passed, macOS 1,380 tests passed). The shorter team_status answers were compared on 1,022 recorded answers before the merge. Not done: installing the published update over a running Mnemo.",
+        "merges": [
+          "1592940870baac1f976506c0800fb0b9aca797bc"
+        ],
+        "at_ms": 1798739845113
       }
     },
     {
       "id": "df567d22",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798715353984,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798718916876,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-df567d22-20261231-120836.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "The agent-workers spec already requires that a helper copy lands with one rename and a reader never sees half a file; this keeps that promise when two apps start at once and changes no rule."
+      "no_spec_impact": "The agent-workers spec already requires that a helper copy lands with one rename and a reader never sees half a file; this keeps that promise when two apps start at once and changes no rule.",
+      "lead_check": {
+        "tip": "863d6f3724f9ced001db778f47e7ca55c61f1eb8",
+        "merges": [
+          "863d6f3724f9ced001db778f47e7ca55c61f1eb8"
+        ],
+        "at_ms": 1798717570678
+      },
+      "closing_verification": {
+        "text": "On the integrated tree 863d6f37: the helper update ran against real folders on Windows (lead check, 7 passed) and on GitHub's macOS runner (build.yml run 52957846642, all 1,380 tests of the package passed in both of its passes). There an update that starts while other copies carry the names of the next 3,000 milliseconds left all of them alone and installed the new helper; copies older than an hour were deleted under both name forms, .tmp-<ms> of 2.17.0 and .tmp-<ms>-<pid>. Mnemo's proof showed that the new test fails without the fix. The macOS test that had failed at 15929408 passed in both passes. CHANGELOG.md names the fix under 2.17.1. Not tried: two real Mnemo windows started in the same millisecond.",
+        "merges": [
+          "863d6f3724f9ced001db778f47e7ca55c61f1eb8"
+        ],
+        "at_ms": 1798718916688
+      }
+    },
+    {
+      "id": "7a5a3c09",
+      "status": "open",
+      "created_at_ms": 1798823483216,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "plan_show answers short and names the parts it left out",
+              "text": "plan_show SHALL answer with the plan's goal, every step as its header line with its state, decisions, interfaces, acceptance scenarios, the spec changes in plain words, the drift findings and the last five progress entries, and its last line SHALL name the sections it left out. It SHALL print a section named in `include` whole, the step named in `step` in full, and the whole plan for `full`. It MUST refuse an unknown section name or step number with the names or the number of steps the plan has.",
+              "why": "292 plan_show answers in eight days held 7.07 million characters, median 22,388; 28 percent was the raw spec changes that the same answer sums up in plain words, and 16 percent the context the lead had written itself. It fills the lead's context and forces compactions. Rejected: paging, because a page number says nothing about its content, and shortening without naming what is missing, because the lead would take the short answer for the whole plan.",
+              "decisions": [
+                "Same form as team_status: a short answer, and `include` for the named parts.",
+                "`include` and `step` extend the short answer, so one call gives a reviewer the step in full beside the decisions and interfaces.",
+                "A left-out section of at most 300 characters is printed, because naming it would cost a second call for nothing."
+              ],
+              "change": "plan_show answers short, names the parts it left out, and returns them on include, step or full.",
+              "scenarios": [
+                {
+                  "name": "Default answer",
+                  "when": [
+                    "the lead calls plan_show for a plan with a long context"
+                  ],
+                  "then": [
+                    "the answer has no context text",
+                    "its last line names context"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "One step for a review",
+                  "when": [
+                    "the lead calls plan_show with step 2"
+                  ],
+                  "then": [
+                    "the answer has the full text of step 2 and the headers of the other steps"
+                  ],
+                  "and": [
+                    "it also holds the decisions and interfaces"
+                  ]
+                },
+                {
+                  "name": "Everything",
+                  "when": [
+                    "the lead calls plan_show with full true"
+                  ],
+                  "then": [
+                    "the answer is the whole plan"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "Every Mnemo tool offered to Claude Code says what it is and whether it changes something",
+              "text": "Every tool that Mnemo offers to Claude Code SHALL carry a title and readOnlyHint, and destructiveHint when it is not read-only. A tool SHALL be marked read-only only when a call changes no project file, branch, worker, plan, host or record, and destructive when a call ends, removes, undoes or retires something. A tool without an entry in the table of titles MUST be reported as changing and destructive.",
+              "why": "Claude Code shows the title to the user and uses the hints to decide what may run side by side or without asking. Until now only the two tools that need approval had hints and none had a title, so a pure lookup looked as risky as a merge. Rejected: deriving the hint from the approval level alone, because many tools that run without approval still change a plan or a worker.",
+              "decisions": [
+                "Counting a use is no change: becoming the lead, the recall gate, a record's strength.",
+                "team_hosts keeps one tool for listing and changing hosts and is marked destructive as a whole."
+              ],
+              "change": "Every tool has a title and hints from one table.",
+              "scenarios": [
+                {
+                  "name": "Listing tools",
+                  "when": [
+                    "Claude Code lists Mnemo's tools"
+                  ],
+                  "then": [
+                    "each has a title and readOnlyHint"
+                  ],
+                  "and": [
+                    "team_status is read-only and team_delete is destructive"
+                  ]
+                },
+                {
+                  "name": "A forgotten tool",
+                  "when": [
+                    "a new tool is offered without an entry in the table"
+                  ],
+                  "then": [
+                    "it is reported as not read-only and destructive"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "The lead guide loads short and names its parts",
+              "text": "The lead skill SHALL load at most 20,000 bytes and SHALL name, at the place where it is needed, each part that holds the full rules for a special case. Every named part SHALL be shipped with the plugin. Rules that protect the user or the work MUST be in the skill itself and not only in a part.",
+              "why": "The lead skill had grown to 57 KB and was loaded whole at every start and again after every compaction, most of it about cases a session never meets, such as worker hosts. Rejected: cutting rules, because each was added after a real failure, and one skill per topic, because every skill's description is loaded in every session and a lead would have to guess which one applies.",
+              "decisions": [
+                "The full text moves word for word into reference files beside the skill, read on demand.",
+                "The headings stay in the skill, so the other skills can go on naming them."
+              ],
+              "change": "The lead skill is at most 20,000 bytes; the full rules for special cases are in reference files.",
+              "scenarios": [
+                {
+                  "name": "A lead starts",
+                  "when": [
+                    "Claude Code loads the lead skill"
+                  ],
+                  "then": [
+                    "it reads at most 20,000 bytes"
+                  ],
+                  "and": [
+                    "each part it names exists in the installed plugin folder"
+                  ]
+                },
+                {
+                  "name": "An agent tier",
+                  "when": [
+                    "an answer carries a claude_agent block"
+                  ],
+                  "then": [
+                    "the skill names the part to read before launching the agent"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only for agent-workers: claude_code.rs ships more files of the same plugin and serve.rs adds titles to the two project tools; how agents and the bridge work does not change. The changed behaviour is in the deltas for plan-board, tool-suite and external-lead."
     }
   ]
 }

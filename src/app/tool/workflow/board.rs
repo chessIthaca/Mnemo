@@ -808,17 +808,43 @@ impl Tool for PlanUpdateTool {
 #[derive(Debug, Deserialize)]
 struct ShowArgs {
     plan_id: String,
-    /// Print done steps in full too; by default they show their header only.
+    /// Section names to print whole although the short answer leaves them out.
+    #[serde(default)]
+    include: Vec<String>,
+    /// Print this 1-based step in full; the other steps show their header only.
+    #[serde(default)]
+    step: Option<StepNumber>,
+    /// Print the whole plan as written (`include` and `step` are then ignored).
     #[serde(default)]
     full: bool,
 }
 
-/// The longest header a done step keeps when it has no bold title.
-const DONE_STEP_HEADER_MAX: usize = 120;
+/// Sections the short `plan_show` answer prints whole, by their `include` name
+/// ([`section_name`]).
+const SHOWN_WHOLE: &[&str] = &[
+    "goal",
+    "kind",
+    "bug",
+    "regression_test",
+    "landed_design",
+    "acceptance_scenarios",
+    "decisions",
+    "interfaces",
+];
 
-/// A done step's header line: its marker and number with the bold title when
-/// the step opens with one, else its first [`DONE_STEP_HEADER_MAX`] chars.
-fn done_step_header(line: &str) -> String {
+/// A left-out section whose text is at most this many characters is printed
+/// instead of named, so naming it does not cost a second call.
+const SHORT_SECTION_MAX: usize = 300;
+
+/// How many of the newest `## Progress` entries the short answer keeps.
+const RECENT_PROGRESS: usize = 5;
+
+/// The longest header a step keeps when it has no bold title.
+const STEP_HEADER_MAX: usize = 120;
+
+/// A step's header line: its marker and number with the bold title when the
+/// step opens with one, else its first [`STEP_HEADER_MAX`] chars.
+fn step_header(line: &str) -> String {
     let (marker, rest) = line.split_at(6.min(line.len()));
     // "N. " after the marker, then the step text.
     let (number, text) = match rest.split_once(". ") {
@@ -834,52 +860,310 @@ fn done_step_header(line: &str) -> String {
     {
         return format!("{marker}{number}**{title}**");
     }
-    if text.chars().count() <= DONE_STEP_HEADER_MAX {
+    if text.chars().count() <= STEP_HEADER_MAX {
         return line.to_string();
     }
-    let head: String = text.chars().take(DONE_STEP_HEADER_MAX).collect();
+    let head: String = text.chars().take(STEP_HEADER_MAX).collect();
     format!("{marker}{number}{head}…")
 }
 
-/// `markdown` with every done step of its `## Steps` section cut to its
-/// header line ([`done_step_header`]) and the lines that continue it dropped;
-/// open steps and every other section stay as written.
-fn abbreviate_done_steps(markdown: &str) -> String {
-    let mut out = String::with_capacity(markdown.len());
-    let mut in_steps = false;
-    let mut in_done = false;
-    let mut abbreviated = 0usize;
-    for line in markdown.lines() {
-        if line.starts_with("## ") {
-            in_steps = line.trim_end() == "## Steps";
-            in_done = false;
-        } else if in_steps {
-            let is_done = line.starts_with("- [x] ") || line.starts_with("- [X] ");
-            if is_done {
-                in_done = true;
-                abbreviated += 1;
-                out.push_str(&done_step_header(line));
-                out.push('\n');
-                continue;
+/// The `include`/`More` name of a `## ` heading: lower-case with every run of
+/// characters other than letters and digits turned into one `_`.
+fn section_name(heading: &str) -> String {
+    let mut name = String::new();
+    let mut separator = false;
+    for ch in heading.trim().chars() {
+        if ch.is_alphanumeric() {
+            if separator && !name.is_empty() {
+                name.push('_');
             }
-            if line.starts_with("- [") || line.trim().is_empty() {
-                in_done = false;
-            } else if in_done {
-                continue;
-            }
+            separator = false;
+            name.extend(ch.to_lowercase());
+        } else {
+            separator = true;
         }
-        out.push_str(line);
-        out.push('\n');
     }
-    if abbreviated > 0 {
-        out.push_str(&format!(
-            "\n({abbreviated} done step(s) shown by header only; plan_show with full: true prints them in full.)\n"
-        ));
-    }
-    out
+    name
 }
 
-/// `plan_show` — one plan: done steps by their header, the rest in full.
+/// One `## ` section of a plan file: its heading line, its `include` name and
+/// the lines under the heading.
+struct PlanSection<'a> {
+    heading: &'a str,
+    name: String,
+    body: Vec<&'a str>,
+}
+
+/// Split `markdown` at every `## ` heading outside a fenced code block (a
+/// line starting with three backticks opens and closes one). Returns the
+/// preamble before the first heading and the sections in file order; a
+/// heading that occurs twice yields two sections under the same name.
+fn split_sections(markdown: &str) -> (Vec<&str>, Vec<PlanSection<'_>>) {
+    let mut preamble: Vec<&str> = Vec::new();
+    let mut sections: Vec<PlanSection<'_>> = Vec::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence && line.starts_with("## ") {
+            sections.push(PlanSection {
+                heading: line,
+                name: section_name(&line[3..]),
+                body: Vec::new(),
+            });
+            continue;
+        }
+        match sections.last_mut() {
+            Some(section) => section.body.push(line),
+            None => preamble.push(line),
+        }
+    }
+    (preamble, sections)
+}
+
+/// A section unchanged: its heading line and body without trailing blank lines.
+fn section_text(section: &PlanSection<'_>) -> String {
+    let mut lines = vec![section.heading.trim_end()];
+    let mut end = section.body.len();
+    while end > 0 && section.body[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    lines.extend(&section.body[..end]);
+    lines.join("\n")
+}
+
+/// Whether `line` is a step checkbox line (`- [ ] `, `- [x] ` or `- [X] `).
+fn is_step_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("- [") else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(chars.next(), Some(' ' | 'x' | 'X')) && chars.as_str().starts_with("] ")
+}
+
+/// Render one `## Steps` section: every step by its header line
+/// ([`step_header`]), except the step numbered `full_step` (1-based across the
+/// plan) and every step when `whole` is set. Returns the rendered text and
+/// whether any step line was cut.
+fn render_steps_section(
+    section: &PlanSection<'_>,
+    whole: bool,
+    full_step: Option<usize>,
+    next_step: &mut usize,
+) -> (String, bool) {
+    if whole {
+        *next_step += section
+            .body
+            .iter()
+            .filter(|line| is_step_line(line))
+            .count();
+        return (section_text(section), false);
+    }
+    let mut lines = vec![section.heading.trim_end().to_string()];
+    let mut cut = false;
+    let mut skip_continuation = false;
+    for line in &section.body {
+        if is_step_line(line) {
+            let number = *next_step;
+            *next_step += 1;
+            if full_step == Some(number) {
+                lines.push((*line).to_string());
+                skip_continuation = false;
+            } else {
+                let header = step_header(line);
+                if header != *line {
+                    cut = true;
+                }
+                lines.push(header);
+                skip_continuation = true;
+            }
+        } else if line.trim().is_empty() {
+            skip_continuation = false;
+            lines.push(String::new());
+        } else if skip_continuation {
+            // A continuation line of a header-only step goes with the cut.
+            cut = true;
+        } else {
+            lines.push((*line).to_string());
+        }
+    }
+    while lines.len() > 1 && lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    (lines.join("\n"), cut)
+}
+
+/// Render one `## Progress` section: its heading and the last
+/// [`RECENT_PROGRESS`] entries (an entry is a line starting with `- ` with the
+/// lines that continue it). Returns the rendered text and whether older
+/// entries were cut.
+fn render_progress_section(section: &PlanSection<'_>, whole: bool) -> (String, bool) {
+    if whole {
+        return (section_text(section), false);
+    }
+    let mut head: Vec<&str> = Vec::new();
+    let mut entries: Vec<Vec<&str>> = Vec::new();
+    for line in &section.body {
+        if line.starts_with("- ") {
+            entries.push(vec![*line]);
+        } else if let Some(entry) = entries.last_mut() {
+            entry.push(*line);
+        } else {
+            head.push(*line);
+        }
+    }
+    let cut = entries.len() > RECENT_PROGRESS;
+    let kept = if cut {
+        &entries[entries.len() - RECENT_PROGRESS..]
+    } else {
+        &entries[..]
+    };
+    let mut lines = vec![section.heading.trim_end().to_string()];
+    let mut start = 0;
+    let mut end = head.len();
+    while start < end && head[start].trim().is_empty() {
+        start += 1;
+    }
+    while end > start && head[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    lines.extend(head[start..end].iter().map(|line| (*line).to_string()));
+    for entry in kept {
+        lines.extend(entry.iter().map(|line| (*line).to_string()));
+    }
+    while lines.len() > 1 && lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    (lines.join("\n"), cut)
+}
+
+/// The short `plan_show` answer for `plan`: the head line and the file's `# `
+/// title line, the [`SHOWN_WHOLE`] sections whole, every step by its header
+/// line (the `step`th in full), the last [`RECENT_PROGRESS`] progress entries,
+/// and every other section printed whole when it is at most
+/// [`SHORT_SECTION_MAX`] characters. Returns the text and the names of the
+/// parts left out, in file order.
+fn render_short_plan(
+    plan: &BoardPlan,
+    markdown: &str,
+    include: &[String],
+    step: Option<usize>,
+) -> Result<(String, Vec<String>), String> {
+    let (preamble, sections) = split_sections(markdown);
+    let mut names: Vec<String> = Vec::new();
+    for section in &sections {
+        if !names.contains(&section.name) {
+            names.push(section.name.clone());
+        }
+    }
+    let mut included: Vec<String> = Vec::new();
+    for raw in include {
+        let name = section_name(raw);
+        if !names.contains(&name) {
+            return Err(format!(
+                "plan_show: unknown include part '{raw}'; this plan has: {}",
+                names.join(", ")
+            ));
+        }
+        if !included.contains(&name) {
+            included.push(name);
+        }
+    }
+    let step_count: usize = sections
+        .iter()
+        .filter(|section| section.name == "steps")
+        .map(|section| {
+            section
+                .body
+                .iter()
+                .filter(|line| is_step_line(line))
+                .count()
+        })
+        .sum();
+    if let Some(number) = step {
+        if number == 0 || number > step_count {
+            return Err(format!(
+                "plan_show: step {number} is out of range — this plan has {step_count} step(s), numbered from 1"
+            ));
+        }
+    }
+    let mut blocks: Vec<String> = vec![format!(
+        "Plan {} — status: {}",
+        plan.id,
+        plan.status.as_str()
+    )];
+    if let Some(title) = preamble.iter().find(|line| line.starts_with("# ")) {
+        blocks.push(title.trim_end().to_string());
+    }
+    let mut left_out: Vec<String> = Vec::new();
+    let mut next_step = 1usize;
+    for section in &sections {
+        let whole =
+            included.contains(&section.name) || SHOWN_WHOLE.contains(&section.name.as_str());
+        let (rendered, cut) = if section.name == "steps" {
+            render_steps_section(section, whole, step, &mut next_step)
+        } else if section.name == "progress" {
+            render_progress_section(section, whole)
+        } else if whole {
+            (section_text(section), false)
+        } else {
+            let text = section_text(section);
+            if text.chars().count() <= SHORT_SECTION_MAX {
+                (text, false)
+            } else {
+                if !left_out.contains(&section.name) {
+                    left_out.push(section.name.clone());
+                }
+                continue;
+            }
+        };
+        if cut && !left_out.contains(&section.name) {
+            left_out.push(section.name.clone());
+        }
+        if !rendered.is_empty() {
+            blocks.push(rendered);
+        }
+    }
+    Ok((format!("{}\n", blocks.join("\n\n")), left_out))
+}
+
+/// Append the plain-words spec changes and the drift findings after the plan
+/// markdown, as `plan_show` has always shown them.
+fn append_spec_sections(output: &mut String, plan: &BoardPlan) {
+    // The plain-words spec changes, after the plan markdown's own raw
+    // section: what this plan will change, who owns it, and how far it moved
+    // inside the plan.
+    let changes = spec_change_bullets(&plan.id, &plan.spec_deltas, &plan.spec_edits);
+    if !changes.is_empty() {
+        output.push_str("\n## Spec changes in plain words\n");
+        for line in changes {
+            output.push('\n');
+            output.push_str(&line);
+        }
+        output.push('\n');
+    }
+    // The close-time drift findings, open and resolved: an open one blocks
+    // the plan's close until the lead fixes or waives it.
+    if !plan.spec_findings.is_empty() {
+        output.push_str("\n## Spec drift findings\n");
+        for finding in &plan.spec_findings {
+            output.push_str(&format!(
+                "\n- drift {} ({}, {}) {}: \"{}\"",
+                finding.id,
+                finding.capability,
+                finding.kind_words(),
+                finding.status.as_str(),
+                finding.excerpt
+            ));
+            if !finding.reason.is_empty() {
+                output.push_str(&format!(" — {}", finding.reason));
+            }
+        }
+        output.push('\n');
+    }
+}
+
+/// `plan_show` — one plan: a short answer that names the parts it left out.
 pub struct PlanShowTool {
     board: Arc<PlanBoard>,
 }
@@ -903,12 +1187,22 @@ impl Tool for PlanShowTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "plan_show",
-            "Show one plan: status, goal, context, acceptance scenarios, steps, decisions, interfaces, progress. Done steps show their header line only; pass full true to print them in full.",
+            "Show one plan: its goal, kind, decisions, interfaces, acceptance scenarios and \
+             other key sections whole, every step by its header line, the last five progress \
+             entries, the spec changes in plain words and the drift findings, with a last line \
+             naming the sections left out. Pass include to print named sections whole, step to \
+             print one step in full, or full true to print the whole file.",
             json!({
                 "type": "object",
                 "properties": {
                     "plan_id": {"type": "string"},
-                    "full": {"type": "boolean", "description": "Print done steps in full too (default false: header line only)."}
+                    "include": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Section names to print whole instead of leaving them out; the short answer's last line lists the names it left out."
+                    },
+                    "step": {"type": "integer", "description": "1-based step number to print in full; the other steps stay header lines."},
+                    "full": {"type": "boolean", "description": "Print the whole plan file; ignores include and step (default false)."}
                 },
                 "required": ["plan_id"]
             }),
@@ -932,46 +1226,36 @@ impl Tool for PlanShowTool {
             Ok(text) => text,
             Err(e) => return ToolResult::error(e),
         };
-        let markdown = if args.full {
-            markdown
-        } else {
-            abbreviate_done_steps(&markdown)
-        };
-        let mut output = format!(
-            "Plan {} — status: {}\n\n{markdown}",
-            plan.id,
-            plan.status.as_str()
-        );
-        // The plain-words spec changes, after the plan markdown's own raw
-        // section: what this plan will change, who owns it, and how far it
-        // moved inside the plan.
-        let changes = spec_change_bullets(&plan.id, &plan.spec_deltas, &plan.spec_edits);
-        if !changes.is_empty() {
-            output.push_str("\n## Spec changes in plain words\n");
-            for line in changes {
-                output.push('\n');
-                output.push_str(&line);
-            }
-            output.push('\n');
+        if args.full {
+            let mut output = format!(
+                "Plan {} — status: {}\n\n{markdown}",
+                plan.id,
+                plan.status.as_str()
+            );
+            append_spec_sections(&mut output, &plan);
+            return ToolResult {
+                success: true,
+                output,
+                data: Some(plan_data(&plan)),
+            };
         }
-        // The close-time drift findings, open and resolved: an open one blocks
-        // the plan's close until the lead fixes or waives it.
-        if !plan.spec_findings.is_empty() {
-            output.push_str("\n## Spec drift findings\n");
-            for finding in &plan.spec_findings {
-                output.push_str(&format!(
-                    "\n- drift {} ({}, {}) {}: \"{}\"",
-                    finding.id,
-                    finding.capability,
-                    finding.kind_words(),
-                    finding.status.as_str(),
-                    finding.excerpt
-                ));
-                if !finding.reason.is_empty() {
-                    output.push_str(&format!(" — {}", finding.reason));
-                }
-            }
-            output.push('\n');
+        let step = match args.step {
+            Some(raw) => match raw.parse() {
+                Ok(n) => Some(n as usize),
+                Err(e) => return ToolResult::error(format!("plan_show: {e}")),
+            },
+            None => None,
+        };
+        let (mut output, left_out) = match render_short_plan(&plan, &markdown, &args.include, step) {
+            Ok(rendered) => rendered,
+            Err(e) => return ToolResult::error(e),
+        };
+        append_spec_sections(&mut output, &plan);
+        if !left_out.is_empty() {
+            output.push_str(&format!(
+                "\nMore: {} — plan_show with include names a part, step: N prints one step in full, full: true prints everything.\n",
+                left_out.join(", ")
+            ));
         }
         ToolResult {
             success: true,
@@ -2735,8 +3019,161 @@ Add tests/import.rs with `blank_cells_keep_their_rows`.
         assert!(!board.get(&id).unwrap().steps[0].done);
     }
 
+    /// A context well over the short print threshold ([`SHORT_SECTION_MAX`]).
+    fn long_context() -> String {
+        format!(
+            "Why: {}. Verify: cargo test --lib config.",
+            "the loader needs an explicit durable contract".repeat(10)
+        )
+    }
+
+    /// Overwrite a plan's markdown file on disk (its board row stays).
+    fn write_plan_md(dir: &std::path::Path, id: &str, markdown: &str) {
+        std::fs::write(dir.join("plans").join(format!("{id}.md")), markdown).unwrap();
+    }
+
+    /// One section of plan markdown, its heading included, without trailing
+    /// blank lines.
+    fn section_of(markdown: &str, heading: &str) -> String {
+        let mut lines: Vec<&str> = Vec::new();
+        let mut inside = false;
+        for line in markdown.lines() {
+            if line == heading {
+                inside = true;
+            } else if inside && line.starts_with("## ") {
+                break;
+            }
+            if inside {
+                lines.push(line);
+            }
+        }
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// A plan with a long context, one long step and a spec delta.
+    async fn create_with_long_parts(dir: &std::path::Path, board: &Arc<PlanBoard>) -> String {
+        let spec_dir = dir.join("openspec").join("specs").join("config");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::write(
+            spec_dir.join("spec.md"),
+            crate::openspec::Spec::new("config").render(),
+        )
+        .unwrap();
+        let res = PlanCreateTool::new(board.clone())
+            .execute(json!({
+                "title": "Config spec change",
+                "goal": "Specify configuration loading",
+                "context": long_context(),
+                "steps": [full_spec_step()],
+                "spec_deltas": [{
+                    "capability": "config",
+                    "added": [{
+                        "requirement": "Defaults survive",
+                        "text": "The system SHALL preserve every default.",
+                        "why": GOOD_WHY,
+                        "decisions": ["Keep the defaults in code rather than in a shipped file."],
+                        "change": "made the default-preservation rule explicit",
+                        "scenarios": [{
+                            "name": "Empty overrides",
+                            "when": ["the override file is empty"],
+                            "then": ["every default remains visible"],
+                            "and": []
+                        }]
+                    }]
+                }]
+            }))
+            .await;
+        assert!(res.success, "{}", res.output);
+        res.data.unwrap()["id"].as_str().unwrap().to_string()
+    }
+
     #[tokio::test]
-    async fn plan_show_abbreviates_done_steps_unless_full() {
+    async fn plan_show_names_the_sections_it_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create_with_long_parts(dir.path(), &board).await;
+        for i in 1..=7 {
+            let note = PlanUpdateTool::new(board.clone())
+                .execute(json!({"plan_id": id, "progress": format!("progress note {i}")}))
+                .await;
+            assert!(note.success, "{}", note.output);
+        }
+        let shown = PlanShowTool::new(board.clone())
+            .execute(json!({"plan_id": id}))
+            .await;
+        assert!(shown.success, "{}", shown.output);
+        let out = &shown.output;
+
+        // No long context and no raw spec delta text in the short answer.
+        assert!(
+            !out.contains("the loader needs an explicit durable contract"),
+            "{out}"
+        );
+        assert!(!out.contains("## Spec changes\n"), "{out}");
+        assert!(!out.contains("##### Requirement: Defaults survive"), "{out}");
+        // The step shows its header line only.
+        assert!(out.contains("- [ ] 1. **Load the config**\n"), "{out}");
+        assert!(!out.contains("The loader keeps every existing default"), "{out}");
+        // Five newest progress entries, not the older two.
+        for kept in 3..=7 {
+            assert!(out.contains(&format!("progress note {kept}")), "{out}");
+        }
+        for dropped in 1..=2 {
+            assert!(!out.contains(&format!("progress note {dropped}")), "{out}");
+        }
+        // The More line is the very last line and names the left-out parts.
+        assert!(out.contains("## Spec changes in plain words"), "{out}");
+        let last = out.lines().last().unwrap();
+        assert!(last.starts_with("More: "), "{last}");
+        assert!(
+            last.ends_with(
+                "— plan_show with include names a part, step: N prints one step in full, \
+                 full: true prints everything."
+            ),
+            "{last}"
+        );
+        for name in ["context", "steps", "progress", "spec_changes"] {
+            assert!(last.contains(name), "{last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_show_include_returns_the_section_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create_with_long_parts(dir.path(), &board).await;
+        let markdown =
+            std::fs::read_to_string(dir.path().join("plans").join(format!("{id}.md"))).unwrap();
+        let raw_context = section_of(&markdown, "## Context");
+        let raw_spec = section_of(&markdown, "## Spec changes");
+        assert!(raw_context.contains(&long_context()), "{raw_context}");
+        assert!(raw_spec.contains("Defaults survive"), "{raw_spec}");
+
+        let show = PlanShowTool::new(board.clone());
+        let short = show.execute(json!({"plan_id": id})).await;
+        assert!(short.success, "{}", short.output);
+        assert!(!short.output.contains(&raw_context), "{}", short.output);
+        assert!(!short.output.contains(&raw_spec), "{}", short.output);
+
+        let included = show
+            .execute(json!({"plan_id": id, "include": ["context", "spec_changes"]}))
+            .await;
+        assert!(included.success, "{}", included.output);
+        assert!(included.output.contains(&raw_context), "{}", included.output);
+        assert!(included.output.contains(&raw_spec), "{}", included.output);
+        // No longer named under More; the cut step list still is.
+        let last = included.output.lines().last().unwrap();
+        assert!(last.starts_with("More: "), "{last}");
+        assert!(!last.contains("context"), "{last}");
+        assert!(!last.contains("spec_changes"), "{last}");
+        assert!(last.contains("steps"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn plan_show_step_returns_one_full_step() {
         let dir = tempfile::tempdir().unwrap();
         let board = board(dir.path());
         let open_step = full_spec_step().replace("**Load the config**", "**Save the config**");
@@ -2750,37 +3187,220 @@ Add tests/import.rs with `blank_cells_keep_their_rows`.
             .await;
         assert!(res.success, "{}", res.output);
         let id = res.data.unwrap()["id"].as_str().unwrap().to_string();
-        let done = PlanStepDoneTool::new(board.clone(), Arc::new(FakeLedger::passing()))
-            .execute(json!({"plan_id": id, "step": 1}))
+        let decided = PlanUpdateTool::new(board.clone())
+            .execute(json!({"plan_id": id, "decision": "keep the config file name"}))
             .await;
-        assert!(done.success, "{}", done.output);
+        assert!(decided.success, "{}", decided.output);
 
         let show = PlanShowTool::new(board.clone());
-        let short = show.execute(json!({"plan_id": id})).await;
-        assert!(short.success, "{}", short.output);
+        let rule = "The loader keeps every existing default";
+        let default = show.execute(json!({"plan_id": id})).await;
+        assert!(default.success, "{}", default.output);
+        assert!(
+            default.output.contains("- [ ] 1. **Load the config**\n"),
+            "{}",
+            default.output
+        );
+        assert!(
+            default.output.contains("- [ ] 2. **Save the config**\n"),
+            "{}",
+            default.output
+        );
+        assert_eq!(default.output.matches(rule).count(), 0, "{}", default.output);
+        assert!(
+            default.output.lines().last().unwrap().contains("steps"),
+            "{}",
+            default.output
+        );
+
+        // `step: 2` prints step 2 in full beside the decisions and interfaces,
+        // and accepts the step number as a string too.
+        for step_arg in [json!(2), json!("2")] {
+            let shown = show
+                .execute(json!({"plan_id": id, "step": step_arg}))
+                .await;
+            assert!(shown.success, "{}", shown.output);
+            assert!(
+                shown
+                    .output
+                    .contains("- [ ] 2. **Save the config** — edit src/config.rs"),
+                "{}",
+                shown.output
+            );
+            assert!(
+                shown.output.contains("- [ ] 1. **Load the config**\n"),
+                "{}",
+                shown.output
+            );
+            assert!(
+                !shown.output.contains("- [ ] 1. **Load the config** — edit"),
+                "{}",
+                shown.output
+            );
+            assert_eq!(shown.output.matches(rule).count(), 10, "{}", shown.output);
+            assert!(shown.output.contains("## Decisions"), "{}", shown.output);
+            assert!(
+                shown.output.contains("keep the config file name"),
+                "{}",
+                shown.output
+            );
+            // Step 1 is still cut, so steps stays under More.
+            let last = shown.output.lines().last().unwrap();
+            assert!(last.starts_with("More: ") && last.contains("steps"), "{last}");
+        }
+
+        // Including the whole Steps section prints every step in full.
+        let whole = show
+            .execute(json!({"plan_id": id, "include": ["steps"]}))
+            .await;
+        assert!(whole.success, "{}", whole.output);
+        assert_eq!(whole.output.matches(rule).count(), 20, "{}", whole.output);
+        assert!(!whole.output.contains("More: "), "{}", whole.output);
+    }
+
+    #[tokio::test]
+    async fn plan_show_full_is_the_whole_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create_with_long_parts(dir.path(), &board).await;
+        let markdown =
+            std::fs::read_to_string(dir.path().join("plans").join(format!("{id}.md"))).unwrap();
+        let show = PlanShowTool::new(board.clone());
         let full = show.execute(json!({"plan_id": id, "full": true})).await;
         assert!(full.success, "{}", full.output);
-
-        // The done step keeps its header line only; the open step is whole.
         assert!(
-            short.output.contains("- [x] 1. **Load the config**\n"),
+            full.output
+                .starts_with(&format!("Plan {id} — status: open\n\n{markdown}")),
             "{}",
-            short.output
+            full.output
         );
-        assert!(short.output.contains("- [ ] 2. **Save the config** — edit src/config.rs"), "{}", short.output);
-        assert!(short.output.contains("full: true"), "{}", short.output);
-        let rule = "The loader keeps every existing default";
-        assert_eq!(short.output.matches(rule).count(), 10, "only the open step's text: {}", short.output);
-        // `full` prints everything as before.
-        assert_eq!(full.output.matches(rule).count(), 20, "{}", full.output);
-        assert!(full.output.contains("- [x] 1. **Load the config** — edit src/config.rs"), "{}", full.output);
-        // Size: the done step's body (over 800 chars) is gone from the default.
+        assert!(full.output.contains("## Context\n"), "{}", full.output);
+        assert!(full.output.contains(&long_context()), "{}", full.output);
+        assert!(full.output.contains("## Spec changes\n"), "{}", full.output);
         assert!(
-            short.output.len() + 800 < full.output.len(),
-            "short {} vs full {}",
-            short.output.len(),
-            full.output.len()
+            full.output.contains("## Spec changes in plain words"),
+            "{}",
+            full.output
         );
+        assert!(
+            full.output.contains("**Load the config** — edit src/config.rs"),
+            "{}",
+            full.output
+        );
+        assert_eq!(
+            full.output
+                .matches("The loader keeps every existing default")
+                .count(),
+            10,
+            "{}",
+            full.output
+        );
+        assert!(
+            !full.output.lines().last().unwrap().starts_with("More: "),
+            "{}",
+            full.output
+        );
+        // `full` ignores include and step.
+        let ignored = show
+            .execute(json!({
+                "plan_id": id,
+                "full": true,
+                "include": ["no_such_part"],
+                "step": 99
+            }))
+            .await;
+        assert!(ignored.success, "{}", ignored.output);
+        assert_eq!(ignored.output, full.output);
+    }
+
+    #[tokio::test]
+    async fn plan_show_refuses_an_unknown_part_and_a_missing_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create_with_long_parts(dir.path(), &board).await;
+        let show = PlanShowTool::new(board.clone());
+
+        let unknown = show
+            .execute(json!({"plan_id": id, "include": ["no_such_part"]}))
+            .await;
+        assert!(!unknown.success);
+        assert!(unknown.output.contains("no_such_part"), "{}", unknown.output);
+        for name in ["context", "steps", "spec_changes"] {
+            assert!(unknown.output.contains(name), "{}", unknown.output);
+        }
+        let past = show.execute(json!({"plan_id": id, "step": 2})).await;
+        assert!(!past.success);
+        assert!(past.output.contains("1 step"), "{}", past.output);
+        let zero = show.execute(json!({"plan_id": id, "step": 0})).await;
+        assert!(!zero.success);
+        assert!(zero.output.contains("1 step"), "{}", zero.output);
+        // A name whose section is already shown whole is accepted.
+        let already = show.execute(json!({"plan_id": id, "include": ["goal"]})).await;
+        assert!(already.success, "{}", already.output);
+    }
+
+    #[tokio::test]
+    async fn plan_show_prints_a_short_section_instead_of_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let shown = PlanShowTool::new(board.clone())
+            .execute(json!({"plan_id": id}))
+            .await;
+        assert!(shown.success, "{}", shown.output);
+        assert!(
+            shown
+                .output
+                .contains("## Context\nRows vanish on empty cells; keep the CLI flags."),
+            "{}",
+            shown.output
+        );
+        assert!(!shown.output.contains("More: "), "{}", shown.output);
+    }
+
+    #[tokio::test]
+    async fn a_heading_inside_a_code_block_does_not_end_a_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = board(dir.path());
+        let id = create(&board).await;
+        let long = "Why: the importer drops rows on empty cells. ".repeat(10);
+        let markdown = format!(
+            "# Plan: Importer\n\n## Goal\nFix the importer\n\n## Kind\nimplementation\n\n\
+             ## Context\n{long}\n```md\n## Not a heading\ninside the fence\n```\n\
+             text after the fence\n\n\
+             ## Steps\n- [ ] 1. Fix src/import.rs\n- [ ] 2. Test tests/import.rs\n"
+        );
+        write_plan_md(dir.path(), &id, &markdown);
+        let show = PlanShowTool::new(board.clone());
+        let default = show.execute(json!({"plan_id": id})).await;
+        assert!(default.success, "{}", default.output);
+        assert_eq!(
+            default.output.lines().last().unwrap(),
+            "More: context — plan_show with include names a part, step: N prints one step in \
+             full, full: true prints everything."
+        );
+        assert!(!default.output.contains("## Not a heading"), "{}", default.output);
+        let included = show
+            .execute(json!({"plan_id": id, "include": ["context"]}))
+            .await;
+        assert!(included.success, "{}", included.output);
+        assert!(included.output.contains("## Context\n"), "{}", included.output);
+        assert!(
+            included.output.contains("## Not a heading"),
+            "{}",
+            included.output
+        );
+        assert!(
+            included.output.contains("inside the fence"),
+            "{}",
+            included.output
+        );
+        assert!(
+            included.output.contains("text after the fence"),
+            "{}",
+            included.output
+        );
+        assert!(!included.output.contains("More: "), "{}", included.output);
     }
 
     #[tokio::test]

@@ -293,6 +293,12 @@ Pull requests gratefully considered.
 
 ---
 
+## Privacy
+
+Mnemo runs on your computer. It has no account and no server of its own, and it does not report how you use it. What it stores, what it sends to the AI services you set up, and how to delete it is in [docs/PRIVACY.md](docs/PRIVACY.md).
+
+---
+
 ## Where the detail lives
 
 - [mnemo2/README.md](mnemo2/README.md) — the Mnemo2 app: lead, team, workbench, review and merge

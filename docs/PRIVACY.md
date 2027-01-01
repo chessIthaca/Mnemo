@@ -72,7 +72,7 @@ On Windows, the app's window and its browser pane keep their browser data in `%L
 | The AI services you set up | Your requests, instructions, project notes, code, pictures, and the results of tools and commands | Whenever the lead or a worker uses a model there. Your API key goes along to log in. If the model runs on your own computer, this stays there. |
 | Claude Code, if it leads | The answers of Mnemo's tools: plans, notes, code, worker reports | They become part of your conversation with Claude, which runs through Anthropic. |
 | GitHub | A request for the newest version, and the download | Installed releases check 30 seconds after the start and then every 6 hours. An update is installed only when you ask for the restart. Versions you build yourself do not check. |
-| Hugging Face, a site for AI models | A request for the search models | Each model is downloaded once, when it is first needed. After that, your notes and code are searched on your computer. |
+| Hugging Face, a site for AI models | A request for the search models | Mnemo downloads each model once, by itself, when it first needs it. That can be right after you open your first project. After that, your notes and code are searched on your computer. |
 | Websites | The address of the page, and whatever is typed or sent there | When a worker or the lead reads a web page, or when you use the browser pane. |
 | MCP servers you add | What the lead or a worker passes to the tool | When such a tool is used. Some of these servers run on your computer, others on the internet. |
 | Your Git server, such as GitHub | Your commits, including the shared files from section 2 | When you push or open a pull request, or let an agent do it. |

@@ -14421,10 +14421,10 @@
     },
     {
       "id": "7a5a3c09",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798823483216,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798829157404,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-7a5a3c09-20270101-184557.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -14566,9 +14566,92 @@
           "renamed": []
         }
       ],
+      "drift_hash": "c48617b9fdc5cf80378f9a7758aee0b7870c186fd96c8e6e1dba7e8a130f4c7a",
+      "drift_checked": {
+        "external-lead": "0fa5c7c38565c6bb191a7b59ec4f3741161c6471a64ea477ad06600f15f2102a",
+        "plan-board": "c0410c8cded834a9296f09f7b41611ab7a37d7f5e892f8c8e8b97515acb4f5b3",
+        "tool-suite": "8075b3908ac7f9da5316177f1fc158dad33501d524e4e24bfb7aae1f34dc1c2b"
+      },
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "Only for agent-workers: claude_code.rs ships more files of the same plugin and serve.rs adds titles to the two project tools; how agents and the bridge work does not change. The changed behaviour is in the deltas for plan-board, tool-suite and external-lead."
+      "no_spec_impact": "Only for agent-workers: claude_code.rs ships more files of the same plugin and serve.rs adds titles to the two project tools; how agents and the bridge work does not change. The changed behaviour is in the deltas for plan-board, tool-suite and external-lead.",
+      "lead_check": {
+        "tip": "07efdf93da4f5e0fd0e7cc49ade8a5489f3db9a0",
+        "merges": [
+          "0060190096f55ed9a3eeca918084481c54ad4bde",
+          "df0fb23643bf3c15b749ea501923a82788904bff",
+          "119161849510022a82c0a961e8cb568f3b915ee6",
+          "07efdf93da4f5e0fd0e7cc49ade8a5489f3db9a0"
+        ],
+        "at_ms": 1798828925669
+      },
+      "closing_verification": {
+        "text": "Checked the merged tree at 07efdf93. (1) plan_show: a small program built on the merged library ran PlanShowTool on a copy of this project's plans; for this plan the answer has no Context and its last line names context, spec_changes, steps and progress; the call with step 2 and include context prints step 2 in full beside the decisions and interfaces. (2) Plugin folder: SKILL.md is 19,911 bytes, the six parts it names are exactly the files in references/ and are all in PLUGIN_FILES, and `claude plugin validate` passes. (3) Tool list: the helper built from the merged tree answered tools/list with a title and hints for both project tools; the full list, with team_status read-only and team_delete destructive, was seen only through the test that sends a real tools/list request to Mnemo's server, which passed in the lead check. (4) docs/PRIVACY.md is linked from both READMEs; I checked its riskiest statements in the code during review, the worker's table covers the rest. Not done: a run inside the installed Mnemo window, because that needs a new build and a restart.",
+        "merges": [
+          "0060190096f55ed9a3eeca918084481c54ad4bde",
+          "df0fb23643bf3c15b749ea501923a82788904bff",
+          "119161849510022a82c0a961e8cb568f3b915ee6",
+          "07efdf93da4f5e0fd0e7cc49ade8a5489f3db9a0"
+        ],
+        "at_ms": 1798829122962
+      }
+    },
+    {
+      "id": "53f12c4f",
+      "status": "open",
+      "created_at_ms": 1798833063130,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "project-lifecycle",
+          "added": [
+            {
+              "requirement": "Mnemo's per-machine files stay out of the user's commits",
+              "text": "Opening a project that is a Git checkout SHALL make Git ignore every per-machine file Mnemo writes under `.coding/`, including the scratch folder `.coding/tmp/` and the browser folder `.coding/browser/`, through the repository's local exclude file. It SHALL NOT change a tracked file to do so, SHALL keep every line the exclude file already has, and SHALL NOT hide the files meant to be committed, such as plans, reviews and knowledge.",
+              "why": "Task texts and screenshots can quote private code and pages, and a single `git add -A` followed by a push would publish them. Mnemo's own repository ignored the scratch folder, so the gap was invisible here and only existed in users' projects. Relying on each user to add the lines was rejected because nobody knows the folders exist, and editing the user's tracked `.gitignore` on every open was rejected because it would dirty the checkout that merges require clean.",
+              "decisions": [
+                "One list, `MANAGED_GITIGNORE_ENTRIES` in `src/project/scaffold.rs`, names these files; the exclude file and the seeded `.gitignore` both read it.",
+                "Files that are already committed stay tracked; Mnemo never removes them from a repository."
+              ],
+              "change": "scratch and browser folders joined the managed ignore list",
+              "scenarios": [
+                {
+                  "name": "Task texts and screenshots in a user's project",
+                  "when": [
+                    "Mnemo opens a Git project whose own `.gitignore` names none of Mnemo's folders",
+                    "a task text is written under `.coding/tmp/` and a screenshot under `.coding/browser/`"
+                  ],
+                  "then": [
+                    "`git status` lists neither of them"
+                  ],
+                  "and": [
+                    "a new plan file under `.coding/plans/` is still listed"
+                  ]
+                },
+                {
+                  "name": "Opening the project again",
+                  "when": [
+                    "Mnemo opens the same project a second time"
+                  ],
+                  "then": [
+                    "the exclude file is unchanged, byte for byte"
+                  ],
+                  "and": [
+                    "the user's own lines in it are intact"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "schema": "spec-driven@1",
+      "sections": {}
     }
   ]
 }

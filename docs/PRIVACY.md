@@ -8,6 +8,7 @@ What Mnemo keeps, what it sends, and how you delete it.
 - There is no Mnemo account and no Mnemo server.
 - Mnemo itself does not report how you use it.
 - To do its work, Mnemo sends text and code to the AI services **you** set up. Section 3 lists this and everything else that leaves your computer.
+- What Mnemo keeps is in a few folders that you can delete yourself. Section 5 names them.
 
 Mnemo also uses parts made by others, such as Microsoft's web view on Windows. This page does not cover what those parts do on their own.
 

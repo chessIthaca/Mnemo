@@ -595,6 +595,15 @@ fn stub_lists_the_project_tools() {
 
     let tools = messages[1]["result"]["tools"].as_array().expect("tools");
     assert_eq!(tool_names(&messages[1]), vec!["mnemo_projects", "mnemo_init_project"]);
+    // Every project tool says what it is and whether it changes anything:
+    // listing projects only reads, registering one changes the project list
+    // without destroying anything.
+    assert_eq!(tools[0]["annotations"]["title"], "List Mnemo projects");
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert!(tools[0]["annotations"].get("destructiveHint").is_none());
+    assert_eq!(tools[1]["annotations"]["title"], "Make a folder a project");
+    assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools[1]["annotations"]["destructiveHint"], false);
     // `mnemo_projects` takes no arguments; `mnemo_init_project` one optional folder.
     assert_eq!(tools[0]["inputSchema"]["properties"], json!({}));
     assert_eq!(tools[1]["inputSchema"]["properties"]["path"]["type"], "string");

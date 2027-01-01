@@ -92,7 +92,7 @@ Lean lead habits:\n\
 - All evidence (intent, execution, integration, test_quality, residual_risk) in the first team_review of a tip.\n\
 - Never retry a call that answered queued or \"wait for its notice\": the notice comes by itself.\n\
 - One follow waiter under the Monitor tool.\n\
-- plan_show once per worker; team_status detail/include only when needed.\n\
+- plan_show once per worker, by step; more of it or team_status: include.\n\
 - memory_search before planning and diagnosing bugs; a bug plan is kind bug_fixing with its regression_test as the bare test name (no file path or module prefix); memory_write SPEC:/DECISION:/HOW: what the repo cannot show.\n\
 - Code: search, search_read, graph_*, never Grep, Glob or shell grep; history: memory_search. Brief subagents the same way.\n\
 - team_dispatch needs a plan_id and step: one worker per step, a precise brief, `tier`.\n\
@@ -4229,8 +4229,9 @@ mod tests {
         fixture.shutdown().await;
     }
 
-    /// The plugin's skills and the lead instructions only name tools the
-    /// server really lists, so a renamed tool cannot leave stale guidance.
+    /// The plugin's skills, their reference files and the lead instructions
+    /// only name tools the server really lists, so a renamed tool cannot leave
+    /// stale guidance.
     #[tokio::test]
     async fn plugin_skills_and_instructions_name_only_listed_tools() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
@@ -4248,10 +4249,24 @@ mod tests {
         let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mnemo2/plugin/skills");
         let mut texts = vec![("LEAD_INSTRUCTIONS".to_string(), LEAD_INSTRUCTIONS.to_string())];
         for entry in std::fs::read_dir(&skills).expect("plugin skills dir") {
-            let file = entry.expect("skill entry").path().join("SKILL.md");
-            texts.push((file.display().to_string(), std::fs::read_to_string(&file).expect("SKILL.md")));
+            let skill = entry.expect("skill entry").path();
+            let mut files = vec![skill.join("SKILL.md")];
+            let references = skill.join("references");
+            if references.is_dir() {
+                files.extend(
+                    std::fs::read_dir(&references)
+                        .expect("references dir")
+                        .map(|part| part.expect("reference entry").path()),
+                );
+            }
+            for file in files {
+                texts.push((file.display().to_string(), std::fs::read_to_string(&file).expect("skill text")));
+            }
         }
-        assert!(texts.len() >= 5, "expected the four skills plus the instructions");
+        assert!(
+            texts.len() >= 11,
+            "expected the four skills, the lead skill's six references and the instructions"
+        );
         // Parameter names that share the tool-name shape. No `memory_*` or
         // `graph_*` tool takes a parameter of that shape; add one here if a
         // future tool does.

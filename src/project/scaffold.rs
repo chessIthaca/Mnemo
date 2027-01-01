@@ -58,6 +58,12 @@ pub const MANAGED_GITIGNORE_ENTRIES: &[&str] = &[
     ".coding/instance.json",
     // Scratch shards from in-session payload-decomposition workarounds.
     ".coding/tmp-shard/",
+    // Task texts for agents, held plan drafts and other scratch — per-machine
+    // and able to quote private content, so never committed.
+    ".coding/tmp/",
+    // Screenshots of web pages the agents opened — per-machine and able to
+    // quote private content, so never committed.
+    ".coding/browser/",
     // The memory check pass's report and its rename cache, and the generated
     // knowledge map (plus any leftover temp file) — all derived per checkout
     // from the knowledge records, never committed (plan 373dec00 steps 5-6).

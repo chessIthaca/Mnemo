@@ -4,12 +4,14 @@ This plugin lets Claude Code (the CLI or the Claude Desktop Code tab) act as the
 
 Only the lead runs on your Claude subscription. If you want a Claude model as a Mnemo worker, that worker needs an API key like any other endpoint. The plugin uses only Claude Code's documented extension points (an MCP server, a plugin, skills and hooks) and never reads or touches Claude credentials.
 
+What Mnemo stores, what it sends and what it reads from Claude Code is described in plain words on the [privacy page](https://github.com/chessIthaca/Mnemo/blob/main/docs/PRIVACY.md).
+
 ## What is in the plugin
 
 | Part | What it does |
 |---|---|
 | `.mcp.json` | Runs `bin/mnemo2-mcp serve`, a stdio bridge to Mnemo2's local MCP endpoint. It exposes the lead tools (`team_dispatch`, `team_status`, `team_review`, `team_merge` and the rest), the plan board tools (including `spec_owners`, `plan_spec_finding`, `plan_backfill_spec` and `spec_hygiene`), and `open_mission_control`. |
-| `skills/mnemo-lead` | The long lead guide: tiers, briefs, the review and merge cycle, notices, failures. |
+| `skills/mnemo-lead` | The lead guide: a short file with the main rules. Its parts in `skills/mnemo-lead/references/` hold the details and are read when needed. |
 | `skills/mnemo-plan`, `mnemo-review`, `mnemo-status` | Plan-first workflow, the review checklist, and a quick status command (`/mnemo:mnemo-status`). |
 | `hooks/hooks.json` | SessionStart adds the team summary. PostToolUse delivers worker notices. Stop reminds the lead to keep the background waiter running. PreToolUse asks before Claude Code's own agents run, and hints at `search`, `graph_search` or `memory_search` when a Grep or Glob looks like a symbol or a knowledge lookup, and at `lead_run` when a Bash or PowerShell command starts a long build or test command (it never blocks the call). WorktreeCreate hands an agent-tier worker's Agent (launched with `isolation: "worktree"`) its worker's warm Mnemo checkout on its `wt/agent-*` branch, and WorktreeRemove cleans up only the plain `.claude/worktrees` folders it made otherwise. |
 | `bin/mnemo2-mcp` | The helper itself. It is built from this repository and is not checked in. |

@@ -528,6 +528,27 @@ While an external lead is attached, an implementation or bug_fixing plan that me
 - **WHEN** a plan's last step merges and its lead check passed
 - **THEN** the plan closes without a closing verification
 
+### Requirement: The lead guide loads short and names its parts
+The lead skill SHALL load at most 20,000 bytes and SHALL name, at the place where it is needed, each part that holds the full rules for a special case. Every named part SHALL be shipped with the plugin. Rules that protect the user or the work MUST be in the skill itself and not only in a part.
+
+**Why:** The lead skill had grown to 57 KB and was loaded whole at every start and again after every compaction, most of it about cases a session never meets, such as worker hosts. Rejected: cutting rules, because each was added after a real failure, and one skill per topic, because every skill's description is loaded in every session and a lead would have to guess which one applies.
+
+**Decisions:**
+- The full text moves word for word into reference files beside the skill, read on demand.
+- The headings stay in the skill, so the other skills can go on naming them.
+
+**History:**
+- 2027-01-01 · added · plan 7a5a3c09 "Shorter plan answers and lead guide, tool titles, and a privacy page" · The lead skill is at most 20,000 bytes; the full rules for special cases are in reference files. · [change](../../changes/archive/2027-01-01-7a5a3c09-shorter-plan-answers-and-lead-guide-tool/)
+
+#### Scenario: A lead starts
+- **WHEN** Claude Code loads the lead skill
+- **THEN** it reads at most 20,000 bytes
+- **AND** each part it names exists in the installed plugin folder
+
+#### Scenario: An agent tier
+- **WHEN** an answer carries a claude_agent block
+- **THEN** the skill names the part to read before launching the agent
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "team_status shows spec hygiene" — spec_hygiene line in team_status · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -543,3 +564,4 @@ While an external lead is attached, an implementation or bug_fixing plan that me
 - 2026-12-21 · plan 4b97812c "Band lists only running work; waiting plans collapse to one count line" · modified "The read-only summary shows the lead's own work" — Added waiting_plans, the full count of open plans waiting on the lead, for the band's one-line count. · [change](../../changes/archive/2026-12-21-4b97812c-band-lists-only-running-work-waiting-plan/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "An attached external lead records a closing verification before a plan closes" — an attached external lead must record what it verified end to end before a plan closes · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
 - 2026-12-31 · plan c269d250 "team_status answers short and names the parts to ask for" · modified "Lead tool replies are short by default" — team_status answers short, names the parts it left out in `more`, and returns them on `include`.; modified "The lead sees stale bases and uncommitted lead files" — team_status names the first five overlapping files and counts the rest. · [change](../../changes/archive/2026-12-31-c269d250-team-status-answers-short-and-names-the-p/)
+- 2027-01-01 · plan 7a5a3c09 "Shorter plan answers and lead guide, tool titles, and a privacy page" · added "The lead guide loads short and names its parts" — The lead skill is at most 20,000 bytes; the full rules for special cases are in reference files. · [change](../../changes/archive/2027-01-01-7a5a3c09-shorter-plan-answers-and-lead-guide-tool/)

@@ -871,6 +871,10 @@ fn project_tools() -> Value {
                             session leads one project, so start a session in the folder you want \
                             to lead.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": {
+                "title": "List Mnemo projects",
+                "readOnlyHint": true,
+            },
         },
         {
             "name": "mnemo_init_project",
@@ -890,6 +894,11 @@ fn project_tools() -> Value {
                     },
                 },
                 "additionalProperties": false,
+            },
+            "annotations": {
+                "title": "Make a folder a project",
+                "readOnlyHint": false,
+                "destructiveHint": false,
             },
         },
     ])

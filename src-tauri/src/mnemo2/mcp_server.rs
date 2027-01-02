@@ -92,7 +92,7 @@ Lean lead habits:\n\
 - All evidence (intent, execution, integration, test_quality, residual_risk) in the first team_review of a tip.\n\
 - Never retry a call that answered queued or \"wait for its notice\": the notice comes by itself.\n\
 - One follow waiter under the Monitor tool.\n\
-- plan_show once per worker; team_status detail/include only when needed.\n\
+- plan_show once per worker, by step; more of it or team_status: include.\n\
 - memory_search before planning and diagnosing bugs; a bug plan is kind bug_fixing with its regression_test as the bare test name (no file path or module prefix); memory_write SPEC:/DECISION:/HOW: what the repo cannot show.\n\
 - Code: search, search_read, graph_*, never Grep, Glob or shell grep; history: memory_search. Brief subagents the same way.\n\
 - team_dispatch needs a plan_id and step: one worker per step, a precise brief, `tier`.\n\
@@ -1933,6 +1933,98 @@ fn cap_code_search_output(output: String) -> String {
     capped
 }
 
+/// Every tool Mnemo offers Claude Code: its name, the plain title Claude Code
+/// shows the user, whether a call only reads, and whether a call ends,
+/// removes, undoes or retires something. Read-only means the call changes no
+/// project file, branch, worker, plan, host or record; counting a use
+/// (becoming the lead, the recall gate, a record's strength) is no change.
+const TOOL_FACTS: &[(&str, &str, bool, bool)] = &[
+    // The lead's team tools.
+    ("team_dispatch", "Start a worker", false, false),
+    ("team_audit_dispatch", "Start an audit worker", false, false),
+    (
+        "team_prove_regression",
+        "Prove a regression test fails",
+        false,
+        false,
+    ),
+    ("team_mutation_check", "Run a mutation check", false, false),
+    ("team_run_checks", "Run project checks", false, false),
+    ("lead_run", "Run one long command", false, false),
+    ("team_message", "Message a worker", false, false),
+    ("team_status", "Show worker status", true, false),
+    ("team_stop", "Stop a worker", false, true),
+    ("team_resume", "Resume a worker", false, false),
+    ("team_compact", "Compact worker context", false, false),
+    ("team_review", "Record a worker review", false, false),
+    ("team_check", "Record a worker check", false, false),
+    ("review_fix", "Fix a finding inline", false, false),
+    ("team_route_fix", "Route a finding back", false, false),
+    ("team_resolve_finding", "Close a review finding", false, false),
+    ("team_merge", "Merge a worker's branch", false, false),
+    ("team_revert_merge", "Undo a merge", false, true),
+    ("team_agent_done", "Report a finished agent", false, false),
+    ("team_agent_started", "Register a launched agent", false, false),
+    ("team_progress", "Post a progress note", false, false),
+    ("team_integrate", "Refresh a worker's base", false, false),
+    ("team_tiers", "Show tier setup", true, false),
+    ("team_quality", "Show work quality report", true, false),
+    ("session_search", "Search past conversations", true, false),
+    ("history_query", "Query project history", true, false),
+    ("team_hosts", "Manage worker hosts", false, true),
+    ("team_delete", "Delete workers", false, true),
+    // The plan-board tools.
+    ("plan_create", "Create a plan", false, false),
+    ("plan_update", "Update a plan", false, false),
+    ("plan_show", "Show one plan", true, false),
+    ("plan_list", "List all plans", true, false),
+    ("plan_step_done", "Tick a plan step", false, false),
+    ("plan_abandon", "Abandon a plan", false, true),
+    ("plan_spec_finding", "Resolve a spec finding", false, false),
+    ("plan_backfill_spec", "Backfill a plan's spec", false, false),
+    ("spec_hygiene", "Check OpenSpec hygiene", true, false),
+    ("spec_owners", "Show spec owners", true, false),
+    // The memory and code-graph tools.
+    ("memory_search", "Search project memory", true, false),
+    ("memory_write", "Write a memory", false, false),
+    ("memory_amend", "Amend a memory record", false, false),
+    ("memory_update", "Update a memory", false, false),
+    ("memory_supersede", "Supersede a memory", false, true),
+    ("graph_search", "Search the code graph", true, false),
+    ("graph_context", "Show symbol context", true, false),
+    ("graph_impact", "Show a symbol's impact", true, false),
+    ("graph_path", "Find a path between symbols", true, false),
+    // The code-search tools.
+    ("search", "Search project files", true, false),
+    ("search_read", "Search and read files", true, false),
+    // The window tool.
+    ("open_mission_control", "Show mission control", false, false),
+];
+
+/// The MCP annotations for one listed tool: its title, whether it only reads,
+/// and, when it does not, whether it destroys. A tool missing from
+/// [`TOOL_FACTS`] is reported as changing and destructive with its own name as
+/// the title, so a forgotten tool never claims to be safe.
+fn tool_annotations(name: &str) -> Value {
+    let Some((_, title, read_only, destructive)) =
+        TOOL_FACTS.iter().find(|(tool, ..)| *tool == name)
+    else {
+        return json!({
+            "title": name,
+            "readOnlyHint": false,
+            "destructiveHint": true,
+        });
+    };
+    let mut annotations = json!({
+        "title": title,
+        "readOnlyHint": read_only,
+    });
+    if !read_only {
+        annotations["destructiveHint"] = json!(destructive);
+    }
+    annotations
+}
+
 /// The MCP tool list: the lead's team tools, the plan-board tools, the
 /// memory and code-graph tools, the engine's code-search tools, and
 /// `open_mission_control`. Each engine tool is listed with the engine's own
@@ -1946,21 +2038,13 @@ fn tool_list(target: &Target) -> Vec<Value> {
             if spec.name == "team_resume" {
                 external_team_resume(&mut spec.description, &mut spec.parameters);
             }
-            let mut tool = json!({
+            let annotations = tool_annotations(&spec.name);
+            json!({
                 "name": spec.name,
                 "description": spec.description,
                 "inputSchema": spec.parameters,
-            });
-            // The external lead's own permission system gates MCP tools; a
-            // tool that needs approval says so with the MCP hints, so a
-            // client that auto-allows read-only tools never treats it as one.
-            if spec.safety == mnemo::tool::SafetyLevel::NeedsApproval {
-                tool["annotations"] = json!({
-                    "readOnlyHint": false,
-                    "destructiveHint": true,
-                });
-            }
-            tool
+                "annotations": annotations,
+            })
         })
         .collect();
     let engine_tools = target
@@ -1991,16 +2075,19 @@ fn tool_list(target: &Target) -> Vec<Value> {
                 );
             }
         }
+        let annotations = tool_annotations(&schema.name);
         json!({
             "name": schema.name,
             "description": schema.description,
             "inputSchema": parameters,
+            "annotations": annotations,
         })
     }));
     tools.push(json!({
         "name": OPEN_MISSION_CONTROL,
         "description": "Bring the Mnemo2 window (mission control: workers, plan board, diffs) to the front for the user.",
         "inputSchema": { "type": "object", "properties": {} },
+        "annotations": tool_annotations(OPEN_MISSION_CONTROL),
     }));
     tools
 }
@@ -3884,35 +3971,97 @@ mod tests {
         fixture.shutdown().await;
     }
 
-    /// A tool that needs approval carries the MCP hints that say so
-    /// (`team_hosts` and `team_delete` do); every other tool lists no
-    /// annotations.
+    /// Every listed tool has a title and read-only/destructive hints from
+    /// `TOOL_FACTS`, the table and the list match one to one, and no title is
+    /// used twice.
     #[tokio::test]
-    async fn a_tool_that_needs_approval_lists_its_hints() {
+    async fn every_listed_tool_has_a_title_and_hints() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
         let (_, reply) = fixture
             .rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
             .await;
         let tools = reply["result"]["tools"].as_array().expect("tools");
-        let hosts = tools
+        let mut listed: Vec<&str> = tools
             .iter()
-            .find(|tool| tool["name"] == "team_hosts")
-            .expect("team_hosts is listed");
-        assert_eq!(hosts["annotations"]["readOnlyHint"], false);
-        assert_eq!(hosts["annotations"]["destructiveHint"], true);
-        // Deleting workers destroys their record, checkout and branch.
+            .map(|tool| tool["name"].as_str().expect("a name"))
+            .collect();
+        listed.sort_unstable();
+        let mut tabled: Vec<&str> = TOOL_FACTS.iter().map(|(name, ..)| *name).collect();
+        tabled.sort_unstable();
+        assert_eq!(listed, tabled, "the listed tools and TOOL_FACTS match exactly");
+        let mut titles = std::collections::HashSet::new();
+        for (name, title, read_only, destructive) in TOOL_FACTS {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == *name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert!(!title.trim().is_empty(), "{name} has a title");
+            assert!(titles.insert(title.to_string()), "title {title:?} is used twice");
+            assert!(tool.get("title").is_none(), "{name} has a top-level title");
+            assert_eq!(tool["annotations"]["title"], *title, "{name}");
+            assert_eq!(tool["annotations"]["readOnlyHint"], *read_only, "{name}");
+            assert_eq!(
+                tool["annotations"].get("destructiveHint").is_none(),
+                *read_only,
+                "{name} carries destructiveHint exactly when it is not read-only"
+            );
+            if !read_only {
+                assert_eq!(
+                    tool["annotations"]["destructiveHint"], *destructive,
+                    "{name}"
+                );
+            }
+        }
+        let status = tools
+            .iter()
+            .find(|tool| tool["name"] == "team_status")
+            .expect("team_status is listed");
+        assert_eq!(status["annotations"]["readOnlyHint"], true);
+        assert!(status["annotations"].get("destructiveHint").is_none());
         let delete = tools
             .iter()
             .find(|tool| tool["name"] == "team_delete")
             .expect("team_delete is listed");
         assert_eq!(delete["annotations"]["readOnlyHint"], false);
         assert_eq!(delete["annotations"]["destructiveHint"], true);
-        let status = tools
-            .iter()
-            .find(|tool| tool["name"] == "team_status")
-            .expect("team_status is listed");
-        assert!(status.get("annotations").is_none(), "{status}");
         fixture.shutdown().await;
+    }
+
+    /// Every lead tool whose safety is `NeedsApproval` says so with the MCP
+    /// hints: not read-only and destructive.
+    #[tokio::test]
+    async fn a_tool_that_needs_approval_is_marked_destructive() {
+        let fixture = Fixture::new(true, true, ServerOptions::default()).await;
+        let (_, reply) = fixture
+            .rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .await;
+        let tools = reply["result"]["tools"].as_array().expect("tools");
+        let team = fixture.team().await;
+        let mut checked = 0;
+        for spec in team.lead_host_tools() {
+            if spec.safety != mnemo::tool::SafetyLevel::NeedsApproval {
+                continue;
+            }
+            checked += 1;
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == spec.name.as_str())
+                .unwrap_or_else(|| panic!("{} is listed", spec.name));
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{}", spec.name);
+            assert_eq!(tool["annotations"]["destructiveHint"], true, "{}", spec.name);
+        }
+        assert!(checked > 0, "some lead tool needs approval");
+        fixture.shutdown().await;
+    }
+
+    /// A tool missing from the facts table is never reported as safe: its name
+    /// is its title and it is marked changing and destructive.
+    #[test]
+    fn an_unknown_tool_is_never_called_safe() {
+        let annotations = tool_annotations("not_a_mnemo_tool");
+        assert_eq!(annotations["title"], "not_a_mnemo_tool");
+        assert_eq!(annotations["readOnlyHint"], false);
+        assert_eq!(annotations["destructiveHint"], true);
     }
 
     /// `search` and `search_read` are the engine's own code-search tools:
@@ -4229,8 +4378,9 @@ mod tests {
         fixture.shutdown().await;
     }
 
-    /// The plugin's skills and the lead instructions only name tools the
-    /// server really lists, so a renamed tool cannot leave stale guidance.
+    /// The plugin's skills, their reference files and the lead instructions
+    /// only name tools the server really lists, so a renamed tool cannot leave
+    /// stale guidance.
     #[tokio::test]
     async fn plugin_skills_and_instructions_name_only_listed_tools() {
         let fixture = Fixture::new(true, true, ServerOptions::default()).await;
@@ -4248,10 +4398,24 @@ mod tests {
         let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mnemo2/plugin/skills");
         let mut texts = vec![("LEAD_INSTRUCTIONS".to_string(), LEAD_INSTRUCTIONS.to_string())];
         for entry in std::fs::read_dir(&skills).expect("plugin skills dir") {
-            let file = entry.expect("skill entry").path().join("SKILL.md");
-            texts.push((file.display().to_string(), std::fs::read_to_string(&file).expect("SKILL.md")));
+            let skill = entry.expect("skill entry").path();
+            let mut files = vec![skill.join("SKILL.md")];
+            let references = skill.join("references");
+            if references.is_dir() {
+                files.extend(
+                    std::fs::read_dir(&references)
+                        .expect("references dir")
+                        .map(|part| part.expect("reference entry").path()),
+                );
+            }
+            for file in files {
+                texts.push((file.display().to_string(), std::fs::read_to_string(&file).expect("skill text")));
+            }
         }
-        assert!(texts.len() >= 5, "expected the four skills plus the instructions");
+        assert!(
+            texts.len() >= 11,
+            "expected the four skills, the lead skill's six references and the instructions"
+        );
         // Parameter names that share the tool-name shape. No `memory_*` or
         // `graph_*` tool takes a parameter of that shape; add one here if a
         // future tool does.

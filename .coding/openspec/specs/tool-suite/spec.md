@@ -340,6 +340,27 @@ While it waits, `mnemo2-mcp wait` SHALL re-read the workers every five minutes a
 - **THEN** the next five-minute check prints that run's tip and its passed and failed counts once
 - **AND** it names team_merge when nothing failed and team_route_fix otherwise
 
+### Requirement: Every Mnemo tool offered to Claude Code says what it is and whether it changes something
+Every tool that Mnemo offers to Claude Code SHALL carry a title and readOnlyHint, and destructiveHint when it is not read-only. A tool SHALL be marked read-only only when a call changes no project file, branch, worker, plan, host or record, and destructive when a call ends, removes, undoes or retires something. A tool without an entry in the table of titles MUST be reported as changing and destructive.
+
+**Why:** Claude Code shows the title to the user and uses the hints to decide what may run side by side or without asking. Until now only the two tools that need approval had hints and none had a title, so a pure lookup looked as risky as a merge. Rejected: deriving the hint from the approval level alone, because many tools that run without approval still change a plan or a worker.
+
+**Decisions:**
+- Counting a use is no change: becoming the lead, the recall gate, a record's strength.
+- team_hosts keeps one tool for listing and changing hosts and is marked destructive as a whole.
+
+**History:**
+- 2027-01-01 · added · plan 7a5a3c09 "Shorter plan answers and lead guide, tool titles, and a privacy page" · Every tool has a title and hints from one table. · [change](../../changes/archive/2027-01-01-7a5a3c09-shorter-plan-answers-and-lead-guide-tool/)
+
+#### Scenario: Listing tools
+- **WHEN** Claude Code lists Mnemo's tools
+- **THEN** each has a title and readOnlyHint
+- **AND** team_status is read-only and team_delete is destructive
+
+#### Scenario: A forgotten tool
+- **WHEN** a new tool is offered without an entry in the table
+- **THEN** it is reported as not read-only and destructive
+
 ## History
 
 - 2026-12-04 · plan 95b64c9b "OpenSpec hygiene enforced by Mnemo: committed closes, ownership lint, spec History, revisions, drift pass, backfill" · added "Spec hygiene tools are available to the lead" — new plan tools and the team_merge argument · [change](../../changes/archive/2026-12-04-95b64c9b-openspec-hygiene-enforced-by-mnemo-commit/)
@@ -348,3 +369,4 @@ While it waits, `mnemo2-mcp wait` SHALL re-read the workers every five minutes a
 - 2026-12-18 · plan 8a3f8b06 "Live output pane: lead_run tool, output tail in the summary, rebuild log, Claude Desktop pane" · added "The pre-search hint points long lead commands at lead_run" — Added the lead_run hint for long build and test commands. · [change](../../changes/archive/2026-12-18-8a3f8b06-live-output-pane-lead-run-tool-output-tai/)
 - 2026-12-29 · plan 46d0c91a "A plan closes only after a passing lead check and the lead's recorded closing verification" · added "plan_step_done records a closing verification" — plan_step_done takes closing_verification, with step optional · [change](../../changes/archive/2026-12-29-46d0c91a-a-plan-closes-only-after-a-passing-lead-c/)
 - 2026-12-31 · plan 7b78e52b "The waiter announces only check runs Mnemo finished" · added "The waiter recovers only changes that really happened" — The five-minute check announces a finished check run only from Mnemo's own record of it · [change](../../changes/archive/2026-12-31-7b78e52b-the-waiter-announces-only-check-runs-mnem/)
+- 2027-01-01 · plan 7a5a3c09 "Shorter plan answers and lead guide, tool titles, and a privacy page" · added "Every Mnemo tool offered to Claude Code says what it is and whether it changes something" — Every tool has a title and hints from one table. · [change](../../changes/archive/2027-01-01-7a5a3c09-shorter-plan-answers-and-lead-guide-tool/)

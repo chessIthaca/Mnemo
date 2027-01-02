@@ -13505,20 +13505,27 @@
     },
     {
       "id": "8bee1994",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798700729745,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798753904738,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-8bee1994-20261231-215144.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it.",
       "lead_check": {
-        "tip": "1592940870baac1f976506c0800fb0b9aca797bc",
+        "tip": "863d6f3724f9ced001db778f47e7ca55c61f1eb8",
         "merges": [
           "4f444ea50a44dfd22a189a67af811c7a5da667e9"
         ],
-        "at_ms": 1798713851307
+        "at_ms": 1798717570517
+      },
+      "closing_verification": {
+        "text": "Release v2.17.0 checked as published: the same nine files as 2.16.0, latest.json 2.17.0 for windows nsis, msi and darwin-aarch64, tag on the merged main commit 55a59abf. The plugin install was then run for real in a throwaway home and Claude Code config folder: claude plugin marketplace add chessIthaca/Mnemo cloned 55a59abf, a non-interactive install was refused, and claude plugin install mnemo@mnemo showed the command \".mnemo/bin/mnemo2-mcp plugin-dir\" and asked first. After the user typed y it reported \"Installed plugin: mnemo@mnemo (scope: user)\", installed_plugins.json names version 2.17.0-a8f052c426b8, and claude mcp list says plugin:mnemo:mnemo Connected. Limits: Windows only, and the helper and plugin files in the throwaway home were laid out by hand from the release's code, not by the published installer.",
+        "merges": [
+          "4f444ea50a44dfd22a189a67af811c7a5da667e9"
+        ],
+        "at_ms": 1798753904255
       }
     },
     {
@@ -13759,11 +13766,11 @@
     },
     {
       "id": "5c047586",
-      "status": "open",
+      "status": "abandoned",
       "created_at_ms": 1798706022202,
-      "closed_at_ms": null,
+      "closed_at_ms": 1798823487133,
       "report_path": null,
-      "abandon_reason": null,
+      "abandon_reason": "Anthropic's plugin directory accepts plugins with hooks or a local server only from Verified companies, and the user has none (portal check and the user's answer, 2027-01-01). The user chose the smaller plan 7a5a3c09 instead, which carries over the short plan_show, the shorter lead guide, the tool titles and the privacy page. Nothing of this plan was dispatched. Its Decisions hold the portal's findings, in case the directory is taken up again with a company.",
       "spec_deltas": [
         {
           "capability": "agent-workers",
@@ -14364,32 +14371,414 @@
     },
     {
       "id": "c23c0bb2",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798711473930,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798739845563,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-c23c0bb2-20261231-175725.md",
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
       "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plan that built it.",
       "lead_check": {
-        "tip": "1592940870baac1f976506c0800fb0b9aca797bc",
+        "tip": "863d6f3724f9ced001db778f47e7ca55c61f1eb8",
         "merges": [
           "1592940870baac1f976506c0800fb0b9aca797bc"
         ],
-        "at_ms": 1798713851391
+        "at_ms": 1798717570599
+      },
+      "closing_verification": {
+        "text": "Release v2.17.1 checked as published: gh release view shows it as neither draft nor prerelease, with the same nine files as v2.17.0, and releases/latest points to it. The published latest.json says 2.17.1 for windows nsis, msi and darwin-aarch64, the same platforms as before, each with a signature and a v2.17.1 link, and carries the changelog text. The exe, msi, dmg and tar.gz links answer 200 with the listed sizes. The tag points at f128a6c3, whose tree equals the tested commit 863d6f37 (lead check 7 passed, macOS 1,380 tests passed). The shorter team_status answers were compared on 1,022 recorded answers before the merge. Not done: installing the published update over a running Mnemo.",
+        "merges": [
+          "1592940870baac1f976506c0800fb0b9aca797bc"
+        ],
+        "at_ms": 1798739845113
       }
     },
     {
       "id": "df567d22",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798715353984,
+      "closed_at_ms": 1798718916876,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-df567d22-20261231-120836.md",
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "The agent-workers spec already requires that a helper copy lands with one rename and a reader never sees half a file; this keeps that promise when two apps start at once and changes no rule.",
+      "lead_check": {
+        "tip": "863d6f3724f9ced001db778f47e7ca55c61f1eb8",
+        "merges": [
+          "863d6f3724f9ced001db778f47e7ca55c61f1eb8"
+        ],
+        "at_ms": 1798717570678
+      },
+      "closing_verification": {
+        "text": "On the integrated tree 863d6f37: the helper update ran against real folders on Windows (lead check, 7 passed) and on GitHub's macOS runner (build.yml run 52957846642, all 1,380 tests of the package passed in both of its passes). There an update that starts while other copies carry the names of the next 3,000 milliseconds left all of them alone and installed the new helper; copies older than an hour were deleted under both name forms, .tmp-<ms> of 2.17.0 and .tmp-<ms>-<pid>. Mnemo's proof showed that the new test fails without the fix. The macOS test that had failed at 15929408 passed in both passes. CHANGELOG.md names the fix under 2.17.1. Not tried: two real Mnemo windows started in the same millisecond.",
+        "merges": [
+          "863d6f3724f9ced001db778f47e7ca55c61f1eb8"
+        ],
+        "at_ms": 1798718916688
+      }
+    },
+    {
+      "id": "7a5a3c09",
+      "status": "closed",
+      "created_at_ms": 1798823483216,
+      "closed_at_ms": 1798829157404,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-7a5a3c09-20270101-184557.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "plan-board",
+          "added": [
+            {
+              "requirement": "plan_show answers short and names the parts it left out",
+              "text": "plan_show SHALL answer with the plan's goal, every step as its header line with its state, decisions, interfaces, acceptance scenarios, the spec changes in plain words, the drift findings and the last five progress entries, and its last line SHALL name the sections it left out. It SHALL print a section named in `include` whole, the step named in `step` in full, and the whole plan for `full`. It MUST refuse an unknown section name or step number with the names or the number of steps the plan has.",
+              "why": "292 plan_show answers in eight days held 7.07 million characters, median 22,388; 28 percent was the raw spec changes that the same answer sums up in plain words, and 16 percent the context the lead had written itself. It fills the lead's context and forces compactions. Rejected: paging, because a page number says nothing about its content, and shortening without naming what is missing, because the lead would take the short answer for the whole plan.",
+              "decisions": [
+                "Same form as team_status: a short answer, and `include` for the named parts.",
+                "`include` and `step` extend the short answer, so one call gives a reviewer the step in full beside the decisions and interfaces.",
+                "A left-out section of at most 300 characters is printed, because naming it would cost a second call for nothing."
+              ],
+              "change": "plan_show answers short, names the parts it left out, and returns them on include, step or full.",
+              "scenarios": [
+                {
+                  "name": "Default answer",
+                  "when": [
+                    "the lead calls plan_show for a plan with a long context"
+                  ],
+                  "then": [
+                    "the answer has no context text",
+                    "its last line names context"
+                  ],
+                  "and": []
+                },
+                {
+                  "name": "One step for a review",
+                  "when": [
+                    "the lead calls plan_show with step 2"
+                  ],
+                  "then": [
+                    "the answer has the full text of step 2 and the headers of the other steps"
+                  ],
+                  "and": [
+                    "it also holds the decisions and interfaces"
+                  ]
+                },
+                {
+                  "name": "Everything",
+                  "when": [
+                    "the lead calls plan_show with full true"
+                  ],
+                  "then": [
+                    "the answer is the whole plan"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "tool-suite",
+          "added": [
+            {
+              "requirement": "Every Mnemo tool offered to Claude Code says what it is and whether it changes something",
+              "text": "Every tool that Mnemo offers to Claude Code SHALL carry a title and readOnlyHint, and destructiveHint when it is not read-only. A tool SHALL be marked read-only only when a call changes no project file, branch, worker, plan, host or record, and destructive when a call ends, removes, undoes or retires something. A tool without an entry in the table of titles MUST be reported as changing and destructive.",
+              "why": "Claude Code shows the title to the user and uses the hints to decide what may run side by side or without asking. Until now only the two tools that need approval had hints and none had a title, so a pure lookup looked as risky as a merge. Rejected: deriving the hint from the approval level alone, because many tools that run without approval still change a plan or a worker.",
+              "decisions": [
+                "Counting a use is no change: becoming the lead, the recall gate, a record's strength.",
+                "team_hosts keeps one tool for listing and changing hosts and is marked destructive as a whole."
+              ],
+              "change": "Every tool has a title and hints from one table.",
+              "scenarios": [
+                {
+                  "name": "Listing tools",
+                  "when": [
+                    "Claude Code lists Mnemo's tools"
+                  ],
+                  "then": [
+                    "each has a title and readOnlyHint"
+                  ],
+                  "and": [
+                    "team_status is read-only and team_delete is destructive"
+                  ]
+                },
+                {
+                  "name": "A forgotten tool",
+                  "when": [
+                    "a new tool is offered without an entry in the table"
+                  ],
+                  "then": [
+                    "it is reported as not read-only and destructive"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "external-lead",
+          "added": [
+            {
+              "requirement": "The lead guide loads short and names its parts",
+              "text": "The lead skill SHALL load at most 20,000 bytes and SHALL name, at the place where it is needed, each part that holds the full rules for a special case. Every named part SHALL be shipped with the plugin. Rules that protect the user or the work MUST be in the skill itself and not only in a part.",
+              "why": "The lead skill had grown to 57 KB and was loaded whole at every start and again after every compaction, most of it about cases a session never meets, such as worker hosts. Rejected: cutting rules, because each was added after a real failure, and one skill per topic, because every skill's description is loaded in every session and a lead would have to guess which one applies.",
+              "decisions": [
+                "The full text moves word for word into reference files beside the skill, read on demand.",
+                "The headings stay in the skill, so the other skills can go on naming them."
+              ],
+              "change": "The lead skill is at most 20,000 bytes; the full rules for special cases are in reference files.",
+              "scenarios": [
+                {
+                  "name": "A lead starts",
+                  "when": [
+                    "Claude Code loads the lead skill"
+                  ],
+                  "then": [
+                    "it reads at most 20,000 bytes"
+                  ],
+                  "and": [
+                    "each part it names exists in the installed plugin folder"
+                  ]
+                },
+                {
+                  "name": "An agent tier",
+                  "when": [
+                    "an answer carries a claude_agent block"
+                  ],
+                  "then": [
+                    "the skill names the part to read before launching the agent"
+                  ],
+                  "and": []
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "drift_hash": "c48617b9fdc5cf80378f9a7758aee0b7870c186fd96c8e6e1dba7e8a130f4c7a",
+      "drift_checked": {
+        "external-lead": "0fa5c7c38565c6bb191a7b59ec4f3741161c6471a64ea477ad06600f15f2102a",
+        "plan-board": "c0410c8cded834a9296f09f7b41611ab7a37d7f5e892f8c8e8b97515acb4f5b3",
+        "tool-suite": "8075b3908ac7f9da5316177f1fc158dad33501d524e4e24bfb7aae1f34dc1c2b"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Only for agent-workers: claude_code.rs ships more files of the same plugin and serve.rs adds titles to the two project tools; how agents and the bridge work does not change. The changed behaviour is in the deltas for plan-board, tool-suite and external-lead.",
+      "lead_check": {
+        "tip": "07efdf93da4f5e0fd0e7cc49ade8a5489f3db9a0",
+        "merges": [
+          "0060190096f55ed9a3eeca918084481c54ad4bde",
+          "df0fb23643bf3c15b749ea501923a82788904bff",
+          "119161849510022a82c0a961e8cb568f3b915ee6",
+          "07efdf93da4f5e0fd0e7cc49ade8a5489f3db9a0"
+        ],
+        "at_ms": 1798828925669
+      },
+      "closing_verification": {
+        "text": "Checked the merged tree at 07efdf93. (1) plan_show: a small program built on the merged library ran PlanShowTool on a copy of this project's plans; for this plan the answer has no Context and its last line names context, spec_changes, steps and progress; the call with step 2 and include context prints step 2 in full beside the decisions and interfaces. (2) Plugin folder: SKILL.md is 19,911 bytes, the six parts it names are exactly the files in references/ and are all in PLUGIN_FILES, and `claude plugin validate` passes. (3) Tool list: the helper built from the merged tree answered tools/list with a title and hints for both project tools; the full list, with team_status read-only and team_delete destructive, was seen only through the test that sends a real tools/list request to Mnemo's server, which passed in the lead check. (4) docs/PRIVACY.md is linked from both READMEs; I checked its riskiest statements in the code during review, the worker's table covers the rest. Not done: a run inside the installed Mnemo window, because that needs a new build and a restart.",
+        "merges": [
+          "0060190096f55ed9a3eeca918084481c54ad4bde",
+          "df0fb23643bf3c15b749ea501923a82788904bff",
+          "119161849510022a82c0a961e8cb568f3b915ee6",
+          "07efdf93da4f5e0fd0e7cc49ade8a5489f3db9a0"
+        ],
+        "at_ms": 1798829122962
+      }
+    },
+    {
+      "id": "53f12c4f",
+      "status": "closed",
+      "created_at_ms": 1798833063130,
+      "closed_at_ms": 1798835717767,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-53f12c4f-20270101-203517.md",
+      "abandon_reason": null,
+      "spec_deltas": [
+        {
+          "capability": "project-lifecycle",
+          "added": [
+            {
+              "requirement": "Mnemo's per-machine files stay out of the user's commits",
+              "text": "Opening a project that is a Git checkout SHALL make Git ignore every per-machine file Mnemo writes under `.coding/`, including the scratch folder `.coding/tmp/` and the browser folder `.coding/browser/`, through the repository's local exclude file. It SHALL NOT change a tracked file to do so, SHALL keep every line the exclude file already has, and SHALL NOT hide the files meant to be committed, such as plans, reviews and knowledge.",
+              "why": "Task texts and screenshots can quote private code and pages, and a single `git add -A` followed by a push would publish them. Mnemo's own repository ignored the scratch folder, so the gap was invisible here and only existed in users' projects. Relying on each user to add the lines was rejected because nobody knows the folders exist, and editing the user's tracked `.gitignore` on every open was rejected because it would dirty the checkout that merges require clean.",
+              "decisions": [
+                "One list, `MANAGED_GITIGNORE_ENTRIES` in `src/project/scaffold.rs`, names these files; the exclude file and the seeded `.gitignore` both read it.",
+                "Files that are already committed stay tracked; Mnemo never removes them from a repository."
+              ],
+              "change": "scratch and browser folders joined the managed ignore list",
+              "scenarios": [
+                {
+                  "name": "Task texts and screenshots in a user's project",
+                  "when": [
+                    "Mnemo opens a Git project whose own `.gitignore` names none of Mnemo's folders",
+                    "a task text is written under `.coding/tmp/` and a screenshot under `.coding/browser/`"
+                  ],
+                  "then": [
+                    "`git status` lists neither of them"
+                  ],
+                  "and": [
+                    "a new plan file under `.coding/plans/` is still listed"
+                  ]
+                },
+                {
+                  "name": "Opening the project again",
+                  "when": [
+                    "Mnemo opens the same project a second time"
+                  ],
+                  "then": [
+                    "the exclude file is unchanged, byte for byte"
+                  ],
+                  "and": [
+                    "the user's own lines in it are intact"
+                  ]
+                }
+              ]
+            }
+          ],
+          "modified": [],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "project-lifecycle",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "Mnemo's per-machine files stay out of the user's commits",
+              "text": "Each time Mnemo2 opens a project that is a Git checkout, it SHALL make Git ignore every per-machine file Mnemo writes under `.coding/`, including the scratch folder `.coding/tmp/` and the browser folder `.coding/browser/`, by adding the missing managed entries to the repository's local exclude file. This step SHALL write to no other file, SHALL keep every line the exclude file already has, and SHALL NOT hide the files meant to be committed, such as plans, reviews and knowledge. Initialising a project additionally merges the same entries into its `.gitignore`, as the scaffolding requirement says.",
+              "why": "Task texts and screenshots can quote private code and pages, and a single `git add -A` followed by a push would publish them. Mnemo's own repository ignored the scratch folder, so the gap was invisible here and only existed in users' projects. Relying on each user to add the lines was rejected because nobody knows the folders exist, and editing the tracked `.gitignore` on every open was rejected because it would dirty the checkout that merges require clean.",
+              "decisions": [
+                "One list, `MANAGED_GITIGNORE_ENTRIES` in `src/project/scaffold.rs`, names these files; the local exclude file on open and the `.gitignore` merge on initialisation both read it.",
+                "Files that are already committed stay tracked; Mnemo never removes them from a repository."
+              ],
+              "change": "scratch and browser folders joined the managed ignore list",
+              "revised_because": "The first wording said no tracked file is changed, which contradicted the `.gitignore` merge that initialising a project does.",
+              "scenarios": [
+                {
+                  "name": "Task texts and screenshots in a user's project",
+                  "when": [
+                    "Mnemo opens a Git project whose own `.gitignore` names none of Mnemo's folders",
+                    "a task text is written under `.coding/tmp/` and a screenshot under `.coding/browser/`"
+                  ],
+                  "then": [
+                    "`git status` lists neither of them"
+                  ],
+                  "and": [
+                    "a new plan file under `.coding/plans/` is still listed"
+                  ]
+                },
+                {
+                  "name": "Opening the project again",
+                  "when": [
+                    "Mnemo opens the same project a second time"
+                  ],
+                  "then": [
+                    "the exclude file is unchanged, byte for byte"
+                  ],
+                  "and": [
+                    "the user's own lines in it are intact"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        },
+        {
+          "capability": "project-lifecycle",
+          "added": [],
+          "modified": [
+            {
+              "requirement": "A new project is scaffolded write-if-missing",
+              "text": "Creating or initialising a project SHALL create its `.coding/` side-car, write an `agent.md` template only when none exists, seed each shipped skill only when its file is missing, and merge the managed `.gitignore` and `.gitattributes` entries into whatever the user already has — appending only the entries not covered, never reordering, rewriting or removing an existing line, and writing nothing at all when the files are already complete.",
+              "why": "A new project has to be usable by the agent on its first turn, which means a constitution, the shipped skills and the git hygiene that keeps multi-MB caches out of the first commit. Seeding is write-if-missing because initialisation may run again on a project that already has its files, and the shipped skills are seeded again on every open: re-writing a file the user edited would silently discard their constitution, and rewriting a `.gitignore` they tuned would be worse. Merging only the missing entries with no write when everything is covered is what makes re-initialisation safe to run at any time — which is also how a project whose skill files were deleted gets its baseline back.",
+              "decisions": [
+                "Shipped skills are seeded write-if-missing from a compiled-in catalog, not copied from the app's source tree (SPEC b921769a, SPEC b26c2de5).",
+                "`.gitignore`/`.gitattributes` entries are appended under a header when missing and covered-entry detection ignores a leading `/` (git treats `/.coding/memory.db` and `.coding/memory.db` as one pattern)."
+              ],
+              "change": "the why separates what initialisation writes from what every open writes",
+              "scenarios": [
+                {
+                  "name": "A project with a hand-written .gitignore",
+                  "when": [
+                    "a new project is initialised over a folder that already has a `.gitignore` with its own rules"
+                  ],
+                  "then": [
+                    "the user's lines stay in place and in order"
+                  ],
+                  "and": [
+                    "only the missing managed entries are appended"
+                  ]
+                },
+                {
+                  "name": "Re-initialising a complete project",
+                  "when": [
+                    "initialisation runs on a project whose git files already cover every managed entry"
+                  ],
+                  "then": [
+                    "neither file is written"
+                  ],
+                  "and": [
+                    "the existing `agent.md` and skill files are untouched"
+                  ]
+                }
+              ]
+            }
+          ],
+          "removed": [],
+          "renamed": []
+        }
+      ],
+      "spec_edits": [
+        {
+          "capability": "project-lifecycle",
+          "section": "Purpose",
+          "text": "Opening, creating and switching projects: the Start screen and picker, the registry in `projects.toml`, scaffolding a new project write-if-missing (`.coding/`, `agent.md`, the shipped skills, the managed `.gitignore`/`.gitattributes` entries), keeping Mnemo's per-machine files out of Git through the repository's local exclude file each time a project opens, eager store seeding, the one-live-instance claim on a project, the workbench layout a project remembers, and the rule that a checkpoint commit stays on the working branch. `worker-lifecycle` owns the worker pool and its placement; `instance-host` owns the process and the machine-wide sharing; `config-files` owns `projects.toml`'s format and save path; `llm-trace`, `plan-cards`, `code-index` and `memory-store` own the workbench tabs this capability lays out; this capability owns the project's own lifecycle.",
+          "change": "the purpose names the exclude entries written each time a project opens"
+        }
+      ],
+      "drift_hash": "50df38d1532d57214e142a97c9ad3e5316a29e8705bf51a717e076ba2577561b",
+      "drift_checked": {
+        "project-lifecycle": "d5ea4d55d2e6c7a86be5db8270c94a67f363772121089696124fcdf6156616a7"
+      },
+      "schema": "spec-driven@1",
+      "sections": {},
+      "lead_check": {
+        "tip": "3b471b8d841d44f7795fc4e1272f6b08074e307e",
+        "merges": [
+          "3b471b8d841d44f7795fc4e1272f6b08074e307e"
+        ],
+        "at_ms": 1798835710939
+      },
+      "closing_verification": {
+        "text": "On the merged tree (3b471b8d) I ran the reported accident end to end with real git, in a fresh repository with its own .gitignore and a user line without a newline in info/exclude. Opened with the list from before the fix, `git status` showed the agent task text, the held plan draft and the screenshot. Opened with the merged list, only the plan, knowledge and review files were shown, `git add -A` and a commit contained only those and the user's own file, .gitignore was unchanged, and opening it again left info/exclude byte-identical. The append rule was replayed in a shell script with the list read from the merged source; the app's own function is exercised by the regression test, which was proven to fail without the fix. Not tried inside the installed app window, which needs a new build.",
+        "merges": [
+          "3b471b8d841d44f7795fc4e1272f6b08074e307e"
+        ],
+        "at_ms": 1798834125364
+      }
+    },
+    {
+      "id": "b9644d2b",
+      "status": "open",
+      "created_at_ms": 1798849914254,
       "closed_at_ms": null,
       "report_path": null,
       "abandon_reason": null,
       "schema": "spec-driven@1",
       "sections": {},
-      "no_spec_impact": "The agent-workers spec already requires that a helper copy lands with one rename and a reader never sees half a file; this keeps that promise when two apps start at once and changes no rule."
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it."
     }
   ]
 }

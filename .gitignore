@@ -65,6 +65,8 @@ Thumbs.db
 # Per-session scratch (command logs, gh fetcher dumps, draft PR bodies) — the
 # evidence trail for the task in flight, never a deliverable; never commit.
 .coding/tmp/
+# Screenshots of web pages the agents opened — per-machine; never commit.
+.coding/browser/
 # The memory check pass's output: the generated health report and its rename
 # cache (plan 373dec00 step 5). Generated per checkout — a committed copy would
 # churn on every commit and conflict between the parallel worker worktrees.

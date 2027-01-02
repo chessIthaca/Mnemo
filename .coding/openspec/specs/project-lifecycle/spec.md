@@ -1,7 +1,7 @@
 # Project lifecycle
 
 ## Purpose
-Opening, creating and switching projects: the Start screen and picker, the registry in `projects.toml`, scaffolding a new project write-if-missing (`.coding/`, `agent.md`, the shipped skills, the managed `.gitignore`/`.gitattributes` entries), eager store seeding, the one-live-instance claim on a project, the workbench layout a project remembers, and the rule that a checkpoint commit stays on the working branch. `worker-lifecycle` owns the worker pool and its placement; `instance-host` owns the process and the machine-wide sharing; `config-files` owns `projects.toml`'s format and save path; `llm-trace`, `plan-cards`, `code-index` and `memory-store` own the workbench tabs this capability lays out; this capability owns the project's own lifecycle.
+Opening, creating and switching projects: the Start screen and picker, the registry in `projects.toml`, scaffolding a new project write-if-missing (`.coding/`, `agent.md`, the shipped skills, the managed `.gitignore`/`.gitattributes` entries), keeping Mnemo's per-machine files out of Git through the repository's local exclude file each time a project opens, eager store seeding, the one-live-instance claim on a project, the workbench layout a project remembers, and the rule that a checkpoint commit stays on the working branch. `worker-lifecycle` owns the worker pool and its placement; `instance-host` owns the process and the machine-wide sharing; `config-files` owns `projects.toml`'s format and save path; `llm-trace`, `plan-cards`, `code-index` and `memory-store` own the workbench tabs this capability lays out; this capability owns the project's own lifecycle.
 
 ## Requirements
 
@@ -26,7 +26,7 @@ Opening a project that exists SHALL attach it to this window, start or resume it
 ### Requirement: A new project is scaffolded write-if-missing
 Creating or initialising a project SHALL create its `.coding/` side-car, write an `agent.md` template only when none exists, seed each shipped skill only when its file is missing, and merge the managed `.gitignore` and `.gitattributes` entries into whatever the user already has — appending only the entries not covered, never reordering, rewriting or removing an existing line, and writing nothing at all when the files are already complete.
 
-**Why:** A new project has to be usable by the agent on its first turn, which means a constitution, the shipped skills and the git hygiene that keeps multi-MB caches out of the first commit. Seeding is write-if-missing because the same code path runs on every open of an existing project: re-writing a file the user edited would silently discard their constitution, and rewriting a `.gitignore` they tuned would be worse. Merging only the missing entries with no write when everything is covered is what makes re-initialisation safe to run at any time — which is also how a project whose skill files were deleted gets its baseline back.
+**Why:** A new project has to be usable by the agent on its first turn, which means a constitution, the shipped skills and the git hygiene that keeps multi-MB caches out of the first commit. Seeding is write-if-missing because initialisation may run again on a project that already has its files, and the shipped skills are seeded again on every open: re-writing a file the user edited would silently discard their constitution, and rewriting a `.gitignore` they tuned would be worse. Merging only the missing entries with no write when everything is covered is what makes re-initialisation safe to run at any time — which is also how a project whose skill files were deleted gets its baseline back.
 
 **Decisions:**
 - Shipped skills are seeded write-if-missing from a compiled-in catalog, not copied from the app's source tree (SPEC b921769a, SPEC b26c2de5).
@@ -34,6 +34,7 @@ Creating or initialising a project SHALL create its `.coding/` side-car, write a
 
 **History:**
 - 2026-12-03 · added · backfilled from plan af28001d "OpenSpec specs carry their reasoning and revision history, and cover the whole product" · SPEC b921769a (write-if-missing skills plus merged git-file entries) and SPEC b26c2de5; `src/project/scaffold.rs:103-150` and `src/project/skills_seed.rs`
+- 2027-01-01 · modified · plan 53f12c4f "Git ignores Mnemo's task texts and web page screenshots in every project" · the why separates what initialisation writes from what every open writes · [change](../../changes/archive/2027-01-01-53f12c4f-git-ignores-mnemo-s-task-texts-and-web-pa/)
 
 #### Scenario: A project with a hand-written .gitignore
 - **WHEN** a new project is initialised over a folder that already has a `.gitignore` with its own rules
@@ -123,3 +124,31 @@ A checkpoint commit — the bookkeeping commit that records `.coding/` state bef
 - **WHEN** the working branch cannot be created or checked out
 - **THEN** the checkpoint reports the failure
 - **AND** nothing is committed and `main` is untouched
+
+### Requirement: Mnemo's per-machine files stay out of the user's commits
+Each time Mnemo2 opens a project that is a Git checkout, it SHALL make Git ignore every per-machine file Mnemo writes under `.coding/`, including the scratch folder `.coding/tmp/` and the browser folder `.coding/browser/`, by adding the missing managed entries to the repository's local exclude file. This step SHALL write to no other file, SHALL keep every line the exclude file already has, and SHALL NOT hide the files meant to be committed, such as plans, reviews and knowledge. Initialising a project additionally merges the same entries into its `.gitignore`, as the scaffolding requirement says.
+
+**Why:** Task texts and screenshots can quote private code and pages, and a single `git add -A` followed by a push would publish them. Mnemo's own repository ignored the scratch folder, so the gap was invisible here and only existed in users' projects. Relying on each user to add the lines was rejected because nobody knows the folders exist, and editing the tracked `.gitignore` on every open was rejected because it would dirty the checkout that merges require clean.
+
+**Decisions:**
+- One list, `MANAGED_GITIGNORE_ENTRIES` in `src/project/scaffold.rs`, names these files; the local exclude file on open and the `.gitignore` merge on initialisation both read it.
+- Files that are already committed stay tracked; Mnemo never removes them from a repository.
+- Superseded during plan 53f12c4f: "Opening a project that is a Git checkout SHALL make Git ignore every per-machine file Mnemo writes under `.coding/`, including the scratch folder `.coding/tmp/`…" — rejected because The first wording said no tracked file is changed, which contradicted the `.gitignore` merge that initialising a project does.
+
+**History:**
+- 2027-01-01 · added · plan 53f12c4f "Git ignores Mnemo's task texts and web page screenshots in every project" · scratch and browser folders joined the managed ignore list (revised during plan) · [change](../../changes/archive/2027-01-01-53f12c4f-git-ignores-mnemo-s-task-texts-and-web-pa/)
+
+#### Scenario: Task texts and screenshots in a user's project
+- **WHEN** Mnemo opens a Git project whose own `.gitignore` names none of Mnemo's folders
+- **WHEN** a task text is written under `.coding/tmp/` and a screenshot under `.coding/browser/`
+- **THEN** `git status` lists neither of them
+- **AND** a new plan file under `.coding/plans/` is still listed
+
+#### Scenario: Opening the project again
+- **WHEN** Mnemo opens the same project a second time
+- **THEN** the exclude file is unchanged, byte for byte
+- **AND** the user's own lines in it are intact
+
+## History
+
+- 2027-01-01 · plan 53f12c4f "Git ignores Mnemo's task texts and web page screenshots in every project" · added "Mnemo's per-machine files stay out of the user's commits" — scratch and browser folders joined the managed ignore list (revised during plan); modified "A new project is scaffolded write-if-missing" — the why separates what initialisation writes from what every open writes; Purpose: the purpose names the exclude entries written each time a project opens · [change](../../changes/archive/2027-01-01-53f12c4f-git-ignores-mnemo-s-task-texts-and-web-pa/)

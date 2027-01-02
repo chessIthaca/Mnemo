@@ -9,6 +9,24 @@ gets GitHub release notes; the installers are built by
 
 ## [Unreleased]
 
+## [2.18.0] — 2027-01-01
+
+Claude Code reads much less when it leads a Mnemo team, every Mnemo tool says what it does to your project, and a new page explains what happens to your data.
+
+### Added
+
+- **Privacy page.** [docs/PRIVACY.md](docs/PRIVACY.md) says in plain words what Mnemo stores, what leaves your computer and how to delete it.
+- Every Mnemo tool has a readable title and tells Claude Code whether it only reads and whether it can remove something.
+
+### Changed
+
+- `plan_show` answers are much shorter: about 2,900 instead of 13,300 characters for a typical plan. The last line names the parts left out, and `include`, `step` or `full` returns them.
+- The lead guide in the Claude Code plugin loads 20 KB instead of 57 KB. Its rules for special cases moved into six files that Claude Code reads only when it needs them.
+
+### Fixed
+
+- Git now ignores `.coding/tmp/` and `.coding/browser/` in every project Mnemo opens. Task texts for agents, and screenshots taken before a project's first worker started, could end up in a commit when you added all files by hand. Files that are already committed stay in Git.
+
 ## [2.17.1] — 2026-12-31
 
 Mnemo answers Claude Code much more briefly when it asks about the team, so a session spends fewer tokens on it.

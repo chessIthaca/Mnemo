@@ -14598,10 +14598,10 @@
     },
     {
       "id": "53f12c4f",
-      "status": "open",
+      "status": "closed",
       "created_at_ms": 1798833063130,
-      "closed_at_ms": null,
-      "report_path": null,
+      "closed_at_ms": 1798835717767,
+      "report_path": "D:\\repos\\Mnemo\\.coding\\reviews\\team-53f12c4f-20270101-203517.md",
       "abandon_reason": null,
       "spec_deltas": [
         {
@@ -14748,8 +14748,37 @@
           "change": "the purpose names the exclude entries written each time a project opens"
         }
       ],
+      "drift_hash": "50df38d1532d57214e142a97c9ad3e5316a29e8705bf51a717e076ba2577561b",
+      "drift_checked": {
+        "project-lifecycle": "d5ea4d55d2e6c7a86be5db8270c94a67f363772121089696124fcdf6156616a7"
+      },
       "schema": "spec-driven@1",
-      "sections": {}
+      "sections": {},
+      "lead_check": {
+        "tip": "3b471b8d841d44f7795fc4e1272f6b08074e307e",
+        "merges": [
+          "3b471b8d841d44f7795fc4e1272f6b08074e307e"
+        ],
+        "at_ms": 1798835710939
+      },
+      "closing_verification": {
+        "text": "On the merged tree (3b471b8d) I ran the reported accident end to end with real git, in a fresh repository with its own .gitignore and a user line without a newline in info/exclude. Opened with the list from before the fix, `git status` showed the agent task text, the held plan draft and the screenshot. Opened with the merged list, only the plan, knowledge and review files were shown, `git add -A` and a commit contained only those and the user's own file, .gitignore was unchanged, and opening it again left info/exclude byte-identical. The append rule was replayed in a shell script with the list read from the merged source; the app's own function is exercised by the regression test, which was proven to fail without the fix. Not tried inside the installed app window, which needs a new build.",
+        "merges": [
+          "3b471b8d841d44f7795fc4e1272f6b08074e307e"
+        ],
+        "at_ms": 1798834125364
+      }
+    },
+    {
+      "id": "b9644d2b",
+      "status": "open",
+      "created_at_ms": 1798849914254,
+      "closed_at_ms": null,
+      "report_path": null,
+      "abandon_reason": null,
+      "schema": "spec-driven@1",
+      "sections": {},
+      "no_spec_impact": "Version fields, lockfiles and the changelog only; the shipped behaviour was specified by the plans that built it."
     }
   ]
 }
